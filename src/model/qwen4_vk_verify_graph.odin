@@ -275,8 +275,8 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, &command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
-	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
+	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
 	slots.experts_cached = cacheable
@@ -286,6 +286,7 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 @(private)
 qwen4_vk_verify_graph_record_tail :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
+	snap: ^Qwen4_Vk_Hybrid_Snapshot, skip_argmax := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	batch := executor.batch
 	graph := &batch.verify_graph
@@ -296,7 +297,7 @@ qwen4_vk_verify_graph_record_tail :: proc(
 	defer vk.cmd_abandon_reuse(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
 	qwen4_vk_hybrid_batch_record_pending_post(executor, batch, &command, len(graph.layers)-1, combine)
-	qwen4_vk_hybrid_batch_record_head(executor, batch, &command, int(combine.tokens), .Verify, true, false) or_return
+	qwen4_vk_hybrid_batch_record_head(executor, batch, &command, int(combine.tokens), .Verify, true, false, snap, skip_argmax) or_return
 	return qwen4_vk_decode_graph_end(executor, &command, &graph.tail)
 }
 
@@ -481,6 +482,7 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 @(private)
 qwen4_vk_verify_graph_run :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, pool: ^tensor.Thread_Pool, pos, tokens: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
+	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_verify_graph_init(executor) or_return
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
@@ -537,7 +539,7 @@ qwen4_vk_verify_graph_run :: proc(
 			qwen4_vk_verify_graph_record_route(executor, next, pos, tokens, snap, &combine) or_return
 			qwen4_vk_verify_graph_record_experts(executor, next, tokens) or_return
 		} else {
-			qwen4_vk_verify_graph_record_tail(executor, &combine) or_return
+			qwen4_vk_verify_graph_record_tail(executor, &combine, snap, skip_argmax) or_return
 		}
 		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value, "Qwen4 verify routes", layer, qwen4_vk_decode_spin_ns(executor)); wait_err != .None {

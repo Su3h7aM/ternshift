@@ -1560,7 +1560,9 @@ export fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u3
 	let middle = weights[base + 1];
 	let last = weights[base + 2];
 	let aligned = (bbase & 2) != 0;
-	let aux32 = read_u32(weights, bbase + 66 + ib32 * 4);
+	let aux_shift: u32 = aligned ? 0 : 16;
+	let aux_w = payload + 16 + ib32;
+	let aux32 = funnel_u32(weights[aux_w], weights[aux_w + (aux_shift >> 4)], aux_shift);
 	return Iq3XxsSub {
 		.db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5,
 		.q0 = aligned ? first : (first >> 16) | (middle << 16),

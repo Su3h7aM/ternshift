@@ -91,24 +91,54 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
 }
 
+struct GateUpBindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] gate_weights: [array; _]u32,
+	[[storage(1)]] up_weights: [array; _]u32,
+	[[storage(2)]] activations: [array; _]f32x4,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
 [[stage(.Compute), workgroup_size(256)]]
-fn main_small16(cs: Bindings) with (wg: std::WorkGroup) {
+fn main_small16(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 16 * 64]f32x4;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
-		&cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 16, 2, &tile_x,
+		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, false, &tile_x,
 	);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
-fn main_small8(cs: Bindings) with (wg: std::WorkGroup) {
+fn main_small8(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tile_x: workgroup [array; 8 * 64]f32x4;
 	gemm_core::run_gemm_small_m(
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
-		&cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 8, 2, &tile_x,
+		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, false, &tile_x,
+	);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main_small16_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let tile_x: workgroup [array; 16 * 64]f32x4;
+	gemm_core::run_gemm_small_m(
+		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
+		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
+		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, true, &tile_x,
+	);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main_small8_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let tile_x: workgroup [array; 8 * 64]f32x4;
+	gemm_core::run_gemm_small_m(
+		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
+		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
+		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, true, &tile_x,
 	);
 }

@@ -71,24 +71,28 @@ Sampler :: struct {
 // sampler_init allocates the candidate workspace once, so every later `sample`
 // call is allocation free. `vocab_size` is the largest logits length `sample`
 // will accept; passing a longer slice is a programming error and trips an
-// `ensure`. The caller must call `sampler_destroy` on the result.
+// `ensure`. `repeat_vocab_size`, when larger than `vocab_size`, sizes
+// `repeat_bits` to the full vocabulary so shortlist sampling keeps O(1)
+// repeat-penalty lookups. The caller must call `sampler_destroy` on the result.
 sampler_init :: proc(
 	params: Sampler_Params,
 	vocab_size: int,
 	allocator := context.allocator,
 	loc := #caller_location,
+	repeat_vocab_size := 0,
 ) -> (
 	sampler: Sampler,
 	err: mem.Allocator_Error,
 ) #optional_allocator_error {
 	capacity := max(vocab_size, 0)
+	repeat_capacity := max(repeat_vocab_size, capacity)
 	sampler.params = params
 	sampler.allocator = allocator
 	sampler.vocab_size = capacity
 	sampler.rng = params.seed
 	if capacity > 0 {
 		sampler.candidates = make([]Candidate, capacity, allocator, loc) or_return
-		bit_words := (capacity + 63) / 64
+		bit_words := (repeat_capacity + 63) / 64
 		bits, bits_err := make([]u64, bit_words, allocator, loc)
 		if bits_err != nil {
 			delete(sampler.candidates, allocator)

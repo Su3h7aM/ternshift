@@ -612,6 +612,7 @@ Qwen4_Vk_Spec_State :: struct {
 	// Lazily allocated only when a non-greedy sampler is passed to
 	// `qwen4_vk_spec_round`; zero in greedy mode.
 	draft_sampler:           Sampler,
+	draft_sampler_seeded:    bool,
 	draft_logits_scratch:    []f32,
 	draft_vocab_ids_scratch: []i32,
 	verify_logits_scratch:   []f32,
@@ -885,6 +886,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.shortlist_len = 0
 	spec.shortlist_dirty = true
 	spec.stats = {}
+	spec.draft_sampler_seeded = false
 	spec.adaptive_mtp_depth = spec.max_draft_mtp
 	gate_enabled := spec.gate.enabled
 	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, backoff = 1}
@@ -1116,15 +1118,23 @@ qwen4_vk_spec_ensure_sampling_scratch :: proc(
 ) -> Qwen4_Vk_Spec_Error {
 	if spec.enable_mtp {
 		draft_cap := len(spec.shortlist) > 0 ? len(spec.shortlist) : spec.vocab
-		if spec.draft_sampler.vocab_size < draft_cap {
+		draft_seed := sampler.params.seed ~ 0xD6E8_FEB8_6659_FD93
+		want_bits := (spec.vocab + 63) / 64
+		if spec.draft_sampler.vocab_size < draft_cap || len(spec.draft_sampler.repeat_bits) < want_bits {
 			sampler_destroy(&spec.draft_sampler)
 			draft_params := sampler.params
-			draft_params.seed = sampler.params.seed ~ 0xD6E8_FEB8_6659_FD93
-			draft_sampler, init_err := sampler_init(draft_params, draft_cap, spec.allocator)
+			draft_params.seed = draft_seed
+			draft_sampler, init_err := sampler_init(draft_params, draft_cap, spec.allocator, repeat_vocab_size = spec.vocab)
 			if init_err != nil {
 				return .Out_Of_Memory
 			}
 			spec.draft_sampler = draft_sampler
+			spec.draft_sampler_seeded = true
+		} else if !spec.draft_sampler_seeded || spec.draft_sampler.params.seed != draft_seed {
+			spec.draft_sampler.params = sampler.params
+			spec.draft_sampler.params.seed = draft_seed
+			spec.draft_sampler.rng = draft_seed
+			spec.draft_sampler_seeded = true
 		}
 		want_logits := spec.max_draft_mtp * draft_cap
 		if len(spec.draft_logits_scratch) < want_logits {
@@ -1216,6 +1226,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 		result, step_err := qwen4_mtp_vk_run_step(
 			&spec.mtp, pool, h_in, spec.embed_buf, shortlist_ids, logits_out, h_out,
 			gpu_chain && step > 0, packed_embedding, catchup_h, catchup_tokens, weights.token_embd,
+			skip_argmax = sampling,
 		)
 		if step_err != .None {
 			spec.last_mtp_err = step_err
@@ -1515,6 +1526,7 @@ qwen4_vk_spec_round :: proc(
 	}
 	verify, verify_err := qwen4_vk_hybrid_verify_batch(
 		executor, state, inputs, logits_out, nil, scratch, pool, snap_arg,
+		skip_argmax = sampling,
 	)
 	qwen4_vk_spec_add_profile(&spec.stats.verify_profile, profile_before, executor.profile)
 	if verify_err != .None {

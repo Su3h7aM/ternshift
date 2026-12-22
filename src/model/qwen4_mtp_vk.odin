@@ -797,8 +797,9 @@ qwen4_mtp_vk_run_step :: proc(
 	catchup_h: []f32 = nil,
 	catchup_tokens: []i32 = nil,
 	token_embd: Tensor_View = {},
+	skip_argmax := false,
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
-	if state == nil || !state.ready {
+	if state == nil || !state.ready || (skip_argmax && logits_out == nil) {
 		return {}, .Invalid_Argument
 	}
 	dims := state.dims
@@ -1067,16 +1068,18 @@ qwen4_mtp_vk_run_step :: proc(
 		vk.cmd_abandon_reuse(&cmd)
 		return {}, state.err
 	}
-	mtp_barrier(&cmd)
-	mtp_argmax_dispatch(state, &cmd, logit_count)
-	if gpu_moe {
+	if !skip_argmax {
 		mtp_barrier(&cmd)
-		finish := Qwen4_Mtp_Gpu_Finish_Params{
-			groups = u32(qwen4_mtp_vk_argmax_groups(logit_count)),
-			logit_count = u32(logit_count),
+		mtp_argmax_dispatch(state, &cmd, logit_count)
+		if gpu_moe {
+			mtp_barrier(&cmd)
+			finish := Qwen4_Mtp_Gpu_Finish_Params{
+				groups = u32(qwen4_mtp_vk_argmax_groups(logit_count)),
+				logit_count = u32(logit_count),
+			}
+			binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.logits), mtp_whole(b.argmax_partials), mtp_whole(gpu.winner)}
+			mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &finish, size_of(finish), 1, 1)
 		}
-		binds := [3]Qwen4_Mtp_Vk_Bind{mtp_whole(b.logits), mtp_whole(b.argmax_partials), mtp_whole(gpu.winner)}
-		mtp_dispatch(state, &cmd, &gpu.finish_pipe, binds[:], &finish, size_of(finish), 1, 1)
 	}
 	vk.cmd_barrier_host_read(&cmd)
 	if hybrid {
@@ -1087,32 +1090,43 @@ qwen4_mtp_vk_run_step :: proc(
 		return {}, submit_err
 	}
 
-	partials: []u32
-	draft_prob: f32 = 1.0
-	if gpu_moe {
-		if mtp_host_u32(gpu.heat_buffer, dims.experts+1)[dims.experts] != 0 {
+	if skip_argmax {
+		if gpu_moe && mtp_host_u32(gpu.heat_buffer, dims.experts+1)[dims.experts] != 0 {
 			return {}, .Non_Finite_Logits
 		}
-		winner := mtp_host_u32(gpu.winner, 4)
-		partials = winner[:2]
-		draft_prob = transmute(f32)winner[2]
+		result = Qwen4_Mtp_Vk_Result{
+			draft_token  = -1,
+			argmax_index = -1,
+			draft_prob   = 1.0,
+		}
 	} else {
-		partials = mtp_host_u32(b.argmax_partials, qwen4_mtp_vk_argmax_groups(logit_count)*2)
-	}
-	argmax_index, argmax_value := qwen4_argmax_partials(partials)
-	if argmax_index < 0 {
-		fmt.eprintfln("Qwen4 MTP draft has no finite logits. position=%d logits=%d shortlist=%d", pos, logit_count, shortlist_len)
-		return {}, .Non_Finite_Logits
-	}
-	draft_token := argmax_index
-	if shortlist_len > 0 {
-		draft_token = i32(shortlist_ids[argmax_index])
-	}
-	result = Qwen4_Mtp_Vk_Result{
-		draft_token  = draft_token,
-		argmax_index = int(argmax_index),
-		argmax_value = argmax_value,
-		draft_prob   = draft_prob,
+		partials: []u32
+		draft_prob: f32 = 1.0
+		if gpu_moe {
+			if mtp_host_u32(gpu.heat_buffer, dims.experts+1)[dims.experts] != 0 {
+				return {}, .Non_Finite_Logits
+			}
+			winner := mtp_host_u32(gpu.winner, 4)
+			partials = winner[:2]
+			draft_prob = transmute(f32)winner[2]
+		} else {
+			partials = mtp_host_u32(b.argmax_partials, qwen4_mtp_vk_argmax_groups(logit_count)*2)
+		}
+		argmax_index, argmax_value := qwen4_argmax_partials(partials)
+		if argmax_index < 0 {
+			fmt.eprintfln("Qwen4 MTP draft has no finite logits. position=%d logits=%d shortlist=%d", pos, logit_count, shortlist_len)
+			return {}, .Non_Finite_Logits
+		}
+		draft_token := argmax_index
+		if shortlist_len > 0 {
+			draft_token = i32(shortlist_ids[argmax_index])
+		}
+		result = Qwen4_Mtp_Vk_Result{
+			draft_token  = draft_token,
+			argmax_index = int(argmax_index),
+			argmax_value = argmax_value,
+			draft_prob   = draft_prob,
+		}
 	}
 	if logits_out != nil {
 		copy(logits_out, mtp_host_f32(b.logits, logit_count))

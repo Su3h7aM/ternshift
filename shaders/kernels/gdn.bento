@@ -142,6 +142,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	workgroup if cs.pc.operation == 0 {
 		let wgid = wg.id.x;
+		let snap_conv = cs.pc.snapshot_enabled == 2;
+		let win_start = cs.pc.window_start;
+		let conv_snap_base: u32 = 0;
+		if snap_conv {
+			conv_snap_base = win_start;
+			win_start = 0;
+		}
 		workgroup if wgid < cs.pc.n_qk_heads {
 			let ch0 = lwave * qk_width + wgid * HEAD_DIM + lane;
 			let ch1 = ch0 + 64;
@@ -155,13 +162,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let w1 = f32x4 { cs.conv_weight[ch1 * 4 + 0], cs.conv_weight[ch1 * 4 + 1], cs.conv_weight[ch1 * 4 + 2], cs.conv_weight[ch1 * 4 + 3] };
 
 			workgroup for let t: u32 = 0; t < tokens; t += 1 {
-				let row_in = (cs.pc.window_start + t) * input_channels;
+				let row_in = (win_start + t) * input_channels;
 				let r0 = cs.conv_input[row_in + ch0];
 				let r1 = cs.conv_input[row_in + ch1];
 				let a0 = norm_core::silu(norm_core::conv4(f32x4 { h0_0, h1_0, h2_0, r0 }, w0));
 				let a1 = norm_core::silu(norm_core::conv4(f32x4 { h0_1, h1_1, h2_1, r1 }, w1));
 				h0_0 = h1_0; h1_0 = h2_0; h2_0 = r0;
 				h0_1 = h1_1; h1_1 = h2_1; h2_1 = r1;
+				if t == 0 && snap_conv {
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = h0_0;
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = h1_0;
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = h2_0;
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch1] = h0_1;
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch1] = h1_1;
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch1] = h2_1;
+				}
 				let scale = std::inverse_sqrt(reduce64_of_128(a0 * a0 + a1 * a1, d, lwave, lane, &pred_sh) + cs.pc.eps);
 				cs.conv_input[row_in + ch0] = a0 * scale;
 				cs.conv_input[row_in + ch1] = a1 * scale;
@@ -180,10 +195,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let h2 = cs.conv_state[2 * conv_channels + ch0];
 			let w = f32x4 { cs.conv_weight[ch0 * 4 + 0], cs.conv_weight[ch0 * 4 + 1], cs.conv_weight[ch0 * 4 + 2], cs.conv_weight[ch0 * 4 + 3] };
 			for let t: u32 = 0; t < tokens; t += 1 {
-				let row_in = (cs.pc.window_start + t) * input_channels;
+				let row_in = (win_start + t) * input_channels;
 				let raw = cs.conv_input[row_in + ch0];
 				let act = norm_core::silu(norm_core::conv4(f32x4 { h0, h1, h2, raw }, w));
 				h0 = h1; h1 = h2; h2 = raw;
+				if t == 0 && snap_conv {
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = h0;
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = h1;
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = h2;
+				}
 				cs.conv_input[row_in + ch0] = act;
 			}
 			cs.conv_state[0 * conv_channels + ch0] = h0;

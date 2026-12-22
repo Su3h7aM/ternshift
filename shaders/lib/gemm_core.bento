@@ -2,6 +2,7 @@ module gemm_core;
 
 import std;
 import quant_decode;
+import subgroups;
 
 feature GemmStage {
 	Header: quant_decode::HeaderLoad,
@@ -298,6 +299,111 @@ fn small_m_fma4(w: f32x4, x: f32x4, acc: f32) -> f32 {
 	return std::fma(w.w, x.w, a);
 }
 
+fn small_m_silu(x: f32) -> f32 {
+	return x / (1.0 + std::exp(-x));
+}
+
+fn small_m_reduce8_vec4(v: f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	let t = v;
+	t += std::simdgroup_shuffle_xor(t, 1);
+	t += std::simdgroup_shuffle_xor(t, 2);
+	t += std::simdgroup_shuffle_xor(t, 4);
+	return t;
+}
+
+struct SmallMQ45 {
+	header: u32x4,
+	packed: u32x4,
+	plane:  u32x4,
+}
+
+fn small_m_load_q45(
+	weights: &storage [array; _]u32,
+	r_byte: u32, block: u32, sub: u32,
+	const FMT: quant_decode::Format,
+	const BLOCK_BYTES: u32,
+) -> SmallMQ45 {
+	let blk = (r_byte + block * BLOCK_BYTES) >> 2;
+	let header = quant_decode::load_u32x4(weights, blk);
+	const if FMT == .Q4_K {
+		return SmallMQ45 {
+			.header = header,
+			.packed = quant_decode::load_u32x4(weights, blk + (1 + sub) * 4),
+			.plane  = u32x4 { 0, 0, 0, 0 },
+		};
+	} else {
+		return SmallMQ45 {
+			.header = header,
+			.packed = quant_decode::load_u32x4(weights, blk + (3 + sub) * 4),
+			.plane  = quant_decode::load_u32x4(weights, blk + (1 + (sub & 1)) * 4),
+		};
+	}
+}
+
+struct SmallMQ6 {
+	ks: quant_decode::KScales,
+	ql: u32x4,
+	qh: u32x4,
+}
+
+fn small_m_load_q6(
+	weights: &storage [array; _]u32,
+	r_byte: u32, block: u32, sub: u32, half: u32, quarter: u32,
+	const BLOCK_BYTES: u32,
+) -> SmallMQ6 {
+	let blk = r_byte + block * BLOCK_BYTES;
+	let align = (blk & 3) * 8;
+	return SmallMQ6 {
+		.ks = quant_decode::decode_q6_scales(weights, blk, half, quarter),
+		.ql = quant_decode::load_unaligned4(weights, (blk + sub * 16) >> 2, align),
+		.qh = quant_decode::load_unaligned4(weights, (blk + 128 + half * 32 + (quarter & 1) * 16) >> 2, align),
+	};
+}
+
+struct SmallMQ40 {
+	d:      f32x4,
+	bias:   f32x4,
+	packed: u32x4,
+}
+
+fn small_m_load_q40(
+	weights: &storage [array; _]u32,
+	r_byte: u32, block: u32, sub: u32,
+	const BLOCK_BYTES: u32,
+) -> SmallMQ40 {
+	let blk = r_byte + (block * 8 + sub) * BLOCK_BYTES;
+	let d = std::unpack_half2x16(quant_decode::read_u16(weights, blk)).x;
+	let qbase = blk + 2;
+	return SmallMQ40 {
+		.d    = f32x4 { d, d, d, d },
+		.bias = f32x4 { -8.0 * d, -8.0 * d, -8.0 * d, -8.0 * d },
+		.packed = u32x4 {
+			quant_decode::read_u32(weights, qbase),
+			quant_decode::read_u32(weights, qbase + 4),
+			quant_decode::read_u32(weights, qbase + 8),
+			quant_decode::read_u32(weights, qbase + 12),
+		},
+	};
+}
+
+struct SmallMQ80 {
+	d:     f32x4,
+	wbase: u32,
+}
+
+fn small_m_load_q80(
+	weights: &storage [array; _]u32,
+	r_byte: u32, block: u32, sub: u32,
+	const BLOCK_BYTES: u32,
+) -> SmallMQ80 {
+	let blk = r_byte + (block * 8 + sub) * BLOCK_BYTES;
+	let hdr = quant_decode::load_q8_0_header(weights, blk);
+	return SmallMQ80 {
+		.d     = f32x4 { hdr.d, hdr.d, hdr.d, hdr.d },
+		.wbase = hdr.word_base + 1,
+	};
+}
+
 // Small-M GEMM (M <= 16) optimized for wide-SIMD / GCN Wave64 GPUs:
 // - 8 consecutive lanes cooperate on one 256-element K-block of a row so
 //   every quantized weight load is coalesced inside a single block (zero
@@ -307,16 +413,21 @@ fn small_m_fma4(w: f32x4, x: f32x4, acc: f32) -> f32 {
 //   16 KiB for M=16), and no weight tile is written to LDS.
 // - Each LDS activation vec4 is loaded once and reused across all
 //   `ROWS_PER_GROUP` rows so LDS read bandwidth matches FP32 FMA throughput.
+// - When `FUSED_GATE_UP` is true (`ROWS_PER_GROUP == 2`), each 8-lane group
+//   computes one output row: `acc[0]` accumulates `gate_weights`, `acc[1]`
+//   accumulates `up_weights`, and the epilogue writes `silu(gate) * up`.
 // - Two barriers per 256-element block (8x fewer than the 32-element tile
 //   in `run_gemm`).
-// - End-of-kernel reduction reuses `tile_x` so no extra LDS or subgroup
-//   extensions are required.
+// - End-of-kernel reduction uses subgroup shuffle XOR at masks 1, 2, 4 in
+//   `Native`/`Subgroup` modes (zero extra barriers), with a `tile_x` LDS
+//   fallback in `Portable` mode.
 // Requires `cols` to be a multiple of 256 and `SMALL_TOKENS` to be 8 or 16.
 export fn run_gemm_small_m(
 	rows: u32, cols: u32, row_base: u32,
 	token_base: u32, token_end: u32,
 	weight_base: u32, output_offset: u32,
 	weights: &storage [array; _]u32,
+	weights_up: &storage [array; _]u32,
 	activations: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
 	const FMT: quant_decode::Format,
@@ -324,11 +435,13 @@ export fn run_gemm_small_m(
 	const SMALL_THREADS: u32,
 	const SMALL_TOKENS: u32,
 	const ROWS_PER_GROUP: u32,
+	const FUSED_GATE_UP: b32,
 	tile_x: &workgroup [array; const TILE_X_LEN]f32x4,
-) with (wg: std::WorkGroup)
+) with (wg: std::WorkGroup, simd: std::SimdGroup)
 	requires (SMALL_THREADS == 64 || SMALL_THREADS == 128 || SMALL_THREADS == 256) &&
 	         (SMALL_TOKENS == 8 || SMALL_TOKENS == 16) &&
 	         (ROWS_PER_GROUP == 1 || ROWS_PER_GROUP == 2 || ROWS_PER_GROUP == 4) &&
+	         (!FUSED_GATE_UP || ROWS_PER_GROUP == 2) &&
 	         TILE_X_LEN == SMALL_TOKENS * 64
 {
 	let tid = wg.thread.id.x;
@@ -343,7 +456,7 @@ export fn run_gemm_small_m(
 	let r_bytes: [array; ROWS_PER_GROUP]u32;
 	let r_live: [array; ROWS_PER_GROUP]b32;
 	const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-		let row = row_base + row_group + r * row_groups;
+		let row = FUSED_GATE_UP ? (row_base + row_group) : (row_base + row_group + r * row_groups);
 		let live = row < rows;
 		r_live[r] = live;
 		r_bytes[r] = weight_base + (live ? row : 0) * row_stride;
@@ -391,15 +504,15 @@ export fn run_gemm_small_m(
 			let packed: [array; ROWS_PER_GROUP]u32x4;
 			let planes: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				let blk = (r_bytes[r] + block * BLOCK_BYTES) >> 2;
-				headers[r] = quant_decode::load_u32x4(weights, blk);
-				const if FMT == .Q4_K {
-					packed[r] = quant_decode::load_u32x4(weights, blk + (1 + sub) * 4);
-					planes[r] = u32x4 { 0, 0, 0, 0 };
+				let loaded: SmallMQ45;
+				const if FUSED_GATE_UP && r == 1 {
+					loaded = small_m_load_q45(weights_up, r_bytes[r], block, sub, FMT, BLOCK_BYTES);
 				} else {
-					planes[r] = quant_decode::load_u32x4(weights, blk + (1 + (sub & 1)) * 4);
-					packed[r] = quant_decode::load_u32x4(weights, blk + (3 + sub) * 4);
+					loaded = small_m_load_q45(weights, r_bytes[r], block, sub, FMT, BLOCK_BYTES);
 				}
+				headers[r] = loaded.header;
+				packed[r] = loaded.packed;
+				planes[r] = loaded.plane;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			let shift = (sub >> 1) * 2;
@@ -451,11 +564,15 @@ export fn run_gemm_small_m(
 			let ql: [array; ROWS_PER_GROUP]u32x4;
 			let qh: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				let blk = r_bytes[r] + block * BLOCK_BYTES;
-				let align = (blk & 3) * 8;
-				ks[r] = quant_decode::decode_q6_scales(weights, blk, half, quarter);
-				ql[r] = quant_decode::load_unaligned4(weights, (blk + sub * 16) >> 2, align);
-				qh[r] = quant_decode::load_unaligned4(weights, (blk + 128 + half * 32 + (quarter & 1) * 16) >> 2, align);
+				let loaded: SmallMQ6;
+				const if FUSED_GATE_UP && r == 1 {
+					loaded = small_m_load_q6(weights_up, r_bytes[r], block, sub, half, quarter, BLOCK_BYTES);
+				} else {
+					loaded = small_m_load_q6(weights, r_bytes[r], block, sub, half, quarter, BLOCK_BYTES);
+				}
+				ks[r] = loaded.ks;
+				ql[r] = loaded.ql;
+				qh[r] = loaded.qh;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			const for let w: u32 = 0; w < 4; w += 1 {
@@ -489,17 +606,15 @@ export fn run_gemm_small_m(
 			let bias: [array; ROWS_PER_GROUP]f32x4;
 			let packed_all: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				let blk = r_bytes[r] + (block * 8 + sub) * BLOCK_BYTES;
-				let d = std::unpack_half2x16(quant_decode::read_u16(weights, blk)).x;
-				d_vec[r] = f32x4 { d, d, d, d };
-				bias[r] = f32x4 { -8.0 * d, -8.0 * d, -8.0 * d, -8.0 * d };
-				let qbase = blk + 2;
-				packed_all[r] = u32x4 {
-					quant_decode::read_u32(weights, qbase),
-					quant_decode::read_u32(weights, qbase + 4),
-					quant_decode::read_u32(weights, qbase + 8),
-					quant_decode::read_u32(weights, qbase + 12),
-				};
+				let loaded: SmallMQ40;
+				const if FUSED_GATE_UP && r == 1 {
+					loaded = small_m_load_q40(weights_up, r_bytes[r], block, sub, BLOCK_BYTES);
+				} else {
+					loaded = small_m_load_q40(weights, r_bytes[r], block, sub, BLOCK_BYTES);
+				}
+				d_vec[r] = loaded.d;
+				bias[r] = loaded.bias;
+				packed_all[r] = loaded.packed;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			const for let w: u32 = 0; w < 4; w += 1 {
@@ -530,16 +645,24 @@ export fn run_gemm_small_m(
 			let d_vec: [array; ROWS_PER_GROUP]f32x4;
 			let wbase: [array; ROWS_PER_GROUP]u32;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				let blk = r_bytes[r] + (block * 8 + sub) * BLOCK_BYTES;
-				let hdr = quant_decode::load_q8_0_header(weights, blk);
-				d_vec[r] = f32x4 { hdr.d, hdr.d, hdr.d, hdr.d };
-				wbase[r] = hdr.word_base + 1;
+				let loaded: SmallMQ80;
+				const if FUSED_GATE_UP && r == 1 {
+					loaded = small_m_load_q80(weights_up, r_bytes[r], block, sub, BLOCK_BYTES);
+				} else {
+					loaded = small_m_load_q80(weights, r_bytes[r], block, sub, BLOCK_BYTES);
+				}
+				d_vec[r] = loaded.d;
+				wbase[r] = loaded.wbase;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			const for let w: u32 = 0; w < 4; w += 1 {
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + w]);
+					const if FUSED_GATE_UP && r == 1 {
+						wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights_up[wbase[r] + w]);
+					} else {
+						wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + w]);
+					}
 				}
 				let k_lo = x_k_base[w];
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -550,7 +673,11 @@ export fn run_gemm_small_m(
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + 4 + w]);
+					const if FUSED_GATE_UP && r == 1 {
+						whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights_up[wbase[r] + 4 + w]);
+					} else {
+						whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + 4 + w]);
+					}
 				}
 				let k_hi = k_lo ^ 4;
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -565,33 +692,126 @@ export fn run_gemm_small_m(
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 	}
 
-	// Reduce across the 8 sub-lanes of each row group using `tile_x`.
-	const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-		const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
-			tile_x[tid * (SMALL_TOKENS / 4) + c4] = f32x4 {
-				acc[r][c4 * 4],
-				acc[r][c4 * 4 + 1],
-				acc[r][c4 * 4 + 2],
-				acc[r][c4 * 4 + 3],
-			};
-		}
-		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
-		thread if sub < (SMALL_TOKENS / 4) && r_live[r] {
-			let out_row = row_base + row_group + r * row_groups;
-			let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-			let lane_base = (row_group * 8) * (SMALL_TOKENS / 4) + sub;
-			const for let s: u32 = 0; s < 8; s += 1 {
-				sum += tile_x[lane_base + s * (SMALL_TOKENS / 4)];
+	// Reduce across the 8 sub-lanes of each row group.
+	const if subgroups::SubgroupSpec.Mode == .Native || subgroups::SubgroupSpec.Mode == .Subgroup {
+		const if FUSED_GATE_UP {
+			const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+				let g = small_m_reduce8_vec4(f32x4 {
+					acc[0][c4 * 4],
+					acc[0][c4 * 4 + 1],
+					acc[0][c4 * 4 + 2],
+					acc[0][c4 * 4 + 3],
+				});
+				let u = small_m_reduce8_vec4(f32x4 {
+					acc[1][c4 * 4],
+					acc[1][c4 * 4 + 1],
+					acc[1][c4 * 4 + 2],
+					acc[1][c4 * 4 + 3],
+				});
+				thread if sub == c4 && r_live[0] {
+					let out_row = row_base + row_group;
+					const for let k: u32 = 0; k < 4; k += 1 {
+						let col = c4 * 4 + k;
+						if col < remaining {
+							output_data[(output_offset + token_base + col) * rows + out_row] =
+								small_m_silu(g[k]) * u[k];
+						}
+					}
+				}
 			}
-			const for let k: u32 = 0; k < 4; k += 1 {
-				let col = sub * 4 + k;
-				if col < remaining {
-					output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+		} else {
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+					let sum = small_m_reduce8_vec4(f32x4 {
+						acc[r][c4 * 4],
+						acc[r][c4 * 4 + 1],
+						acc[r][c4 * 4 + 2],
+						acc[r][c4 * 4 + 3],
+					});
+					thread if sub == c4 && r_live[r] {
+						let out_row = row_base + row_group + r * row_groups;
+						const for let k: u32 = 0; k < 4; k += 1 {
+							let col = c4 * 4 + k;
+							if col < remaining {
+								output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+							}
+						}
+					}
 				}
 			}
 		}
-		const if r + 1 < ROWS_PER_GROUP {
+	} else {
+		const if FUSED_GATE_UP {
+			let gate_sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+				tile_x[tid * (SMALL_TOKENS / 4) + c4] = f32x4 {
+					acc[0][c4 * 4],
+					acc[0][c4 * 4 + 1],
+					acc[0][c4 * 4 + 2],
+					acc[0][c4 * 4 + 3],
+				};
+			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			thread if sub < (SMALL_TOKENS / 4) && r_live[0] {
+				let lane_base = (row_group * 8) * (SMALL_TOKENS / 4) + sub;
+				const for let s: u32 = 0; s < 8; s += 1 {
+					gate_sum += tile_x[lane_base + s * (SMALL_TOKENS / 4)];
+				}
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+				tile_x[tid * (SMALL_TOKENS / 4) + c4] = f32x4 {
+					acc[1][c4 * 4],
+					acc[1][c4 * 4 + 1],
+					acc[1][c4 * 4 + 2],
+					acc[1][c4 * 4 + 3],
+				};
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			thread if sub < (SMALL_TOKENS / 4) && r_live[0] {
+				let out_row = row_base + row_group;
+				let up_sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				let lane_base = (row_group * 8) * (SMALL_TOKENS / 4) + sub;
+				const for let s: u32 = 0; s < 8; s += 1 {
+					up_sum += tile_x[lane_base + s * (SMALL_TOKENS / 4)];
+				}
+				const for let k: u32 = 0; k < 4; k += 1 {
+					let col = sub * 4 + k;
+					if col < remaining {
+						output_data[(output_offset + token_base + col) * rows + out_row] =
+							small_m_silu(gate_sum[k]) * up_sum[k];
+					}
+				}
+			}
+		} else {
+			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+				const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
+					tile_x[tid * (SMALL_TOKENS / 4) + c4] = f32x4 {
+						acc[r][c4 * 4],
+						acc[r][c4 * 4 + 1],
+						acc[r][c4 * 4 + 2],
+						acc[r][c4 * 4 + 3],
+					};
+				}
+				std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+				thread if sub < (SMALL_TOKENS / 4) && r_live[r] {
+					let out_row = row_base + row_group + r * row_groups;
+					let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+					let lane_base = (row_group * 8) * (SMALL_TOKENS / 4) + sub;
+					const for let s: u32 = 0; s < 8; s += 1 {
+						sum += tile_x[lane_base + s * (SMALL_TOKENS / 4)];
+					}
+					const for let k: u32 = 0; k < 4; k += 1 {
+						let col = sub * 4 + k;
+						if col < remaining {
+							output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+						}
+					}
+				}
+				const if r + 1 < ROWS_PER_GROUP {
+					std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+				}
+			}
 		}
 	}
 }
