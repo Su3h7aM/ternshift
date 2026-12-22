@@ -13,11 +13,12 @@ Opt_Flag :: enum u8 {
 	CSE,
 	Local_Memory,
 	DCE,
+	LICM,
 }
 
 Opt_Flags :: bit_set[Opt_Flag; u16]
 
-OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE}
+OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE, .LICM}
 OPT_POST_LOWER :: OPT_ALL - {.Inline}
 
 // Optimizes valid specialized IR in place. Global DCE renumbers functions and
@@ -34,6 +35,21 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 	order, callers := opt_call_order(mod, allocator)
 	if len(order) != len(mod.functions) { return false }
 	if .Inline in flags { opt_inline(mod, order, callers) }
+	sizes := make([][]u64, len(mod.functions)+1, allocator)
+	if .Fold in flags && len(mod.entry_points) == 1 && mod.entry_points[0].function == entry {
+		lanes := make([]u64, 3, allocator)
+		for dimension, index in mod.entry_points[0].workgroup_size {
+			size, literal := dimension.(u32)
+			if !literal { lanes = nil; break }
+			lanes[index] = u64(size)
+		}
+		sizes[entry] = lanes
+		#reverse for id in order {
+			for caller in callers[id] {
+				if sizes[caller] != nil { sizes[id] = lanes; break }
+			}
+		}
+	}
 	dead_args := make([][]bool, len(mod.functions)+1, allocator)
 	for id in order {
 		function := ir.function_get(mod, id)
@@ -50,11 +66,15 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 		}
 		for pass in 0..<2 {
 			if pass == 1 && .Local_Memory in flags { opt_local_memory(mod, function, scratch) }
-			if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold) }
+			if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold, sizes[id]) }
 			if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
+			if pass == 1 && .LICM in flags { opt_licm(mod, function, cfg, scratch) }
 			if .CSE in flags { opt_cse(function, cfg, scratch) }
 		}
-		if .Fold in flags { opt_fold_selections(mod, function, scratch) }
+		if .Fold in flags {
+			opt_sccp(mod, function, cfg, scratch)
+			opt_fold_selections(mod, function, scratch)
+		}
 		if .DCE in flags {
 			live := opt_dce(function, scratch)
 			if id != entry && len(callers[id]) != 0 {

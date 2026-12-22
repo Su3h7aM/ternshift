@@ -7,7 +7,8 @@ import "../ir"
 
 @(private)
 opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator,
-                   simplify: proc(^ir.Module, ^ir.Function, ir.Inst, []ir.Operand) -> ir.Operand) {
+                   simplify: proc(^ir.Module, ^ir.Function, ir.Inst, []ir.Operand) -> ir.Operand,
+                   workgroup_size: []u64 = nil) {
 	replacements := make([]ir.Operand, len(function.values)+1, scratch)
 	for block in cfg.order {
 		for id in ir.block_get(function, block).instructions {
@@ -15,7 +16,12 @@ opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratc
 			if inst == nil || inst.result == 0 || inst.secondary_result != 0 { continue }
 			args, _ := ir.inst_operands(function, inst^)
 			for &arg in args { arg = opt_resolve(replacements, arg) }
-			replacement := simplify(mod, function, inst^, args)
+			replacement: ir.Operand
+			if inst.op == .INPUT && workgroup_size != nil && args[0] == ir.Context_Kind.Workgroup_Size {
+				replacement = opt_constant(mod, inst.type, workgroup_size)
+			} else {
+				replacement = simplify(mod, function, inst^, args)
+			}
 			if replacement == nil || operand_type(mod, function, replacement) != inst.type { continue }
 			replacements[inst.result] = replacement
 			ir.inst_erase(function, id)
@@ -52,8 +58,21 @@ opt_fold_selections :: proc(mod: ^ir.Module, function: ^ir.Function, scratch: me
 		if id == 0 || remap[id] != 0 { continue }
 		remap[id] = id
 		block := ir.block_get(function, id)
-		append(&work, block.region.merge, block.region.continue_block)
 		for edge in block.edges { append(&work, edge.target) }
+	}
+	for id in work {
+		region := ir.block_get(function, id).region
+		if region.continue_block != 0 && remap[region.continue_block] == 0 {
+			opt_empty_boundary(mod, function, region.continue_block, id, scratch)
+			remap[region.continue_block] = region.continue_block
+		}
+	}
+	for id in work {
+		merge := ir.block_get(function, id).region.merge
+		if merge != 0 && remap[merge] == 0 {
+			opt_empty_boundary(mod, function, merge, 0, scratch)
+			remap[merge] = merge
+		}
 	}
 	count := 0
 	for block, index in function.blocks {
@@ -77,6 +96,35 @@ opt_fold_selections :: proc(mod: ^ir.Module, function: ^ir.Function, scratch: me
 		block.region.merge = remap[block.region.merge]
 		block.region.continue_block = remap[block.region.continue_block]
 		for &edge in block.edges { edge.target = remap[edge.target] }
+	}
+}
+
+@(private)
+opt_empty_boundary :: proc(mod: ^ir.Module, function: ^ir.Function, id, header: ir.Block_Id, scratch: mem.Allocator) {
+	block := ir.block_get(function, id)
+	for inst in block.instructions { function.instructions[inst-1].tombstone = true }
+	for &value in function.values {
+		if value.block == id { value = {} }
+	}
+	clear(&block.params)
+	clear(&block.instructions)
+	block.terminator = 0
+	builder := ir.Builder{function = function, block = id}
+	if header != 0 {
+		params := ir.block_get(function, header).params
+		args := make([]ir.Operand, len(params), scratch)
+		for param, index in params {
+			args[index] = ir.inst_get(function, ir.builder_emit(&builder, .UNDEF, param.type)).result
+		}
+		ir.builder_terminate(&builder, .BR, edges = {{header, args}})
+		return
+	}
+	result := ir.type_get(&mod.types, function.signature).(ir.Signature).result
+	if _, void := ir.type_get(&mod.types, result).(ir.Void); void {
+		ir.builder_terminate(&builder, .RETURN)
+	} else {
+		value := ir.inst_get(function, ir.builder_emit(&builder, .UNDEF, result)).result
+		ir.builder_terminate(&builder, .RETURN, {value})
 	}
 }
 
@@ -146,6 +194,13 @@ opt_fold :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args: [
 	if inst.op == .EXTRACT {
 		value, is_value := args[0].(ir.Value_Id)
 		index, known := static_index(mod, args[1])
+		if known && !is_value {
+			lanes := opt_literal(mod, args[0])
+			vector, ok := ir.type_get(&mod.types, operand_type(mod, function, args[0])).(ir.Vector)
+			if ok && vector.element == inst.type && index < u64(len(lanes)) {
+				return opt_constant(mod, inst.type, {lanes[index]})
+			}
+		}
 		if is_value && known {
 			definition := ir.inst_get(function, ir.value_get(function, value).inst)
 			if definition != nil && definition.op == .CONSTRUCT {
