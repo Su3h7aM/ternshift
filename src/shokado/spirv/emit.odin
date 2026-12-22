@@ -141,12 +141,7 @@ collect_callees :: proc(mod: ^ir.Module, root: ir.Func_Id, funcs: ^map[ir.Func_I
 				if inst == nil { continue }
 				operands, operands_ok := ir.inst_operands(function, inst^)
 				if !operands_ok { continue }
-				callee: ir.Func_Id
-				if inst.op == .CALL && len(operands) != 0 {
-					callee, _ = operands[0].(ir.Func_Id)
-				} else if inst.op == .CALL_CONST {
-					if template, template_ok := inst.template.?; template_ok { callee = template.callee }
-				}
+				callee, _ := call_target(inst^, operands)
 				if callee != 0 && funcs^[callee] == 0 {
 					target := ir.function_get(mod, callee)
 					if target == nil || target.definition != .Body { return false }

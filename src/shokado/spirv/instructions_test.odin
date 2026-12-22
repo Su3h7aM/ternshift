@@ -774,14 +774,19 @@ constants_select_and_float_controls2 :: proc(t: ^testing.T) {
 		type   = types.vec3_f32,
 		result = 3,
 	}
+	condition := ir.const_intern(&module.constants, &module.types, types.b32, ir.Literal{{1}})
 	start = len(writer.functions)
 	testing.expect(
 		t,
 		emit_instruction(
 			&ctx,
 			select_inst,
-			{ir.Value_Id(900), ir.Value_Id(901), ir.Value_Id(902)},
+			{condition, ir.Value_Id(901), ir.Value_Id(902)},
 		),
 	)
 	testing.expect(t, instr_has_opcode(writer.functions[start:], 169))
+	start = len(writer.functions)
+	testing.expect(t, emit_instruction(&ctx, select_inst, {condition, ir.Value_Id(901), ir.Value_Id(901)}))
+	testing.expect_value(t, len(writer.functions), start)
+	testing.expect_value(t, ctx.values[select_inst.result], u32(901))
 }

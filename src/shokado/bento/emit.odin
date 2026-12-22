@@ -1557,26 +1557,32 @@ emit_cast :: proc(e: ^Emitter, id: Node_Id, data: Cast) -> ir.Operand {
 @(private = "file")
 emit_conditional :: proc(e: ^Emitter, id: Node_Id, data: Conditional) -> ir.Operand {
 	type := type_at(e, id)
-	condition := emit_expr_as(e, data.cond, e.c.b32_type)
-	if known, is_known := const_known_bool(e, data.cond); is_known {
+	mask, vector_condition := tget(e, type_at(e, data.cond)).(ir.Vector)
+	if vector_condition {
+		result, ok := tget(e, type).(ir.Vector)
+		if !ok || mask.lanes != result.lanes {
+			fail(e, id, "a vector condition requires a result of the same width")
+			return nil
+		}
+	} else if known, is_known := const_known_bool(e, data.cond); is_known {
 		return emit_expr_as(e, data.then if known else data.else_, type)
 	}
-	if pure_expr(e, data.then) && pure_expr(e, data.else_) {
+	condition := emit_expr(e, data.cond)
+	if vector_condition || (pure_expr(e, data.then) && pure_expr(e, data.else_)) {
 		yes := emit_expr_as(e, data.then, type)
 		no := emit_expr_as(e, data.else_, type)
 		return emit_value(e, .SELECT, type, condition, yes, no)
 	}
-	slot := emit_alloca(e, type)
 	then_block, else_block, merge := new_block(e), new_block(e), new_block(e)
 	if ir.builder_if(&e.b, condition, {then_block, nil}, {else_block, nil}, merge) == 0 { e.failed = true }
 	position(e, then_block)
-	emit(e, .STORE, 0, {slot, emit_expr_as(e, data.then, type)})
-	branch(e, merge)
+	yes := emit_expr_as(e, data.then, type)
+	terminate(e, .YIELD, edges = {{merge, {yes}}})
 	position(e, else_block)
-	emit(e, .STORE, 0, {slot, emit_expr_as(e, data.else_, type)})
-	branch(e, merge)
+	no := emit_expr_as(e, data.else_, type)
+	terminate(e, .YIELD, edges = {{merge, {no}}})
 	position(e, merge)
-	return emit_value(e, .LOAD, type, slot)
+	return ir.builder_param(&e.b, type)
 }
 
 // pure_expr reports whether an expression can run without being asked to, as

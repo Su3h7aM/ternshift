@@ -156,6 +156,18 @@ value_used :: proc(function: ^ir.Function, value: ir.Value_Id) -> bool {
 	return value_used_calls(function, value, true)
 }
 
+@(private)
+call_target :: proc(inst: ir.Inst, operands: []ir.Operand) -> (ir.Func_Id, []ir.Operand) {
+	if inst.op == .CALL && len(operands) != 0 {
+		id, _ := operands[0].(ir.Func_Id)
+		return id, operands[1:]
+	}
+	if inst.op == .CALL_CONST {
+		if template, ok := inst.template.?; ok { return template.callee, operands }
+	}
+	return 0, nil
+}
+
 // live_mask computes, for one function, which entry-block params
 // (regular params first, then contexts) are used, transitively through
 // calls: a context param forwarded to a callee is live only in the
@@ -210,18 +222,8 @@ live_mask :: proc(ctx: ^Emit_Context, function: ^ir.Function) -> ([]bool, bool) 
 		if inst.tombstone { continue }
 		operands, operands_ok := ir.inst_operands(function, inst)
 		if !operands_ok { continue }
-		callee: ir.Func_Id
-		arguments := operands
-		if inst.op == .CALL {
-			if len(operands) == 0 { continue }
-			id, is_func := operands[0].(ir.Func_Id)
-			if !is_func { continue }
-			callee, arguments = id, operands[1:]
-		} else if inst.op == .CALL_CONST {
-			template, template_ok := inst.template.?
-			if !template_ok { continue }
-			callee = template.callee
-		} else { continue }
+		callee, arguments := call_target(inst, operands)
+		if callee == 0 { continue }
 		target := ir.function_get(ctx.module, callee)
 		if target == nil || target.definition != .Body { continue }
 		callee_mask, callee_ok := live_mask(ctx, target)
@@ -263,18 +265,7 @@ call_live_args :: proc(ctx: ^Emit_Context, callee: ir.Func_Id) -> (live: []bool,
 @(private)
 emit_call :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
 				  inst: ir.Inst, operands: []ir.Operand) -> bool {
-	callee: ir.Func_Id
-	arguments := operands
-	if inst.op == .CALL {
-		if len(operands) == 0 { return false }
-		id, ok := operands[0].(ir.Func_Id)
-		if !ok { return false }
-		callee, arguments = id, operands[1:]
-	} else {
-		template, ok := inst.template.?
-		if !ok { return false }
-		callee, arguments = template.callee, operands
-	}
+	callee, arguments := call_target(inst, operands)
 	target_id := funcs[callee]
 	if target_id == 0 { return false }
 	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
@@ -466,6 +457,63 @@ Pred_Edge :: struct {from: ir.Block_Id, edge: int}
 @(private)
 Phi_Patch :: struct {word: int, argument: ir.Operand}
 
+@(private)
+Local_Slot :: struct {
+	stored_in: ir.Block_Id,
+	uninitialized: bool,
+}
+
+@(private)
+forwardable_slots :: proc(ctx: ^Emit_Context) -> map[ir.Value_Id]Local_Slot {
+	function := ctx.function
+	slots := make(map[ir.Value_Id]Local_Slot, ctx.writer.allocator)
+	for id in ir.block_get(function, function.entry).instructions {
+		if inst := ir.inst_get(function, id); inst != nil && inst.op == .ALLOCA {
+			slots[inst.result] = {}
+		}
+	}
+	for block, index in function.blocks {
+		if len(slots) == 0 { break }
+		block_id := ir.Block_Id(index + 1)
+		for id in block.instructions {
+			inst := ir.inst_get(function, id)
+			if inst == nil { continue }
+			args, ok := ir.inst_operands(function, inst^)
+			if !ok { return nil }
+			live: []bool
+			if callee, arguments := call_target(inst^, args); callee != 0 {
+				live, ok = call_live_args(ctx, callee)
+				if !ok { return nil }
+				args = arguments
+			}
+			for arg, position in args {
+				if live != nil && (position >= len(live) || !live[position]) { continue }
+				slot := arg.(ir.Value_Id) or_continue
+				state, candidate := slots[slot]
+				if !candidate { continue }
+				switch {
+				case position == 0 && inst.op == .STORE && len(args) == 2 && !state.uninitialized:
+					slots[slot] = {stored_in = block_id}
+				case position == 0 && inst.op == .LOAD && len(args) == 1:
+					if state.stored_in == 0 {
+						slots[slot] = {uninitialized = true}
+					} else if state.stored_in != block_id {
+						delete_key(&slots, slot)
+					}
+				case:
+					delete_key(&slots, slot)
+				}
+			}
+		}
+		for edge in block.edges {
+			for arg in edge.arguments {
+				if slot, ok := arg.(ir.Value_Id); ok { delete_key(&slots, slot) }
+			}
+		}
+	}
+	return slots
+}
+
 // emit_function emits one function definition. funcs must already hold an
 // id for every reachable callee, including this function itself. For the
 // entry point the SPIR-V function takes no parameters: context parameters
@@ -540,11 +588,16 @@ emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_I
 
 	ordered := block_order(function, ctx.writer.allocator)
 	defer delete(ordered)
+	forwarded := forwardable_slots(ctx)
 	for ordered_id in ordered {
 		index := int(ordered_id) - 1
 		block := function.blocks[index]
 		block_id := ordered_id
 		emit_op(&ctx.writer.functions, 248, ctx.blocks[block_id])
+		if block_id != function.entry && len(preds[block_id]) == 0 && len(block.edges) == 0 {
+			emit_op(&ctx.writer.functions, 255)
+			continue
+		}
 
 		// Function storage variables must precede all other instructions.
 		if block_id == function.entry {
@@ -557,8 +610,8 @@ emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_I
 				named, named_ok := args[0].(ir.Type_Id)
 				if !named_ok { return false }
 				ref_data, is_ref := ir.type_get(&ctx.module.types, inst.type).(ir.Ref)
-				_ = ref_data
-				if !is_ref { return false }
+				if !is_ref || ref_data.target != named { return false }
+				if inst.result in forwarded { continue }
 				pointee := emit_type(ctx.writer, &ctx.module.types, named)
 				if pointee == 0 { return false }
 				pointer := emit_pointer(ctx.writer, 7, pointee)
@@ -622,6 +675,21 @@ emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_I
 			if block_id == function.entry && inst.op == .ALLOCA { continue }
 			operands, operands_ok := ir.inst_operands(function, inst^)
 			if !operands_ok { return false }
+			if len(forwarded) != 0 && (inst.op == .STORE || inst.op == .LOAD) && len(operands) != 0 {
+				if slot, is_value := operands[0].(ir.Value_Id); is_value && slot in forwarded {
+					if forwarded[slot].uninitialized {
+						if !emit_result_op(ctx, inst^, 1, nil) { return false }
+						continue
+					}
+					if inst.op == .STORE {
+						ctx.values[slot] = operand_id(ctx, operands[1])
+					} else {
+						ctx.values[inst.result] = ctx.values[slot]
+					}
+					if ctx.values[slot] == 0 { return false }
+					continue
+				}
+			}
 			if !emit_body_instruction(ctx, funcs, builtins, inst^, operands) { return false }
 		}
 

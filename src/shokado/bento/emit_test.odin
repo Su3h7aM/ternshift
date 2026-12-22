@@ -184,6 +184,27 @@ export fn scale(a: f32, b: f32) -> f32 {
 }
 
 @(test)
+test_emit_conditional_values :: proc(t: ^testing.T) {
+	module, ok := compile_source("sample", `
+fn pair(value: u32) -> u32x2 { return u32x2 { value, value }; }
+export fn choose(mask: b32x2, flag: b32, value: u32) -> u32x2 {
+	let selected = mask ? u32x2 { value, 2 } : u32x2 { 3, 4 };
+	return flag ? pair(value) : selected;
+}
+`)
+	if !testing.expect(t, ok) { return }
+	defer compile_destroy(module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+	testing.expect(t, ir.verify_module(module, &diagnostics))
+	choose := module.functions[1]
+	testing.expect_value(t, count_ops(choose, .SELECT), 1)
+	testing.expect_value(t, count_terminators(choose, .IF), 1)
+	testing.expect_value(t, count_ops(choose, .ALLOCA), 0)
+}
+
+@(test)
 test_emit_conditionless_scoped_loop :: proc(t: ^testing.T) {
 	diagnostics: ir.Diagnostics
 	ir.diagnostics_init(&diagnostics)

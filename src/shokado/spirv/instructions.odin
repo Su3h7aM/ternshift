@@ -218,7 +218,8 @@ emit_const_id :: proc(ctx: ^Emit_Context, id: ir.Const_Id) -> u32 {
 			parts := make([]u32, int(data.lanes))
 			defer delete(parts)
 			for index in 0 ..< int(data.lanes) {parts[index] = spec}
-			return emit_composite(ctx.writer, result_type, ..parts)
+			composite, _ := declare(ctx.writer, 51, result_type, 0, ..parts)
+			return composite
 		case ir.Scalar, ir.Enum, ir.Domain:
 			return spec
 		}
@@ -1125,12 +1126,7 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		emit_op(&ctx.writer.functions, 0)
 		return true
 	case .UNDEF:
-		type := emit_type(ctx.writer, &ctx.module.types, inst.type)
-		if type == 0 || inst.result == 0 {return false}
-		id := alloc_id(ctx.writer)
-		ctx.values[inst.result] = id
-		emit_op(&ctx.writer.functions, 45, type, id)
-		return true
+		return emit_result_op(ctx, inst, 1, nil)
 	case .LOAD:
 		if len(operands) != 1 {return false}
 		handled, handled_ok := emit_whole_global_load(ctx, inst, operands)
@@ -1250,26 +1246,26 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		if !broadcast_binary_operands(ctx, operands[1:], ids[:], operands[0].(ir.Type_Id)) {return false}
 		return emit_result_op(ctx, inst, opcode, ids[:])
 	case .SELECT:
-		if len(operands) != 3 {return false}
-		condition := operand_id(ctx, operands[0])
-		first := operand_id(ctx, operands[1])
-		second := operand_id(ctx, operands[2])
-		if condition == 0 || first == 0 || second == 0 {return false}
-		if vector, ok := ir.type_get(&ctx.module.types, inst.type).(ir.Vector);
-		   ok && int(vector.lanes) > 1 {
-			cond_type := operand_ir_type(ctx, operands[0])
-			if _, is_scalar := ir.type_get(&ctx.module.types, cond_type).(ir.Scalar); is_scalar {
-				bool_type := ir.type_intern(&ctx.module.types, ir.Vector{cond_type, vector.lanes})
-				bool_id := emit_type(ctx.writer, &ctx.module.types, bool_type)
-				if bool_id == 0 {return false}
-				parts := make([]u32, int(vector.lanes))
-				defer delete(parts)
-				for index in 0 ..< int(vector.lanes) {parts[index] = condition}
-				condition = emit_composite(ctx.writer, bool_id, ..parts)
-				if condition == 0 {return false}
-			}
+		if len(operands) != 3 || inst.result == 0 {return false}
+		table := &ctx.module.types
+		cond_type := operand_ir_type(ctx, operands[0])
+		if mask, ok := ir.type_get(table, cond_type).(ir.Vector); ok {
+			vector, is_vector := ir.type_get(table, inst.type).(ir.Vector)
+			if !is_vector || mask.lanes != vector.lanes {return false}
+			cond_type = mask.element
 		}
-		return emit_result_op(ctx, inst, 169, []u32{condition, first, second})
+		scalar, ok := ir.type_get(table, cond_type).(ir.Scalar)
+		if !ok || ir.scalar_info(scalar).class != .Bool {return false}
+		condition := operand_id(ctx, operands[0])
+		arms: [2]u32
+		if condition == 0 || !resolve_operands(ctx, operands[1:], arms[:]) {return false}
+		if arms[0] == arms[1] {
+			if !broadcast_binary_operands(ctx, operands[1:2], arms[:1], inst.type) {return false}
+			ctx.values[inst.result] = arms[0]
+			return true
+		}
+		if !broadcast_binary_operands(ctx, operands[1:], arms[:], inst.type) {return false}
+		return emit_result_op(ctx, inst, 169, []u32{condition, arms[0], arms[1]})
 	case .CONSTRUCT:
 		if len(operands) == 0 || len(operands) > 16 {return false}
 		ids: [16]u32

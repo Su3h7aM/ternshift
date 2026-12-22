@@ -1,5 +1,6 @@
 package spirv
 
+import "../bento"
 import "../ir"
 import "core:os"
 import "core:strings"
@@ -426,7 +427,13 @@ emit_thread_local_access_chain_validates :: proc(t: ^testing.T) {
 	value := ir.const_intern(&mod.constants, types, f32_type, ir.Literal{{0x3f800000}})
 	ir.builder_emit(&builder, .STORE, 0, {field, value})
 	loaded := emit_load(&builder, f32_type, field)
-	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, f32_type, lane, loaded)
+	ir.builder_emit(&builder, .ALLOCA, local_scalar_ref, {f32_type})
+	uninitialized := res_of(function, ir.builder_emit(&builder, .ALLOCA, local_scalar_ref, {f32_type}))
+	emit_load(&builder, f32_type, uninitialized)
+	temp := res_of(function, ir.builder_emit(&builder, .ALLOCA, local_scalar_ref, {f32_type}))
+	ir.builder_emit(&builder, .STORE, 0, {temp, loaded})
+	copied := emit_load(&builder, f32_type, temp)
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, f32_type, lane, copied)
 	ir.builder_terminate(&builder, .RETURN)
 
 	iface := ir.Entry_Interface{
@@ -443,7 +450,39 @@ emit_thread_local_access_chain_validates :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, err, Emit_Error.None) { return }
 	testing.expect(t, len(bytes) > 0)
 	validate_spv(t, bytes, {"vulkan1.2"})
+	words := transmute([]u32)bytes
+	testing.expect(t, instr_has_opcode(words[5:], 1))
+	locals := 0
+	for offset := 5; offset < len(words); offset += int(words[offset] >> 16) {
+		if words[offset] & 0xffff == 59 && words[offset+3] == 7 { locals += 1 }
+	}
+	testing.expect_value(t, locals, 1)
 	delete(bytes)
+}
+
+@(test)
+emit_nested_return_merges :: proc(t: ^testing.T) {
+	mod, ok := bento.compile_source("sample", `
+fn choose(value: u32) -> u32 {
+	if value == 0 { return 10; }
+	else if value == 1 { return 20; }
+	else { return 30; }
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main() { let result = choose(2); }
+`)
+	if !testing.expect(t, ok) { return }
+	defer bento.compile_destroy(mod)
+	iface := ir.Entry_Interface{export_name = ir.name_intern(mod, "main"), stage = .Compute, local_size = {u32(1), u32(1), u32(1)}}
+	bytes, err := emit_module(mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	defer delete(bytes)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	unreachable := 0
+	for opcode in instr_opcodes((transmute([]u32)bytes)[5:]) {
+		if opcode == 255 { unreachable += 1 }
+	}
+	testing.expect_value(t, unreachable, 2)
 }
 
 @(test)
@@ -473,7 +512,12 @@ emit_vector_scalar_broadcast_validates :: proc(t: ^testing.T) {
 	mul := res_of(function, ir.builder_emit(&builder, .FMUL, vec4_f32, {vector_const, scalar_const}))
 	add := res_of(function, ir.builder_emit(&builder, .FADD, vec4_f32, {scalar_const, mul}))
 	cmp := res_of(function, ir.builder_emit(&builder, .FGT, vec4_b32, {vec4_f32, scalar_const, add}))
-	selected := res_of(function, ir.builder_emit(&builder, .SELECT, vec4_f32, {cmp, mul, add}))
+	zero := ir.const_intern(&mod.constants, types, u32_type, ir.Literal{{0}})
+	first := res_of(function, ir.builder_emit(&builder, .IEQ, b32_type, {u32_type, lane, zero}))
+	whole := res_of(function, ir.builder_emit(&builder, .SELECT, vec4_f32, {first, mul, add}))
+	mask := ir.const_intern(&mod.constants, types, vec4_b32, ir.Literal{{1, 0, 1, 0}})
+	masked := res_of(function, ir.builder_emit(&builder, .SELECT, vec4_f32, {mask, whole, scalar_const}))
+	selected := res_of(function, ir.builder_emit(&builder, .SELECT, vec4_f32, {cmp, masked, add}))
 	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, vec4_f32, lane, selected)
 	ir.builder_terminate(&builder, .RETURN)
 
