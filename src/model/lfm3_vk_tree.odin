@@ -652,8 +652,8 @@ lfm3_vk_tree_record_slice :: proc(
 
 	if first_layer == 0 {
 		lfm3_vk_dispatch_embed(ex, command, m)
-		vk.cmd_barrier_compute(command)
 	}
+	vk.cmd_barrier_compute(command)
 
 	layer_cap := ex.ctx.low_priority ? vk.MAX_LAYERS_PER_SUBMIT : LFM3_VK_PERFORMANCE_PREFILL_LAYERS
 	for layer_index in first_layer ..< end_layer {

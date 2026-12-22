@@ -401,9 +401,9 @@ test_qwen4_vk_hybrid_grouped_expert_gemm_matches_per_bucket :: proc(t: ^testing.
 		rows := executor.counters.prefill_grouped_gemm_rows-before
 		if grouped {
 			testing.expectf(t, rows > 0, "grouped path must run, got %d rows", rows)
-			// Small IQ buckets now run through GEMV-M, whose per-lane FMA
-			// association differs from the grouped GEMM tile order.
-			testing.expectf(t, qwen4_vk_hybrid_max_error(logits, want) < 1.0e-5, "grouped logits differ by %v", qwen4_vk_hybrid_max_error(logits, want))
+			// Small IQ buckets now run through GEMV-M / gemm8 / gemm16, whose
+			// per-lane FMA association differs slightly from grouped GEMM.
+			testing.expectf(t, qwen4_vk_hybrid_max_error(logits, want) < 5.0e-5, "grouped logits differ by %v", qwen4_vk_hybrid_max_error(logits, want))
 		} else {
 			testing.expect_value(t, rows, u64(0))
 			copy(want, logits)
@@ -2493,9 +2493,20 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q8_0][4].profile_name, "gemv_q8_0_m4.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.IQ4_XS][3].profile_name, "gemv_iq4_xs_m3.spv")
 	testing.expect_value(t, executor.batch.gemv_m_fixed[.Q6_K][4].profile_name, "gemv_q6_k_lds_m4.spv")
+	small_gemm_built := 0
+	for pipeline in executor.batch.gemm8_pipes {
+		if pipeline.pipeline != 0 {
+			small_gemm_built += 1
+		}
+	}
+	for pipeline in executor.batch.gemm16_pipes {
+		if pipeline.pipeline != 0 {
+			small_gemm_built += 1
+		}
+	}
 	// Six GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	total := 9+built+spec_built+fixed_built
+	total := 9+built+spec_built+fixed_built+small_gemm_built
 	testing.expectf(t, created == total, "batch build created %d cached pipelines, want %d", created, total)
 }
 
@@ -3574,7 +3585,10 @@ test_qwen4_vk_hybrid_batch_mixed_iq_sdma_parity :: proc(t: ^testing.T) {
 		if !testing.expectf(t, got_err == .None, "iq offload n=%d: %s", n_tokens, qwen4_vk_hybrid_error_string(got_err)) {
 			return
 		}
-		testing.expect_value(t, mem.compare(mem.slice_to_bytes(want), mem.slice_to_bytes(got_out)), 0)
+		// Offload streams per-bucket through gemm8/gemm16 while resident uses
+		// grouped GEMM, so FMA reduction order differs slightly in FP32.
+		max_err := qwen4_vk_hybrid_max_error(got_out, want)
+		testing.expectf(t, max_err < 5.0e-5, "iq offload n=%d differs by %v", n_tokens, max_err)
 	}
 }
 

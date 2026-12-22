@@ -3151,7 +3151,7 @@ lfm3_vk_dispatch_matmul :: proc(
 		pipeline = &ex.pipes.gemm16[kernel]
 		groups_x = u32((weight.rows + 63) / 64)
 		groups_y = u32((tokens + 15) / 16)
-	} else if ex.pipes.gemm64[kernel].pipeline != 0 &&
+	} else if ex.decision_pass && ex.pipes.gemm64[kernel].pipeline != 0 &&
 	          u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
 		pipeline = &ex.pipes.gemm64[kernel]
 		groups_x = u32((weight.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
@@ -5693,6 +5693,10 @@ lfm3_vk_record :: proc(
 		if len(ex.overlay_regions) > 0 && ex.overlay_tokens == tokens && ex.overlay_pos == pos {
 			lfm3_vk_record_overlay(ex, command)
 		}
+		vk.cmd_barrier_compute(command)
+	} else {
+		// Order this prefill slice after the previous slice's compute writes
+		// when slices are double-buffered on the same queue.
 		vk.cmd_barrier_compute(command)
 	}
 

@@ -484,6 +484,16 @@ when AVX2_KERNELS {
 		next: int,
 	}
 
+	@(private)
+	is_packed_k_dtype :: proc(dtype: tensor.DType) -> bool {
+		return dtype == .Q2_K || dtype == .Q3_K || dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K || dtype == .IQ4_XS
+	}
+
+	@(private)
+	is_packed_q8_dtype :: proc(dtype: tensor.DType) -> bool {
+		return dtype == .Q8_0 || dtype == .Q4_0 || dtype == .IQ4_NL || dtype == .PTQ1_0
+	}
+
 	@(private = "file")
 	packed_k_body :: proc(_: int, _: int, _: int, data: rawptr) {
 		work := cast(^Packed_Job)data
@@ -496,12 +506,21 @@ when AVX2_KERNELS {
 			for side in 0..<(2 if job.dst_pair != nil else 1) {
 				weight := job.weight if side == 0 else job.weight_pair
 				dst := job.dst if side == 0 else job.dst_pair
-				if weight.dtype == .Q4_K {
+				#partial switch weight.dtype {
+				case .Q2_K:
+					packed_k_rows(job, weight, dst, row, quant.Block_Q2_K)
+				case .Q3_K:
+					packed_k_rows(job, weight, dst, row, quant.Block_Q3_K)
+				case .Q4_K:
 					packed_k_rows(job, weight, dst, row, quant.Block_Q4_K)
-				} else if weight.dtype == .Q5_K {
+				case .Q5_K:
 					packed_k_rows(job, weight, dst, row, quant.Block_Q5_K)
-				} else {
+				case .Q6_K:
 					packed_k_rows(job, weight, dst, row, quant.Block_Q6_K)
+				case .IQ4_XS:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ4_XS)
+				case:
+					unreachable()
 				}
 			}
 		}
@@ -522,7 +541,22 @@ when AVX2_KERNELS {
 			if row >= job.weight.rows {
 				return
 			}
-			packed_q8_rows(job, job.weight, job.dst, row)
+			for side in 0..<(2 if job.dst_pair != nil else 1) {
+				weight := job.weight if side == 0 else job.weight_pair
+				dst := job.dst if side == 0 else job.dst_pair
+				#partial switch weight.dtype {
+				case .Q8_0:
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q8_0)
+				case .Q4_0:
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q4_0)
+				case .IQ4_NL:
+					packed_q8_rows(job, weight, dst, row, quant.Block_IQ4_NL)
+				case .PTQ1_0:
+					packed_q8_rows(job, weight, dst, row, quant.Block_PTQ1_0)
+				case:
+					unreachable()
+				}
+			}
 		}
 	}
 
@@ -537,13 +571,14 @@ when AVX2_KERNELS {
 mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	when AVX2_KERNELS {
 		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_k <= PACKED_K_BLOCKS &&
-		   (job.weight.dtype == .Q4_K || job.weight.dtype == .Q5_K || job.weight.dtype == .Q6_K) &&
-		   (job.dst_pair == nil || job.weight_pair.dtype == .Q4_K || job.weight_pair.dtype == .Q5_K || job.weight_pair.dtype == .Q6_K) {
+		   is_packed_k_dtype(job.weight.dtype) &&
+		   (job.dst_pair == nil || is_packed_k_dtype(job.weight_pair.dtype)) {
 			packed_k_dispatch(job, pool)
 			return
 		}
 		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_q8_0 <= PACKED_Q8_BLOCKS &&
-		   job.weight.dtype == .Q8_0 && job.dst_pair == nil {
+		   is_packed_q8_dtype(job.weight.dtype) &&
+		   (job.dst_pair == nil || is_packed_q8_dtype(job.weight_pair.dtype)) {
 			packed_q8_dispatch(job, pool)
 			return
 		}

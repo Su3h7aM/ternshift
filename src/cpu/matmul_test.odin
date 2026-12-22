@@ -1427,3 +1427,111 @@ unsupported_weight_dtype_returns_an_error :: proc(t: ^testing.T) {
 	supported := Mat_Weight{data = data, dtype = .F32, rows = rows, cols = cols}
 	testing.expect_value(t, mat_vec(dst, supported, x, &scratch), Matmul_Error.None)
 }
+
+@(test)
+packed_k_and_q8_expanded_formats_match_row_dot :: proc(t: ^testing.T) {
+	rows :: 16
+	cols :: 512
+	max_tokens :: 64
+	make_bytes_weight :: proc(dtype: tensor.DType, rows, cols: int) -> Mat_Weight {
+		row_bytes := tensor.dtype_byte_size(dtype, cols)
+		block_bytes := tensor.dtype_block_bytes(dtype)
+		n_blocks := (rows*cols)/tensor.dtype_block_elements(dtype)
+		data := make([]u8, rows*row_bytes)
+		for bi in 0..<n_blocks {
+			base := bi*block_bytes
+			for j in 0..<block_bytes {
+				data[base+j] = u8((bi*73 + j*41 + 19) % 256)
+			}
+			d := quant.f32_to_f16(0.015 + 0.004*f32(bi%7))
+			d_off := 0
+			#partial switch dtype {
+			case .Q2_K:
+				d_off = 80
+				dmin := quant.f32_to_f16(0.01 + 0.003*f32(bi%5))
+				data[base+82] = u8(dmin & 0xff)
+				data[base+83] = u8(dmin >> 8)
+			case .Q3_K:
+				d_off = 108
+			case .PTQ1_0:
+				d_off = 26
+			}
+			data[base+d_off] = u8(d & 0xff)
+			data[base+d_off+1] = u8(d >> 8)
+		}
+		return Mat_Weight{data = data, dtype = dtype, rows = rows, cols = cols}
+	}
+
+	input := make([]f32, max_tokens*cols)
+	defer delete(input)
+	fill_random(input, 313)
+
+	scratch: Scratch
+	testing.expect_value(t, scratch_init(&scratch, cols, max_tokens), nil)
+	defer scratch_destroy(&scratch)
+
+	output := make([]f32, max_tokens*rows)
+	defer delete(output)
+	output_pair := make([]f32, max_tokens*rows)
+	defer delete(output_pair)
+
+	formats := []tensor.DType{.Q2_K, .Q3_K, .IQ4_XS, .Q4_0, .IQ4_NL, .PTQ1_0}
+	weights: [6]Mat_Weight
+	for dtype, i in formats {
+		weights[i] = make_bytes_weight(dtype, rows, cols)
+	}
+	defer {
+		for w in weights {
+			delete(w.data)
+		}
+	}
+
+	for tokens in ([3]int{16, 20, 64}) {
+		x := input[:tokens*cols]
+		for weight in weights {
+			testing.expect_value(t, mat_mul(output[:tokens*rows], weight, x, tokens, &scratch), .None)
+			row_bytes := weight_row_bytes(weight)
+			for token in 0..<tokens {
+				act := x[token*cols:][:cols]
+				q8_k := scratch.q8_k[token*2:][:2]
+				q8_0 := scratch.q8_0[token*16:][:16]
+				for row in 0..<rows {
+					want := row_dot(weight, row_bytes, row, act, q8_k, q8_0)
+					got := output[token*rows+row]
+					tol := f32(2e-4 + 1e-5*abs(want))
+					testing.expectf(
+						t,
+						abs(got-want) <= tol,
+						"%v tokens=%d row=%d tok=%d got=%v want=%v",
+						weight.dtype, tokens, row, token, got, want,
+					)
+				}
+			}
+		}
+		// Verify paired dst_pair != nil for Packed_Q8 formats (mixed dtypes).
+		pairs := [][2]Mat_Weight{
+			{weights[3], weights[4]}, // Q4_0 + IQ4_NL
+			{weights[4], weights[5]}, // IQ4_NL + PTQ1_0
+			{weights[0], weights[2]}, // Q2_K + IQ4_XS
+		}
+		for pair in pairs {
+			wa, wb := pair[0], pair[1]
+			testing.expect_value(t, mat_mul_prepare_rows(x, tokens, cols, wa.dtype, wb.dtype, &scratch), .None)
+			mat_mul_pair_prepared(output[:tokens*rows], output_pair[:tokens*rows], wa, wb, x, tokens, &scratch)
+			rb_a, rb_b := weight_row_bytes(wa), weight_row_bytes(wb)
+			for token in 0..<tokens {
+				act := x[token*cols:][:cols]
+				q8_k := scratch.q8_k[token*2:][:2]
+				q8_0 := scratch.q8_0[token*16:][:16]
+				for row in 0..<rows {
+					want_a := row_dot(wa, rb_a, row, act, q8_k, q8_0)
+					want_b := row_dot(wb, rb_b, row, act, q8_k, q8_0)
+					got_a := output[token*rows+row]
+					got_b := output_pair[token*rows+row]
+					testing.expectf(t, abs(got_a-want_a) <= 2e-4 + 1e-5*abs(want_a), "pair %v got=%v want=%v", wa.dtype, got_a, want_a)
+					testing.expectf(t, abs(got_b-want_b) <= 2e-4 + 1e-5*abs(want_b), "pair %v got=%v want=%v", wb.dtype, got_b, want_b)
+				}
+			}
+		}
+	}
+}

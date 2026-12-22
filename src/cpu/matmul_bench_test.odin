@@ -228,10 +228,12 @@ tiled_mat_mul_matches_mat_vec :: proc(t: ^testing.T) {
 				expect_exact(t, threaded, inline, "threaded vs inline mat_mul")
 				for token in 0..<tokens {
 					mat_vec(want, weight, x[token*cols:(token+1)*cols], &scratch)
-					if AVX2_KERNELS && rows%8 == 0 && tokens >= 16 &&
-					   (dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K || dtype == .Q8_0) {
-						expect_close(t, inline[token*rows:][:rows], want, 2e-4, "packed mat_mul vs mat_vec")
-						continue
+					when AVX2_KERNELS {
+						if rows%8 == 0 && tokens >= 16 &&
+						   (is_packed_k_dtype(dtype) || is_packed_q8_dtype(dtype)) {
+							expect_close(t, inline[token*rows:][:rows], want, 2e-4, "packed mat_mul vs mat_vec")
+							continue
+						}
 					}
 					expect_exact(
 						t,
