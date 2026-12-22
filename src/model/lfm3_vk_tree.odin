@@ -36,6 +36,8 @@ LFM3_Vk_Tree_State :: struct {
 	gemv_lds:               [Lfm3_Vk_Kernel][LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_gate_up:           [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
 	gemv_gate_up_lds:       [LFM3_VK_SPEC_MAX_M + 1]vk.Compute_Pipeline,
+	gemm8:                  [Lfm3_Vk_Kernel]vk.Compute_Pipeline,
+	gemm16:                 [Lfm3_Vk_Kernel]vk.Compute_Pipeline,
 	tap_layers:             []i32,
 	max_rows:               int,
 	num_conv_layers:        int,
@@ -258,6 +260,32 @@ lfm3_vk_tree_init :: proc(
 		}
 	}
 
+	// Load small-M GEMM pipelines (TILE_ROWS = 64, TILE_TOKENS = 8 or 16) for supported dtypes in the model.
+	if max_rows >= 6 {
+		Gemm_Small_Shader :: struct {
+			kernel: Lfm3_Vk_Kernel,
+			gemm8:  string,
+			gemm16: string,
+		}
+		gemm_push_size := u32(size_of(vk.Gemm_Params))
+		small_gemm_shaders := [?]Gemm_Small_Shader{
+			{.Q4_K, "gemm8_q4_k.spv", "gemm16_q4_k.spv"},
+			{.Q5_K, "gemm8_q5_k.spv", "gemm16_q5_k.spv"},
+			{.Q6_K, "gemm8_q6_k.spv", "gemm16_q6_k.spv"},
+			{.Q4_0, "gemm8_q4_0.spv", "gemm16_q4_0.spv"},
+			{.Q8_0, "gemm8_q8_0.spv", "gemm16_q8_0.spv"},
+		}
+		for entry in small_gemm_shaders {
+			if ex.pipes.gemm[entry.kernel].pipeline == 0 {
+				continue
+			}
+			lfm3_vk_load_pipeline(ex, entry.gemm8, 3, gemm_push_size, &state.gemm8[entry.kernel]) or_return
+			if max_rows >= 9 {
+				lfm3_vk_load_pipeline(ex, entry.gemm16, 3, gemm_push_size, &state.gemm16[entry.kernel]) or_return
+			}
+		}
+	}
+
 	// Host-visible coherent staging buffers.
 	state.parents_buf, vk_err = vk.create_buffer(&ex.ctx, u64(max_rows) * u64(size_of(i32)), .Device_Mapped)
 	if vk_err != .None {
@@ -466,6 +494,12 @@ lfm3_vk_tree_destroy :: proc(s: ^LFM3_Vk_Tree_State) {
 		for &pipeline in s.gemv_gate_up_lds {
 			vk.destroy_compute_pipeline(ctx, &pipeline)
 		}
+		for &pipeline in s.gemm8 {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
+		for &pipeline in s.gemm16 {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+		}
 		vk.destroy_buffer(ctx, &s.parents_buf)
 		vk.destroy_buffer(ctx, &s.depths_buf)
 		vk.destroy_buffer(ctx, &s.tree_meta_buf)
@@ -583,8 +617,16 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 		tokens = u32(tokens),
 	}
 	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
-	if ex.pipes.gemm64[kernel].pipeline != 0 &&
-	   u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
+	if weight.cols % 256 == 0 && tokens >= 6 && tokens <= 8 && s.gemm8[kernel].pipeline != 0 {
+		pipeline = &s.gemm8[kernel]
+		groups_x = u32((weight.rows + 63) / 64)
+		groups_y = 1
+	} else if weight.cols % 256 == 0 && tokens >= 9 && tokens <= 32 && s.gemm16[kernel].pipeline != 0 {
+		pipeline = &s.gemm16[kernel]
+		groups_x = u32((weight.rows + 63) / 64)
+		groups_y = u32((tokens + 15) / 16)
+	} else if ex.pipes.gemm64[kernel].pipeline != 0 &&
+	          u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
 		pipeline = &ex.pipes.gemm64[kernel]
 		groups_x = u32((weight.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
 	}

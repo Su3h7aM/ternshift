@@ -56,6 +56,7 @@ DFlash2_Vk_Engine :: struct {
 	top16_lse_pipe:   vk.Compute_Pipeline,
 	gemv, gemm:       [tensor.DType]string,
 	gemm64:           [tensor.DType]string,
+	gemm8, gemm16:    [tensor.DType]string,
 	gemv_m:           [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 
 	caches:     []DFlash2_Vk_Cache,
@@ -773,6 +774,11 @@ dflash2_vk_kernels :: proc(eng: ^DFlash2_Vk_Engine, dtype: tensor.DType) -> vk.V
 	eng.gemv[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
 	eng.gemm[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
 	eng.gemm64[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm64", dtype), 3, 5) or_return
+	#partial switch dtype {
+	case .Q4_K, .Q5_K, .Q6_K, .Q4_0, .Q8_0:
+		eng.gemm8[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm8", dtype), 3, 5) or_return
+		eng.gemm16[dtype] = dflash2_vk_pipeline(eng, lfm3_vk_shader_name(name[:], "gemm16", dtype), 3, 5) or_return
+	}
 	if dtype == .F32 {
 		return .None
 	}
@@ -1021,6 +1027,16 @@ dflash2_vk_project_raw_cmd :: proc(
 	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && eng.gemv_m[dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
 		params := [5]u32{u32(rows), u32(cols), u32(tokens), 0, 0}
+		if cols % 256 == 0 {
+			if tokens >= 6 && tokens <= 8 && eng.gemm8[dtype] != "" {
+				groups = u32((rows + 63) / 64)
+				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm8[dtype]], ranges[:], params[:], int(groups), 1, barrier = barrier)
+			}
+			if tokens >= 9 && tokens <= 16 && eng.gemm16[dtype] != "" {
+				groups = u32((rows + 63) / 64)
+				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm16[dtype]], ranges[:], params[:], int(groups), 1, barrier = barrier)
+			}
+		}
 		if eng.gemm64[dtype] != "" && u64(groups) * u64(tiles) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
 			groups = u32((rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
 			return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm64[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
