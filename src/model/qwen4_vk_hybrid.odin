@@ -1775,7 +1775,14 @@ qwen4_vk_hybrid_route_host :: proc(
 			   len(gate.data) != gate.rows*tensor_view_row_bytes(gate) {
 				return .Unsupported_Weights
 			}
-			qwen4_router_project_stored(logits_slice, gate, mixed, tokens)
+			if gate.dtype == .F32 && !qwen4_vk_lora_router_active(&executor.lora, layer) {
+				gate_w, ok := tensor_view_f32(gate)
+				if !ok || !qwen4_router_cpu_route_batch(gate_w, mixed, tokens, gate.cols, gate.rows, top, ids, weights, logits_slice, pool, &non_finite) {
+					return .Non_Finite_Logits if non_finite else .Unsupported_Weights
+				}
+				return .None
+			}
+			qwen4_router_project_stored(logits_slice, gate, mixed, tokens, pool)
 		}
 		if !qwen4_vk_lora_apply_host_router(
 			&executor.lora, layer, logits_slice, mixed[:tokens*gate.cols], tokens,

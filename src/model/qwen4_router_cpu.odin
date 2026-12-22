@@ -51,7 +51,63 @@ QWEN4_ROUTER_CPU_ROWS_PER_TILE :: 4
 QWEN4_ROUTER_CPU_TOKENS_PER_TILE :: 16
 
 @(private)
-qwen4_router_project_stored :: proc(logits: []f32, gate: Tensor_View, input: []f32, tokens: int) {
+Qwen4_Router_Stored_Job :: struct {
+	logits: []f32,
+	gate:   Tensor_View,
+	input:  []f32,
+}
+
+@(private)
+qwen4_router_project_stored_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Qwen4_Router_Stored_Job)(user_data)
+	rows := job.gate.rows
+	cols := job.gate.cols
+	qwen4_router_project_stored(
+		job.logits[start*rows:end*rows],
+		job.gate,
+		job.input[start*cols:end*cols],
+		end-start,
+	)
+}
+
+@(private)
+qwen4_router_project_stored :: proc(
+	logits: []f32,
+	gate: Tensor_View,
+	input: []f32,
+	tokens: int,
+	pool: ^tensor.Thread_Pool = nil,
+) {
+	if tokens <= 0 || gate.rows <= 0 || gate.cols <= 0 {
+		return
+	}
+	if pool != nil && tokens > 1 {
+		if gate.dtype == .F32 {
+			if gate_w, ok := tensor_view_f32(gate); ok {
+				tiles_per_token := 1 + (gate.rows - 1) / QWEN4_ROUTER_CPU_ROWS_PER_TILE
+				tiles := tokens * tiles_per_token
+				gate_elems := gate.rows * gate.cols
+				logits_job := Qwen4_Router_Cpu_Logits_Job {
+					gate_w      = gate_w,
+					x_batch     = input,
+					logits      = logits,
+					dim         = gate.cols,
+					n_experts   = gate.rows,
+					token_count = tokens,
+				}
+				if tiles > 1 && gate_elems > (QWEN4_ROUTER_CPU_MIN_PARALLEL_ELEMS - 1) / tokens {
+					tensor.parallel_for(pool, tiles, rawptr(&logits_job), qwen4_router_cpu_logits_body)
+				} else {
+					qwen4_router_cpu_logits_body(0, tiles, 0, rawptr(&logits_job))
+				}
+				return
+			}
+		} else if qwen4_router_cpu_pool_parallel(pool, tokens) && tokens*gate.rows >= QWEN4_ROUTER_CPU_MIN_SOFTMAX_WORK {
+			job := Qwen4_Router_Stored_Job{logits = logits, gate = gate, input = input}
+			tensor.parallel_for(pool, tokens, rawptr(&job), qwen4_router_project_stored_body)
+			return
+		}
+	}
 	values: [quant.QK_K]f32
 	data := gate.data
 	for expert in 0..<gate.rows {

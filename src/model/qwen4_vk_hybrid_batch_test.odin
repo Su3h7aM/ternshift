@@ -2533,9 +2533,9 @@ test_qwen4_vk_hybrid_batch_gemv_m_pipelines_use_the_context_cache :: proc(t: ^te
 			small_gemm_built += 1
 		}
 	}
-	// Six GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
+	// Seven GEMM pipelines, argmax, GDN prefill and the batch combine come from the shared creator.
 	created := executor.ctx.pipelines_created - before
-	total := 9+built+spec_built+fixed_built+small_gemm_built
+	total := 10+built+spec_built+fixed_built+small_gemm_built
 	testing.expectf(t, created == total, "batch build created %d cached pipelines, want %d", created, total)
 }
 
