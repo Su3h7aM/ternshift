@@ -767,7 +767,7 @@ lfm3_vk_spec_record_verify :: proc(
 		case .ShortConv:
 			if m >= 2 && sets.ds_proj_conv != 0 && !in_proj_lora {
 				pipeline := &spec.gemv_proj_conv[m]
-				params, groups := lfm3_vk_in_proj_conv_plan(cfg.embedding_length, layer.shortconv_in_proj.cols, cfg.shortconv_l_cache)
+				params, groups := lfm3_vk_in_proj_conv_plan(cfg.embedding_length, layer.shortconv_in_proj.cols, cfg.shortconv_l_cache, ex.ctx.caps.subgroup_size)
 				vk.cmd_bind_pipeline(command, pipeline)
 				lfm3_vk_bind_set(command, sets.ds_proj_conv)
 				vk.cmd_push_constants(command, pipeline, &params, size_of(params))
@@ -889,7 +889,7 @@ lfm3_vk_spec_record_verify :: proc(
 
 		if m >= 2 && layer.ds_gate_up != 0 && !gate_lora && !up_lora {
 			pipeline := &spec.gemv_gate_up[m]
-			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
+			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE, ex.ctx.caps.subgroup_size)
 			if layer.ffn_gate.cols % 256 == 0 && spec.gemv_gate_up_lds[m].pipeline != 0 {
 				pipeline = &spec.gemv_gate_up_lds[m]
 				groups = u32((ff + VK_GEMV_M_LDS_GATE_UP_ROWS - 1) / VK_GEMV_M_LDS_GATE_UP_ROWS)

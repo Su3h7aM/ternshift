@@ -330,14 +330,14 @@ quant_bench_fill_activations :: proc(x: []f32) {
 // keep the idle-lane fraction at or below 1/8) and how many workgroups cover
 // `n` rows. The F32 GEMV shader assigns one or four rows per workgroup and
 // ignores the lane plan.
-quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format) -> (groups: u32, lanes_log2: u32) {
+quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format, subgroup_size: u32 = 64) -> (groups: u32, lanes_log2: u32) {
 	if format == .F32 {
 		rows_per_group := vk.gemv_f32_rows_per_workgroup(n, k)
 		return u32((n + rows_per_group - 1)/rows_per_group), 0
 	}
 	unit := quant_bench_format_gemv_unit(format)
 	units_per_row := k/unit
-	log2_lanes := 6
+	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
 	for ; log2_lanes >= 0; log2_lanes -= 1 {
 		lanes_per_row := 1 << uint(log2_lanes)
 		units_per_lane := (units_per_row + lanes_per_row - 1)/lanes_per_row
@@ -1150,7 +1150,7 @@ quant_bench_gpu_bench_gemv :: proc(
 	format: Quant_Bench_Format,
 	iters: int,
 ) -> (us: f64, ok: bool) {
-	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(n, k, format)
+	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(n, k, format, ctx.caps.subgroup_size)
 
 	y_count := n*(QUANT_BENCH_GEMV_WARMUP + QUANT_BENCH_PASSES*iters)
 	y, y_err := vk.create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)

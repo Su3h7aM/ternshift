@@ -19,6 +19,19 @@ gemv_f32_rows_per_workgroup :: proc(rows, cols: int) -> int {
 	return 1 if rows <= 256 && cols >= 512 else 4
 }
 
+// Maximum log2(lanes_per_row) that keeps a row reduction inside one subgroup
+// of a 64-lane workgroup. A zero (unknown) subgroup size keeps the Wave64 cap.
+gemv_max_lanes_log2 :: proc(subgroup_size: u32) -> int {
+	if subgroup_size == 0 || subgroup_size >= 64 {
+		return 6
+	}
+	max_log2 := 0
+	for max_log2 < 6 && (u32(1) << uint(max_log2 + 1)) <= subgroup_size {
+		max_log2 += 1
+	}
+	return max_log2
+}
+
 // Computes the grid and checks every axis against `max_group_count`.
 gemv_plan_make :: proc(
 	rows: u32,

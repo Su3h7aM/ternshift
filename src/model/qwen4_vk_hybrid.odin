@@ -2062,7 +2062,7 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 		return .Invalid_Argument
 	}
 	max_groups := executor.ctx.caps.max_compute_workgroup_count
-	gemv_params, gemv_plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, 0, max_groups, executor.gemv_lanes_moe[kernel]-1)
+	gemv_params, gemv_plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, 0, max_groups, executor.gemv_lanes_moe[kernel]-1, executor.ctx.caps.subgroup_size)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
@@ -7731,6 +7731,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 			down_kernel, down_rows, hidden, 0,
 			executor.ctx.caps.max_compute_workgroup_count,
 			executor.gemv_lanes_dense[down_kernel]-1,
+			executor.ctx.caps.subgroup_size,
 		)
 		if !down_ok {
 			return .Unsupported_Weights
@@ -7756,6 +7757,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 			up_kernel, hidden, low_rank, 0,
 			executor.ctx.caps.max_compute_workgroup_count,
 			executor.gemv_lanes_dense[up_kernel]-1,
+			executor.ctx.caps.subgroup_size,
 		)
 		if !up_ok {
 			return .Unsupported_Weights
@@ -8418,7 +8420,7 @@ qwen4_vk_hybrid_dispatch_shared_gate_up :: proc(
 	cfg := &executor.weights.cfg
 	n, k := layer_data.shared_ff_len, cfg.embedding_length
 	params, _, plan_ok := qwen4_vk_hybrid_gemv_plan(
-		.Q8_0, n, k, 0, executor.ctx.caps.max_compute_workgroup_count, executor.gemv_lanes_dense[.Q8_0]-1,
+		.Q8_0, n, k, 0, executor.ctx.caps.max_compute_workgroup_count, executor.gemv_lanes_dense[.Q8_0]-1, executor.ctx.caps.subgroup_size,
 	)
 	if !plan_ok {
 		return .Unsupported_Weights
@@ -8509,7 +8511,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 		return .Invalid_Argument
 	}
 	pipeline := &executor.pipelines.gemv[int(kernel)]
-	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count, executor.gemv_lanes_dense[kernel]-1)
+	params, plan, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, executor.ctx.caps.max_compute_workgroup_count, executor.gemv_lanes_dense[kernel]-1, executor.ctx.caps.subgroup_size)
 	if !plan_ok {
 		return .Unsupported_Weights
 	}
@@ -8571,6 +8573,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	n, k, output_offset: int,
 	max_group_count := QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID,
 	lanes_override := -1,
+	subgroup_size: u32 = 64,
 ) -> (params: Qwen4_Vk_Hybrid_Gemv_Params, plan: vk.Gemv_Dispatch_Plan, ok: bool) {
 	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) {
 		return {}, {}, false
@@ -8601,7 +8604,7 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 		return qwen4_vk_hybrid_gemv_finish_plan(params, n, rows_per_lane, max_group_count)
 	}
 	units_per_row := k/32
-	log2_lanes := 6
+	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
 	for log2_lanes >= 0 {
 		lanes_per_row := 1 << u32(log2_lanes)
 		units_per_lane := (units_per_row+lanes_per_row-1)/lanes_per_row

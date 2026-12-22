@@ -1002,14 +1002,14 @@ lfm3_vk_align_up :: proc(value, alignment: u64) -> u64 {
 	return (value + alignment - 1) / alignment * alignment
 }
 
-// lfm3_vk_gemv_lanes_log2 picks how many lanes of a Wave64 workgroup share one
-// row: the most lanes that keep the idle-lane fraction at or below one eighth. It
-// depends on the reduction dimension alone.
+// lfm3_vk_gemv_lanes_log2 picks how many lanes of a 64-lane workgroup share one
+// row: the most lanes inside one subgroup that keep the idle-lane fraction at
+// or below one eighth. It depends on the reduction dimension and subgroup size.
 @(private)
-lfm3_vk_gemv_lanes_log2 :: proc(k: int) -> uint {
+lfm3_vk_gemv_lanes_log2 :: proc(k: int, subgroup_size: u32 = 64) -> uint {
 	units_per_row := k / LFM3_VK_GEMV_UNIT
 	ensure(units_per_row > 0, "GEMV unit must divide k")
-	log2_lanes := 6
+	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
 	for ; log2_lanes >= 0; log2_lanes -= 1 {
 		lanes_per_row := 1 << uint(log2_lanes)
 		units_per_lane := (units_per_row + lanes_per_row - 1) / lanes_per_row
@@ -1021,13 +1021,13 @@ lfm3_vk_gemv_lanes_log2 :: proc(k: int) -> uint {
 	return uint(log2_lanes)
 }
 
-// lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one Wave64
+// lfm3_vk_gemv_plan mirrors the GEMV dispatch planner in src/vk: one 64-lane
 // workgroup covers `rows_per_group` rows, and lanes share a row as evenly as
-// possible while keeping idle lanes at or below one eighth. `rows_per_lane` must
-// equal ROWS_PER_LANE of the kernel the plan is built for.
+// possible within one subgroup while keeping idle lanes at or below one eighth.
+// `rows_per_lane` must equal ROWS_PER_LANE of the kernel the plan is built for.
 @(private)
-lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
-	log2_lanes := lfm3_vk_gemv_lanes_log2(k)
+lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int, subgroup_size: u32 = 64) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+	log2_lanes := lfm3_vk_gemv_lanes_log2(k, subgroup_size)
 	lanes_per_row := 1 << log2_lanes
 	rows_per_group := 64 / lanes_per_row * rows_per_lane
 	params = Lfm3_Vk_Gemv_Params {
@@ -1040,13 +1040,13 @@ lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int) -> (params: Lfm3_Vk_Gemv_Par
 }
 
 @(private)
-lfm3_vk_dense_plan :: proc(weight: Gpu_Tensor) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
+lfm3_vk_dense_plan :: proc(weight: Gpu_Tensor, subgroup_size: u32 = 64) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
 	if weight.dtype == .F32 {
 		rows := vk.gemv_f32_rows_per_workgroup(weight.rows, weight.cols)
 		params = {n = u32(weight.rows), k = u32(weight.cols), reserved = {u32(rows == 1), 0}}
 		return params, u32((weight.rows + rows - 1) / rows)
 	}
-	return lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE)
+	return lfm3_vk_gemv_plan(weight.rows, weight.cols, LFM3_VK_GEMV_ROWS_PER_LANE, subgroup_size)
 }
 
 // lfm3_vk_gemv_split_plan is the dispatch plan of a K-split GEMV: one workgroup
@@ -3135,7 +3135,7 @@ lfm3_vk_dispatch_matmul :: proc(
 			return
 		}
 		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-		params, groups := lfm3_vk_dense_plan(weight)
+		params, groups := lfm3_vk_dense_plan(weight, ex.ctx.caps.subgroup_size)
 		vk.cmd_bind_pipeline(command, pipeline)
 		lfm3_vk_bind_set(command, gemv_set)
 		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
@@ -3741,6 +3741,7 @@ lfm3_vk_dispatch_gate_up :: proc(
 		layer.ffn_gate.rows,
 		layer.ffn_gate.cols,
 		LFM3_VK_GEMV_FUSED_ROWS_PER_LANE,
+		ex.ctx.caps.subgroup_size,
 	)
 	vk.cmd_bind_pipeline(command, &ex.pipes.gate_up)
 	lfm3_vk_bind_set(command, layer.ds_gate_up)
@@ -3766,7 +3767,7 @@ lfm3_vk_dispatch_gate_up_lora :: proc(
 	}
 	cols := layer.ffn_gate.cols
 	n := layer.ffn_gate.rows
-	lanes_log2 := lfm3_vk_gemv_lanes_log2(cols)
+	lanes_log2 := lfm3_vk_gemv_lanes_log2(cols, ex.ctx.caps.subgroup_size)
 	rows_per_group := (64 >> lanes_log2) * LFM3_VK_GEMV_FUSED_ROWS_PER_LANE
 	groups := u32((n + rows_per_group - 1) / rows_per_group)
 	bindings := [7]vk.Buffer_Range{
@@ -3801,8 +3802,8 @@ lfm3_vk_dispatch_gate_up_lora :: proc(
 // kernel: the plain GEMV lane plan over k, with one lane group per channel, so a
 // workgroup covers 64 / lanes_per_row channels.
 @(private)
-lfm3_vk_in_proj_conv_plan :: proc(d_inner, k, l_cache: int) -> (params: Lfm3_Vk_In_Proj_Conv_Params, groups: u32) {
-	log2_lanes := lfm3_vk_gemv_lanes_log2(k)
+lfm3_vk_in_proj_conv_plan :: proc(d_inner, k, l_cache: int, subgroup_size: u32 = 64) -> (params: Lfm3_Vk_In_Proj_Conv_Params, groups: u32) {
+	log2_lanes := lfm3_vk_gemv_lanes_log2(k, subgroup_size)
 	channels_per_group := 64 >> log2_lanes
 	params = Lfm3_Vk_In_Proj_Conv_Params {
 		d_inner            = u32(d_inner),
@@ -3829,6 +3830,7 @@ lfm3_vk_dispatch_in_proj_conv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 		ex.cfg.embedding_length,
 		layer.shortconv_in_proj.cols,
 		ex.cfg.shortconv_l_cache,
+		ex.ctx.caps.subgroup_size,
 	)
 	vk.cmd_bind_pipeline(command, &ex.pipes.in_proj_conv)
 	lfm3_vk_bind_set(command, layer.ds_in_proj_c)
@@ -4923,6 +4925,7 @@ lfm3_vk_dispatch_in_proj_conv_lora :: proc(
 		ex.cfg.embedding_length,
 		layer.shortconv_in_proj.cols,
 		ex.cfg.shortconv_l_cache,
+		ex.ctx.caps.subgroup_size,
 	)
 	params := LFM3_Vk_In_Proj_Conv_LoRA_Params{
 		d_inner            = plan.d_inner,
@@ -5085,7 +5088,7 @@ lfm3_vk_lora_gate_up_fused :: proc(
 		n                  = u32(layer.ffn_gate.rows),
 		k                  = u32(layer.ffn_gate.cols),
 		output_offset      = 0,
-		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols)),
+		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols, ex.ctx.caps.subgroup_size)),
 		gate_active        = gate_found ? 1 : 0,
 		up_active          = up_found ? 1 : 0,
 		gate_b_offset      = gate_apply.params.b_offset,
@@ -5123,7 +5126,7 @@ lfm3_vk_dispatch_gate_up_lora_fallback :: proc(
 		n                  = u32(layer.ffn_gate.rows),
 		k                  = u32(layer.ffn_gate.cols),
 		output_offset      = 0,
-		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols)),
+		lanes_per_row_log2 = u32(lfm3_vk_gemv_lanes_log2(layer.ffn_gate.cols, ex.ctx.caps.subgroup_size)),
 		gate_delta_offset  = u32(ex.acts.gate.offset),
 		up_delta_offset    = u32(ex.acts.up.offset),
 		gate_active        = gate_lora ? 1 : 0,
@@ -5622,7 +5625,7 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3
 	kernel, supported := lfm3_vk_kernel(ex.output.dtype)
 	ensure(supported, "LM head dtype has no LFM3 kernel")
 	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
-	params, groups := lfm3_vk_dense_plan(ex.output)
+	params, groups := lfm3_vk_dense_plan(ex.output, ex.ctx.caps.subgroup_size)
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, ex.ds_lm_head)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))

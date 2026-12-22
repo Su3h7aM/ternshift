@@ -2346,7 +2346,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	if rows <= 0 || cols <= 0 || tokens <= 0 || set == 0 {
 		return .Invalid_Argument
 	}
-	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.ctx.caps.max_compute_workgroup_count)
+	plan, grid, plan_ok := qwen4_vk_hybrid_gemv_plan(kernel, rows, cols, 0, executor.ctx.caps.max_compute_workgroup_count, subgroup_size = executor.ctx.caps.subgroup_size)
 	if !plan_ok || !qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
 		return .Unsupported_Weights
 	}

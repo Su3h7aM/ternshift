@@ -764,7 +764,7 @@ lfm3_vk_tree_record_slice :: proc(
 
 		if m >= 2 && m <= LFM3_VK_SPEC_MAX_M && layer.ds_gate_up != 0 && s.gemv_gate_up[m].pipeline != 0 {
 			pipeline := &s.gemv_gate_up[m]
-			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE)
+			plan, groups := lfm3_vk_gemv_plan(ff, layer.ffn_gate.cols, LFM3_VK_GEMV_FUSED_ROWS_PER_LANE, ex.ctx.caps.subgroup_size)
 			if layer.ffn_gate.cols % 256 == 0 && s.gemv_gate_up_lds[m].pipeline != 0 {
 				pipeline = &s.gemv_gate_up_lds[m]
 				groups = u32((ff + VK_GEMV_M_LDS_GATE_UP_ROWS - 1) / VK_GEMV_M_LDS_GATE_UP_ROWS)

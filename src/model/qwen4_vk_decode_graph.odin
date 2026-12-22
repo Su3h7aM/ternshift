@@ -477,8 +477,8 @@ qwen4_vk_decode_graph_plan :: proc(
 		return .Unsupported_Weights
 	}
 	limits := executor.ctx.caps.max_compute_workgroup_count
-	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits, executor.gemv_lanes_moe[gate_kernel]-1)
-	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits, executor.gemv_lanes_moe[down_kernel]-1)
+	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits, executor.gemv_lanes_moe[gate_kernel]-1, executor.ctx.caps.subgroup_size)
+	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits, executor.gemv_lanes_moe[down_kernel]-1, executor.ctx.caps.subgroup_size)
 	if !gate_ok || !down_ok || u32(cfg.expert_used_count) > limits[1] {
 		return .Unsupported_Weights
 	}
@@ -533,8 +533,8 @@ qwen4_vk_decode_graph_dispatch_route_fused :: proc(
 		return .Unsupported_Weights
 	}
 	limits := executor.ctx.caps.max_compute_workgroup_count
-	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits, executor.gemv_lanes_moe[gate_kernel]-1)
-	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits, executor.gemv_lanes_moe[down_kernel]-1)
+	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits, executor.gemv_lanes_moe[gate_kernel]-1, executor.ctx.caps.subgroup_size)
+	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits, executor.gemv_lanes_moe[down_kernel]-1, executor.ctx.caps.subgroup_size)
 	if !gate_ok || !down_ok || u32(cfg.expert_used_count) > limits[1] {
 		return .Unsupported_Weights
 	}

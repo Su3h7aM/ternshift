@@ -2277,7 +2277,7 @@ mtp_gemv :: proc(
 		return
 	}
 	pipe := &state.pipes.gemv[int(kernel)]
-	params, plan, ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, state.ctx.caps.max_compute_workgroup_count)
+	params, plan, ok := qwen4_vk_hybrid_gemv_plan(kernel, n, k, output_offset, state.ctx.caps.max_compute_workgroup_count, subgroup_size = state.ctx.caps.subgroup_size)
 	if !ok || pipe.pipeline == 0 {
 		state.err = .Invalid_Argument
 		return
@@ -2318,7 +2318,7 @@ mtp_gemv_m :: proc(
 		}
 		return
 	}
-	base, plan, ok := qwen4_vk_hybrid_gemv_plan(dtype, n, k, 0, state.ctx.caps.max_compute_workgroup_count)
+	base, plan, ok := qwen4_vk_hybrid_gemv_plan(dtype, n, k, 0, state.ctx.caps.max_compute_workgroup_count, subgroup_size = state.ctx.caps.subgroup_size)
 	if !ok || m <= 0 || m > 5 {
 		state.err = .Invalid_Argument
 		return
