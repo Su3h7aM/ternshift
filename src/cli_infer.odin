@@ -263,6 +263,7 @@ run_options :: proc(args: []string) -> Options {
 			"draft",
 			"draft-model",
 			DRAFT_STEPS_OPTION,
+			DRAFT_TREE_OPTION,
 			SPEC_GATE_OPTION,
 			ADAPTIVE_DEPTH_OPTION,
 			"metrics",
@@ -318,9 +319,8 @@ command_run :: proc(args: []string) {
 	}
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_path, use_dflash := options.named["draft-model"]
-	if use_dflash && (draft_path == "" || !greedy_decode_params(params) ||
-	   mtp_drafts > 0 || "draft" in options.named) {
-		fail("--draft-model requires a path and greedy Inkling2 decoding without --draft or --mtp")
+	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
+		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
 	}
 	drafts, draft_failure := parse_draft_count(&options, "draft", model.LFM3_VK_SPEC_MAX_M - 1)
 	if draft_failure != "" {
@@ -349,6 +349,12 @@ command_run :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if use_dflash && session.arch == .Inkling2 && !greedy_decode_params(params) {
+		fail("--draft-model on Inkling2 requires greedy decoding (--temp 0)")
+	}
+	if session.lfm_dflash2 != nil && (len(options.images) > 0 || len(options.audios) > 0) {
+		fail("--draft-model on LFM3 does not support --image or --audio")
+	}
 
 	template, template_ok := chat_template_of(session)
 	if len(options.images) > 0 && session.arch == .Inkling2 {
@@ -478,6 +484,8 @@ command_run :: proc(args: []string) {
 	}
 	started := time.tick_now()
 	logits: []f32
+	dflash2_logits: []f32
+	defer delete(dflash2_logits)
 	if len(options.images) > 0 || len(options.audios) > 0 {
 		step := metrics_step_begin(session, .Prefill)
 		prefilled: bool
@@ -489,6 +497,18 @@ command_run :: proc(args: []string) {
 			fail("cannot prefill the image prompt")
 		}
 		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
+	} else if session.lfm_dflash2 != nil {
+		engine := session.engine.(^Lfm3_Vk_Engine)
+		prompt_u32 := make([]u32, len(prompt_ids))
+		defer delete(prompt_u32)
+		for token, idx in prompt_ids {
+			prompt_u32[idx] = u32(token)
+		}
+		dflash2_logits = make([]f32, session_vocab_size(session))
+		step := metrics_step_begin(session, .Prefill)
+		vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, dflash2_logits), "DFlash2 prefill")
+		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
+		logits = dflash2_logits
 	} else {
 		logits = prefill_tokens(session, prompt_ids, 0)
 	}
@@ -507,11 +527,11 @@ command_run :: proc(args: []string) {
 	// tokens from a chained LFM3 submission or a verified Qwen4 round.
 	device_greedy := greedy_on_device(session, params)
 	chain: Greedy_Chain
-	if device_greedy && !profile && !prompt_lookup.ready {
+	if device_greedy && !profile && !prompt_lookup.ready && session.lfm_dflash2 == nil {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
-	queue: [max(model.DFLASH_BLOCK, model.LFM3_VK_CHAIN_MAX_STEPS, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)]i32
+	queue: [max(model.DFLASH_BLOCK, model.DFLASH2_MAX_BLOCK, model.LFM3_VK_CHAIN_MAX_STEPS, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)]i32
 	queue_len, queue_head := 0, 0
 	stop_tokens := [2]i32{session.tokenizer.config.eos_id, im_end if chat else -1}
 	pending: i32 = -1
@@ -548,7 +568,18 @@ command_run :: proc(args: []string) {
 		if spec.ready || chain.ready || prompt_lookup.ready || use_dflash {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
-				if use_dflash {
+				if session.lfm_dflash2 != nil {
+					engine := session.engine.(^Lfm3_Vk_Engine)
+					step := metrics_step_begin(session, .Decode)
+					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
+					written, _, err := model.lfm3_vk_dflash2_round(
+						&engine.exec, session.lfm_dflash2, next, position, queue[:limit], stop_tokens[:],
+						spec_sampler, spec_history,
+					)
+					vk_check(err, "DFlash2 verify")
+					metrics_step_end(session, .Decode, step, position, written)
+					queue_len = written
+				} else if use_dflash {
 					step := metrics_step_begin(session, .Decode)
 					queue_len = session_dflash_round(session, next, queue[:limit], stop_tokens[:])
 					if queue_len == 0 {
@@ -627,7 +658,11 @@ command_run :: proc(args: []string) {
 		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
 		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
 	}
-	if use_dflash {
+	if session.lfm_dflash2 != nil {
+		stats := session.lfm_dflash2.stats
+		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
+			stats.accepted, stats.steps, stats.avg_tokens_per_step)
+	} else if use_dflash {
 		fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", session.dflash.accepted, session.dflash.drafted,
 			100*f64(session.dflash.accepted)/f64(max(1, session.dflash.drafted)))
 	}

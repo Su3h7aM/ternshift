@@ -450,9 +450,9 @@ dflash2_req_matrix :: proc(file: ^gguf.File, name: string, rows, cols: int) -> (
 	if !found {
 		return {}, fmt.tprintf("missing DFlash2 tensor %s", name)
 	}
-	view, err := tensor_view_of(file, info)
+	view, err := tensor_view_build(file, info, 4)
 	if err != .None {
-		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %s", name, lfm3_error_string(err))
+		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %v", name, err)
 	}
 	if view.rows != rows || view.cols != cols {
 		return {}, fmt.tprintf("DFlash2 tensor %s has shape [%d, %d], expected [%d, %d]", name, view.rows, view.cols, rows, cols)
@@ -466,9 +466,9 @@ dflash2_req_vector :: proc(file: ^gguf.File, name: string, cols: int) -> (Tensor
 	if !found {
 		return {}, fmt.tprintf("missing DFlash2 tensor %s", name)
 	}
-	view, err := tensor_view_of(file, info)
+	view, err := tensor_view_build(file, info, 4)
 	if err != .None {
-		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %s", name, lfm3_error_string(err))
+		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %v", name, err)
 	}
 	if view.rows != 1 || view.cols != cols {
 		return {}, fmt.tprintf("DFlash2 tensor %s has shape [%d, %d], expected [1, %d]", name, view.rows, view.cols, cols)
@@ -515,7 +515,7 @@ dflash2_req_layer_conv_base :: proc(
 	if !found {
 		return {}, fmt.tprintf("missing DFlash2 tensor blk.%d.%s (or .weight)", layer, base_name)
 	}
-	view, err := tensor_view_build(file, info, 3)
+	view, err := tensor_view_build(file, info, 4)
 	if err != .None {
 		return {}, fmt.tprintf("invalid DFlash2 tensor %s: %v", chosen, err)
 	}

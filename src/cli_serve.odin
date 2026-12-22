@@ -184,7 +184,7 @@ serve_options :: proc(args: []string) -> Options {
 			"top-p",
 			"repeat-penalty",
 			"seed",
-			"mtp", "draft",
+			"mtp", "draft", "draft-model", DRAFT_TREE_OPTION,
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
 			"models-dir",
@@ -222,6 +222,10 @@ command_serve :: proc(args: []string) {
 	ngram_drafts, ngram_failure := parse_draft_count(&options, "draft", draft_max)
 	if ngram_failure != "" {
 		fail(ngram_failure)
+	}
+	draft_path, use_dflash := options.named["draft-model"]
+	if use_dflash && (draft_path == "" || mtp_drafts > 0 || ngram_drafts > 0) {
+		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
 	}
 	if mtp_drafts > 0 && ngram_drafts > 0 {
 		fail("--mtp and --draft cannot be combined")
@@ -261,11 +265,15 @@ command_serve :: proc(args: []string) {
 		qwen4_slab_limit = option_slab_limit(&options),
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = serve_session_options(&options),
+		draft_path = draft_path,
 	)
 	if !opened {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if use_dflash && session.lfm_dflash2 == nil {
+		fail("serve --draft-model requires an LFM3-DFlash2 draft on Vulkan")
+	}
 	if mtp_drafts > 0 || ngram_drafts > 0 {
 		if serve_setup_spec(session, mtp_drafts, ngram_drafts, mtp_active, mtp_resident, spec_gate, adaptive_depth) != "" {
 			os.exit(1)
@@ -1388,7 +1396,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	// at the server's stop ids, so a round never commits a token the consumer
 	// would not have emitted from the plain path.
 	spec_armed := serve_spec_armed(session, multimodal)
-	spec_queue: [model.QWEN4_VK_SPEC_MAX_DRAFT + 1]i32
+	spec_queue: [max(model.QWEN4_VK_SPEC_MAX_DRAFT + 1, model.DFLASH2_MAX_BLOCK)]i32
 	spec_queue_len, spec_queue_head := 0, 0
 	spec_begun := false
 	// A speculative round feeds a whole window of tokens to the engine
@@ -1500,7 +1508,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	// still ahead of the consumer, it holds tokens `cached` does not, and
 	// the next job's prefix reuse would silently diverge. Drop the cached
 	// prefix and its checkpoint.
-	if !multimodal && serve_spec_head_ahead(spec_fed) {
+	if !multimodal && (serve_spec_head_ahead(spec_fed) || session.lfm_dflash2 != nil) {
 		clear(&state.cached)
 		state.checkpoint.valid = false
 	}
@@ -1530,7 +1538,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 // speculative drafter (for both greedy and sampled requests).
 @(private)
 serve_spec_armed :: proc(session: ^Session, multimodal: bool) -> bool {
-	return (session.spec != nil || session.lfm_spec != nil) && !multimodal
+	return (session.spec != nil || session.lfm_spec != nil || session.lfm_dflash2 != nil) && !multimodal
 }
 
 // serve_spec_head_commit folds a successful round into the consumer's lead
@@ -1563,6 +1571,9 @@ serve_spec_begin :: proc(session: ^Session, prompt: []i32, first_token: i32) -> 
 	if session.spec != nil {
 		return model.qwen4_vk_spec_begin(session.spec, prompt, first_token) == .None
 	}
+	if session.lfm_dflash2 != nil {
+		return true
+	}
 	if session.lfm_spec != nil {
 		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
 		if !on_gpu {
@@ -1594,6 +1605,16 @@ serve_spec_round :: proc(
 			return 0, false
 		}
 		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids, sampler, history)
+		return count, err == .None
+	}
+	if session.lfm_dflash2 != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return 0, false
+		}
+		count, _, err := model.lfm3_vk_dflash2_round(
+			&engine.exec, session.lfm_dflash2, current, position, out, stop_ids, sampler, history,
+		)
 		return count, err == .None
 	}
 	if session.lfm_spec != nil {
@@ -1642,6 +1663,22 @@ serve_spec_recover :: proc(session: ^Session, state: ^Serve_State, history: []i3
 		// confirmed token, `current` included, before the failed round);
 		// session_reset did not touch it, so it still matches the engine.
 		_ = state
+		return
+	}
+	if session.lfm_dflash2 != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if !on_gpu {
+			return
+		}
+		vk_check(model.lfm3_vk_reset(&engine.exec), "DFlash2 recovery")
+		_ = model.dflash2_vk_reset(&session.lfm_dflash2.drafter)
+		chunk := session_prefill_chunk(session)
+		if chunk <= 0 {
+			chunk = PREFILL_CHUNK
+		}
+		for start := 0; start < position; start += chunk {
+			session_forward_tokens(session, history[start:min(start+chunk, position)], start, false)
+		}
 		return
 	}
 	if session.lfm_spec != nil {
@@ -1827,6 +1864,23 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 @(private)
 serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int) {
 	session := state.session
+	if session.lfm_dflash2 != nil {
+		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
+		if on_gpu {
+			session_reset(session)
+			clear(&state.cached)
+			state.checkpoint.valid = false
+			prompt_u32 := make([]u32, len(prompt))
+			defer delete(prompt_u32)
+			for token, index in prompt {
+				prompt_u32[index] = u32(token)
+			}
+			logits_buf := make([]f32, session_vocab_size(session))
+			vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, logits_buf), "DFlash2 prefill")
+			append(&state.cached, ..prompt)
+			return logits_buf, 0
+		}
+	}
 	start := 0
 	if len(state.cached) < len(prompt) && serve_has_prefix(prompt, state.cached[:]) {
 		start = len(state.cached)

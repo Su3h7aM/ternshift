@@ -30,11 +30,14 @@ Device :: enum u8 {
 // Session_Options holds the session-wide options of `run` and `batch`.
 // `draft_steps` (--draft-steps, 1 ..< DFLASH_BLOCK) caps the DSpark draft of
 // each round; zero drafts the whole block (DFLASH_BLOCK-1 tokens).
+// `draft_tree` (--draft-tree, 1 ..= DFLASH2_MAX_TREE_NODES) sizes the
+// LFM3-DFlash2 draft tree per round; zero selects DFLASH2_DEFAULT_TREE_NODES.
 Session_Options :: struct {
 	mmproj_path: string,
 	lora_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	draft_steps: int,
+	draft_tree: int,
 	// allow_decision opens non-causal LFM3 decision models; generative commands
 	// leave it false and reject them.
 	allow_decision: bool,
@@ -42,6 +45,9 @@ Session_Options :: struct {
 
 // DRAFT_STEPS_OPTION caps the DSpark (--draft-model) draft length per round.
 DRAFT_STEPS_OPTION :: "draft-steps"
+
+// DRAFT_TREE_OPTION sizes the LFM3-DFlash2 (--draft-model) tree per round.
+DRAFT_TREE_OPTION :: "draft-tree"
 
 @(private)
 session_options :: proc(options: ^Options) -> Session_Options {
@@ -70,6 +76,16 @@ session_options :: proc(options: ^Options) -> Session_Options {
 			fail(fmt.tprintf("--%s needs --draft-model", DRAFT_STEPS_OPTION))
 		}
 		result.draft_steps = steps
+	}
+	if value, given := options.named[DRAFT_TREE_OPTION]; given {
+		nodes, ok := strconv.parse_int(value)
+		if !ok || nodes < 1 || nodes > model.DFLASH2_MAX_TREE_NODES {
+			fail(fmt.tprintf("option --%s must be between 1 and %d, got %q", DRAFT_TREE_OPTION, model.DFLASH2_MAX_TREE_NODES, value))
+		}
+		if "draft-model" not_in options.named {
+			fail(fmt.tprintf("--%s needs --draft-model", DRAFT_TREE_OPTION))
+		}
+		result.draft_tree = nodes
 	}
 	return result
 }
@@ -354,6 +370,9 @@ Session :: struct {
 	// --draft; nil elsewhere. Same lifetime rule as `spec`.
 	lfm_spec:            ^model.LFM3_Vk_Spec_State,
 	lfm_spec_stats:      model.Spec_Stats,
+	// lfm_dflash2 is the LFM3-DFlash2 tree-speculation state built for
+	// --draft-model on LFM3 Vulkan; nil elsewhere. Same lifetime rule as `spec`.
+	lfm_dflash2:         ^model.LFM3_Vk_DFlash2_State,
 	load_seconds:        f64,
 	mmproj_load_seconds: f64,
 	metrics:             ^Run_Metrics,
@@ -450,8 +469,8 @@ open_session :: proc(
 		return nil, false
 	}
 	selected_device := device
-	if draft_path != "" && arch != .Inkling2 {
-		fmt.eprintln("ternshift: --draft-model requires an Inkling2 target")
+	if draft_path != "" && arch != .Inkling2 && arch != .Lfm3 {
+		fmt.eprintln("ternshift: --draft-model requires an Inkling2 or LFM3 target")
 		return nil, false
 	}
 	if options.mmproj_path != "" && arch != .Qwen4 && arch != .Inkling2 && arch != .Lfm3 {
@@ -600,6 +619,33 @@ open_session :: proc(
 			if vision_err := model.vision_vk_init(&vk_engine.vision, &vk_engine.exec.ctx, &session.projector); vision_err != .None {
 				fmt.eprintfln("ternshift: Vulkan vision encoder unavailable (%s), using the CPU", model.vision_vk_error_string(vision_err))
 			}
+		}
+		if draft_path != "" {
+			vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine)
+			if !on_vk {
+				fmt.eprintln("ternshift: --draft-model on LFM3 requires the Vulkan backend")
+				return nil, false
+			}
+			draft_file, draft_open_failure := open_cli_model(draft_path, "")
+			if draft_open_failure != "" {
+				fmt.eprintfln("ternshift: --draft-model: %s", draft_open_failure)
+				return nil, false
+			}
+			if !model.dflash2_is_dflash2_gguf(draft_file) {
+				gguf.close(draft_file)
+				fmt.eprintfln("ternshift: --draft-model: %s is not an LFM3-DFlash2 GGUF", draft_path)
+				return nil, false
+			}
+			session.draft_file = draft_file
+			tree_nodes := options.draft_tree > 0 ? options.draft_tree : model.DFLASH2_DEFAULT_TREE_NODES
+			df := new(model.LFM3_Vk_DFlash2_State)
+			df_failure := model.lfm3_vk_dflash2_init(df, &vk_engine.exec, &session.weights, session.draft_file, positions, tree_nodes)
+			if df_failure != "" {
+				free(df)
+				fmt.eprintfln("ternshift: --draft-model: %s", df_failure)
+				return nil, false
+			}
+			session.lfm_dflash2 = df
 		}
 	case .Qwen4:
 		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
@@ -876,6 +922,8 @@ open_vk_engine :: proc(
 	// positions (serve caps sets at the context) and reads at most
 	// DECISION_MAX_READOUTS rows through the scorer.
 	max_batch := max(model.LFM3_VK_MAX_BATCH, score_batch)
+	tree_nodes := options.draft_tree > 0 ? options.draft_tree : model.DFLASH2_DEFAULT_TREE_NODES
+	max_batch = max(max_batch, tree_nodes + 1)
 	if !session.weights.cfg.causal {
 		score_batch = max(score_batch, DECISION_MAX_READOUTS)
 		max_batch = max(max_batch, budget, score_batch)
@@ -1088,6 +1136,11 @@ close_session :: proc(session: ^Session) {
 		free(session.lfm_spec)
 		session.lfm_spec = nil
 	}
+	if session.lfm_dflash2 != nil {
+		model.lfm3_vk_dflash2_destroy(session.lfm_dflash2)
+		free(session.lfm_dflash2)
+		session.lfm_dflash2 = nil
+	}
 	tokenizer.destroy(&session.tokenizer)
 	if session.arch == .Inkling2 {
 		if session.dflash.target != nil {
@@ -1095,6 +1148,9 @@ close_session :: proc(session: ^Session) {
 		}
 		model.dflash_weights_destroy(&session.draft_weights)
 		gguf.close(session.draft_file)
+	} else if session.arch == .Lfm3 && session.draft_file != nil {
+		gguf.close(session.draft_file)
+		session.draft_file = nil
 	}
 	// The speech engine borrows the projector and the Vulkan context, so engine
 	// teardown precedes closing the projector.

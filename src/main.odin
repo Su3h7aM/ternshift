@@ -106,7 +106,7 @@ usage:
       each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]] [--chat [--system <text>]]
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
@@ -116,10 +116,10 @@ usage:
       --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
-      [--slab-limit N] [--mtp N] [--draft N] [--spec-gate / --no-spec-gate]
+      [--slab-limit N] [--mtp N] [--draft N | --draft-model <path> [--draft-tree N]] [--spec-gate / --no-spec-gate]
       [--adaptive-depth] [--reserve-mtp] [--mtp-active N] [--mtp-resident N]
-      --mtp/--draft arm verified speculation (Qwen4 MTP / n-gram) for both
-      greedy and sampled requests.
+      --mtp/--draft/--draft-model arm verified speculation (Qwen4 MTP / n-gram,
+      LFM3-DFlash2) for both greedy and sampled requests.
       Serve the OpenAI chat and completion APIs over HTTP (see serve below).
   ternshift serve --models-dir <dir> [--models-preset <file.ini>] [--models-max 1]
       [--no-models-autoload] [--host 127.0.0.1] [--port 8080] [--api-key <key>]
@@ -161,9 +161,12 @@ models:
   model (<name>-00001-of-00002.gguf) and the sibling shards open with it.
   Inkling2 and Inkling2 Loop support --device auto, --device vk and --device cpu.
       The CPU cache and rollback buffers are limited to 8 GiB per model.
-  --draft-model <path> uses an Inkling2 DSpark DFlash GGUF for greedy CPU or
-      Vulkan generation in run and bench. Incompatible with --draft and --mtp.
+  --draft-model <path> uses an Inkling2 DSpark DFlash GGUF (greedy CPU or
+      Vulkan in run and bench) or an LFM3-DFlash2 GGUF (greedy and sampled
+      Vulkan tree speculation in run and serve). Incompatible with --draft and --mtp.
       Bench reports accepted/drafted tokens and acceptance per timed repetition.
+  --draft-tree N sizes the LFM3-DFlash2 draft tree per round (1..%d,
+      default %d). Requires --draft-model.
   --draft-steps N caps each --draft-model round at N drafted tokens (1..7,
       default 7). The draft block still runs whole, so the N tokens are the
       first N of the full draft; the trunk verifies N+1 tokens, which routes
@@ -288,6 +291,8 @@ options:
   --ctx is the decode budget; prompt and generated tokens must fit inside it.
 `,
 		VERSION,
+		model.DFLASH2_MAX_TREE_NODES,
+		model.DFLASH2_DEFAULT_TREE_NODES,
 		model.QWEN4_VK_SPEC_MAX_DRAFT_MTP,
 		model.LFM3_VK_SPEC_MAX_M - 1,
 	)
