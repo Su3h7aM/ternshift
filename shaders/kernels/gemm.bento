@@ -1,6 +1,5 @@
 import std;
 import gemm_core;
-import gemm_shape;
 import quant_decode;
 
 enum Mode {
@@ -32,7 +31,7 @@ struct Bindings {
 	[[storage(4)]] row_ids: [array; _]u32,
 }
 
-struct Tile {
+fn run(
 	rows: u32,
 	cols: u32,
 	row_base: u32,
@@ -41,10 +40,6 @@ struct Tile {
 	x_row: u32,
 	weight_base: u32,
 	output_offset: u32,
-}
-
-fn run(
-	tile: Tile,
 	weights: &storage [array; _]u32,
 	activations: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
@@ -52,43 +47,48 @@ fn run(
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 ) with (wg: std::WorkGroup) {
-	let tile_w: workgroup [array; gemm_shape::WEIGHT_SLOTS]f32x2;
-	gemm_core::run_gemm(tile.rows, tile.cols, tile.row_base, tile.token, tile.token_end,
-		tile.x_row, tile.weight_base, tile.output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
+	const if GemmSpec.Mode == .Dense {
+		let tile_w: workgroup [array; gemm_core::TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
+		gemm_core::run_gemm(rows, cols, row_base, token, token_end,
+			x_row, weight_base, output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
+	} else {
+		let tile_w: workgroup [array; gemm_core::EXPERT_TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
+		gemm_core::run_gemm(rows, cols, row_base, token, token_end,
+			x_row, weight_base, output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
+	}
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let stage_row = wg.thread.id.x >> 2;
 	let token_base = wg.id.y * gemm_core::TILE_TOKENS;
-	let tile = Tile {
-		.rows = cs.pc.rows,
-		.cols = cs.pc.cols,
-		.row_base = wg.id.x * gemm_core::TILE_ROWS,
-		.token = token_base,
-		.token_end = cs.pc.tokens,
-		.x_row = token_base + stage_row,
-		.weight_base = 0,
-		.output_offset = cs.pc.output_offset,
-	};
+	let rows = cs.pc.rows;
+	let cols = cs.pc.cols;
+	let row_base = wg.id.x * gemm_core::TILE_ROWS;
+	let token = token_base;
+	let token_end = cs.pc.tokens;
+	let x_row = token_base + stage_row;
+	let weight_base: u32 = 0;
+	let output_offset = cs.pc.output_offset;
 	const if GemmSpec.Mode == .Dense64 {
-		tile.row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
+		row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
 	} else const if GemmSpec.Mode == .Grouped {
 		let entry = 8 * (cs.pc.tokens + (wg.id.x >> 1));
-		tile.weight_base = cs.metadata[entry];
-		tile.row_base = cs.metadata[entry + 1] * gemm_core::TILE_ROWS + (wg.id.x & 1) * gemm_core::EXPERT_TILE_ROWS;
-		tile.token = cs.metadata[entry + 2];
-		tile.token_end = cs.metadata[entry + 3];
-		tile.output_offset = cs.metadata[entry + 4];
-		tile.x_row = cs.row_ids[cs.metadata[entry + 5] + std::min(tile.token + stage_row, tile.token_end - 1)];
+		weight_base = cs.metadata[entry];
+		row_base = cs.metadata[entry + 1] * gemm_core::TILE_ROWS + (wg.id.x & 1) * gemm_core::EXPERT_TILE_ROWS;
+		token = cs.metadata[entry + 2];
+		token_end = cs.metadata[entry + 3];
+		output_offset = cs.metadata[entry + 4];
+		x_row = cs.row_ids[cs.metadata[entry + 5] + std::min(token + stage_row, token_end - 1)];
 	} else const if GemmSpec.Mode == .Indexed {
-		tile.row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
-		tile.x_row = cs.metadata[cs.pc.row_id_base + std::min(tile.x_row, tile.token_end - 1)];
-		tile.output_offset = cs.pc.output_offset;
+		row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
+		x_row = cs.metadata[cs.pc.row_id_base + std::min(x_row, token_end - 1)];
+		output_offset = cs.pc.output_offset;
 	}
 
 	let grid: workgroup [array; FORMAT_GRID]u32;
-	run(tile, &cs.weights, &cs.activations, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
+	run(rows, cols, row_base, token, token_end, x_row, weight_base, output_offset,
+		&cs.weights, &cs.activations, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
 }
 
 struct GateUpBindings {

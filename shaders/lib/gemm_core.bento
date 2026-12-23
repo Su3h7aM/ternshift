@@ -173,6 +173,20 @@ fn store_row(
 	}
 }
 
+fn assume_cols_aligned(cols: u32, const FMT: quant_decode::Format) {
+	const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K || FMT == .IQ4_XS || FMT == .IQ3_XXS ||
+	         FMT == .IQ3_S || FMT == .IQ2_XXS || FMT == .IQ2_XS || FMT == .IQ2_S || FMT == .IQ1_S ||
+	         FMT == .IQ1_M || FMT == .Q2_K || FMT == .Q3_K || FMT == .TQ1_0 || FMT == .TQ2_0 || FMT == .Q8_K {
+		[[assume((cols & 255) == 0)]];
+	} else const if FMT == .Q1_0 || FMT == .PTQ1_0 || FMT == .PTQ1_S {
+		[[assume((cols & 127) == 0)]];
+	} else const if FMT == .NVFP4 || FMT == .Q2_0 {
+		[[assume((cols & 63) == 0)]];
+	} else {
+		[[assume((cols & 31) == 0)]];
+	}
+}
+
 export fn run_gemm(
 	rows: u32, cols: u32, row_base: u32,
 	token_base: u32, token_end: u32, x_row: u32,
@@ -185,6 +199,8 @@ export fn run_gemm(
 	const BLOCK_BYTES: u32,
 	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 ) with (wg: std::WorkGroup) requires TILE_LEN <= TILE_ROWS * ROW_SLOTS {
+	assume_cols_aligned(cols, FMT);
+	[[assume(token_end > token_base)]];
 	let tile_x: workgroup [array; TILE_TOKENS * ROW_SLOTS]f32x2;
 
 	let tid = wg.thread.id.x;
@@ -415,6 +431,8 @@ export fn run_gemm_gate_up(
 	tile_w_gate: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
 	tile_w_up: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
 ) with (wg: std::WorkGroup) {
+	assume_cols_aligned(cols, FMT);
+	[[assume(token_end > token_base)]];
 	let tile_x: workgroup [array; GATE_UP_TILE_TOKENS * ROW_SLOTS]f32x2;
 
 	let tid = wg.thread.id.x;
@@ -704,6 +722,7 @@ export fn run_gemm_small_m(
 	         (!FUSED_GATE_UP || ROWS_PER_GROUP == 2) &&
 	         TILE_X_LEN == SMALL_TOKENS * 64
 {
+	[[assume((cols & 255) == 0)]];
 	let tid = wg.thread.id.x;
 	let row_group = tid >> 3;
 	let sub = tid & 7;

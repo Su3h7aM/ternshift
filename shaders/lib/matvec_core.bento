@@ -119,6 +119,7 @@ export fn strip_f32_row(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	base: u32, start: u32, limit: u32, step: u32,
 ) -> f32 {
+	[[assume(step > 0)]];
 	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let first = start;
 	for ; first + 3 * step < limit; first += 4 * step {
@@ -143,6 +144,7 @@ export fn strip(
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const VECTOR_K: b32,
 	const SECOND_BUFFER_AT: u32,
 ) -> [array; ROWS]f32 {
+	[[assume(step > 0)]];
 	let accum: [array; ROWS]f32x4;
 	const for let row: u32 = 0; row < ROWS; row += 1 {
 		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -182,6 +184,7 @@ export fn normalized_activation_strip(
 	unit: u32,
 	const FMT: quant_decode::Format,
 ) -> [array; 8]f32x4 {
+	[[assume(width4 > 0)]];
 	let strip: [array; 8]f32x4;
 	const if FMT == .F32 {
 		let local = unit;
@@ -230,6 +233,8 @@ export fn strip_normalized(
 	grid: &workgroup [array; const GRID_LEN]u32,
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const VECTOR_K: b32,
 ) -> [array; ROWS]f32 {
+	[[assume(width4 > 0)]];
+	[[assume(step > 0)]];
 	let accum: [array; ROWS]f32x4;
 	const for let row: u32 = 0; row < ROWS; row += 1 {
 		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -262,6 +267,8 @@ export fn strip_f32_row_normalized(
 	weight_base: u32, x_base: u32, inv_base: u32, norm_base: u32, width4: u32,
 	start: u32, limit: u32, step: u32,
 ) -> f32 {
+	[[assume(width4 > 0)]];
+	[[assume(step > 0)]];
 	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let first = start;
 	for ; first + 3 * step < limit; first += 4 * step {
@@ -356,6 +363,8 @@ export fn strip_aligned_k(
 	rows: u32x4, weight_base: u32, x_base: u32, start: u32, limit: u32, step: u32,
 	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
 ) -> f32x4 {
+	[[assume(step > 0)]];
+	[[assume((limit & 7) == 0)]];
 	let bases = rows * ((limit >> 3) * BLOCK_VECTORS) + weight_base;
 	let accum: [array; 4]f32x4;
 	const for let row: u32 = 0; row < 4; row += 1 {
@@ -513,6 +522,8 @@ export fn strip_multi_k(
 	const SECOND_BUFFER: b32, const FMT: quant_decode::Format, const BLOCK_BYTES: u32,
 	const COLS: u32, const ROWS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
 	const if FMT == .Q4_K {
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let acc = MultiCols { .c0 = zero, .c1 = zero, .c2 = zero, .c3 = zero, .c4 = zero };
@@ -653,6 +664,9 @@ export fn strip_multi_lds(
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
 	const ROWS: u32, const SECOND_AT: u32,
 ) -> MultiCols {
+	[[assume((k & 255) == 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
+	[[assume(lane < 64)]];
 	let tile: workgroup [array; LDS_TILE]f32x4;
 	let sums: [array; MAX_COLUMNS]f32x4;
 	const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
@@ -888,6 +902,7 @@ export fn strip_fixed_q8_0(
 	rows: u32x4, x_base: u32, x_stride: u32,
 	first: u32, limit: u32, step: u32, const COLS: u32,
 ) -> [array; COLS]f32x4 {
+	[[assume(step > 0)]];
 	let sums: [array; COLS]f32x4;
 	const for let column: u32 = 0; column < COLS; column += 1 {
 		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -913,6 +928,8 @@ export fn strip_multi_q8_0(
 	first: u32, limit: u32, step: u32,
 	const COLS: u32, const ROWS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let c0 = zero;
 	let c1 = zero;
@@ -1031,6 +1048,9 @@ export fn strip_multi_iq4_xs(
 	grid: &workgroup [array; const GRID_LEN]u32,
 	const COLS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
+	[[assume((limit & 7) == 0)]];
 	let zs = MultiScalar { .c0 = 0.0, .c1 = 0.0, .c2 = 0.0, .c3 = 0.0, .c4 = 0.0 };
 	let r0 = zs;
 	let r1 = zs;
@@ -1072,6 +1092,8 @@ export fn strip_multi_bf16(
 	first: u32, limit: u32, step: u32,
 	const COLS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let c0 = zero;
 	let c1 = zero;
@@ -1107,6 +1129,8 @@ export fn strip_multi_f32(
 	first: u32, limit: u32, step: u32,
 	const COLS: u32, const ROWS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let c0 = zero;
 	let c1 = zero;
@@ -1156,6 +1180,8 @@ export fn strip_multi_grid(
 	grid: &workgroup [array; const GRID_LEN]u32,
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
 ) -> MultiCols {
+	[[assume(step > 0)]];
+	[[assume(columns <= MAX_COLUMNS)]];
 	let sums: [array; MAX_COLUMNS]f32x4;
 	const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
 		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
