@@ -130,7 +130,78 @@ test_qwen4_qsa_slices_follow_position :: proc(t: ^testing.T) {
 	for _ in 0 ..< 32 {
 		qwen4_vk_hybrid_qsa_slice_observe(&batch, policy, work, 10_000_000)
 	}
-	testing.expect_value(t, batch.qsa_slice_work, 4*work)
+	testing.expect_value(t, batch.qsa_slice_work, 2*work)
+}
+
+@(test)
+test_qwen4_adaptive_slicing_guards :: proc(t: ^testing.T) {
+	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = 2048}
+
+	// Dense/GDN split stays off under the ceiling, latches on above 150 ms,
+	// holds through the dead band, and clears only below 25 ms.
+	qwen4_vk_hybrid_batch_observe_dense_safety(&batch, 40_000_000)
+	testing.expect(t, !batch.gdn_force_split)
+	qwen4_vk_hybrid_batch_observe_dense_safety(&batch, 160_000_000)
+	testing.expect(t, batch.gdn_force_split)
+	qwen4_vk_hybrid_batch_observe_dense_safety(&batch, 40_000_000)
+	testing.expect(t, batch.gdn_force_split)
+	qwen4_vk_hybrid_batch_observe_dense_safety(&batch, 20_000_000)
+	testing.expect(t, !batch.gdn_force_split)
+
+	// Grouped MoE limits start at full Performance sizes, halve above 150 ms
+	// down to the safety floor, hold in the dead band, and recover below 50 ms.
+	wave_cap, max_tiles := qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
+	testing.expect_value(t, wave_cap, 2048)
+	testing.expect_value(t, max_tiles, QWEN4_VK_HYBRID_GROUPED_MAX_TILES)
+	bal_wave, bal_tiles := qwen4_vk_hybrid_batch_grouped_limits(&batch, true)
+	testing.expect_value(t, bal_wave, 512)
+	testing.expect_value(t, bal_tiles, 2048)
+	qwen4_vk_hybrid_batch_observe_expert_safety(&batch, 180_000_000)
+	wave_cap, max_tiles = qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
+	testing.expect_value(t, wave_cap, 1024)
+	testing.expect_value(t, max_tiles, 4096)
+	qwen4_vk_hybrid_batch_observe_expert_safety(&batch, 100_000_000)
+	wave_cap, max_tiles = qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
+	testing.expect_value(t, wave_cap, 1024)
+	testing.expect_value(t, max_tiles, 4096)
+	for _ in 0 ..< 8 {
+		qwen4_vk_hybrid_batch_observe_expert_safety(&batch, 200_000_000)
+	}
+	wave_cap, max_tiles = qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
+	testing.expect_value(t, wave_cap, QWEN4_VK_HYBRID_GROUPED_MIN_WAVE_ROWS)
+	testing.expect_value(t, max_tiles, QWEN4_VK_HYBRID_GROUPED_MIN_MAX_TILES)
+	for _ in 0 ..< 8 {
+		qwen4_vk_hybrid_batch_observe_expert_safety(&batch, 20_000_000)
+	}
+	wave_cap, max_tiles = qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
+	testing.expect_value(t, wave_cap, 2048)
+	testing.expect_value(t, max_tiles, QWEN4_VK_HYBRID_GROUPED_MAX_TILES)
+}
+
+@(test)
+test_lfm3_tree_adaptive_slice_layers :: proc(t: ^testing.T) {
+	ex := LFM3_Vk_Executor{cfg = {block_count = 16}}
+	s: LFM3_Vk_Tree_State
+
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 8192, 16), 4)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 16384, 16), 2)
+
+	lfm3_vk_tree_observe_slice(&s, 180_000_000)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), 4)
+	lfm3_vk_tree_observe_slice(&s, 180_000_000)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), 2)
+	lfm3_vk_tree_observe_slice(&s, 180_000_000)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), 1)
+	lfm3_vk_tree_observe_slice(&s, 100_000_000)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), 1)
+	for _ in 0 ..< 8 {
+		lfm3_vk_tree_observe_slice(&s, 20_000_000)
+	}
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+
+	ex.ctx.low_priority = true
+	testing.expect(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16) <= vk.MAX_LAYERS_PER_SUBMIT)
 }
 
 // Small verify windows take the single-token GEMV for the formats whose

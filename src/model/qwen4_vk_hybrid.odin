@@ -2401,6 +2401,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		// Gate + up per member, one SwiGLU, then down per member.
 		executor.counters.expert_dispatches += u64(3*count+1)
 		// Phase 1: every member's gate and up.
+		expert_in := &executor.buffers.moe_input if executor.hadamard_enabled else &executor.buffers.input
 		for slot, batch_slot in members[:count] {
 			slab := executor.slab_indices[slot]
 			expert := int(executor.selected_ids_host[slot])
@@ -2411,7 +2412,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			}
 			if lora_err := qwen4_vk_hybrid_apply_expert_lora(
 				executor, command, layer, .Gate, expert,
-				&executor.buffers.input, 0, width,
+				expert_in, 0, width,
 				&executor.buffers.expert_gate, u64(batch_slot*stride)*size_of(f32), ff, 1,
 			); lora_err != .None {
 				return lora_err
@@ -2423,7 +2424,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			}
 			if lora_err := qwen4_vk_hybrid_apply_expert_lora(
 				executor, command, layer, .Up, expert,
-				&executor.buffers.input, 0, width,
+				expert_in, 0, width,
 				&executor.buffers.expert_up, u64(batch_slot*stride)*size_of(f32), ff, 1,
 			); lora_err != .None {
 				return lora_err
@@ -2786,7 +2787,6 @@ qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
 }
 
-@(private)
 qwen4_vk_hybrid_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	qwen4_vk_decode_graph_wait(executor) or_return
 	ctx := &executor.ctx
@@ -8292,6 +8292,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
 	if copy_expert_input {
 		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &executor.buffers.input, 0, u64(cfg.embedding_length)*size_of(f32))
+		qwen4_vk_hybrid_cmd_copy_end(command, false)
 	}
 	if qwen4_router_on_gpu(executor.router_mode) {
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.ffn_mixed})
@@ -8754,9 +8755,14 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	ctx.last_result = result
 	if result != .SUCCESS {
 		vk.metrics_cmd_discard(ctx, command.buffer)
+		owner := ctx.submission_owner != nil ? ctx.submission_owner : ctx
 		if result == .ERROR_DEVICE_LOST {
-			ctx.device_lost = true
+			owner.device_lost = true
 			return .Device_Lost
+		}
+		if result == .TIMEOUT {
+			owner.wait_error = .Submit_Timed_Out
+			return .Submit_Timed_Out
 		}
 		return .Submit_Failed
 	}

@@ -29,6 +29,8 @@ LFM3_VK_TREE_ATTN_MAX_SPLITS :: 32
 LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS :: 512
 LFM3_VK_TREE_ATTN_SPLIT_TARGET_WGS :: 384
 LFM3_VK_TREE_ATTN_SPLIT_KEYS_PER_WG :: 256
+LFM3_VK_TREE_ADAPTIVE_SPLIT_NS :: u64(150_000_000)
+LFM3_VK_TREE_ADAPTIVE_RECOVER_NS :: u64(50_000_000)
 
 // LFM3_Vk_Tree_State owns the pipelines, staging buffers, device buffers, and
 // descriptor sets needed to verify and commit DFlash2 draft trees on an
@@ -81,6 +83,44 @@ LFM3_Vk_Tree_State :: struct {
 	ds_argmax:              vulkan.DescriptorSet,
 
 	ready:                  bool,
+	// Adaptive slice sizing for Performance mode: starts at 8 layers and
+	// halves toward 1 whenever context grows or observed GPU slice time > 150 ms.
+	slice_layers_cap:       int,
+	last_max_gpu_ns:        u64,
+}
+
+@(private)
+lfm3_vk_tree_slice_layers :: proc(s: ^LFM3_Vk_Tree_State, ex: ^LFM3_Vk_Executor, pos, tokens: int) -> int {
+	if ex.ctx.low_priority {
+		return vk.cmd_slice_layers(ex.cfg.block_count, LFM3_VK_BALANCED_GENERATION_LAYERS, ex.cfg.block_count)
+	}
+	cap := LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+	if s != nil && s.slice_layers_cap > 0 {
+		cap = min(cap, s.slice_layers_cap)
+	}
+	visible := pos + tokens
+	if visible > 16384 {
+		cap = min(cap, 2)
+	} else if visible > 8192 {
+		cap = min(cap, 4)
+	}
+	return clamp(cap, 1, max(ex.cfg.block_count, 1))
+}
+
+@(private)
+lfm3_vk_tree_observe_slice :: proc(s: ^LFM3_Vk_Tree_State, max_gpu_ns: u64) {
+	if s == nil || max_gpu_ns == 0 {
+		return
+	}
+	s.last_max_gpu_ns = max_gpu_ns
+	if s.slice_layers_cap <= 0 {
+		s.slice_layers_cap = LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+	}
+	if max_gpu_ns > LFM3_VK_TREE_ADAPTIVE_SPLIT_NS {
+		s.slice_layers_cap = max(s.slice_layers_cap / 2, 1)
+	} else if max_gpu_ns < LFM3_VK_TREE_ADAPTIVE_RECOVER_NS {
+		s.slice_layers_cap = min(s.slice_layers_cap * 2, LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+	}
 }
 
 @(private)
@@ -1225,36 +1265,42 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	}
 
 	// Execute trunk + head in sliced, double-buffered submissions so GPU work stays short.
+	ex.prefill_timing[0].duration = {}
+	ex.prefill_timing[1].duration = {}
 	slot := ex.active_slot
 	prev_slot := -1
 	prev_first_layer := 0
-	slice_layers := ex.ctx.low_priority ? vk.cmd_slice_layers(cfg.block_count, LFM3_VK_BALANCED_GENERATION_LAYERS, cfg.block_count) : LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+	slice_layers := lfm3_vk_tree_slice_layers(s, ex, pos, m)
 	for first_layer := 0; first_layer < cfg.block_count; first_layer += slice_layers {
 		end_layer := min(first_layer + slice_layers, cfg.block_count)
+		cur_sample := &ex.prefill_timing[slot]
 		command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split)
 		if cmd_err != .None {
 			if prev_slot >= 0 {
-				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify")
+				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
 			}
 			return {}, cmd_err
 		}
+		vk.cmd_begin_submission_sample(&command, cur_sample)
 		lfm3_vk_tree_record_slice(ex, s, &command, m, pos, first_layer, end_layer, sampling)
+		vk.cmd_end_submission_sample(&command, cur_sample)
 		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 			if prev_slot >= 0 {
-				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify")
+				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
 			}
 			return {}, submit_err
 		}
 		if prev_slot >= 0 {
-			lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify") or_return
+			lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify") or_return
 		}
 		prev_slot = slot
 		prev_first_layer = first_layer
 		slot ~= 1
 	}
 	if prev_slot >= 0 {
-		lfm3_vk_wait(ex, prev_slot, prev_first_layer, label = "LFM3 tree verify") or_return
+		lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify") or_return
 	}
+	lfm3_vk_tree_observe_slice(s, max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns))
 	ex.active_slot = slot
 
 	// Verify draft tree against target predictions.
