@@ -11,6 +11,29 @@ OS_TEST_GIB :: u64(1) << 30
 @(private = "file")
 OS_TEST_MIB :: u64(1) << 20
 
+@(test)
+os_profile_simulated_capacities :: proc(t: ^testing.T) {
+	host := os_test_rx580_host()
+	snap := os_profile_limit_snapshot(host, 4096 * OS_TEST_MIB, 8192 * OS_TEST_MIB)
+	testing.expect_value(t, snap.vram_total_bytes, 4 * OS_TEST_GIB)
+	testing.expect_value(t, snap.mem_available_bytes, 8 * OS_TEST_GIB)
+	testing.expect_value(t, os_profile_compute_budget(.Balanced, snap).vram_budget_bytes, 2560 * OS_TEST_MIB)
+	testing.expect_value(t, os_profile_compute_budget(.Performance, snap).vram_budget_bytes, 3328 * OS_TEST_MIB)
+	testing.expect_value(t, os_profile_limit_snapshot(host, 0, 0), host)
+	testing.expect_value(t, os_profile_limit_snapshot(host, 16 * OS_TEST_GIB, 64 * OS_TEST_GIB), host)
+	host.vram_used_bytes = 2 * OS_TEST_GIB
+	busy := os_profile_limit_snapshot(host, 4 * OS_TEST_GIB, 0)
+	testing.expect_value(t, busy.vram_total_bytes, 4 * OS_TEST_GIB)
+	testing.expect_value(t, busy.vram_used_bytes, u64(0))
+	host.vram_used_bytes = 5 * OS_TEST_GIB
+	tight := os_profile_limit_snapshot(host, 4 * OS_TEST_GIB, 0)
+	testing.expect_value(t, tight.vram_total_bytes, 4 * OS_TEST_GIB)
+	testing.expect_value(t, tight.vram_used_bytes, 1 * OS_TEST_GIB)
+	host.vram_used_bytes = 8 * OS_TEST_GIB
+	full := os_profile_limit_snapshot(host, 4 * OS_TEST_GIB, 0)
+	testing.expect_value(t, full.vram_used_bytes, full.vram_total_bytes)
+}
+
 // os_test_rx580_host is an 8 GiB RX 580 on a 31 GiB Ryzen 5700X (8c/16t) with
 // 18 GiB of RAM available and nothing else using VRAM.
 @(private = "file")

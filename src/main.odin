@@ -221,6 +221,10 @@ options:
       and the CPU backend ignore this option.
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
+  --vram-limit-mib N simulates total VRAM before profile reserves and caps
+    device-local allocations. --ram-limit-mib N limits the available RAM
+    estimate, not process RSS. Both default to 0 (no simulation) for
+    run, dump-logits, perplexity and bench.
   --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   --cache-type-k <type> and --cache-type-v <type> set key and value cache
       precision independently for run (including chat), serve, infer-batch,
@@ -501,6 +505,17 @@ option_int :: proc(options: ^Options, name: string, fallback: int) -> int {
 		fail(fmt.tprintf("option --%s needs an integer, got %q", name, value))
 	}
 	return parsed
+}
+
+VRAM_LIMIT_OPTION :: "vram-limit-mib"
+RAM_LIMIT_OPTION :: "ram-limit-mib"
+
+option_limit_bytes :: proc(options: ^Options, name: string) -> u64 {
+	mib := option_int(options, name, 0)
+	if mib < 0 || u64(mib) > max(u64) >> 20 {
+		fail(fmt.tprintf("option --%s needs a non-negative MiB count that fits in bytes", name))
+	}
+	return u64(mib) << 20
 }
 
 option_slab_limit :: proc(options: ^Options) -> int {

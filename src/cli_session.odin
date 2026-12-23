@@ -33,6 +33,7 @@ Device :: enum u8 {
 // `draft_tree` (--draft-tree, 1 ..= DFLASH2_MAX_TREE_NODES) sizes the
 // LFM3-DFlash2 draft tree per round; zero selects DFLASH2_DEFAULT_TREE_NODES.
 Session_Options :: struct {
+	vram_limit_bytes, ram_limit_bytes: u64,
 	mmproj_path: string,
 	lora_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
@@ -52,6 +53,8 @@ DRAFT_TREE_OPTION :: "draft-tree"
 @(private)
 session_options :: proc(options: ^Options) -> Session_Options {
 	result: Session_Options
+	result.vram_limit_bytes = option_limit_bytes(options, VRAM_LIMIT_OPTION)
+	result.ram_limit_bytes = option_limit_bytes(options, RAM_LIMIT_OPTION)
 	result.mmproj_path = option_string(options, "mmproj", "")
 	result.lora_path = option_string(options, "lora", "")
 	for name in ([]string{"cache-type-k", "cache-type-v"}) {
@@ -341,6 +344,7 @@ Engine :: union {
 // decode and scoring positions against it, not against their own option, so a
 // request larger than the model can never walk past the allocated caches.
 Session :: struct {
+	vram_limited: bool,
 	file:              ^gguf.File,
 	arch:              Model_Arch,
 	weights:           model.LFM3_Weights,
@@ -431,11 +435,19 @@ open_session :: proc(
 		session = nil
 	}
 
+	snap := model.os_profile_limit_snapshot(model.linux_resource_snapshot_probe(), options.vram_limit_bytes, options.ram_limit_bytes)
 	resources := model.os_profile_compute_budget(
 		exec_profile,
-		model.linux_resource_snapshot_probe(),
+		snap,
 		explicit_threads = threads,
 	)
+	if options.vram_limit_bytes > 0 || options.ram_limit_bytes > 0 {
+		fmt.eprintfln("ternshift: profile budgets: VRAM %d MiB, RAM %d MiB", resources.vram_budget_bytes >> 20, resources.ram_budget_bytes >> 20)
+	}
+	if options.vram_limit_bytes > 0 {
+		session.vram_limited = true
+		vk.set_vram_limit(max(resources.vram_budget_bytes, 1))
+	}
 	// The CPU and I/O policy acts on the calling thread, so apply it before any
 	// worker starts and the pool inherits it.
 	_ = model.os_profile_apply_scheduling(exec_profile)
@@ -1124,6 +1136,9 @@ destroy_session :: proc(session: ^Session) {
 close_session :: proc(session: ^Session) {
 	if session == nil {
 		return
+	}
+	if session.vram_limited {
+		vk.set_vram_limit(0)
 	}
 	// The spec state borrows the engine's executor and the MTP weights
 	// mapping, so it dies before both.
@@ -1949,6 +1964,20 @@ inkling2_cpu_session_vocabulary :: proc(t: ^testing.T) {
 	testing.expect(t, model.inkling2_backend_select(.Vulkan).backend == .None)
 	testing.expect(t, cache_types_error(.Inkling2, {cache_type_k = .F16, cache_type_v = .Q4_0}) == "")
 	testing.expect(t, cache_types_error(.Inkling2, {cache_type_v = .BF16}) != "")
+}
+
+@(test)
+session_resource_limits :: proc(t: ^testing.T) {
+	allowed := []string{VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION}
+	options := options_parse([]string{"--vram-limit-mib", "4096", "--ram-limit-mib=8192"}, allowed)
+	defer options_destroy(&options)
+	limits := session_options(&options)
+	testing.expect_value(t, limits.vram_limit_bytes, u64(4) << 30)
+	testing.expect_value(t, limits.ram_limit_bytes, u64(8) << 30)
+	defaults := options_parse([]string{"--ram-limit-mib", "0"}, allowed)
+	defer options_destroy(&defaults)
+	testing.expect_value(t, session_options(&defaults).vram_limit_bytes, u64(0))
+	testing.expect_value(t, session_options(&defaults).ram_limit_bytes, u64(0))
 }
 
 @(test)

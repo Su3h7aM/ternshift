@@ -6,6 +6,7 @@ import "core:os"
 import "core:time"
 import model "./model"
 import tokenizer "./tokenizer"
+import vk "./vk"
 
 // BENCH_DEFAULT_PROFILE is the profile a benchmark runs under: benchmarks take
 // the machine, and the usage text says so.
@@ -25,7 +26,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v"},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -184,6 +185,7 @@ bench_options :: proc(args: []string) -> Options {
 		args,
 		[]string{
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
+			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
 			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION,
 			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
@@ -495,6 +497,9 @@ command_bench :: proc(args: []string) {
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
 	tg_mean, tg_sigma := mean_sigma(tg_rates)
 	ttft_mean, _ := mean_sigma(ttfts)
+	if peak := vk.vram_usage().vram_peak_bytes; peak > 0 {
+		fmt.eprintfln("bench: peak engine VRAM %.2f MiB", f64(peak) / (1 << 20))
+	}
 	fmt.eprintfln(
 		"bench: %s, device %s, profile %s, decode chain %d, %d threads, %d reps, Peak RSS %.0f MiB",
 		file_stem(path),

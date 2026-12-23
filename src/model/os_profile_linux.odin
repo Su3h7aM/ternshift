@@ -290,6 +290,23 @@ linux_parse_cpu_topology :: proc(text: string) -> (physical, logical: int) {
 	return physical, logical
 }
 
+os_profile_limit_snapshot :: proc(host: Linux_Resource_Snapshot, vram, ram: u64) -> Linux_Resource_Snapshot {
+	snap := host
+	if vram > 0 {
+		free_real := profile_sat_sub(host.vram_total_bytes, host.vram_used_bytes)
+		snap.vram_total_bytes = min(host.vram_total_bytes, vram)
+		if snap.vram_total_bytes > free_real {
+			snap.vram_used_bytes = snap.vram_total_bytes - free_real
+		} else {
+			snap.vram_used_bytes = 0
+		}
+	}
+	if ram > 0 {
+		snap.mem_available_bytes = min(host.mem_available_bytes, ram)
+	}
+	return snap
+}
+
 // os_profile_vram_total_used_ceiling is the total VRAM use (other clients plus
 // this run's budget) a profile tolerates on a card of `vram_total_bytes`.
 // Balanced reserves its margin plus slack below the card's full size so the

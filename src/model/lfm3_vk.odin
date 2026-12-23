@@ -1698,14 +1698,14 @@ lfm3_vk_create_cached_buffer :: proc(
 		allocationSize  = requirements.size,
 		memoryTypeIndex = memory_type,
 	}
-	result = vulkan.AllocateMemory(ex.ctx.device, &allocate_info, nil, &buffer.memory)
+	result = vk.allocate_buffer_memory(&ex.ctx, &buffer, &allocate_info)
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
 		return {}, .Buffer_Failed
 	}
 	if vulkan.BindBufferMemory(ex.ctx.device, buffer.handle, buffer.memory, 0) != .SUCCESS {
-		vulkan.FreeMemory(ex.ctx.device, buffer.memory, nil)
+		vk.free_buffer_memory(&ex.ctx, &buffer)
 		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
 		return {}, .Buffer_Failed
 	}
@@ -1717,7 +1717,7 @@ lfm3_vk_create_cached_buffer :: proc(
 		{},
 		&buffer.mapped,
 	) != .SUCCESS {
-		vulkan.FreeMemory(ex.ctx.device, buffer.memory, nil)
+		vk.free_buffer_memory(&ex.ctx, &buffer)
 		vulkan.DestroyBuffer(ex.ctx.device, buffer.handle, nil)
 		return {}, .Buffer_Failed
 	}
@@ -3412,6 +3412,13 @@ lfm3_vk_ensure_kv_capacity :: proc(ex: ^LFM3_Vk_Executor, needed: int) -> LFM3_V
 	free, known := lfm3_vk_vram_free(ex)
 	capacity := lfm3_vk_kv_grow_rows(ex.kv_capacity, needed, ex.max_seq, row_bytes, free, known)
 	bytes := lfm3_vk_kv_arena_bytes(ex, capacity)
+	if remaining := vk.vram_remaining(vk.vram_usage()); bytes > remaining {
+		capacity = needed
+		bytes = lfm3_vk_kv_arena_bytes(ex, capacity)
+		if bytes > remaining {
+			return .Buffer_Failed
+		}
+	}
 	lfm3_vk_kv_budget_warn(ex, bytes, capacity)
 
 	lfm3_vk_discard_recording(ex) or_return

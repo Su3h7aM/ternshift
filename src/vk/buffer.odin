@@ -1,7 +1,76 @@
 package vk
 
 import "core:mem"
+import "core:sync"
 import "vendor:vulkan"
+
+VRAM_Usage :: struct {
+	vram_allocated_bytes:  u64,
+	vram_peak_bytes:       u64,
+	vram_hard_limit_bytes: u64,
+}
+
+@(private)
+ledger: VRAM_Usage
+@(private)
+ledger_mutex: sync.Mutex
+
+vram_usage :: proc() -> VRAM_Usage {
+	sync.mutex_lock(&ledger_mutex)
+	defer sync.mutex_unlock(&ledger_mutex)
+	return ledger
+}
+
+set_vram_limit :: proc(limit: u64) {
+	sync.mutex_lock(&ledger_mutex)
+	defer sync.mutex_unlock(&ledger_mutex)
+	ledger.vram_hard_limit_bytes = limit
+}
+
+vram_remaining :: proc(usage: VRAM_Usage) -> u64 {
+	limit := usage.vram_hard_limit_bytes
+	return limit == 0 ? max(u64) : limit - min(limit, usage.vram_allocated_bytes)
+}
+
+@(private)
+ledger_add :: proc(usage: ^VRAM_Usage, bytes: u64) {
+	usage.vram_allocated_bytes += bytes
+	usage.vram_peak_bytes = max(usage.vram_peak_bytes, usage.vram_allocated_bytes)
+}
+
+@(private)
+ledger_release :: proc(usage: ^VRAM_Usage, bytes: u64) {
+	assert(bytes <= usage.vram_allocated_bytes)
+	usage.vram_allocated_bytes -= bytes
+}
+
+allocate_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer, info: ^vulkan.MemoryAllocateInfo) -> vulkan.Result {
+	heap := ctx.memory_properties.memoryTypes[info.memoryTypeIndex].heapIndex
+	if .DEVICE_LOCAL not_in ctx.memory_properties.memoryHeaps[heap].flags {
+		return vulkan.AllocateMemory(ctx.device, info, nil, &buffer.memory)
+	}
+	sync.mutex_lock(&ledger_mutex)
+	defer sync.mutex_unlock(&ledger_mutex)
+	bytes := u64(info.allocationSize)
+	if bytes > vram_remaining(ledger) {
+		return .ERROR_OUT_OF_DEVICE_MEMORY
+	}
+	result := vulkan.AllocateMemory(ctx.device, info, nil, &buffer.memory)
+	if result == .SUCCESS {
+		buffer.vram_bytes = bytes
+		ledger_add(&ledger, bytes)
+	}
+	return result
+}
+
+free_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
+	vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+	if buffer.vram_bytes > 0 {
+		sync.mutex_lock(&ledger_mutex)
+		ledger_release(&ledger, buffer.vram_bytes)
+		sync.mutex_unlock(&ledger_mutex)
+	}
+}
 
 // Where a buffer's memory lives.
 Buffer_Kind :: enum u8 {
@@ -34,6 +103,7 @@ Buffer :: struct {
 	mapped: rawptr,
 	// Property flags of the memory type the allocation landed in.
 	memory_flags: vulkan.MemoryPropertyFlags,
+	vram_bytes: u64,
 }
 
 // Direction of a staged host/device transfer.
@@ -101,7 +171,7 @@ create_buffer :: proc(
 			return {}, result == .SUCCESS ? .Device_Unsupported : .Memory_Allocate_Failed
 		}
 		allocate_info.memoryTypeIndex = memory_type
-		result = vulkan.AllocateMemory(ctx.device, &allocate_info, nil, &buffer.memory)
+		result = allocate_buffer_memory(ctx, &buffer, &allocate_info)
 		ctx.last_result = result
 		if result != .ERROR_OUT_OF_DEVICE_MEMORY {
 			buffer.memory_flags = ctx.memory_properties.memoryTypes[memory_type].propertyFlags
@@ -117,7 +187,7 @@ create_buffer :: proc(
 	result = vulkan.BindBufferMemory(ctx.device, buffer.handle, buffer.memory, 0)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+		free_buffer_memory(ctx, &buffer)
 		vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
 		return {}, .Memory_Allocate_Failed
 	}
@@ -126,7 +196,7 @@ create_buffer :: proc(
 		result = vulkan.MapMemory(ctx.device, buffer.memory, 0, vulkan.DeviceSize(vulkan.WHOLE_SIZE), {}, &buffer.mapped)
 		ctx.last_result = result
 		if result != .SUCCESS {
-			vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+			free_buffer_memory(ctx, &buffer)
 			vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
 			return {}, .Memory_Map_Failed
 		}
@@ -143,7 +213,7 @@ destroy_buffer :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
 		vulkan.UnmapMemory(ctx.device, buffer.memory)
 	}
 	vulkan.DestroyBuffer(ctx.device, buffer.handle, nil)
-	vulkan.FreeMemory(ctx.device, buffer.memory, nil)
+	free_buffer_memory(ctx, buffer)
 	buffer^ = {}
 }
 
