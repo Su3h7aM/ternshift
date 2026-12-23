@@ -45,40 +45,6 @@ fn softplus(x: f32) -> f32 {
 	return std::log(1.0 + std::exp(x));
 }
 
-fn reduce64_of_128(val: f32, d: u32, lwave: u32, lane: u32, scratch: &workgroup [array; 128]f32) -> f32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
-		return std::simdgroup_add(val, .Reduce);
-	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
-		let s = std::simdgroup_add(val, .Reduce);
-		thread if simd.lane == 0 {
-			scratch[simd.id] = s;
-		}
-		subgroups::wg_barrier();
-		let subs = 64 / simd.size;
-		let base = lwave * subs;
-		let tot: f32 = 0.0;
-		for let i: u32 = 0; i < subs; i += 1 {
-			tot += scratch[base + i];
-		}
-		subgroups::wg_barrier();
-		return tot;
-	} else {
-		scratch[d] = val;
-		subgroups::wg_barrier();
-		let base = lwave * 64;
-		const for let shift: u32 = 0; shift < 6; shift += 1 {
-			let step: u32 = 32 >> shift;
-			thread if lane < step {
-				scratch[base + lane] += scratch[base + lane + step];
-			}
-			subgroups::wg_barrier();
-		}
-		let res = scratch[base];
-		subgroups::wg_barrier();
-		return res;
-	}
-}
-
 fn load_state4(
 	rec: &storage [array; _]f32,
 	snap: &storage [array; _]f32,
@@ -177,7 +143,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					cs.snapshot[conv_snap_base + 1 * conv_channels + ch1] = h1_1;
 					cs.snapshot[conv_snap_base + 2 * conv_channels + ch1] = h2_1;
 				}
-				let scale = std::inverse_sqrt(reduce64_of_128(a0 * a0 + a1 * a1, d, lwave, lane, &pred_sh) + cs.pc.eps);
+				let scale = std::inverse_sqrt(subgroups::sum_row_64(a0 * a0 + a1 * a1, d, lane, lwave, &pred_sh) + cs.pc.eps);
 				cs.conv_input[row_in + ch0] = a0 * scale;
 				cs.conv_input[row_in + ch1] = a1 * scale;
 			}
@@ -365,7 +331,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			o0 = cs.output_data[out_base + lane];
 			o1 = cs.output_data[out_base + lane + 64];
 		}
-		let inv_rms = norm_core::rms_scale(reduce64_of_128(o0 * o0 + o1 * o1, d, lwave, lane, &pred_sh), HEAD_DIM, cs.pc.eps);
+		let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, d, lane, lwave, &pred_sh), HEAD_DIM, cs.pc.eps);
 		thread if t < tokens {
 			let z_idx = t * input_channels + z_base + vh * HEAD_DIM;
 			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]);

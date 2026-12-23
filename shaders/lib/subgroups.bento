@@ -148,3 +148,45 @@ export fn reduce_vec4_64(val: f32x4, lane: u32, scratch: &workgroup [array; 64]f
 	subrow_reuse_barrier(64);
 	return total;
 }
+
+export fn sum_row_64(val: f32, tid: u32, lane: u32, lwave: u32, scratch: &workgroup [array; const N]f32) -> f32 with (simd: std::SimdGroup) {
+	const if SubgroupSpec.Mode == .Native || (SubgroupSpec.Mode == .Subgroup && SubgroupSpec.Width == .W64) {
+		return std::simdgroup_add(val, .Reduce);
+	} else const if SubgroupSpec.Mode == .Subgroup {
+		let s = std::simdgroup_add(val, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = s;
+		}
+		wg_barrier();
+		let tot: f32 = 0.0;
+		const if SubgroupSpec.Width == .W32 {
+			let base = lwave * 2;
+			tot = scratch[base] + scratch[base + 1];
+		} else const if SubgroupSpec.Width == .W16 {
+			let base = lwave * 4;
+			tot = scratch[base] + scratch[base + 1] + scratch[base + 2] + scratch[base + 3];
+		} else {
+			let subs = 64 / simd.size;
+			let base = lwave * subs;
+			for let i: u32 = 0; i < subs; i += 1 {
+				tot += scratch[base + i];
+			}
+		}
+		wg_barrier();
+		return tot;
+	} else {
+		scratch[tid] = val;
+		wg_barrier();
+		let base = lwave * 64;
+		const for let shift: u32 = 0; shift < 6; shift += 1 {
+			let step: u32 = 32 >> shift;
+			thread if lane < step {
+				scratch[base + lane] += scratch[base + lane + step];
+			}
+			wg_barrier();
+		}
+		let res = scratch[base];
+		wg_barrier();
+		return res;
+	}
+}

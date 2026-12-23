@@ -71,40 +71,6 @@ fn reduce32_pair(value: f32x2) -> f32x2 {
 	return sum;
 }
 
-fn reduce64_f32(val: f32, tid: u32, lane: u32, lwave: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
-		return std::simdgroup_add(val, .Reduce);
-	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
-		let s = std::simdgroup_add(val, .Reduce);
-		thread if simd.lane == 0 {
-			scratch[simd.id] = s;
-		}
-		subgroups::wg_barrier();
-		let subs = 64 / simd.size;
-		let base = lwave * subs;
-		let tot: f32 = 0.0;
-		for let i: u32 = 0; i < subs; i += 1 {
-			tot += scratch[base + i];
-		}
-		subgroups::wg_barrier();
-		return tot;
-	} else {
-		scratch[tid] = val;
-		subgroups::wg_barrier();
-		let base = lwave * 64;
-		const for let shift: u32 = 0; shift < 6; shift += 1 {
-			let step: u32 = 32 >> shift;
-			thread if lane < step {
-				scratch[base + lane] += scratch[base + lane + step];
-			}
-			subgroups::wg_barrier();
-		}
-		let res = scratch[base];
-		subgroups::wg_barrier();
-		return res;
-	}
-}
-
 [[stage(.Compute), workgroup_size(256)]]
 fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let wave_max: workgroup [array; 4]f32;
@@ -174,7 +140,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			thread if has_dim0 { x0 = is_k ? cs.k[src + lane] : cs.q[src + lane]; }
 			thread if has_dim1 { x1 = is_k ? cs.k[src + lane + 64] : cs.q[src + lane + 64]; }
 		}
-		let sq = reduce64_f32(x0 * x0 + x1 * x1, tid, lane, lwave, &red);
+		let sq = subgroups::sum_row_64(x0 * x0 + x1 * x1, tid, lane, lwave, &red);
 		let rscale = std::inverse_sqrt(sq / (hd as f32) + cs.pc.eps);
 		thread if active {
 			let row_off = lwave * 128;
@@ -351,7 +317,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			k1 = attn_core::round_kv(qk_rows[256 + lane + 64], round_f16);
 			v1 = attn_core::round_kv(cs.v[cache_head + lane + 64], round_f16);
 		}
-		let cur_score = reduce64_f32(q0 * k0 + q1 * k1, tid, lane, lwave, &red) * cs.pc.scale;
+		let cur_score = subgroups::sum_row_64(q0 * k0 + q1 * k1, tid, lane, lwave, &red) * cs.pc.scale;
 		thread if lwave == 0 {
 			running_max = cur_score;
 			running_sum = 1.0;
@@ -361,7 +327,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	// All 4 logical waves march in lockstep for `slice` steps so barriers inside
-	// reduce64_f32 remain workgroup-uniform on Wave32/Portable devices.
+	// subgroups::sum_row_64 remain workgroup-uniform on Wave32/Portable devices.
 	workgroup for let step: u32 = 0; step < slice; step += 1 {
 		let key = key_begin + step;
 		let live = key < key_end;
@@ -375,7 +341,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		thread if live && has_dim1 {
 			partial = std::fma(q1, attn_core::load_kv1(attn_core::KvSpec.Key, &cs.k_cache, k_word, lane + 64, k_layout.kind), partial);
 		}
-		let score = reduce64_f32(partial, tid, lane, lwave, &red) * cs.pc.scale;
+		let score = subgroups::sum_row_64(partial, tid, lane, lwave, &red) * cs.pc.scale;
 		thread if live {
 			let weights = attn_core::softmax_weights(running_max, score);
 			let corr = weights.correction;
@@ -1150,7 +1116,7 @@ const MERGE_COLUMNS: u32 = PAIRS_PER_HEAD / MERGE_PARTS;
 
 // reduce64_vec4 sums `value` over the 64-lane workgroup; every lane gets the total.
 fn reduce64_vec4(value: f32x4, lane: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
+	const if subgroups::SubgroupSpec.Mode == .Native || (subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width == .W64) {
 		return std::simdgroup_add(value, .Reduce);
 	} else {
 		scratch[lane] = value;

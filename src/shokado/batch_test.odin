@@ -21,7 +21,7 @@ test_link_batch_matches_single_threaded :: proc(t: ^testing.T) {
 	modes := [?]string{"Native", "Portable", "Subgroup"}
 	finish := [?]string{"true", "false"}
 	// Features alias this storage until the batch is done.
-	overrides: [len(modes) * len(finish)][2]Feature_Override
+	overrides: [len(modes) * len(finish)][3]Feature_Override
 	indices := []int{0, 1, 2, 3, 4}
 	jobs: [len(overrides)]Batch_Link_Job
 	for mode, m in modes {
@@ -29,6 +29,7 @@ test_link_batch_matches_single_threaded :: proc(t: ^testing.T) {
 			slot := m * len(finish) + f
 			overrides[slot] = {
 				{"subgroups", "SubgroupSpec", "Mode", mode},
+				{"subgroups", "SubgroupSpec", "Width", "Runtime"},
 				{"", "ArgmaxSpec", "Finish", value},
 			}
 			jobs[slot] = {

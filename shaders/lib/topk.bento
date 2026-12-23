@@ -4,7 +4,7 @@ import std;
 import subgroups;
 
 export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
+	const if subgroups::SubgroupSpec.Mode == .Native || (subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width == .W64) {
 		return std::simdgroup_max(val, .Reduce);
 	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
 		let m = std::simdgroup_max(val, .Reduce);
@@ -13,8 +13,15 @@ export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 		}
 		subgroups::wg_barrier();
 		let best: f32 = -3.402823466e38;
-		for let i: u32 = 0; i < simd.count; i += 1 {
-			best = std::max(best, scratch[i]);
+		const if subgroups::SubgroupSpec.Width == .Runtime {
+			for let i: u32 = 0; i < simd.count; i += 1 {
+				best = std::max(best, scratch[i]);
+			}
+		} else {
+			best = std::max(scratch[0], scratch[1]);
+			const if subgroups::SubgroupSpec.Width == .W16 {
+				best = std::max(std::max(best, scratch[2]), scratch[3]);
+			}
 		}
 		return best;
 	} else {
@@ -32,7 +39,7 @@ export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 }
 
 fn reduce_min_u32_64(val: u32, lane: u32, scratch: &workgroup [array; 64]u32) -> u32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
+	const if subgroups::SubgroupSpec.Mode == .Native || (subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width == .W64) {
 		return std::simdgroup_min(val, .Reduce);
 	} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
 		let m = std::simdgroup_min(val, .Reduce);
@@ -41,8 +48,15 @@ fn reduce_min_u32_64(val: u32, lane: u32, scratch: &workgroup [array; 64]u32) ->
 		}
 		subgroups::wg_barrier();
 		let best: u32 = 0xffffffff;
-		for let i: u32 = 0; i < simd.count; i += 1 {
-			best = std::min(best, scratch[i]);
+		const if subgroups::SubgroupSpec.Width == .Runtime {
+			for let i: u32 = 0; i < simd.count; i += 1 {
+				best = std::min(best, scratch[i]);
+			}
+		} else {
+			best = std::min(scratch[0], scratch[1]);
+			const if subgroups::SubgroupSpec.Width == .W16 {
+				best = std::min(std::min(best, scratch[2]), scratch[3]);
+			}
 		}
 		return best;
 	} else {
@@ -106,4 +120,48 @@ export fn pick_better(left: u32x2, right: u32x2) -> u32x2 {
 		return right;
 	}
 	return left;
+}
+
+export fn reduce_best_256(best: u32x2, tid: u32, scratch: &workgroup [array; 256]u32x2) -> u32x2 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		scratch[tid] = best;
+		subgroups::wg_barrier();
+		const for let shift: u32 = 0; shift < 8; shift += 1 {
+			let step: u32 = 128 >> shift;
+			thread if tid < step {
+				scratch[tid] = pick_better(scratch[tid], scratch[tid + step]);
+			}
+			subgroups::wg_barrier();
+		}
+		let winner = scratch[0];
+		return winner;
+	} else {
+		let wave_key = std::simdgroup_max(best.x, .Reduce);
+		let wave_index = std::simdgroup_min(best.x == wave_key ? best.y : MISSING, .Reduce);
+		thread if simd.lane == 0 {
+			scratch[simd.id] = u32x2 { wave_key, wave_index };
+		}
+		subgroups::wg_barrier();
+		let winner = scratch[0];
+		const if subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width != .Runtime {
+			const for let wave: u32 = 1; wave < 4; wave += 1 {
+				winner = pick_better(winner, scratch[wave]);
+			}
+			const if subgroups::SubgroupSpec.Width != .W64 {
+				const for let wave: u32 = 4; wave < 8; wave += 1 {
+					winner = pick_better(winner, scratch[wave]);
+				}
+			}
+			const if subgroups::SubgroupSpec.Width == .W16 {
+				const for let wave: u32 = 8; wave < 16; wave += 1 {
+					winner = pick_better(winner, scratch[wave]);
+				}
+			}
+		} else {
+			for let wave: u32 = 1; wave < simd.count; wave += 1 {
+				winner = pick_better(winner, scratch[wave]);
+			}
+		}
+		return winner;
+	}
 }

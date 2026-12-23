@@ -1,6 +1,5 @@
 import std;
 import subgroups;
-import reduce;
 import norm_core;
 
 // Fused Qwen4 Gated DeltaNet trunk step for causal window M = 1..5.
@@ -129,8 +128,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			hist[1 * 256 + HEAD_DIM + d] = hist[2 * 256 + HEAD_DIM + d];
 			hist[2 * 256 + HEAD_DIM + d] = knew;
 		}
-		let q_scale = std::inverse_sqrt(reduce::sum_64(qv0 * qv0 + qv1 * qv1, lane, &red) + cs.pc.eps);
-		let k_scale = std::inverse_sqrt(reduce::sum_64(kv0 * kv0 + kv1 * kv1, lane, &red) + cs.pc.eps);
+		let q_scale = std::inverse_sqrt(subgroups::sum_row_64(qv0 * qv0 + qv1 * qv1, lane, lane, 0, &red) + cs.pc.eps);
+		let k_scale = std::inverse_sqrt(subgroups::sum_row_64(kv0 * kv0 + kv1 * kv1, lane, lane, 0, &red) + cs.pc.eps);
 		q_buf[t * HEAD_DIM + lane] = qv0 * q_scale;
 		q_buf[t * HEAD_DIM + lane + 64] = qv1 * q_scale;
 		k_buf[t * HEAD_DIM + lane] = kv0 * k_scale;
@@ -245,7 +244,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			workgroup for let t: u32 = 0; t < tokens; t += 1 {
 				let o0 = out_buf[t * HEAD_DIM + lane];
 				let o1 = out_buf[t * HEAD_DIM + lane + 64];
-				let inv_rms = norm_core::rms_scale(reduce::sum_64(o0 * o0 + o1 * o1, lane, &red), HEAD_DIM, cs.pc.eps);
+				let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, lane, lane, 0, &red), HEAD_DIM, cs.pc.eps);
 				let out_base = (cs.pc.window_start + t) * cs.pc.n_v_heads * HEAD_DIM + vh * HEAD_DIM;
 				cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]);
 				cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane + 64]);

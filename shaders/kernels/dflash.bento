@@ -183,36 +183,6 @@ struct Top16LseBindings {
 	[[storage(1)]]   partials: [array; _]u32x2,
 }
 
-fn reduce_best_256(best: u32x2, tid: u32, scratch: &workgroup [array; 256]u32x2) -> u32x2 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Portable {
-		scratch[tid] = best;
-		subgroups::wg_barrier();
-		const for let shift: u32 = 0; shift < 8; shift += 1 {
-			let step: u32 = 128 >> shift;
-			thread if tid < step {
-				scratch[tid] = topk::pick_better(scratch[tid], scratch[tid + step]);
-			}
-			subgroups::wg_barrier();
-		}
-		let winner = scratch[0];
-		subgroups::wg_barrier();
-		return winner;
-	} else {
-		let wave_key = std::simdgroup_max(best.x, .Reduce);
-		let wave_index = std::simdgroup_min(best.x == wave_key ? best.y : topk::MISSING, .Reduce);
-		thread if simd.lane == 0 {
-			scratch[simd.id] = u32x2 { wave_key, wave_index };
-		}
-		subgroups::wg_barrier();
-		let winner = scratch[0];
-		for let wave: u32 = 1; wave < simd.count; wave += 1 {
-			winner = topk::pick_better(winner, scratch[wave]);
-		}
-		subgroups::wg_barrier();
-		return winner;
-	}
-}
-
 // top16_lse_partial: for row = wg.id.y and chunk = wg.id.x in 0..<groups,
 // scans the strided tile once for online (max, sum_exp) and extracts up to
 // min(top_k, 16) highest finite logits (tie-breaking lower token id).
@@ -263,7 +233,8 @@ fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::
 		}
 	}
 
-	let winner = reduce_best_256(local_best, tid, &best_scratch);
+	let winner = topk::reduce_best_256(local_best, tid, &best_scratch);
+	subgroups::wg_barrier();
 	let wg_max = winner.x != 0 ? topk::key_to_f32(winner.x) : -3.402823466e38;
 	let scaled_sum: f32 = 0.0;
 	if has_any != 0 && winner.x != 0 {
@@ -295,7 +266,8 @@ fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::
 			}
 			local_best = next_best;
 		}
-		let next_winner = reduce_best_256(local_best, tid, &best_scratch);
+		let next_winner = topk::reduce_best_256(local_best, tid, &best_scratch);
+		subgroups::wg_barrier();
 		thread if tid == 0 {
 			if next_winner.x != 0 {
 				cs.partials[out_base + 1 + r] = next_winner;
