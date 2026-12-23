@@ -1103,7 +1103,7 @@ emit_const_for :: proc(e: ^Emitter, id: Node_Id, data: Const_For) {
 @(private = "file")
 negate_const :: proc(e: ^Emitter, operand: ir.Operand, type: ir.Type_Id) -> ir.Operand {
 	lane, ok := const_lane(e, operand)
-	if !ok { return operand }
+	if !ok { return emit_value(e, .INEG, type, operand) }
 	shape := shape_of(e, type)
 	value := wrap_int(shape_of_scalar(shape.scalar), -int_from_lane(shape, lane))
 	return const_value(e, const_int(value), type)
@@ -1112,7 +1112,10 @@ negate_const :: proc(e: ^Emitter, operand: ir.Operand, type: ir.Type_Id) -> ir.O
 @(private = "file")
 offset_const :: proc(e: ^Emitter, operand: ir.Operand, type: ir.Type_Id, amount: i128) -> ir.Operand {
 	lane, ok := const_lane(e, operand)
-	if !ok { return operand }
+	if !ok {
+		delta := const_value(e, const_int(abs(amount)), type)
+		return emit_value(e, .IADD if amount >= 0 else .ISUB, type, operand, delta)
+	}
 	shape := shape_of(e, type)
 	value := wrap_int(shape_of_scalar(shape.scalar), int_from_lane(shape, lane) + amount)
 	return const_value(e, const_int(value), type)
@@ -1466,8 +1469,11 @@ apply_binary :: proc(e: ^Emitter, op: Token_Kind, left: ir.Operand, left_type: i
 	named := left_type
 	if is_scalar(e, left_type) && !is_scalar(e, right_type) { named = right_type }
 	shape := shape_of(e, named)
-	if op == .LAnd { return emit_value(e, .LAND, result, left, right) }
-	if op == .LOr { return emit_value(e, .LOR, result, left, right) }
+	if op == .LAnd || op == .LOr {
+		if left_type != result { left = convert(e, left, left_type, result) }
+		if right_type != result { right = convert(e, right, right_type, result) }
+		return emit_value(e, .LAND if op == .LAnd else .LOR, result, left, right)
+	}
 	compare := token_has(op, .Compare)
 	if compare {
 		ir_op: ir.Op

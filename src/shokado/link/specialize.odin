@@ -6,9 +6,9 @@ import "core:strings"
 import "../ir"
 
 @(private)
-DEFAULT_INSTRUCTION_BUDGET :: 1_000_000
+DEFAULT_INSTRUCTION_BUDGET :: 16_000_000
 @(private)
-MAX_SPECIALIZATION_DEPTH :: 128
+MAX_SPECIALIZATION_DEPTH :: 512
 
 @(private)
 Instance :: struct {

@@ -460,3 +460,88 @@ fn main(cs: Bindings) {
 	testing.expectf(t, strings.contains(plain_disassembly, "Binding 1"), "default placement must shift storage(0) to Binding 1:\n%s", plain_disassembly)
 	testing.expectf(t, !strings.contains(plain_disassembly, "Binding 7"), "default placement must not use Binding 7:\n%s", plain_disassembly)
 }
+
+// Generic function with const value parameter and const array length using
+// feature-dependent `const if` (including mixed b8 feature && b32 const-generic
+// comparison) and `const for` with inclusive feature bound (`<=`), plus dead
+// workgroup var / storage binding pruning under optimization.
+@(test)
+test_features_generic_const_param_and_const_for :: proc(t: ^testing.T) {
+	source := `
+enum Mode { Fast, Slow }
+feature Spec {
+	Mode: Mode,
+	Flag: b8,
+	Count: u32,
+}
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+	[[storage(1)]] extra: [array; _]u32,
+}
+fn helper(const N: u32, out: &storage [array; _]u32, extra: &storage [array; _]u32) {
+	const if Spec.Mode == .Fast && Spec.Flag && N > 2 {
+		let sum: u32 = 0;
+		const for let i: u32 = 0; i <= Spec.Count; i += 1 {
+			sum += i + N;
+		}
+		out[0] = sum;
+	} else {
+		let scratch: workgroup [array; 16]u32;
+		scratch[0] = extra[0];
+		out[0] = scratch[0] + N;
+	}
+}
+fn helper_arr(x: &thread [array; const N]u32) -> u32 {
+	const if Spec.Flag && N > 2 {
+		return x[0] + N;
+	} else {
+		return x[0] + 1;
+	}
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	let arr: [array; 4]u32 = { 1, 2, 3, 4 };
+	helper(4, &cs.out, &cs.extra);
+	cs.out[1] = helper_arr(&arr);
+}
+`
+	sbc_bytes, compiled := features_compile(t, "features_generic_const.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+
+	// Fast arm: Spec.Count=3 with `i <= Spec.Count` runs 4 iterations (i=0..3):
+	// sum = (0+4)+(1+4)+(2+4)+(3+4) = 22. Dead arm's workgroup var and
+	// binding 1 must be pruned.
+	fast_features := []Feature_Override{
+		{"", "Spec", "Mode", "Fast"},
+		{"", "Spec", "Flag", "true"},
+		{"", "Spec", "Count", "3"},
+	}
+	fast_bytes, fast_dis, fast_ok := features_link(
+		t, {sbc_bytes}, {entry = "main", features = fast_features, flags = {.Opt}}, "generic-const Fast",
+	)
+	defer delete(fast_bytes)
+	defer delete(fast_dis)
+	if fast_ok {
+		testing.expectf(t, strings.contains(fast_dis, "%uint_3 = OpConstant %uint 3"), "inclusive const for must include iteration i=3:\n%s", fast_dis)
+		testing.expectf(t, strings.count(fast_dis, "OpIAdd %uint") == 7, "expected 6 adds from i=0..3 plus 1 in helper_arr:\n%s", fast_dis)
+		testing.expectf(t, !strings.contains(fast_dis, "Workgroup"), "dead arm workgroup var must be pruned:\n%s", fast_dis)
+		testing.expectf(t, !strings.contains(fast_dis, "Binding 1"), "dead arm storage binding must be pruned:\n%s", fast_dis)
+	}
+
+	// Slow arm: keeps workgroup var and binding 1.
+	slow_features := []Feature_Override{
+		{"", "Spec", "Mode", "Slow"},
+		{"", "Spec", "Flag", "false"},
+		{"", "Spec", "Count", "3"},
+	}
+	slow_bytes, slow_dis, slow_ok := features_link(
+		t, {sbc_bytes}, {entry = "main", features = slow_features, flags = {.Opt}}, "generic-const Slow",
+	)
+	defer delete(slow_bytes)
+	defer delete(slow_dis)
+	if slow_ok {
+		testing.expectf(t, strings.contains(slow_dis, "Workgroup"), "live arm workgroup var must remain:\n%s", slow_dis)
+		testing.expectf(t, strings.contains(slow_dis, "Binding 1"), "live arm storage binding must remain:\n%s", slow_dis)
+	}
+}

@@ -645,3 +645,97 @@ test_const_param_array_result_resolves_from_callee :: proc(t: ^testing.T) {
 	// Both COLS=2 and COLS=3 instantiations produced their concrete array.
 	testing.expect(t, counts[2] && counts[3])
 }
+
+// Verifies that deep non-recursive generic + const-for specialization beyond
+// the old 128-level cap succeeds, while true recursion is still rejected with
+// a cycle diagnostic.
+@(test)
+test_deep_non_recursive_specialization_and_cycle :: proc(t: ^testing.T) {
+	module: ir.Module
+	ir.module_init(&module, 1)
+	defer ir.module_destroy(&module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+
+	types := &module.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	bool_type := ir.type_intern(types, ir.Scalar.B32)
+	void := ir.type_intern(types, ir.Void{})
+	zero := intern_lane(&module, u32_type, 0)
+	one := intern_lane(&module, u32_type, 1)
+	two := intern_lane(&module, u32_type, 2)
+	depth := intern_lane(&module, u32_type, 160)
+
+	// step(const n):
+	//   const if n == 0 { const for i in 0..2 { i + i }; return }
+	//   else { step(n - 1); return }
+	step_sig := ir.type_intern(types, ir.Signature{params = {u32_type}, result = void, const_params = {0}})
+	step := ir.function_add(&module, ir.name_intern(&module, "step"), step_sig, .Template)
+	builder := ir.builder_init(ir.function_get(&module, step))
+	ir.builder_block(&builder)
+	n := ir.builder_param(&builder, u32_type, .Const)
+	base := ir.builder_block(&builder)
+	rec := ir.builder_block(&builder)
+	merge := ir.builder_block(&builder)
+	is_zero := ir.inst_get(builder.function, ir.builder_emit(&builder, .IEQ, bool_type, {u32_type, n, zero})).result
+	ir.builder_const_if(&builder, is_zero, {target = base}, {target = rec}, merge)
+	ir.builder_position(&builder, base)
+	header := ir.builder_block(&builder)
+	body := ir.builder_block(&builder)
+	cont := ir.builder_block(&builder)
+	after := ir.builder_block(&builder)
+	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
+	ir.builder_position(&builder, header)
+	ir.builder_const_for(&builder, zero, two, one, {body, {zero}}, after, cont)
+	ir.builder_position(&builder, body)
+	iv := ir.builder_param(&builder, u32_type, .Const)
+	ir.builder_emit(&builder, .IADD, u32_type, {iv, iv})
+	ir.builder_terminate(&builder, .CONTINUE, edges = {{target = cont}})
+	ir.builder_position(&builder, cont)
+	ir.builder_terminate(&builder, .LATCH_CONST, {iv, one}, {{target = header}})
+	ir.builder_position(&builder, after)
+	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
+	ir.builder_position(&builder, rec)
+	prev := ir.inst_get(builder.function, ir.builder_emit(&builder, .ISUB, u32_type, {n, one})).result
+	ir.builder_emit(&builder, .CALL, 0, {step, prev})
+	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
+	ir.builder_position(&builder, merge)
+	ir.builder_terminate(&builder, .RETURN)
+
+	main_sig := ir.type_intern(types, ir.Signature{result = void})
+	main := ir.function_add(&module, ir.name_intern(&module, "entry"), main_sig, .Template)
+	builder = ir.builder_init(ir.function_get(&module, main))
+	ir.builder_block(&builder)
+	ir.builder_emit(&builder, .CALL, 0, {step, depth})
+	ir.builder_terminate(&builder, .RETURN)
+	test_entry(&module, main)
+
+	output: ir.Module
+	if !expect_success(t, link_modules({&module}, {}, &output, &diagnostics), &diagnostics) { return }
+	defer ir.module_destroy(&output)
+	testing.expect(t, ir.verify_module(&output, &diagnostics, .Specialized))
+	testing.expect_value(t, len(output.functions), 162)
+
+	// True direct recursion cycle must still be rejected cleanly.
+	cycle_mod: ir.Module
+	ir.module_init(&cycle_mod, 2)
+	defer ir.module_destroy(&cycle_mod)
+	c_void := ir.type_intern(&cycle_mod.types, ir.Void{})
+	c_sig := ir.type_intern(&cycle_mod.types, ir.Signature{result = c_void})
+	c_fn := ir.function_add(&cycle_mod, ir.name_intern(&cycle_mod, "spin"), c_sig, .Template)
+	cb := ir.builder_init(ir.function_get(&cycle_mod, c_fn))
+	ir.builder_block(&cb)
+	ir.builder_emit(&cb, .CALL, 0, {c_fn})
+	ir.builder_terminate(&cb, .RETURN)
+	test_entry(&cycle_mod, c_fn)
+
+	cycle_out: ir.Module
+	cycle_diag: ir.Diagnostics
+	ir.diagnostics_init(&cycle_diag)
+	defer ir.diagnostics_destroy(&cycle_diag)
+	testing.expect(t, !link_modules({&cycle_mod}, {}, &cycle_out, &cycle_diag))
+	message := ir.diagnostics_format(&cycle_diag)
+	defer delete(message)
+	testing.expect(t, strings.contains(message, "specialization recursion cycle involving \"spin\""))
+}
