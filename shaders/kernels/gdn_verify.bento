@@ -43,12 +43,14 @@ fn softplus(x: f32) -> f32 {
 	return x > 20.0 ? std::min(x, 1.0e20) : lo;
 }
 
+[[math()]]
 fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
 	let prod = a_log * softplus(raw_alpha);
 	let clamped = std::clamp(prod, -88.0, 0.0);
 	return prod == prod ? std::exp(clamped) : 0.0;
 }
 
+[[math()]]
 fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
 	let denom = sq + eps;
 	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;

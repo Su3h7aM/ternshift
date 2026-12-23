@@ -649,7 +649,7 @@ fn store_kv_fixed(
 			let block = batch + (lane >> 4);
 			let word = base + block * block_words(fmt);
 			let active = block < (width >> 5);
-			const if subgroups::SubgroupSpec.Mode == .Native {
+			const if subgroups::SubgroupSpec.Mode == .Native || (subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width != .Runtime) {
 				store_kv_block(fmt, true, cache, row, block * 32, word, lane & 15, active, writer);
 			} else const if subgroups::SubgroupSpec.Mode == .Subgroup {
 				workgroup if simd.size >= 16 {

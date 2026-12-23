@@ -23,7 +23,7 @@ export fn load_b(
 export fn reduce_16(
 	value: f32, lane: u32, scratch: &workgroup [array; 64]f32,
 ) -> f32 with (simd: std::SimdGroup) {
-	const if subgroups::SubgroupSpec.Mode == .Native {
+	const if subgroups::SubgroupSpec.Mode == .Native || (subgroups::SubgroupSpec.Mode == .Subgroup && subgroups::SubgroupSpec.Width != .Runtime) {
 		let v = value;
 		v += std::simdgroup_shuffle_xor(v, 1);
 		v += std::simdgroup_shuffle_xor(v, 2);

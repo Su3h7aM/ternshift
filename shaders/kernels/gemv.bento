@@ -32,10 +32,10 @@ struct Bindings {
 	[[storage(0)]] weights: [array; _]u32,
 	[[storage(1)]] input_data: [array; _]f32x4,
 	[[storage(2)]] output_data: [array; _]f32,
-	[[storage(3)]] aux: [array; _]u32,
-	[[storage(4)]] conv_filter: [array; _]f32,
-	[[storage(5)]] conv_inputs: [array; _]f32,
-	[[storage(6)]] conv_history: [array; _]u32,
+	[[storage(3), requires(GemvSpec.Op != .Dense)]] aux: [array; _]u32,
+	[[storage(4), requires(GemvSpec.Op == .Conv)]] conv_filter: [array; _]f32,
+	[[storage(5), requires(GemvSpec.Op == .Conv && GemvSpec.Columns != .M1)]] conv_inputs: [array; _]f32,
+	[[storage(6), requires(GemvSpec.Op == .Conv && GemvSpec.Columns != .M1)]] conv_history: [array; _]u32,
 }
 
 fn reduce(values: [array; 4]f32, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
@@ -170,7 +170,7 @@ fn run_multi_fused(
 
 fn run_multi_k_dense(
 	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
-	output_data: &storage [array; _]f32, aux: &storage [array; _]u32,
+	output_data: &storage [array; _]f32,
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const COLS: u32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32x4;
@@ -195,12 +195,12 @@ fn run_multi_k_dense(
 	const if COLS == 0 {
 		workgroup for let token: u32 = 0; token < pc.arg4; token += matvec_core::MAX_COLUMNS {
 			let live = std::min(pc.arg4 - token, matvec_core::MAX_COLUMNS);
-			let sums = matvec_core::strip_multi_k(weights, aux, input_data, rows, pc.arg5 + token * x_stride, x_stride, live,
+			let sums = matvec_core::strip_multi_k(weights, weights, input_data, rows, pc.arg5 + token * x_stride, x_stride, live,
 				lane_unit, limit, lanes, false, FMT, BLOCK_BYTES, 0, 4);
 			store_dense_cols(output_data, &scratch, sums, n, pc.arg2 + token * n, row_base, 4, lane, lane_unit, lanes, live, 0);
 		}
 	} else {
-		let sums = matvec_core::strip_multi_k(weights, aux, input_data, rows, pc.arg5, x_stride, pc.arg4,
+		let sums = matvec_core::strip_multi_k(weights, weights, input_data, rows, pc.arg5, x_stride, pc.arg4,
 			lane_unit, limit, lanes, false, FMT, BLOCK_BYTES, 0, 4);
 		store_dense_cols(output_data, &scratch, sums, n, pc.arg2, row_base, 4, lane, lane_unit, lanes, COLS, COLS);
 	}
@@ -648,6 +648,24 @@ fn run_m1(
 	}
 }
 
+fn dispatch_multi_lds(
+	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32, aux: &storage [array; _]u32,
+	grid: &workgroup [array; const GRID_LEN]u32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if GemvSpec.Columns == .M2 {
+		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 2, GemvSpec.Op);
+	} else const if GemvSpec.Columns == .M3 {
+		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 3, GemvSpec.Op);
+	} else const if GemvSpec.Columns == .M4 {
+		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 4, GemvSpec.Op);
+	} else const if GemvSpec.Columns == .M5 {
+		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 5, GemvSpec.Op);
+	} else {
+		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 0, GemvSpec.Op);
+	}
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M1 {
@@ -661,13 +679,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	} else const if GemvSpec.Op == .GateUp && GemvSpec.Geometry != .Rows16 {
 		const if GemvSpec.Columns == .M2 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 2);
+			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 2);
 		} else const if GemvSpec.Columns == .M3 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 3);
+			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 3);
 		} else const if GemvSpec.Columns == .M4 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 4);
+			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 4);
 		} else {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .GateUp, 5);
+			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 5);
 		}
 	} else const if GemvSpec.Op == .Conv {
 		const if GemvSpec.Columns == .M2 {
@@ -681,52 +699,46 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	} else const if GemvSpec.Geometry == .Rows16 {
 		let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
-		const if GemvSpec.Columns == .M2 {
-			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 2, GemvSpec.Op);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 3, GemvSpec.Op);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 4, GemvSpec.Op);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 5, GemvSpec.Op);
+		const if GemvSpec.Op == .GateUp {
+			dispatch_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid);
 		} else {
-			run_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid, FORMAT, FORMAT_BYTES, 0, GemvSpec.Op);
+			dispatch_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &grid);
 		}
 	} else const if FORMAT == .Q4_K {
 		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 2);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 3);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 3);
 		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 4);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 4);
 		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 5);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 5);
 		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 0);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 0);
 		}
 	} else const if FORMAT == .Q5_K {
 		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 2);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 3);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 3);
 		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 4);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 4);
 		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 5);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 5);
 		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 0);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 0);
 		}
 	} else const if FORMAT == .Q6_K {
 		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 2);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 2);
 		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 3);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 3);
 		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 4);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 4);
 		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 5);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 5);
 		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 0);
+			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 0);
 		}
 	} else const if FORMAT == .Q8_0 {
 		const if GemvSpec.Geometry == .Rows1 {
@@ -802,7 +814,7 @@ struct AlignedBindings {
 	[[storage(0)]] weights: [array; _]u32x4,
 	[[storage(1)]] input_data: [array; _]f32x4,
 	[[storage(2)]] output_data: [array; _]f32,
-	[[storage(3)]] aux: [array; _]u32,
+	[[storage(3), requires(GemvSpec.Op == .ExpertDown || GemvSpec.Op == .ExpertRows)]] aux: [array; _]u32,
 }
 
 [[stage(.Compute), workgroup_size(64)]]
