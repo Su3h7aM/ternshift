@@ -537,6 +537,15 @@ opt_replace_inst :: proc(function: ^ir.Function, block: ^ir.Block, slot: int, ol
 }
 
 @(private)
+opt_splat_operand_ok :: proc(mod: ^ir.Module, function: ^ir.Function, operand: ir.Operand, result_type: ir.Type_Id) -> bool {
+	op_type := operand_type(mod, function, operand)
+	if op_type == 0 { return false }
+	if op_type == result_type { return true }
+	vec, is_vec := ir.type_get(&mod.types, result_type).(ir.Vector)
+	return is_vec && op_type == vec.element
+}
+
+@(private)
 opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.Block, slot: int,
                             id: ir.Inst_Id, use_counts: []int, replacements: []ir.Operand) {
 	inst := ir.inst_get(function, id)
@@ -579,10 +588,11 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 				a := opt_resolve(replacements, mul_args[0])
 				b := opt_resolve(replacements, mul_args[1])
 				c := args[1 - side]
-				// GLSL.std.450 Fma requires all three operands to share inst.type exactly.
-				if operand_type(mod, function, a) != inst.type ||
-				   operand_type(mod, function, b) != inst.type ||
-				   operand_type(mod, function, c) != inst.type {
+				// GLSL.std.450 Fma requires matching vector operands; the SPIR-V emitter
+				// broadcasts scalar operands to inst.type via OpCompositeConstruct.
+				if !opt_splat_operand_ok(mod, function, a, inst.type) ||
+				   !opt_splat_operand_ok(mod, function, b, inst.type) ||
+				   !opt_splat_operand_ok(mod, function, c, inst.type) {
 					continue
 				}
 				new_args := [3]ir.Operand{a, b, c}

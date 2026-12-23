@@ -1628,7 +1628,7 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	case .FSMOOTHSTEP:
 		return emit_glsl(ctx, inst, operands, 49, true)
 	case .FMA:
-		return emit_glsl(ctx, inst, operands, 50, true)
+		return emit_glsl(ctx, inst, operands, 50, true, true)
 	case .FLDEXP:
 		return emit_glsl(ctx, inst, operands, 53, true)
 	case .PACKSNORM4X8:
@@ -1772,9 +1772,11 @@ emit_glsl :: proc(
 	operands: []ir.Operand,
 	number: u32,
 	math: bool,
+	broadcast := false,
 ) -> bool {
 	ids: [8]u32
 	if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
+	if broadcast && !broadcast_binary_operands(ctx, operands, ids[:len(operands)], inst.type) {return false}
 	set := import_glsl_std_450(ctx.writer)
 	return emit_ext_result(ctx, inst, set, number, ids[:len(operands)], math)
 }

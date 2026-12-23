@@ -15,11 +15,12 @@ Opt_Flag :: enum u8 {
 	DCE,
 	LICM,
 	Sink,
+	Unroll,
 }
 
 Opt_Flags :: bit_set[Opt_Flag; u16]
 
-OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE, .LICM, .Sink}
+OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE, .LICM, .Sink, .Unroll}
 OPT_POST_LOWER :: OPT_ALL - {.Inline}
 
 // Optimizes valid specialized IR in place. Global DCE renumbers functions and
@@ -75,6 +76,25 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 		if .Fold in flags {
 			opt_sccp(mod, function, cfg, scratch)
 			opt_fold_selections(mod, function, scratch)
+		}
+		if .Unroll in flags {
+			cfg = opt_cfg(function, scratch)
+			if opt_unroll(mod, function, cfg, scratch) {
+				cfg = opt_cfg(function, scratch)
+				if .Mem2Reg in flags { opt_mem2reg(mod, function, cfg, scratch) }
+				if .SROA in flags && opt_sroa(mod, function, scratch) && .Mem2Reg in flags {
+					opt_mem2reg(mod, function, cfg, scratch)
+				}
+				if .Fold in flags {
+					opt_scalar(mod, function, cfg, scratch, opt_fold, sizes[id])
+					opt_sccp(mod, function, cfg, scratch)
+					opt_fold_selections(mod, function, scratch)
+					cfg = opt_cfg(function, scratch)
+					opt_scalar(mod, function, cfg, scratch, opt_fold, sizes[id])
+				}
+				if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
+				if .CSE in flags { opt_cse(function, cfg, scratch) }
+			}
 		}
 		if .DCE in flags {
 			live := opt_dce(function, scratch)

@@ -790,3 +790,54 @@ constants_select_and_float_controls2 :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(writer.functions), start)
 	testing.expect_value(t, ctx.values[select_inst.result], u32(901))
 }
+
+@(test)
+fma_vector_scalar_broadcast :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	vec4_f32 := ir.type_intern(&module.types, ir.Vector{types.f32, 4})
+	fn: ir.Function
+	fn.allocator = context.allocator
+	ctx.function = &fn
+	defer {
+		delete(fn.values)
+		delete(fn.blocks)
+		delete(fn.instructions)
+		delete(fn.operands)
+	}
+	append(&fn.values, ir.Value_Def{type = vec4_f32}) // Value_Id 1
+	append(&fn.values, ir.Value_Def{type = types.f32}) // Value_Id 2
+	append(&fn.values, ir.Value_Def{type = vec4_f32}) // Value_Id 3
+	ctx.values[ir.Value_Id(1)] = 900
+	ctx.values[ir.Value_Id(2)] = 901
+	ctx.values[ir.Value_Id(3)] = 902
+
+	fma := ir.Inst {
+		op     = .FMA,
+		type   = vec4_f32,
+		result = 4,
+	}
+	start := len(writer.functions)
+	testing.expect(t, emit_instruction(&ctx, fma, {ir.Value_Id(1), ir.Value_Id(2), ir.Value_Id(3)}))
+	words := writer.functions[start:]
+	// First instruction: OpCompositeConstruct (80) splatting scalar 901 into 4 lanes.
+	testing.expect_value(t, words[0] & 0xffff, u32(80))
+	testing.expect_value(t, words[0] >> 16, u32(7))
+	splat_id := words[2]
+	testing.expect_value(t, words[3], u32(901))
+	testing.expect_value(t, words[4], u32(901))
+	testing.expect_value(t, words[5], u32(901))
+	testing.expect_value(t, words[6], u32(901))
+	// Second instruction: OpExtInst (12) GLSL.std.450 Fma (50) with (900, splat_id, 902).
+	testing.expect_value(t, words[7] & 0xffff, u32(12))
+	testing.expect_value(t, words[11], u32(50))
+	testing.expect_value(t, words[12], u32(900))
+	testing.expect_value(t, words[13], splat_id)
+	testing.expect_value(t, words[14], u32(902))
+}

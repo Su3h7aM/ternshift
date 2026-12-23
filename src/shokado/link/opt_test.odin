@@ -730,6 +730,38 @@ test_opt_fma_contraction :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_opt_fma_vector_scalar_contraction :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	f32_t := ir.type_intern(&mod.types, ir.Scalar.F32)
+	vec4_t := ir.type_intern(&mod.types, ir.Vector{f32_t, 4})
+	entry, b := opt_test_function(&mod, vec4_t, {vec4_t, f32_t, vec4_t})
+	params := ir.block_get(b.function, b.block).params
+	v, s, c := params[0].value, params[1].value, params[2].value
+
+	b.math, b.math_policy = {.Allow_Contract}, .Explicit_Flags
+	// FADD(FMUL(vec4, scalar), vec4)
+	m1 := opt_test_emit(&b, .FMUL, vec4_t, {v, s})
+	r1 := opt_test_emit(&b, .FADD, vec4_t, {m1, c})
+	// FADD(vec4, FMUL(scalar, vec4))
+	m2 := opt_test_emit(&b, .FMUL, vec4_t, {s, c})
+	r2 := opt_test_emit(&b, .FADD, vec4_t, {r1, m2})
+	// FADD(FMUL(vec4, vec4), scalar)
+	m3 := opt_test_emit(&b, .FMUL, vec4_t, {v, c})
+	r3 := opt_test_emit(&b, .FADD, vec4_t, {m3, s})
+	b.math_policy = .Explicit_Strict
+	out := opt_test_emit(&b, .FADD, vec4_t, {r2, r3})
+	ir.builder_terminate(&b, .RETURN, {out})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .FMA), 3)
+	testing.expect_value(t, opt_test_count(b.function, .FMUL), 0)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
 test_opt_readonly_load_cse :: proc(t: ^testing.T) {
 	mod: ir.Module
 	ir.module_init(&mod)
