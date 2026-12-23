@@ -503,15 +503,21 @@ reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.
 }
 
 @(test)
-compute_family_prefers_timestamps_then_compute_only :: proc(t: ^testing.T) {
+compute_family_prefers_timestamps_then_universal :: proc(t: ^testing.T) {
 	timed_compute := vulkan.QueueFamilyProperties{queueCount = 1, queueFlags = {.COMPUTE}, timestampValidBits = 32}
 	timed_graphics := timed_compute
 	timed_graphics.queueFlags += {.GRAPHICS}
+	untimed_graphics := timed_graphics
+	untimed_graphics.timestampValidBits = 0
 	untimed_compute := timed_compute
 	untimed_compute.timestampValidBits = 0
-	testing.expect_value(t, compute_family_score(timed_compute), 7)
-	testing.expect_value(t, compute_family_score(timed_graphics), 5)
-	testing.expect_value(t, compute_family_score(untimed_compute), 3)
+	testing.expect_value(t, compute_family_score(timed_graphics), 7)
+	testing.expect_value(t, compute_family_score(timed_compute), 5)
+	testing.expect_value(t, compute_family_score(untimed_graphics), 3)
+	testing.expect_value(t, compute_family_score(untimed_compute), 1)
+	testing.expect_value(t, compute_family_score(timed_compute, prefer_async = true), 7)
+	testing.expect_value(t, compute_family_score(timed_graphics, prefer_async = true), 5)
+	testing.expect_value(t, compute_family_score(untimed_compute, prefer_async = true), 3)
 	testing.expect_value(t, compute_family_score({queueCount = 1, queueFlags = {.TRANSFER}}), -1)
 	testing.expect_value(t, compute_family_score({queueFlags = {.COMPUTE}}), -1)
 }

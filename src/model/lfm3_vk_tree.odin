@@ -1189,8 +1189,7 @@ lfm3_vk_tree_commit :: proc(
 			}
 			vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &to_compute, 0, nil, 0, nil)
 			if !dflash2_vk_record_inject(inject_drafter, &command, s.accepted_taps_buf, pos, path_len) {
-				vk.metrics_cmd_discard(&ex.ctx, command.buffer)
-				ex.recording_slot = -1
+				_ = lfm3_vk_discard_recording(ex)
 				return .Pipeline_Failed
 			}
 		}

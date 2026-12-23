@@ -2,6 +2,7 @@ package vk
 
 import "core:dynlib"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:time"
 import "vendor:vulkan"
@@ -468,6 +469,11 @@ device_candidate :: proc(
 		family_count = MAX_QUEUE_FAMILIES
 	}
 
+	prefer_async := false
+	if raw, found := os.lookup_env("TERNSHIFT_VK_ASYNC_COMPUTE", context.temp_allocator); found && raw == "1" {
+		prefer_async = true
+	}
+
 	compute_family := ~u32(0)
 	compute_score := -1
 	transfer_family := ~u32(0)
@@ -479,7 +485,7 @@ device_candidate :: proc(
 			continue
 		}
 		flags := family.queueFlags
-		if family_score := compute_family_score(family); family_score > compute_score {
+		if family_score := compute_family_score(family, prefer_async); family_score > compute_score {
 			compute_score = family_score
 			compute_family = index
 			compute_timestamp_bits = family.timestampValidBits
@@ -511,11 +517,21 @@ device_candidate :: proc(
 }
 
 @(private)
-compute_family_score :: proc(family: vulkan.QueueFamilyProperties) -> int {
+compute_family_score :: proc(family: vulkan.QueueFamilyProperties, prefer_async: bool = false) -> int {
 	if family.queueCount == 0 || .COMPUTE not_in family.queueFlags {
 		return -1
 	}
-	return 1 + (family.timestampValidBits > 0 ? 4 : 0) + (.GRAPHICS not_in family.queueFlags ? 2 : 0)
+	// Default to the primary universal (graphics+compute) queue rather than a
+	// secondary async compute queue. On some drivers (e.g. Polaris/GFX8 under
+	// concurrent compositor load) async compute MEC/KCQ timeouts fail teardown
+	// and escalate into full device resets.
+	queue_bonus := 0
+	if prefer_async {
+		queue_bonus = .GRAPHICS not_in family.queueFlags ? 2 : 0
+	} else {
+		queue_bonus = .GRAPHICS in family.queueFlags ? 2 : 0
+	}
+	return 1 + (family.timestampValidBits > 0 ? 4 : 0) + queue_bonus
 }
 
 // Higher is better; a discrete GPU always beats an integrated one.
