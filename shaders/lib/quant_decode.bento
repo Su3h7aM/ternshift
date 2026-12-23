@@ -679,7 +679,7 @@ export fn row_q6(weights: &storage [array; _]u32, byte_base: u32, lane: u32) -> 
 
 // --- 3. IQ3_S ---
 
-struct Iq3SSub {
+export struct Iq3SSub {
 	db:  f32,
 	q0:  u32,
 	q1:  u32,
@@ -687,30 +687,58 @@ struct Iq3SSub {
 	sg4: u32,
 }
 
-fn iq3_s_scale(weights: &storage [array; _]u32, bbase: u32, ib32: u32, d: f32) -> f32 {
-	let sc_byte = read_u8(weights, bbase + 106 + (ib32 >> 1));
+export struct Iq3SRaw {
+	d_w:  u32,
+	q0:   u32,
+	q1:   u32,
+	q2:   u32,
+	qh_w: u32,
+	sg0:  u32,
+	sg1:  u32,
+	sc_w: u32,
+}
+
+fn iq3_s_scale_word(sc_word: u32, bbase: u32, ib32: u32, d: f32) -> f32 {
+	let sc_byte = (sc_word >> (((bbase + 106 + (ib32 >> 1)) & 3) * 8)) & 0xff;
 	let sc = (ib32 & 1) == 0 ? (sc_byte & 0x0f) : (sc_byte >> 4);
 	return d * ((1 + 2 * sc) as f32);
 }
 
-fn load_iq3_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3SSub {
-	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+fn iq3_s_scale(weights: &storage [array; _]u32, bbase: u32, ib32: u32, d: f32) -> f32 {
+	return iq3_s_scale_word(weights[(bbase + 106 + (ib32 >> 1)) >> 2], bbase, ib32, d);
+}
+
+export fn load_iq3_s_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3SRaw {
 	let payload = (bbase + 2) >> 2;
-	let aligned = (bbase & 2) != 0;
 	let codes = payload + ib32 * 2;
 	let signs = payload + 18 + ib32;
-	let first = weights[codes];
-	let middle = weights[codes + 1];
-	let last = weights[codes + 2];
-	let low = weights[signs];
-	let high = weights[signs + 1];
-	return Iq3SSub {
-		.db = iq3_s_scale(weights, bbase, ib32, d),
-		.q0 = aligned ? first : (first >> 16) | (middle << 16),
-		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
-		.qh = read_u8(weights, bbase + 66 + ib32),
-		.sg4 = aligned ? low : (low >> 16) | (high << 16),
+	return Iq3SRaw {
+		.d_w  = weights[bbase >> 2],
+		.q0   = weights[codes],
+		.q1   = weights[codes + 1],
+		.q2   = weights[codes + 2],
+		.qh_w = weights[(bbase + 66 + ib32) >> 2],
+		.sg0  = weights[signs],
+		.sg1  = weights[signs + 1],
+		.sc_w = weights[(bbase + 106 + (ib32 >> 1)) >> 2],
 	};
+}
+
+export fn decode_iq3_s_raw(raw: Iq3SRaw, bbase: u32, ib32: u32) -> Iq3SSub {
+	let d = std::unpack_half2x16(raw.d_w >> ((bbase & 2) * 8)).x;
+	let aligned = (bbase & 2) != 0;
+	let qh = (raw.qh_w >> (((bbase + 66 + ib32) & 3) * 8)) & 0xff;
+	return Iq3SSub {
+		.db  = iq3_s_scale_word(raw.sc_w, bbase, ib32, d),
+		.q0  = aligned ? raw.q0 : (raw.q0 >> 16) | (raw.q1 << 16),
+		.q1  = aligned ? raw.q1 : (raw.q1 >> 16) | (raw.q2 << 16),
+		.qh  = qh,
+		.sg4 = aligned ? raw.sg0 : (raw.sg0 >> 16) | (raw.sg1 << 16),
+	};
+}
+
+fn load_iq3_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3SSub {
+	return decode_iq3_s_raw(load_iq3_s_raw(weights, bbase, ib32), bbase, ib32);
 }
 
 fn iq3_s_indices(qw: u32, sh: u32, qh: u32, part: u32) -> u32x2 {
@@ -725,6 +753,54 @@ fn decode_iq3_s_8(sub: Iq3SSub, iq_grid: &workgroup [array; const N]u32, l: u32)
 	let indices = iq3_s_indices(qw, sh, sub.qh, l);
 	let signs = (sub.sg4 >> (8 * l)) & 0xff;
 	return signed_pair_xor(iq_grid[indices.x], iq_grid[indices.y], signs);
+}
+
+export fn decode_iq3_s_half(
+	sub: Iq3SSub, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let qw = l < 2 ? sub.q0 : sub.q1;
+	let sh = (l & 1) * 16;
+	let sign_byte = sub.sg4 >> (8 * l);
+	const if HIGH {
+		let idx = ((qw >> (sh + 8)) & 0xff) | ((sub.qh << (7 - 2 * l)) & 256);
+		return iq3_s_signed_grid(iq_grid[idx], sign_byte >> 4) * sub.db;
+	} else {
+		let idx = ((qw >> sh) & 0xff) | ((sub.qh << (8 - 2 * l)) & 256);
+		return iq3_s_signed_grid(iq_grid[idx], sign_byte) * sub.db;
+	}
+}
+
+export fn stage_iq3_s_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	d_w: u32, qw: u32, qh_w: u32, sg_w: u32, sc_w: u32,
+) {
+	let d = std::unpack_half2x16(d_w >> ((bbase & 2) * 8)).x;
+	let offset = bbase + 2 + ib32 * 8 + part * 2;
+	let qh = (qh_w >> (((bbase + 66 + ib32) & 3) * 8)) & 0xff;
+	let signs = (sg_w >> (((bbase + 74 + ib32 * 4 + part) & 3) * 8)) & 0xff;
+	let db = iq3_s_scale_word(sc_w, bbase, ib32, d);
+	let indices = iq3_s_indices(qw, (offset & 2) * 8, qh, part);
+	stage_pair(tile_w, slot + part * 4, db, signed_pair_xor(iq_grid[indices.x], iq_grid[indices.y], signs));
+}
+
+export fn stage_iq3_s_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	d_w: u32, q0: u32, q1: u32, q2: u32, qh_w: u32, sg0: u32, sg1: u32, sc_w: u32,
+) {
+	let sub = decode_iq3_s_raw(Iq3SRaw {
+		.d_w = d_w, .q0 = q0, .q1 = q1, .q2 = q2,
+		.qh_w = qh_w, .sg0 = sg0, .sg1 = sg1, .sc_w = sc_w,
+	}, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq3_s_8(sub, iq_grid, l));
+	}
 }
 
 export fn stage_iq3_s_8(
@@ -1534,7 +1610,7 @@ export fn stage_q5_k_words(
 
 // --- 6. IQ2_S ---
 
-struct Iq2SSub {
+export struct Iq2SSub {
 	db0: f32,
 	db1: f32,
 	qs4: u32,
@@ -1542,33 +1618,118 @@ struct Iq2SSub {
 	qh:  u32,
 }
 
-fn load_iq2_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2SSub {
-	let w_base = bbase >> 2;
+export struct Iq2SRaw {
+	d_w:  u32,
+	qs0:  u32,
+	qs1:  u32,
+	sg0:  u32,
+	sg1:  u32,
+	qh_w: u32,
+	sc_w: u32,
+}
+
+export fn load_iq2_s_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2SRaw {
 	let align = (bbase & 2) * 8;
 	let shift = align ^ 16;
 	let payload = (bbase + 2) >> 2;
-	let d = std::unpack_half2x16(weights[w_base] >> align).x * 0.125;
 	let qs_w = payload + ib32;
 	let sg_w = payload + 8 + ib32;
-	let qs4 = funnel_u32(weights[qs_w], weights[qs_w + (shift >> 4)], shift);
-	let sg4 = funnel_u32(weights[sg_w], weights[sg_w + (shift >> 4)], shift);
-	let hs_byte = bbase + 66 + ib32;
-	let hs_w = hs_byte >> 2;
-	let hs_s = (hs_byte & 3) * 8;
-	let qh = (weights[hs_w] >> hs_s) & 0xff;
-	let sc = (weights[hs_w + 2] >> hs_s) & 0xff;
+	let hs_w = (bbase + 66 + ib32) >> 2;
+	return Iq2SRaw {
+		.d_w  = weights[bbase >> 2],
+		.qs0  = weights[qs_w],
+		.qs1  = weights[qs_w + (shift >> 4)],
+		.sg0  = weights[sg_w],
+		.sg1  = weights[sg_w + (shift >> 4)],
+		.qh_w = weights[hs_w],
+		.sc_w = weights[hs_w + 2],
+	};
+}
+
+export fn decode_iq2_s_raw(raw: Iq2SRaw, bbase: u32, ib32: u32) -> Iq2SSub {
+	let align = (bbase & 2) * 8;
+	let shift = align ^ 16;
+	let d = std::unpack_half2x16(raw.d_w >> align).x * 0.125;
+	let qs4 = funnel_u32(raw.qs0, raw.qs1, shift);
+	let sg4 = funnel_u32(raw.sg0, raw.sg1, shift);
+	let hs_s = ((bbase + 66 + ib32) & 3) * 8;
+	let qh = (raw.qh_w >> hs_s) & 0xff;
+	let sc = (raw.sc_w >> hs_s) & 0xff;
 	return Iq2SSub {
 		.db0 = d * (((sc & 0x0f) * 2 + 1) as f32),
 		.db1 = d * (((sc >> 4) * 2 + 1) as f32),
 		.qs4 = qs4,
 		.sg4 = sg4,
-		.qh = qh,
+		.qh  = qh,
 	};
+}
+
+fn load_iq2_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2SSub {
+	return decode_iq2_s_raw(load_iq2_s_raw(weights, bbase, ib32), bbase, ib32);
 }
 
 fn iq2_s_pair(iq_grid: &workgroup [array; const N]u32, idx: u32, signs: u32) -> Pair4 {
 	let p = iq_grid[idx >> 1] >> ((idx & 1) * 16);
 	return signed_pair_xor(iq_grid[512 + (p & 0xff)], iq_grid[512 + ((p >> 8) & 0xff)], signs);
+}
+
+export fn decode_iq2_s_half(
+	sub: Iq2SSub, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let ql: u32;
+	let signs: u32;
+	const if l == 3 {
+		ql = sub.qs4 >> 24;
+		signs = sub.sg4 >> 24;
+	} else {
+		ql = (sub.qs4 >> (8 * l)) & 0xff;
+		signs = (sub.sg4 >> (8 * l)) & 0xff;
+	}
+	let gi = ql | ((sub.qh << (8 - 2 * l)) & 0x300);
+	let p = iq_grid[gi >> 1] >> ((gi & 1) * 16);
+	let db = l < 2 ? sub.db0 : sub.db1;
+	const if HIGH {
+		return iq3_s_signed_grid(iq_grid[512 + ((p >> 8) & 0xff)], signs >> 4) * db;
+	} else {
+		return iq3_s_signed_grid(iq_grid[512 + (p & 0xff)], signs) * db;
+	}
+}
+
+export fn stage_iq2_s_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	d_w: u32, ql_w: u32, sg_w: u32, qh_w: u32, sc_w: u32,
+) {
+	let d = std::unpack_half2x16(d_w >> ((bbase & 2) * 8)).x * 0.125;
+	let q_s = ((bbase + 2 + ib32 * 4 + part) & 3) * 8;
+	let ql = (ql_w >> q_s) & 0xff;
+	let signs = (sg_w >> q_s) & 0xff;
+	let hs_s = ((bbase + 66 + ib32) & 3) * 8;
+	let qh = (qh_w >> hs_s) & 0xff;
+	let sc = (sc_w >> hs_s) & 0xff;
+	let sc_nib = part < 2 ? (sc & 0x0f) : (sc >> 4);
+	let db = d * ((sc_nib * 2 + 1) as f32);
+	let gi = ql | ((qh << (8 - 2 * part)) & 0x300);
+	stage_pair(tile_w, slot + part * 4, db, iq2_s_pair(iq_grid, gi, signs));
+}
+
+export fn stage_iq2_s_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	d_w: u32, qs0: u32, qs1: u32, sg0: u32, sg1: u32, qh_w: u32, sc_w: u32,
+) {
+	let sub = decode_iq2_s_raw(Iq2SRaw {
+		.d_w = d_w, .qs0 = qs0, .qs1 = qs1,
+		.sg0 = sg0, .sg1 = sg1, .qh_w = qh_w, .sc_w = sc_w,
+	}, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.db0 : sub.db1, decode_iq2_s_8_const(sub, iq_grid, l));
+	}
 }
 
 fn decode_iq2_s_8_const(sub: Iq2SSub, iq_grid: &workgroup [array; const N]u32, const l: u32) -> Pair4 {
@@ -1676,23 +1837,45 @@ export struct Iq3XxsSub {
 	aux32: u32,
 }
 
-export fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsSub {
-	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+export struct Iq3XxsRaw {
+	d_w:  u32,
+	q0:   u32,
+	q1:   u32,
+	q2:   u32,
+	aux0: u32,
+	aux1: u32,
+}
+
+export fn load_iq3_xxs_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsRaw {
 	let payload = (bbase + 2) >> 2;
 	let base = payload + ib32 * 2;
-	let first = weights[base];
-	let middle = weights[base + 1];
-	let last = weights[base + 2];
+	let aux_shift: u32 = (bbase & 2) != 0 ? 0 : 16;
+	let aux_w = payload + 16 + ib32;
+	return Iq3XxsRaw {
+		.d_w  = weights[bbase >> 2],
+		.q0   = weights[base],
+		.q1   = weights[base + 1],
+		.q2   = weights[base + 2],
+		.aux0 = weights[aux_w],
+		.aux1 = weights[aux_w + (aux_shift >> 4)],
+	};
+}
+
+export fn decode_iq3_xxs_raw(raw: Iq3XxsRaw, bbase: u32) -> Iq3XxsSub {
+	let d = std::unpack_half2x16(raw.d_w >> ((bbase & 2) * 8)).x;
 	let aligned = (bbase & 2) != 0;
 	let aux_shift: u32 = aligned ? 0 : 16;
-	let aux_w = payload + 16 + ib32;
-	let aux32 = funnel_u32(weights[aux_w], weights[aux_w + (aux_shift >> 4)], aux_shift);
+	let aux32 = funnel_u32(raw.aux0, raw.aux1, aux_shift);
 	return Iq3XxsSub {
-		.db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5,
-		.q0 = aligned ? first : (first >> 16) | (middle << 16),
-		.q1 = aligned ? middle : (middle >> 16) | (last << 16),
+		.db    = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5,
+		.q0    = aligned ? raw.q0 : (raw.q0 >> 16) | (raw.q1 << 16),
+		.q1    = aligned ? raw.q1 : (raw.q1 >> 16) | (raw.q2 << 16),
 		.aux32 = aux32,
 	};
+}
+
+export fn load_iq3_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq3XxsSub {
+	return decode_iq3_xxs_raw(load_iq3_xxs_raw(weights, bbase, ib32), bbase);
 }
 
 export fn decode_iq3_xxs_8(sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
@@ -1702,6 +1885,53 @@ export fn decode_iq3_xxs_8(sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u
 	let g1 = iq_grid[(qw >> (sh + 8)) & 0xff];
 	let signs = ksigns_from_7bit((sub.aux32 >> (7 * l)) & 127);
 	return signed_pair_xor(g0, g1, signs);
+}
+
+export fn decode_iq3_xxs_half(
+	sub: Iq3XxsSub, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let qw = l < 2 ? sub.q0 : sub.q1;
+	let sh = (l & 1) * 16;
+	let signs = ksigns_from_7bit((sub.aux32 >> (7 * l)) & 127);
+	const if HIGH {
+		return iq3_s_signed_grid(iq_grid[(qw >> (sh + 8)) & 0xff], signs >> 4) * sub.db;
+	} else {
+		return iq3_s_signed_grid(iq_grid[(qw >> sh) & 0xff], signs) * sub.db;
+	}
+}
+
+export fn stage_iq3_xxs_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, part: u32,
+	d_w: u32, qw: u32, aux0: u32, aux1: u32,
+) {
+	let d = std::unpack_half2x16(d_w >> ((bbase & 2) * 8)).x;
+	let aux_shift: u32 = (bbase & 2) != 0 ? 0 : 16;
+	let aux32 = funnel_u32(aux0, aux1, aux_shift);
+	let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
+	let sh = (bbase & 2) != 0 ? (part & 1) * 16 : ((part + 1) & 1) * 16;
+	let g0 = iq_grid[(qw >> sh) & 0xff];
+	let g1 = iq_grid[(qw >> (sh + 8)) & 0xff];
+	let signs = ksigns_from_7bit((aux32 >> (7 * part)) & 127);
+	stage_pair(tile_w, slot + part * 4, db, signed_pair_xor(g0, g1, signs));
+}
+
+export fn stage_iq3_xxs_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32,
+	d_w: u32, q0: u32, q1: u32, q2: u32, aux0: u32, aux1: u32,
+) {
+	let sub = decode_iq3_xxs_raw(Iq3XxsRaw {
+		.d_w = d_w, .q0 = q0, .q1 = q1, .q2 = q2, .aux0 = aux0, .aux1 = aux1,
+	}, bbase);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq3_xxs_8(sub, iq_grid, l));
+	}
 }
 
 export fn dot_iq3_xxs_32(
@@ -1734,27 +1964,89 @@ export fn stage_iq3_xxs_32(
 
 // --- 8. IQ2_XXS ---
 
-struct Iq2XxsSub {
+export struct Iq2XxsSub {
 	db:   f32,
 	aux0: u32,
 	aux1: u32,
 }
 
-fn load_iq2_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XxsSub {
-	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
+export struct Iq2XxsRaw {
+	d_w: u32,
+	w0:  u32,
+	w1:  u32,
+	w2:  u32,
+}
+
+export fn load_iq2_xxs_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XxsRaw {
 	let start = bbase + 2 + ib32 * 8;
-	let aux = load_unaligned2(weights, start >> 2, (start & 2) * 8);
-	return Iq2XxsSub {
-		.db = d * (0.5 + ((aux.y >> 28) as f32)) * 0.25,
-		.aux0 = aux.x,
-		.aux1 = aux.y,
+	let start_w = start >> 2;
+	let shift = (start & 2) * 8;
+	return Iq2XxsRaw {
+		.d_w = weights[bbase >> 2],
+		.w0  = weights[start_w],
+		.w1  = weights[start_w + 1],
+		.w2  = weights[start_w + 1 + (shift >> 4)],
 	};
+}
+
+export fn decode_iq2_xxs_raw(raw: Iq2XxsRaw, bbase: u32, ib32: u32) -> Iq2XxsSub {
+	let d = std::unpack_half2x16(raw.d_w >> ((bbase & 2) * 8)).x;
+	let start = bbase + 2 + ib32 * 8;
+	let shift = (start & 2) * 8;
+	let aux0 = funnel_u32(raw.w0, raw.w1, shift);
+	let aux1 = funnel_u32(raw.w1, raw.w2, shift);
+	return Iq2XxsSub {
+		.db   = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25,
+		.aux0 = aux0,
+		.aux1 = aux1,
+	};
+}
+
+fn load_iq2_xxs_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XxsSub {
+	return decode_iq2_xxs_raw(load_iq2_xxs_raw(weights, bbase, ib32), bbase, ib32);
 }
 
 fn decode_iq2_xxs_8(sub: Iq2XxsSub, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
 	let gi = ((sub.aux0 >> (8 * l)) & 0xff) * 2;
 	let signs = ksigns_from_7bit((sub.aux1 >> (7 * l)) & 127);
 	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
+}
+
+export fn decode_iq2_xxs_half(
+	sub: Iq2XxsSub, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let gi = ((sub.aux0 >> (8 * l)) & 0xff) * 2;
+	let signs = ksigns_from_7bit((sub.aux1 >> (7 * l)) & 127);
+	const if HIGH {
+		return iq3_s_signed_grid(iq_grid[gi + 1], signs >> 4) * sub.db;
+	} else {
+		return iq3_s_signed_grid(iq_grid[gi], signs) * sub.db;
+	}
+}
+
+export fn stage_iq2_xxs_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	d_w: u32, w0: u32, w1: u32, w2: u32,
+) {
+	let sub = decode_iq2_xxs_raw(Iq2XxsRaw { .d_w = d_w, .w0 = w0, .w1 = w1, .w2 = w2 }, bbase, ib32);
+	stage_pair(tile_w, slot + part * 4, sub.db, decode_iq2_xxs_8(sub, iq_grid, part));
+}
+
+export fn stage_iq2_xxs_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	d_w: u32, w0: u32, w1: u32, w2: u32,
+) {
+	let sub = decode_iq2_xxs_raw(Iq2XxsRaw { .d_w = d_w, .w0 = w0, .w1 = w1, .w2 = w2 }, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, sub.db, decode_iq2_xxs_8(sub, iq_grid, l));
+	}
 }
 
 export fn dot_iq2_xxs_32(
@@ -1792,6 +2084,21 @@ struct Iq2XsScales {
 	db1: f32,
 }
 
+export struct Iq2XsSub {
+	db0: f32,
+	db1: f32,
+	q0:  u32,
+	q1:  u32,
+}
+
+export struct Iq2XsRaw {
+	d_w:  u32,
+	w0:   u32,
+	w1:   u32,
+	w2:   u32,
+	sc_w: u32,
+}
+
 fn load_iq2_xs_scales(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XsScales {
 	let d = std::unpack_half2x16(weights[bbase >> 2] >> ((bbase & 2) * 8)).x;
 	let sc = read_u8(weights, bbase + 66 + ib32);
@@ -1799,6 +2106,78 @@ fn load_iq2_xs_scales(weights: &storage [array; _]u32, bbase: u32, ib32: u32) ->
 		.db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25,
 		.db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25,
 	};
+}
+
+export fn load_iq2_xs_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq2XsRaw {
+	let start = bbase + 2 + ib32 * 8;
+	let start_w = start >> 2;
+	let shift = (start & 2) * 8;
+	return Iq2XsRaw {
+		.d_w  = weights[bbase >> 2],
+		.w0   = weights[start_w],
+		.w1   = weights[start_w + 1],
+		.w2   = weights[start_w + 1 + (shift >> 4)],
+		.sc_w = weights[(bbase + 66 + ib32) >> 2],
+	};
+}
+
+export fn decode_iq2_xs_raw(raw: Iq2XsRaw, bbase: u32, ib32: u32) -> Iq2XsSub {
+	let d = std::unpack_half2x16(raw.d_w >> ((bbase & 2) * 8)).x;
+	let sc = (raw.sc_w >> (((bbase + 66 + ib32) & 3) * 8)) & 0xff;
+	let start = bbase + 2 + ib32 * 8;
+	let shift = (start & 2) * 8;
+	return Iq2XsSub {
+		.db0 = d * (0.5 + ((sc & 0x0f) as f32)) * 0.25,
+		.db1 = d * (0.5 + ((sc >> 4) as f32)) * 0.25,
+		.q0  = funnel_u32(raw.w0, raw.w1, shift),
+		.q1  = funnel_u32(raw.w1, raw.w2, shift),
+	};
+}
+
+export fn decode_iq2_xs_half(
+	sub: Iq2XsSub, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let q = (l < 2 ? sub.q0 : sub.q1) >> ((l & 1) * 16);
+	let gi = (q & 511) * 2;
+	let signs = ksigns_from_7bit((q >> 9) & 127);
+	let db = l < 2 ? sub.db0 : sub.db1;
+	const if HIGH {
+		return iq3_s_signed_grid(iq_grid[gi + 1], signs >> 4) * db;
+	} else {
+		return iq3_s_signed_grid(iq_grid[gi], signs) * db;
+	}
+}
+
+export fn stage_iq2_xs_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	d_w: u32, q_w: u32, sc_w: u32,
+) {
+	let d = std::unpack_half2x16(d_w >> ((bbase & 2) * 8)).x;
+	let sc = (sc_w >> (((bbase + 66 + ib32) & 3) * 8)) & 0xff;
+	let db = d * (0.5 + ((part < 2 ? (sc & 0x0f) : (sc >> 4)) as f32)) * 0.25;
+	let offset = bbase + 2 + (ib32 * 4 + part) * 2;
+	let q = q_w >> ((offset & 2) * 8);
+	stage_pair(tile_w, slot + part * 4, db, decode_iq2_xs_code(iq_grid, q));
+}
+
+export fn stage_iq2_xs_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	d_w: u32, w0: u32, w1: u32, w2: u32, sc_w: u32,
+) {
+	let sub = decode_iq2_xs_raw(Iq2XsRaw {
+		.d_w = d_w, .w0 = w0, .w1 = w1, .w2 = w2, .sc_w = sc_w,
+	}, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		let q = (l < 2 ? sub.q0 : sub.q1) >> ((l & 1) * 16);
+		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.db0 : sub.db1, decode_iq2_xs_code(iq_grid, q));
+	}
 }
 
 fn decode_iq2_xs_8(
@@ -1849,13 +2228,29 @@ export fn stage_iq2_xs_32(
 
 // --- 10. IQ4_XS (and IQ4_NL element helper) ---
 
-export fn decode_iq4_xs_scale(weights: &storage [array; _]u32, block_word: u32, sub: u32) -> f32 {
-	let h0 = weights[block_word];
-	let h1 = weights[block_word + 1];
+export struct Iq4XsRaw {
+	h0: u32,
+	h1: u32,
+	q:  u32x4,
+}
+
+export fn load_iq4_xs_raw(weights: &storage [array; _]u32, block_word: u32, sub: u32) -> Iq4XsRaw {
+	return Iq4XsRaw {
+		.h0 = weights[block_word],
+		.h1 = weights[block_word + 1],
+		.q  = load_u32x4(weights, block_word + 2 + sub * 4),
+	};
+}
+
+export fn decode_iq4_xs_scale_words(h0: u32, h1: u32, sub: u32) -> f32 {
 	let sc_lo = (h1 >> (sub * 4)) & 0x0f;
 	let sc_hi = (h0 >> (16 + sub * 2)) & 0x03;
 	let d = std::unpack_half2x16(h0 & 0xffff).x;
 	return d * (((sc_lo | (sc_hi << 4)) as i32 - 32) as f32);
+}
+
+export fn decode_iq4_xs_scale(weights: &storage [array; _]u32, block_word: u32, sub: u32) -> f32 {
+	return decode_iq4_xs_scale_words(weights[block_word], weights[block_word + 1], sub);
 }
 
 export fn unpack_iq4_word(q: u32, kvalues: &workgroup [array; 16]f32) -> Pair4 {
@@ -1865,21 +2260,63 @@ export fn unpack_iq4_word(q: u32, kvalues: &workgroup [array; 16]f32) -> Pair4 {
 	};
 }
 
-export fn unpack_iq4_word_grid(q: u32, grid: &workgroup [array; const N]u32) -> Pair4 {
-	return Pair4 {
-		.v0 = f32x4 {
-			std::uint_bits_to_float(grid[q & 0x0f]),
-			std::uint_bits_to_float(grid[(q >> 8) & 0x0f]),
-			std::uint_bits_to_float(grid[(q >> 16) & 0x0f]),
-			std::uint_bits_to_float(grid[(q >> 24) & 0x0f]),
-		},
-		.v1 = f32x4 {
+export fn unpack_iq4_word_grid_half(
+	q: u32, grid: &workgroup [array; const N]u32, const HIGH: b32,
+) -> f32x4 {
+	const if HIGH {
+		return f32x4 {
 			std::uint_bits_to_float(grid[(q >> 4) & 0x0f]),
 			std::uint_bits_to_float(grid[(q >> 12) & 0x0f]),
 			std::uint_bits_to_float(grid[(q >> 20) & 0x0f]),
 			std::uint_bits_to_float(grid[(q >> 28) & 0x0f]),
-		},
+		};
+	} else {
+		return f32x4 {
+			std::uint_bits_to_float(grid[q & 0x0f]),
+			std::uint_bits_to_float(grid[(q >> 8) & 0x0f]),
+			std::uint_bits_to_float(grid[(q >> 16) & 0x0f]),
+			std::uint_bits_to_float(grid[(q >> 24) & 0x0f]),
+		};
+	}
+}
+
+export fn unpack_iq4_word_grid(q: u32, grid: &workgroup [array; const N]u32) -> Pair4 {
+	return Pair4 {
+		.v0 = unpack_iq4_word_grid_half(q, grid, false),
+		.v1 = unpack_iq4_word_grid_half(q, grid, true),
 	};
+}
+
+export fn stage_iq4_xs_word_grid(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	grid: &workgroup [array; const N]u32,
+	h0: u32, h1: u32, q_word: u32,
+	sub: u32, part: u32,
+) {
+	let scale = decode_iq4_xs_scale_words(h0, h1, sub);
+	let p = unpack_iq4_word_grid(q_word, grid);
+	tile_w[slot + part * 2] = p.v0.xy * scale;
+	tile_w[slot + part * 2 + 1] = p.v0.zw * scale;
+	tile_w[slot + 8 + part * 2] = p.v1.xy * scale;
+	tile_w[slot + 8 + part * 2 + 1] = p.v1.zw * scale;
+}
+
+export fn stage_iq4_xs_words_grid(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	grid: &workgroup [array; const N]u32,
+	h0: u32, h1: u32, q: u32x4,
+	sub: u32,
+) {
+	let scale = decode_iq4_xs_scale_words(h0, h1, sub);
+	const for let w: u32 = 0; w < 4; w += 1 {
+		let p = unpack_iq4_word_grid(q[w], grid);
+		tile_w[slot + w * 2] = p.v0.xy * scale;
+		tile_w[slot + w * 2 + 1] = p.v0.zw * scale;
+		tile_w[slot + 8 + w * 2] = p.v1.xy * scale;
+		tile_w[slot + 8 + w * 2 + 1] = p.v1.zw * scale;
+	}
 }
 
 export fn dot_iq4_xs_32(
@@ -2141,11 +2578,143 @@ export fn stage_f32_32(
 
 // --- 13. IQ1_M ---
 
+export struct Iq1MRaw {
+	qs0:  u32,
+	qs1:  u32,
+	qh_w: u32,
+	sc0:  u32,
+	sc1:  u32,
+	sc2:  u32,
+}
+
+export struct Iq1MCompact {
+	dl1: f32,
+	dl2: f32,
+	qs4: u32,
+	qh2: u32,
+}
+
 struct Iq1MSub {
 	dl1:   f32,
 	dl2:   f32,
 	idx:   [array; 4]u32,
 	delta: [array; 4]f32,
+}
+
+fn unpack_iq1_half(g16: u32, delta: f32, const HIGH: b32) -> f32x4 {
+	let g = g16 as i32;
+	const if HIGH {
+		return f32x4 {
+			(std::bitfield_extract(g, 8, 2) as f32) + delta,
+			(std::bitfield_extract(g, 10, 2) as f32) + delta,
+			(std::bitfield_extract(g, 12, 2) as f32) + delta,
+			(std::bitfield_extract(g, 14, 2) as f32) + delta,
+		};
+	} else {
+		return f32x4 {
+			(std::bitfield_extract(g, 0, 2) as f32) + delta,
+			(std::bitfield_extract(g, 2, 2) as f32) + delta,
+			(std::bitfield_extract(g, 4, 2) as f32) + delta,
+			(std::bitfield_extract(g, 6, 2) as f32) + delta,
+		};
+	}
+}
+
+export fn load_iq1_m_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq1MRaw {
+	let qs_byte = bbase + ib32 * 4;
+	let qs_w = qs_byte >> 2;
+	let qs_s = (qs_byte & 2) * 8;
+	let sc_byte = bbase + 48;
+	let sc_w = sc_byte >> 2;
+	let sc_s = (sc_byte & 2) * 8;
+	return Iq1MRaw {
+		.qs0  = weights[qs_w],
+		.qs1  = weights[qs_w + (qs_s >> 4)],
+		.qh_w = weights[(bbase + 32 + ib32 * 2) >> 2],
+		.sc0  = weights[sc_w],
+		.sc1  = weights[sc_w + 1],
+		.sc2  = weights[sc_w + 1 + (sc_s >> 4)],
+	};
+}
+
+export fn decode_iq1_m_raw(raw: Iq1MRaw, bbase: u32, ib32: u32) -> Iq1MCompact {
+	let sc_s = ((bbase + 48) & 2) * 8;
+	let sc01 = funnel_u32(raw.sc0, raw.sc1, sc_s);
+	let sc23 = funnel_u32(raw.sc1, raw.sc2, sc_s);
+	let sc0 = sc01 & 0xffff;
+	let sc1 = sc01 >> 16;
+	let sc2 = sc23 & 0xffff;
+	let sc3 = sc23 >> 16;
+	let d_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+	let d = std::unpack_half2x16(d_u16).x;
+	let sc_w = (ib32 >> 1) == 0 ? sc0 : ((ib32 >> 1) == 1 ? sc1 : ((ib32 >> 1) == 2 ? sc2 : sc3));
+	let sc_shift = 6 * (ib32 & 1);
+	let dl1 = d * ((2 * ((sc_w >> sc_shift) & 7) + 1) as f32);
+	let dl2 = d * ((2 * ((sc_w >> (sc_shift + 3)) & 7) + 1) as f32);
+	let qs_s = ((bbase + ib32 * 4) & 2) * 8;
+	let qs4 = funnel_u32(raw.qs0, raw.qs1, qs_s);
+	let qh2 = (raw.qh_w >> (((bbase + 32 + ib32 * 2) & 2) * 8)) & 0xffff;
+	return Iq1MCompact { .dl1 = dl1, .dl2 = dl2, .qs4 = qs4, .qh2 = qh2 };
+}
+
+export fn decode_iq1_m_half(
+	sub: Iq1MCompact, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let qh = (sub.qh2 >> ((l >> 1) * 8)) & 0xff;
+	let qs = (sub.qs4 >> (8 * l)) & 0xff;
+	let idx: u32;
+	let delta: f32;
+	const if (l & 1) == 0 {
+		idx = qs | ((qh << 8) & 0x700);
+		delta = (qh & 0x08) != 0 ? -0.125 : 0.125;
+	} else {
+		idx = qs | ((qh << 4) & 0x700);
+		delta = (qh & 0x80) != 0 ? -0.125 : 0.125;
+	}
+	let gword = iq_grid[idx >> 1];
+	let g16 = (idx & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+	let scale = l < 2 ? sub.dl1 : sub.dl2;
+	return unpack_iq1_half(g16, delta, HIGH) * scale;
+}
+
+fn decode_iq1_m_compact_8(sub: Iq1MCompact, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
+	let qh = (sub.qh2 >> ((l >> 1) * 8)) & 0xff;
+	let qs = (sub.qs4 >> (8 * l)) & 0xff;
+	let even = (l & 1) == 0;
+	let idx = qs | ((qh << (even ? 8 : 4)) & 0x700);
+	let delta: f32 = (qh & (even ? 0x08 : 0x80)) != 0 ? -0.125 : 0.125;
+	let gword = iq_grid[idx >> 1];
+	let g16 = (idx & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+	return unpack_iq1_8(g16, delta);
+}
+
+export fn stage_iq1_m_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	qs0: u32, qs1: u32, qh_w: u32, sc0: u32, sc1: u32, sc2: u32,
+) {
+	let sub = decode_iq1_m_raw(Iq1MRaw {
+		.qs0 = qs0, .qs1 = qs1, .qh_w = qh_w, .sc0 = sc0, .sc1 = sc1, .sc2 = sc2,
+	}, bbase, ib32);
+	stage_pair(tile_w, slot + part * 4, part < 2 ? sub.dl1 : sub.dl2, decode_iq1_m_compact_8(sub, iq_grid, part));
+}
+
+export fn stage_iq1_m_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	qs0: u32, qs1: u32, qh_w: u32, sc0: u32, sc1: u32, sc2: u32,
+) {
+	let sub = decode_iq1_m_raw(Iq1MRaw {
+		.qs0 = qs0, .qs1 = qs1, .qh_w = qh_w, .sc0 = sc0, .sc1 = sc1, .sc2 = sc2,
+	}, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, l < 2 ? sub.dl1 : sub.dl2, decode_iq1_m_compact_8(sub, iq_grid, l));
+	}
 }
 
 fn load_iq1_m_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq1MSub {
@@ -2216,10 +2785,96 @@ export fn stage_iq1_m_32(
 
 // --- 14. IQ1_S (generic-supported GPU format) ---
 
+export struct Iq1SRaw {
+	d_w:  u32,
+	qs0:  u32,
+	qs1:  u32,
+	qh_w: u32,
+}
+
+export struct Iq1SCompact {
+	dl:    f32,
+	delta: f32,
+	qs4:   u32,
+	qh:    u32,
+}
+
 struct Iq1SSub {
 	dl:    f32,
 	delta: f32,
 	idx:   [array; 4]u32,
+}
+
+export fn load_iq1_s_raw(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq1SRaw {
+	let qs_byte = bbase + 2 + ib32 * 4;
+	let qs_w = qs_byte >> 2;
+	let qs_s = (qs_byte & 2) * 8;
+	return Iq1SRaw {
+		.d_w  = weights[bbase >> 2],
+		.qs0  = weights[qs_w],
+		.qs1  = weights[qs_w + (qs_s >> 4)],
+		.qh_w = weights[(bbase + 34 + ib32 * 2) >> 2],
+	};
+}
+
+export fn decode_iq1_s_raw(raw: Iq1SRaw, bbase: u32, ib32: u32) -> Iq1SCompact {
+	let d = std::unpack_half2x16(raw.d_w >> ((bbase & 2) * 8)).x;
+	let qs_s = ((bbase + 2 + ib32 * 4) & 2) * 8;
+	let qs4 = funnel_u32(raw.qs0, raw.qs1, qs_s);
+	let qh = (raw.qh_w >> (((bbase + 34 + ib32 * 2) & 2) * 8)) & 0xffff;
+	let dl = d * ((2 * ((qh >> 12) & 7) + 1) as f32);
+	let delta: f32 = (qh & 0x8000) != 0 ? -0.125 : 0.125;
+	return Iq1SCompact { .dl = dl, .delta = delta, .qs4 = qs4, .qh = qh };
+}
+
+export fn decode_iq1_s_half(
+	sub: Iq1SCompact, iq_grid: &workgroup [array; const N]u32,
+	const l: u32, const HIGH: b32,
+) -> f32x4 {
+	let qs = (sub.qs4 >> (8 * l)) & 0xff;
+	let qh_hi: u32;
+	const if l == 3 {
+		qh_hi = (sub.qh >> 1) & 0x700;
+	} else {
+		qh_hi = (sub.qh << (8 - 3 * l)) & 0x700;
+	}
+	let idx = qs | qh_hi;
+	let gword = iq_grid[idx >> 1];
+	let g16 = (idx & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+	return unpack_iq1_half(g16, sub.delta, HIGH) * sub.dl;
+}
+
+fn decode_iq1_s_compact_8(sub: Iq1SCompact, iq_grid: &workgroup [array; const N]u32, l: u32) -> Pair4 {
+	let qs = (sub.qs4 >> (8 * l)) & 0xff;
+	let qh_hi = l == 3 ? ((sub.qh >> 1) & 0x700) : ((sub.qh << (8 - 3 * l)) & 0x700);
+	let idx = qs | qh_hi;
+	let gword = iq_grid[idx >> 1];
+	let g16 = (idx & 1) == 0 ? (gword & 0xffff) : (gword >> 16);
+	return unpack_iq1_8(g16, sub.delta);
+}
+
+export fn stage_iq1_s_word(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, part: u32,
+	d_w: u32, qs0: u32, qs1: u32, qh_w: u32,
+) {
+	let sub = decode_iq1_s_raw(Iq1SRaw { .d_w = d_w, .qs0 = qs0, .qs1 = qs1, .qh_w = qh_w }, bbase, ib32);
+	stage_pair(tile_w, slot + part * 4, sub.dl, decode_iq1_s_compact_8(sub, iq_grid, part));
+}
+
+export fn stage_iq1_s_words(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32,
+	d_w: u32, qs0: u32, qs1: u32, qh_w: u32,
+) {
+	let sub = decode_iq1_s_raw(Iq1SRaw { .d_w = d_w, .qs0 = qs0, .qs1 = qs1, .qh_w = qh_w }, bbase, ib32);
+	const for let l: u32 = 0; l < 4; l += 1 {
+		stage_pair(tile_w, slot + l * 4, sub.dl, decode_iq1_s_compact_8(sub, iq_grid, l));
+	}
 }
 
 fn load_iq1_s_sub(weights: &storage [array; _]u32, bbase: u32, ib32: u32) -> Iq1SSub {
