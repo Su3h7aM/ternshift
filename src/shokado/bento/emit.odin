@@ -401,6 +401,9 @@ emit_function :: proc(e: ^Emitter, decl: ^Decl) {
 	push_generics(&e.c, decl, data)
 	fn.math = e.r.math[decl.node]
 	e.b.math = fn.math
+	if _, has_math := decl.attrs.math.?; has_math {
+		e.b.math_policy = .Explicit_Flags if card(fn.math) != 0 else .Explicit_Strict
+	}
 	e.b.span = span_of(e, decl.node)
 	new_block(e)
 	scan_memory(e, data.body)

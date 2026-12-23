@@ -512,7 +512,7 @@ dec_operands_table :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Erro
 
 dec_instructions :: proc(mod: ^ir.Module, f: ^ir.Function, r: ^Reader, nvalues: int) -> Error {
 	count := rd_u32(r)
-	if !need(r, count, 41) { return r.err }
+	if !need(r, count, 36) { return r.err }
 	_ = reserve(&f.instructions, int(count))
 	for _ in 0 ..< int(count) {
 		raw_op := rd_u32(r); op, ok := valid_op(raw_op); if !ok { return .Invalid_Opcode }

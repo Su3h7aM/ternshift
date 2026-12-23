@@ -263,6 +263,14 @@ apply_default_math :: proc(mod: ^ir.Module, flags: Gen_Flags) {
 	}
 	if defaults == {} { return }
 	for function in mod.functions {
+		has_inherited := false
+		for inst in function.instructions {
+			if !inst.tombstone && inst.math_policy == .Inherited {
+				has_inherited = true
+				break
+			}
+		}
+		if !has_inherited { continue }
 		function.math += defaults
 	}
 }
