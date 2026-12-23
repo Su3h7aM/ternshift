@@ -14,11 +14,12 @@ Opt_Flag :: enum u8 {
 	Local_Memory,
 	DCE,
 	LICM,
+	Sink,
 }
 
 Opt_Flags :: bit_set[Opt_Flag; u16]
 
-OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE, .LICM}
+OPT_ALL :: Opt_Flags{.Inline, .Global_DCE, .Mem2Reg, .SROA, .Fold, .Algebra, .CSE, .Local_Memory, .DCE, .LICM, .Sink}
 OPT_POST_LOWER :: OPT_ALL - {.Inline}
 
 // Optimizes valid specialized IR in place. Global DCE renumbers functions and
@@ -80,6 +81,10 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 			if id != entry && len(callers[id]) != 0 {
 				dead_args[id] = opt_prune_params(mod, function, live, allocator)
 			}
+		}
+		if .Sink in flags {
+			cfg = opt_cfg(function, scratch)
+			opt_sink(function, cfg, scratch)
 		}
 		ir.function_compact(function, scratch)
 	}
