@@ -626,3 +626,85 @@ test_qwen4_gemv_lane_overrides_parse :: proc(t: ^testing.T) {
 	testing.expect_value(t, auto.lanes_per_row_log2, u32(6))
 	testing.expect_value(t, forced.lanes_per_row_log2, u32(4))
 }
+
+@(test)
+test_qwen4_vk_decode_graph_pack_stream_targets_groups_by_chunk :: proc(t: ^testing.T) {
+	table: [16]Qwen4_Vk_Hybrid_Batched_Entry
+	entries := [7]Qwen4_Vk_Hybrid_Batched_Entry{
+		{slot = 0, gate = 10}, // chunk -1 (scratch)
+		{slot = 1, gate = 20}, // chunk 2
+		{slot = 2, gate = 30}, // chunk 0
+		{slot = 3, gate = 40}, // chunk 2
+		{slot = 4, gate = 50}, // chunk -3 (normalized to scratch -1)
+		{slot = 5, gate = 60}, // chunk 1
+		{slot = 6, gate = 70}, // chunk 0
+	}
+	chunks := [7]int{-1, 2, 0, 2, -3, 1, 0}
+	targets: [7]Qwen4_Vk_Decode_Stream_Target
+
+	base :: 4
+	groups, ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], base, entries[:], chunks[:], targets[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, groups, 4)
+
+	want_chunks := [7]int{0, 0, 1, 2, 2, -1, -1}
+	want_slots := [7]u32{2, 6, 5, 1, 3, 0, 4}
+	for i in 0 ..< len(targets) {
+		testing.expect_value(t, targets[i].chunk, want_chunks[i])
+		testing.expect_value(t, targets[i].entry, u32(base+i))
+		testing.expect_value(t, table[base+i].slot, want_slots[i])
+		testing.expect_value(t, table[base+i].gate, u32((int(want_slots[i])+1)*10))
+	}
+
+	// Verify run boundaries match the 4 chunk groups.
+	runs: [4][2]int
+	run_count := 0
+	for start := 0; start < len(targets); {
+		end := qwen4_vk_decode_graph_stream_run_end(targets[:], start)
+		runs[run_count] = {start, end}
+		run_count += 1
+		start = end
+	}
+	testing.expect_value(t, run_count, 4)
+	testing.expect_value(t, runs, [4][2]int{{0, 2}, {2, 3}, {3, 5}, {5, 7}})
+
+	// All same direct chunk collapses into 1 dispatch pair.
+	same_chunks := [3]int{2, 2, 2}
+	same_groups, same_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], same_chunks[:], targets[:3])
+	testing.expect(t, same_ok)
+	testing.expect_value(t, same_groups, 1)
+
+	// All scratch collapses into 1 dispatch pair.
+	scratch_chunks := [3]int{-1, -2, -1}
+	scratch_groups, scratch_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], scratch_chunks[:], targets[:3])
+	testing.expect(t, scratch_ok)
+	testing.expect_value(t, scratch_groups, 1)
+	testing.expect_value(t, targets[0].chunk, -1)
+	testing.expect_value(t, targets[1].chunk, -1)
+	testing.expect_value(t, targets[2].chunk, -1)
+
+	// Empty input is a valid no-op.
+	empty_groups, empty_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, nil, nil, nil)
+	testing.expect(t, empty_ok)
+	testing.expect_value(t, empty_groups, 0)
+
+	// Bounds checks reject overflowing table_base, undersized targets, and > MAX_SLOTS.
+	_, bad_base := qwen4_vk_decode_graph_pack_stream_targets(table[:], 14, entries[:3], same_chunks[:], targets[:3])
+	testing.expect(t, !bad_base)
+	_, bad_targets := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], same_chunks[:], targets[:2])
+	testing.expect(t, !bad_targets)
+	too_many_chunks: [vk.TRANSFER_STREAM_MAX_SLOTS+1]int
+	too_many_entries: [vk.TRANSFER_STREAM_MAX_SLOTS+1]Qwen4_Vk_Hybrid_Batched_Entry
+	too_many_targets: [vk.TRANSFER_STREAM_MAX_SLOTS+1]Qwen4_Vk_Decode_Stream_Target
+	_, bad_count := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, too_many_entries[:], too_many_chunks[:], too_many_targets[:])
+	testing.expect(t, !bad_count)
+
+	// Non-contiguous entry indices with the same chunk split into separate runs.
+	gapped := [3]Qwen4_Vk_Decode_Stream_Target{
+		{entry = 4, chunk = 1},
+		{entry = 5, chunk = 1},
+		{entry = 7, chunk = 1},
+	}
+	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 0), 2)
+	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 2), 3)
+}

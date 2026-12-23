@@ -2256,6 +2256,11 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	shared_fused := layer_data.shared_fused_q8 && !shared_gate_lora && !shared_up_lora
 
 	// Phase 1.
+	direct_ffn := indirect && executor.decode_graph.direct_ffn_mixed
+	routed_sets := executor.batched_sets
+	if direct_ffn {
+		routed_sets = executor.decode_graph.batched_sets
+	}
 	if executor.hadamard_enabled {
 		if qwen4_hadamard_layer_gate_up(&cfg.hadamard, layer) {
 			qwen4_vk_hybrid_dispatch_hadamard(
@@ -2269,32 +2274,45 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 		}
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.moe_input})
 	}
-	qwen4_vk_hybrid_record_batched_gate_up(executor, command, layer, 1, executor.batched_sets, groups, args) or_return
+	qwen4_vk_hybrid_record_batched_gate_up(executor, command, layer, 1, routed_sets, groups, args) or_return
 	if layer_data.shared_gpu {
 		shared_ff := layer_data.shared_ff_len
+		bias_set := layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)]
+		gate_set := layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)]
+		up_set := layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)]
+		shared_fused_set := layer_data.shared_gate_up_set
+		shared_in := &executor.buffers.input
+		if direct_ffn {
+			shared := &executor.decode_graph.shared_sets[layer]
+			bias_set = shared.bias
+			gate_set = shared.gate
+			up_set = shared.up
+			shared_fused_set = shared.gate_up_q8
+			shared_in = &executor.trunk_buffers.ffn_mixed
+		}
 		qwen4_vk_hybrid_dispatch_gemv(
 			executor, command, Qwen4_Vk_Hybrid_Gemv.F32,
-			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Bias)], 1, width, 0,
+			bias_set, 1, width, 0,
 		) or_return
 		if shared_fused {
-			qwen4_vk_hybrid_dispatch_shared_gate_up(executor, command, layer) or_return
+			qwen4_vk_hybrid_dispatch_shared_gate_up(executor, command, layer, shared_fused_set) or_return
 			dispatches += 2 // shared bias + fused gate/up/SwiGLU
 		} else {
 			qwen4_vk_hybrid_dispatch_gemv(
 				executor, command, layer_data.gate_kernel,
-				layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)], shared_ff, width, 0,
+				gate_set, shared_ff, width, 0,
 			) or_return
 			qwen4_vk_hybrid_apply_lora(
 				executor, command, layer, .Ffn_Gate_Shexp,
-				&executor.buffers.input, 0, width, &executor.buffers.expert_gate, 0, shared_ff, 1,
+				shared_in, 0, width, &executor.buffers.expert_gate, 0, shared_ff, 1,
 			) or_return
 			qwen4_vk_hybrid_dispatch_gemv(
 				executor, command, layer_data.up_kernel,
-				layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Shared_Up)], shared_ff, width, 0,
+				up_set, shared_ff, width, 0,
 			) or_return
 			qwen4_vk_hybrid_apply_lora(
 				executor, command, layer, .Ffn_Up_Shexp,
-				&executor.buffers.input, 0, width, &executor.buffers.expert_up, 0, shared_ff, 1,
+				shared_in, 0, width, &executor.buffers.expert_up, 0, shared_ff, 1,
 			) or_return
 			dispatches += 3
 		}
@@ -2314,7 +2332,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	}
 
 	// Phase 2.
-	qwen4_vk_hybrid_record_batched_down(executor, command, layer, executor.batched_sets, groups, args) or_return
+	qwen4_vk_hybrid_record_batched_down(executor, command, layer, routed_sets, groups, args) or_return
 	if !layer_data.shared_gpu {
 		return .None
 	}
@@ -8288,14 +8306,17 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	); err != .None {
 		return err
 	}
-	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vk.cmd_barrier_buffers(
+		command, {&tb.ffn_mixed},
+		{.SHADER_WRITE}, {.TRANSFER_READ, .SHADER_READ},
+		{.COMPUTE_SHADER}, {.TRANSFER, .COMPUTE_SHADER},
+	)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
 	if copy_expert_input {
 		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &executor.buffers.input, 0, u64(cfg.embedding_length)*size_of(f32))
 		qwen4_vk_hybrid_cmd_copy_end(command, false)
 	}
 	if qwen4_router_on_gpu(executor.router_mode) {
-		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.ffn_mixed})
 		if err := qwen4_vk_hybrid_dispatch_gemv(
 			executor, command, qwen4_vk_hybrid_router_kernel(executor, layer),
 			layer_data.sets[int(Qwen4_Vk_Hybrid_Dense.Router)],
@@ -8424,9 +8445,10 @@ qwen4_vk_hybrid_dispatch_shared_gate_up :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
 	layer: int,
+	set_override: vulkan.DescriptorSet = 0,
 ) -> Qwen4_Vk_Hybrid_Error {
 	layer_data := &executor.layers[layer]
-	set := layer_data.shared_gate_up_set
+	set := set_override if set_override != 0 else layer_data.shared_gate_up_set
 	if set == 0 || !layer_data.shared_fused_q8 {
 		return .Invalid_Argument
 	}
