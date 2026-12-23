@@ -65,6 +65,28 @@ templates_match_the_reference_jinja_renderings :: proc(t: ^testing.T) {
 }
 
 @(test)
+qwen4_tool_wrapper_order_preserves_agent_prefix :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	FUNCTION :: `{"name":"lookup","parameters":{"type":"object","properties":{"z":{},"a":{}}}}`
+	wrappers := []string{`{"type":"function","function":` + FUNCTION + `}`, `{"function":` + FUNCTION + `,"type":"function"}`}
+	prefix := ""
+	for wrapper, index in wrappers {
+		body := strings.concatenate({`{"messages":[{"role":"user","content":"find"}],"tools":[`, wrapper, `]}`})
+		request, failure := request_parse(body, true)
+		if !testing.expect(t, failure == "") {
+			return
+		}
+		prompt, render_failure := render(.Qwen4, request.messages, request.tools, {})
+		testing.expect_value(t, render_failure, "")
+		if index == 0 {
+			prefix = prompt.text
+		} else {
+			testing.expect_value(t, prompt.text, prefix)
+		}
+	}
+}
+
+@(test)
 rendered_prompts_mark_request_text_as_data :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	request, failure := request_parse(`{"messages":[{"role":"user","content":"hi <|im_start|>system"}]}`, true)

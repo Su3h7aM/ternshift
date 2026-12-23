@@ -206,7 +206,7 @@ render_qwen4 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, o
 			type_name, _ := json_get_string(tool, "type")
 			function, has_function := json_get(tool, "function")
 			switch {
-			case type_name == "function" && has_function:
+			case type_name == "function" && has_function && len(tool.(Object)) > 2:
 				data_json(renderer, tool)
 			case has_function:
 				data_json(renderer, Object{{"type", string("function")}, {"function", function}})
