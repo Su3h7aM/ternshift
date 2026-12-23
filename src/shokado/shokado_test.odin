@@ -27,6 +27,42 @@ compile_repo_file :: proc(t: ^testing.T, relative: string, imports: [][]u8) -> (
 }
 
 @(test)
+test_assume_target_feature :: proc(t: ^testing.T) {
+	source := `
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	[[assume(cs.out[0] < 32)]];
+}
+`
+	module, diagnostics, err := compile_sbc("assume.bento", source)
+	defer delete(module)
+	defer delete(diagnostics)
+	if !testing.expectf(t, err == .None, "compile: %v\n%s", err, diagnostics) { return }
+	for enabled in ([?]bool{false, true}) {
+		flags := DEFAULT_FLAGS
+		if enabled { flags += {.Vk_Expect_Assume} }
+		bytes, messages, link_err := link_spirv({module}, {entry = "main", flags = flags})
+		defer delete(bytes)
+		defer delete(messages)
+		if !testing.expectf(t, link_err == .None, "link: %v\n%s", link_err, messages) { return }
+		validate_spirv(t, bytes, "vulkan1.2")
+		testing.expect_value(t, strings.contains(string(bytes), "SPV_KHR_expect_assume"), enabled)
+		words := ([^]u32)(raw_data(bytes))[:len(bytes)/size_of(u32)]
+		found := false
+		for offset := 5; offset < len(words); {
+			size := int(words[offset] >> 16)
+			if !testing.expect(t, size > 0) { return }
+			if words[offset] & 0xffff == 5630 { found = true }
+			offset += size
+		}
+		testing.expect_value(t, found, enabled)
+	}
+}
+
+@(test)
 test_parse_feature_override :: proc(t: ^testing.T) {
 	plain, ok := parse_feature_override("ArgmaxSpec.Finish=false")
 	testing.expect(t, ok)

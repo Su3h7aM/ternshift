@@ -431,6 +431,13 @@ parse_attribute :: proc(p: ^Parser) -> Node_Id {
 parse_attributed :: proc(p: ^Parser, rule: Rule) -> Node_Id {
 	doc, start := p.tok.doc, p.tok.start
 	attrs, exported := parse_attrs(p)
+	if rule == parse_statement_body && !exported && attrs.count == 1 && p.tok.kind == .Semi {
+		if attr, ok := p.ast.nodes[ast_list(p.ast, attrs)[0]].data.(Attr); ok && attr.name == "assume" {
+			if attr.args.count != 1 { fail(p, start, "'assume' takes one condition") }
+			advance(p)
+			return add(p, start, Expr_Stmt{expr = ast_list(p.ast, attr.args)[0], assume = true})
+		}
+	}
 	return attach_info(p, rule(p), start, Decl_Info{doc, attrs, exported})
 }
 
@@ -883,7 +890,7 @@ finish_simple :: proc(p: ^Parser, expr: Node_Id, terminated: bool) -> Node_Id {
 		value := parse_expr(p)
 		stmt = add(p, start, Assign{.Assign if kind == .Assign else compound_base(kind), expr, value})
 	} else {
-		stmt = add(p, start, Expr_Stmt{expr})
+		stmt = add(p, start, Expr_Stmt{expr = expr})
 	}
 	if terminated { expect(p, .Semi) }
 	end_node(p, stmt)

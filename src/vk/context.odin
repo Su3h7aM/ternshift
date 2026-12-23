@@ -67,6 +67,7 @@ Device_Caps :: struct {
 	shader_subgroup_rotate:            bool,
 	shader_subgroup_rotate_clustered:  bool,
 	shader_float_controls2:            bool,
+	shader_expect_assume:              bool,
 	shader_signed_zero_inf_nan_preserve_float32: bool,
 	maintenance5:                      bool,
 	maintenance6:                      bool,
@@ -640,9 +641,15 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		maintenance4_features.pNext = &zero_init_wg_features
 		features_2.pNext = &maintenance4_features
 	}
+	expect_assume := vulkan.PhysicalDeviceShaderExpectAssumeFeatures {
+		sType = .PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES,
+	}
 	if core_14 {
 		features_14.pNext = features_2.pNext
 		features_2.pNext = &features_14
+	} else if device_extension_supported(physical, vulkan.KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME) {
+		expect_assume.pNext = features_2.pNext
+		features_2.pNext = &expect_assume
 	}
 	if has_cooperative_matrix {
 		cooperative_matrix_features.pNext = features_2.pNext
@@ -709,6 +716,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.shader_subgroup_rotate = bool(features_14.shaderSubgroupRotate)
 	ctx.caps.shader_subgroup_rotate_clustered = bool(features_14.shaderSubgroupRotateClustered)
 	ctx.caps.shader_float_controls2 = bool(features_14.shaderFloatControls2)
+	ctx.caps.shader_expect_assume = bool(features_14.shaderExpectAssume) || bool(expect_assume.shaderExpectAssume)
 	ctx.caps.shader_signed_zero_inf_nan_preserve_float32 = bool(float_controls.shaderSignedZeroInfNanPreserveFloat32)
 	ctx.caps.maintenance5 = bool(features_14.maintenance5)
 	ctx.caps.maintenance6 = bool(features_14.maintenance6)
@@ -824,7 +832,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	core_13 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_3
 	core_14 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_4
 
-	extension_names: [9]cstring
+	extension_names: [10]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
@@ -903,6 +911,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		shaderSubgroupRotate          = b32(ctx.caps.shader_subgroup_rotate),
 		shaderSubgroupRotateClustered = b32(ctx.caps.shader_subgroup_rotate_clustered),
 		shaderFloatControls2          = b32(ctx.caps.shader_float_controls2),
+		shaderExpectAssume            = b32(ctx.caps.shader_expect_assume),
 		maintenance5                  = b32(ctx.caps.maintenance5),
 		maintenance6                  = b32(ctx.caps.maintenance6),
 		pushDescriptor                = b32(ctx.caps.push_descriptor),
@@ -915,6 +924,16 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		extension_count += 1
 	}
 
+	expect_assume := vulkan.PhysicalDeviceShaderExpectAssumeFeatures {
+		sType              = .PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES,
+		shaderExpectAssume = true,
+	}
+	if !core_14 && ctx.caps.shader_expect_assume {
+		expect_assume.pNext = features.pNext
+		features.pNext = &expect_assume
+		extension_names[extension_count] = vulkan.KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME
+		extension_count += 1
+	}
 	conditional_features := vulkan.PhysicalDeviceConditionalRenderingFeaturesEXT {
 		sType                = .PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
 		conditionalRendering = true,

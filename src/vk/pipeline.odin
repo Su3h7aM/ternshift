@@ -162,6 +162,9 @@ shader_gen_flags :: proc(caps: ^Device_Caps) -> Bento_Gen_Flags {
 	if caps.shader_float_controls2 {
 		flags += {.Vk_Float_Controls2}
 	}
+	if caps.shader_expect_assume {
+		flags += {.Vk_Expect_Assume}
+	}
 	if caps.shader_signed_zero_inf_nan_preserve_float32 {
 		flags += {.Vk_Signed_Zero_Inf_Nan_Preserve}
 	}

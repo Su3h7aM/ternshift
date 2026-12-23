@@ -643,7 +643,14 @@ emit_stmt :: proc(e: ^Emitter, id: Node_Id) {
 	case Let: emit_let(e, id, data)
 	case Const: emit_local_const(e, id, data)
 	case Assign: emit_assign(e, id, data)
-	case Expr_Stmt: emit_expr(e, data.expr)
+	case Expr_Stmt:
+		if data.assume {
+			cond := emit_expr_as(e, data.expr, e.c.b32_type)
+			locate(e, id)
+			emit(e, .ASSUME, 0, {cond})
+		} else {
+			emit_expr(e, data.expr)
+		}
 	case Return: emit_return(e, id, data)
 	case Jump: emit_jump(e, id, data)
 	case If: emit_if(e, id, data)

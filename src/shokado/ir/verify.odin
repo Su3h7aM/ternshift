@@ -881,6 +881,11 @@ verify_inst :: proc(state: ^Verify_State, cfg: Verify_CFG, check: ^Function_Chec
 			verify_error(state, inst.span, "return operands do not match the signature")
 		}
 		return
+	case .ASSUME:
+		if !shape_fits(types, operand_type(state.module, function, operands[0]), .BOOL, 1, 32) {
+			verify_error(state, inst.span, "assume requires a b32 condition")
+		}
+		return
 	case .IF, .IF_CONST:
 		condition := operand_type(state.module, function, operands[0])
 		if !is_scalar_type(types, condition) || !matches_kinds(types, condition, .BOOL) ||

@@ -134,6 +134,13 @@ check_stmt :: proc(c: ^Checker, id: Node_Id) {
 	case Const: check_local_const(c, id, data)
 	case Assign: check_assign(c, id, data)
 	case Expr_Stmt:
+		if data.assume {
+			ty := condition(c, data.expr, "'assume'")
+			if !is_poison(c, ty.type) && ty.type != c.b32_type {
+				error_at(c, data.expr, "'assume' requires b32")
+			}
+			return
+		}
 		ty := check_expr(c, data.expr)
 		if ty.lit != .None && !is_poison(c, ty.type) { error_at(c, id, "this expression has no effect") }
 	case Return: check_return(c, id, data)

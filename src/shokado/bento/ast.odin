@@ -192,7 +192,7 @@ Jump :: struct {kind: Jump_Kind}
 // Assign has op Assign for `=`, or the binary operator of a compound
 // assignment, such as Add for `+=`.
 Assign :: struct {op: Token_Kind, target, value: Node_Id}
-Expr_Stmt :: struct {expr: Node_Id}
+Expr_Stmt :: struct {expr: Node_Id, assume: bool}
 
 // Ident names a value, optionally with `![...]` generic arguments.
 Ident :: struct {name: string, args: Node_Range}

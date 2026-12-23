@@ -318,6 +318,7 @@ Op :: enum u16 {
 	CONTINUE = 313,
 	RETURN = 314,
 	KILL = 315,
+	ASSUME = 316,
 }
 
 Op_Typing :: enum u8 {
@@ -776,6 +777,7 @@ OP_INFO :: [Op]Op_Info{
 	.CONTINUE = {"continue", false, {.Impure}, 0, 1, 1, .CONTROL, .ANY, .EDGE, .REAL, .Thread, {.Vertex, .Fragment, .Compute}},
 	.RETURN = {"return", false, {.Impure}, 0, 0, 255, .RETURN, .ANY, .NONE, .REAL, .Thread, {.Vertex, .Fragment, .Compute}},
 	.KILL = {"kill", false, {.Impure}, 0, 0, 0, .CONTROL, .ANY, .NONE, .REAL, .Thread, {.Fragment}},
+	.ASSUME = {"assume", false, {.Impure}, 0, 1, 1, .ANY, .BOOL, .NONE, .REAL, .Thread, {.Vertex, .Fragment, .Compute}},
 }
 
 Intrinsic :: enum u8 {

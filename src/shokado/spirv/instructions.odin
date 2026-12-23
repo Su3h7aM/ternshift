@@ -26,10 +26,6 @@ Emit_Context :: struct {
 	local_size: ir.Local_Size,
 }
 
-// There is no ir.Op for OpArrayLength, OpAssumeTrueKHR or OpExpectKHR, so
-// those are emitted by the emit_array_length / emit_assume_true /
-// emit_expect helpers below instead of through emit_instruction.
-
 @(private)
 math_flags_of :: proc(ctx: ^Emit_Context, inst: ir.Inst) -> ir.Math_Flags {
 	inherited: ir.Math_Flags
@@ -1155,6 +1151,8 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 			emit_op(&ctx.writer.functions, 254, value)
 		}
 		return true
+	case .ASSUME:
+		return !ctx.writer.target.options.expect_assume || emit_assume_true(ctx, operands[0])
 	case .BARRIER, .FENCE:
 		return emit_barrier(ctx, inst, operands)
 	case .ATOMICLOAD,
