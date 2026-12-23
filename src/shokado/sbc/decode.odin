@@ -643,9 +643,10 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader, version: u32) -> Error {
 	_ = reserve(&mod.requirements, int(requirement_count))
 	for _ in 0 ..< int(requirement_count) {
 		requirement: ir.Requirement
-		switch Requirement_Target_Tag(rd_tag(r, 1)) {
+		switch Requirement_Target_Tag(rd_tag(r, 2)) {
 		case .Feature: requirement.target = ir.Feature_Id(rd_u32(r))
 		case .Function: requirement.target = ir.Func_Id(rd_u32(r))
+		case .Global: requirement.target = ir.Global_Id(rd_u32(r))
 		}
 		requirement.condition = ir.Const_Id(rd_u32(r))
 		requirement.clause = ir.Name_Id(rd_u32(r))

@@ -170,6 +170,9 @@ check_requirements :: proc(state: ^Specializer) -> bool {
 		case ir.Func_Id:
 			if len(state.instances[target]) == 0 { continue }
 			name = ir.function_get(module, target).name
+		case ir.Global_Id:
+			if remap.globals[target] == 0 { continue }
+			name = module.globals[int(target)-1].name
 		}
 		satisfied, known := boolean_literal(remap.target, remap_constant(remap, requirement.condition))
 		if !known || !satisfied {

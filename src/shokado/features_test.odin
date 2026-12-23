@@ -187,6 +187,59 @@ fn main(cs: Bindings) requires Pass.Enabled == true {
 	}
 }
 
+@(test)
+test_features_guarded_binding :: proc(t: ^testing.T) {
+	entry, compiled := features_compile(t, "guard.bento", `
+feature Spec { UseAux: b32 }
+struct Bindings {
+	[[storage(0)]] a: [array; _]u32,
+	[[storage(1), requires(Spec.UseAux)]] aux: [array; _]u32,
+	[[storage(2)]] out: [array; _]u32,
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	const if Spec.UseAux {
+		cs.out[0] = cs.a[0] + cs.aux[0];
+	} else {
+		cs.out[0] = cs.a[0];
+	}
+}
+`)
+	if !compiled { return }
+	defer delete(entry)
+	for enabled in ([?]string{"false", "true"}) {
+		opts := Link_Options{entry = "main", features = {{"", "Spec", "UseAux", enabled}}}
+		bytes, listing, ok := features_link(t, {entry}, opts, enabled)
+		if !ok { return }
+		defer delete(bytes)
+		defer delete(listing)
+		testing.expect(t, strings.contains(listing, " Binding 0\n"))
+		testing.expect(t, strings.contains(listing, " Binding 2\n"))
+		testing.expect(t, strings.contains(listing, " Binding 1\n") == (enabled == "true"))
+		testing.expect_value(t, strings.count(listing, " Binding "), 3 if enabled == "true" else 2)
+	}
+}
+
+@(test)
+test_features_disabled_binding_access :: proc(t: ^testing.T) {
+	entry, compiled := features_compile(t, "disabled.bento", `
+feature Spec { UseAux: b32 }
+struct Bindings {
+	[[storage(1), requires(Spec.UseAux)]] aux: [array; _]u32,
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) { cs.aux[0] = 1; }
+`)
+	if !compiled { return }
+	defer delete(entry)
+	bytes, diagnostics, err := link_spirv({entry}, {entry = "main", features = {{"", "Spec", "UseAux", "false"}}})
+	defer delete(bytes)
+	defer delete(diagnostics)
+	testing.expectf(t, err == .Specialize_Failed && strings.contains(diagnostics, "aux") &&
+		strings.contains(diagnostics, "requires Spec.UseAux") && strings.contains(diagnostics, "disabled.bento"),
+		"%v %s", err, diagnostics)
+}
+
 // 1. Independent compute entry point interfaces: two entries in one module
 // with different immediate layouts at offset 0, linked separately and both
 // exported as "main".

@@ -254,6 +254,9 @@ enc_exports :: proc(buf: ^[dynamic]u8, mod: ^ir.Module) {
 		case ir.Func_Id:
 			put_u8(buf, u8(Requirement_Target_Tag.Function))
 			put_u32(buf, u32(target))
+		case ir.Global_Id:
+			put_u8(buf, u8(Requirement_Target_Tag.Global))
+			put_u32(buf, u32(target))
 		}
 		put_u32(buf, u32(requirement.condition))
 		put_u32(buf, u32(requirement.clause))

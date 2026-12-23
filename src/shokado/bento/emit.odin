@@ -516,6 +516,10 @@ bind_fields :: proc(e: ^Emitter, param: Node_Id, type: ir.Type_Id) -> []Bound_Fi
 			continue
 		}
 		fields[at].global = ir.global_add(e.mod, global)
+		if requirement, guarded := e.r.field_requirements[attrs.requires]; guarded {
+			requirement.target = fields[at].global
+			append(&e.mod.requirements, requirement)
+		}
 		at += 1
 	}
 	e.bound[key] = fields

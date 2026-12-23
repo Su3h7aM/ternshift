@@ -103,6 +103,7 @@ Export_Target_Tag :: enum u8 {
 Requirement_Target_Tag :: enum u8 {
 	Feature = 0,
 	Function = 1,
+	Global = 2,
 }
 
 Local_Size_Tag :: enum u8 {

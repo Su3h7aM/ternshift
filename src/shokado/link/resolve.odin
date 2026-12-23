@@ -707,6 +707,7 @@ resolve_modules :: proc(inputs: []^ir.Module, options: Link_Options, output: ^ir
 				return false
 			case ir.Feature_Id: item.target = lookup(remap.features, target)
 			case ir.Func_Id: item.target = lookup(remap.functions, target)
+			case ir.Global_Id: item.target = lookup(remap.globals, target)
 			}
 			item.condition = remap_constant(&remap, requirement.condition)
 			item.clause = remap_name(&remap, requirement.clause)

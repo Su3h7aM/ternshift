@@ -22,7 +22,7 @@ Global :: struct {
 	span: Span_Id,
 }
 Feature :: struct {name: Name_Id, type: Type_Id, default_value: Const_Id, span: Span_Id}
-Requirement_Target :: union {Feature_Id, Func_Id}
+Requirement_Target :: union {Feature_Id, Func_Id, Global_Id}
 Requirement :: struct {
 	target: Requirement_Target,
 	condition: Const_Id,
@@ -133,6 +133,7 @@ valid_requirement :: proc(module: ^Module, requirement: Requirement) -> bool {
 	case nil: return false
 	case Feature_Id: if !valid_id(target, len(module.features)) { return false }
 	case Func_Id: if function_get(module, target) == nil { return false }
+	case Global_Id: if !valid_id(target, len(module.globals)) { return false }
 	}
 	if name_get(module, requirement.clause) == "" || (requirement.span != 0 && !valid_id(requirement.span, len(module.spans))) {
 		return false

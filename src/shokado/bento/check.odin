@@ -28,6 +28,7 @@ Sema_Result :: struct {
 	math: map[Node_Id]ir.Math_Flags, // by Fn, Block or entry body node
 	uniformity: map[Node_Id]ir.Uniformity, // the scope a region runs in
 	field_spaces: map[ir.Nominal_Id][]Maybe(ir.Address_Space), // where each field of a bound struct lives
+	field_requirements: map[Node_Id]ir.Requirement,
 	zero_init: map[Node_Id]bool, // workgroup lets declared with [[zero_init]]
 	ok: bool,
 }
@@ -110,6 +111,7 @@ check :: proc(ast: ^AST, diagnostics: ^ir.Diagnostics, options: Options = {}, al
 	result.math = make(map[Node_Id]ir.Math_Flags)
 	result.uniformity = make(map[Node_Id]ir.Uniformity)
 	result.field_spaces = make(map[ir.Nominal_Id][]Maybe(ir.Address_Space))
+	result.field_requirements = make(map[Node_Id]ir.Requirement)
 	result.zero_init = make(map[Node_Id]bool)
 
 	c := Checker {
@@ -183,6 +185,7 @@ Attrs :: struct {
 	ctx_kind: Maybe(ir.Context_Kind),
 	spec_id: Maybe(u32),
 	storage, constant, immediate, image, texture, sampler, location, attribute: Maybe(u32),
+	requires: Node_Id,
 	math: Maybe(ir.Math_Flags),
 	inline: Maybe(bool),
 	zero_init: bool,
@@ -217,6 +220,7 @@ attr_table := [?]struct {
 	{"location", {.Field}, 1, 1},
 	{"color", {.Field}, 1, 2},
 	{"storage", {.Field}, 1, 1},
+	{"requires", {.Field}, 1, 1},
 	{"constant", {.Field}, 1, 1},
 	{"immediate", {.Field}, 1, 1},
 	{"image", {.Field}, 1, 1},
@@ -308,6 +312,7 @@ attr_selector :: proc(c: ^Checker, arg: Node_Id) -> (name: string, ok: bool) {
 
 apply_attr :: proc(c: ^Checker, id: Node_Id, attr: Attr, args: []Node_Id, attrs: ^Attrs) {
 	switch attr.name {
+	case "requires": attrs.requires = args[0]
 	case "stage":
 		name, ok := attr_selector(c, args[0])
 		if !ok { return }
@@ -925,6 +930,13 @@ build_struct :: proc(c: ^Checker, id: Node_Id, data: Struct, identity: ir.Nomina
 		case Field:
 			attrs := parse_attrs(c, field.info.attrs, .Field)
 			type := resolve_type(c, field.type)
+			if attrs.requires != NIL {
+				if data.is_feature || field.requires != NIL {
+					error_at(c, attrs.requires, "use a single trailing 'requires' clause here")
+				} else {
+					check_requirement(c, attrs.requires, nil)
+				}
+			}
 			if field.requires != NIL && !data.is_feature {
 				requires := check_expr(c, field.requires, {want = c.b32_type})
 				if !is_poison(c, requires.type) && !is_bool_type(c, requires.type) && requires.lit != .Bool {
@@ -1181,12 +1193,17 @@ check_requirement :: proc(c: ^Checker, id: Node_Id, target: ir.Requirement_Targe
 		return
 	}
 	node := c.ast.nodes[id]
-	append(&c.module.requirements, ir.Requirement{
+	requirement := ir.Requirement{
 		target = target,
 		condition = const_id(c, condition.val, condition.type),
 		clause = ir.name_intern(c.module, c.ast.source[node.start:node.end]),
 		span = ir.span_add(c.module, ast_span(c.ast, id)),
-	})
+	}
+	if target == nil {
+		c.r.field_requirements[id] = requirement
+	} else {
+		append(&c.module.requirements, requirement)
+	}
 }
 
 // ---- functions ----
