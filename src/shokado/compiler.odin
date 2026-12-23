@@ -359,6 +359,9 @@ link_decoded :: proc(
 		entry = optimize_entry(&linked, entry, link.OPT_POST_LOWER, &collected)
 		if entry == 0 { return fail(&collected, allocator, .Lower_Failed) }
 	}
+	if !link.check_uniformity(&linked, entry, &collected) {
+		return fail(&collected, allocator, .Lower_Failed)
+	}
 	iface, iface_ok := link.build_entry_interface(&linked, entry, opts.export_name, opts.locator, &collected, allocator)
 	if !iface_ok { return fail(&collected, allocator, .Interface_Failed) }
 	defer free_interface(&iface, allocator)
