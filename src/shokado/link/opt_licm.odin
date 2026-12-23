@@ -21,6 +21,13 @@ opt_speculatable :: proc(mod: ^ir.Module, inst: ir.Inst, args: []ir.Operand) -> 
 			if count >= u64(ir.scalar_info(scalar).bits) { return false }
 		}
 		return len(counts) != 0
+	case .IBFE, .UBFE:
+		scalar, _ := opt_shape(mod, inst.type)
+		bit_width := u64(ir.scalar_info(scalar).bits)
+		offsets := opt_literal(mod, args[1])
+		counts := opt_literal(mod, args[2])
+		if len(offsets) != 1 || len(counts) != 1 { return false }
+		return offsets[0] <= bit_width && counts[0] <= bit_width - offsets[0]
 	case .CONVERT, .BITCAST:
 		from, inputs := opt_shape(mod, args[0].(ir.Type_Id))
 		to, outputs := opt_shape(mod, inst.type)

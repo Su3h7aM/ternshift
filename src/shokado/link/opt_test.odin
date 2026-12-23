@@ -557,3 +557,243 @@ test_opt_inline_forced_for_access_pointer_argument :: proc(t: ^testing.T) {
 	testing.expect(t, loops)
 	opt_test_verify(t, &mod)
 }
+
+@(test)
+test_opt_bfe_extraction :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	u32_t := ir.type_intern(&mod.types, ir.Scalar.U32)
+	i32_t := ir.type_intern(&mod.types, ir.Scalar.I32)
+	entry, b := opt_test_function(&mod, u32_t, {u32_t, i32_t})
+	params := ir.block_get(b.function, b.block).params
+	x, y := params[0].value, params[1].value
+	c4 := intern_lane(&mod, u32_t, 4)
+	c8 := intern_lane(&mod, u32_t, 8)
+	c20 := intern_lane(&mod, u32_t, 20)
+	c24 := intern_lane(&mod, u32_t, 24)
+	m4 := intern_lane(&mod, u32_t, 0xF)
+	m8 := intern_lane(&mod, u32_t, 0xFF)
+	ic24 := intern_lane(&mod, i32_t, 24)
+	ic28 := intern_lane(&mod, i32_t, 28)
+
+	// BAND(USHR(x, 4), 0xF) -> UBFE(x, 4, 4)
+	p1 := opt_test_emit(&b, .BAND, u32_t, {opt_test_emit(&b, .USHR, u32_t, {x, c4}), m4})
+	// Commuted: BAND(0xFF, USHR(x, 8)) -> UBFE(x, 8, 8)
+	p2 := opt_test_emit(&b, .BAND, u32_t, {m8, opt_test_emit(&b, .USHR, u32_t, {x, c8})})
+	// USHR(ISHL(x, 20), 24) -> UBFE(x, 4, 8)
+	p3 := opt_test_emit(&b, .USHR, u32_t, {opt_test_emit(&b, .ISHL, u32_t, {x, c20}), c24})
+	// ISHR(ISHL(y, 24), 28) -> IBFE(y, 4, 4)
+	p4_i := opt_test_emit(&b, .ISHR, i32_t, {opt_test_emit(&b, .ISHL, i32_t, {y, ic24}), ic28})
+	p4 := opt_test_emit(&b, .BITCAST, u32_t, {i32_t, p4_i})
+	// Guard: r < l must NOT rewrite to UBFE.
+	bad := opt_test_emit(&b, .USHR, u32_t, {opt_test_emit(&b, .ISHL, u32_t, {x, c24}), c20})
+
+	s1 := opt_test_emit(&b, .IADD, u32_t, {p1, p2})
+	s2 := opt_test_emit(&b, .IADD, u32_t, {p3, p4})
+	s3 := opt_test_emit(&b, .IADD, u32_t, {s1, s2})
+	ir.builder_terminate(&b, .RETURN, {opt_test_emit(&b, .IADD, u32_t, {s3, bad})})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .UBFE), 3)
+	testing.expect_value(t, opt_test_count(b.function, .IBFE), 1)
+	testing.expect_value(t, opt_test_count(b.function, .BAND), 0)
+	testing.expect_value(t, opt_test_count(b.function, .USHR), 1) // only bad
+	testing.expect_value(t, opt_test_count(b.function, .ISHL), 1) // only bad
+	testing.expect_value(t, opt_test_count(b.function, .ISHR), 0)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_pow2_strength_reduction :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	u32_t := ir.type_intern(&mod.types, ir.Scalar.U32)
+	i32_t := ir.type_intern(&mod.types, ir.Scalar.I32)
+	entry, b := opt_test_function(&mod, u32_t, {u32_t, i32_t})
+	params := ir.block_get(b.function, b.block).params
+	x, s := params[0].value, params[1].value
+
+	q := opt_test_emit(&b, .UDIV, u32_t, {x, intern_lane(&mod, u32_t, 16)})
+	r := opt_test_emit(&b, .UREM, u32_t, {x, intern_lane(&mod, u32_t, 16)})
+	m1 := opt_test_emit(&b, .IMUL, u32_t, {x, intern_lane(&mod, u32_t, 8)})
+	m2 := opt_test_emit(&b, .IMUL, u32_t, {intern_lane(&mod, u32_t, 4), x})
+	q1 := opt_test_emit(&b, .UDIV, u32_t, {x, intern_lane(&mod, u32_t, 1)})
+	r1 := opt_test_emit(&b, .UREM, u32_t, {x, intern_lane(&mod, u32_t, 1)})
+	// Non-power-of-2 stays UDIV.
+	qn := opt_test_emit(&b, .UDIV, u32_t, {x, intern_lane(&mod, u32_t, 3)})
+	// Signed positive pow2 reduces; INT_MIN stays IMUL.
+	sm := opt_test_emit(&b, .IMUL, i32_t, {s, intern_lane(&mod, i32_t, 8)})
+	smin := opt_test_emit(&b, .IMUL, i32_t, {s, intern_lane(&mod, i32_t, 0x80000000)})
+	sc := opt_test_emit(&b, .BITCAST, u32_t, {i32_t, opt_test_emit(&b, .IADD, i32_t, {sm, smin})})
+
+	acc := opt_test_emit(&b, .IADD, u32_t, {q, r})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, m1})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, m2})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, q1})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, r1})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, qn})
+	acc = opt_test_emit(&b, .IADD, u32_t, {acc, sc})
+	ir.builder_terminate(&b, .RETURN, {acc})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .UDIV), 1)
+	testing.expect_value(t, opt_test_count(b.function, .UREM), 0)
+	testing.expect_value(t, opt_test_count(b.function, .USHR), 1)
+	testing.expect_value(t, opt_test_count(b.function, .BAND), 1)
+	testing.expect_value(t, opt_test_count(b.function, .ISHL), 3)
+	testing.expect_value(t, opt_test_count(b.function, .IMUL), 1)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_aggregate_forwarding :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	f32_t := ir.type_intern(&mod.types, ir.Scalar.F32)
+	vec2_t := ir.type_intern(&mod.types, ir.Vector{f32_t, 2})
+	vec4_t := ir.type_intern(&mod.types, ir.Vector{f32_t, 4})
+	entry, b := opt_test_function(&mod, f32_t, {vec4_t, vec2_t, f32_t, f32_t})
+	params := ir.block_get(b.function, b.block).params
+	v4, v2, a, c := params[0].value, params[1].value, params[2].value, params[3].value
+
+	// Mixed vector construct: EXTRACT(CONSTRUCT(v2, a, c), 2) -> a
+	mixed := opt_test_emit(&b, .CONSTRUCT, vec4_t, {v2, a, c})
+	e_mixed := opt_test_emit(&b, .EXTRACT, f32_t, {mixed, ir.Literal_Operand(2)})
+	// INSERT chain: match through outer insert -> a
+	ins1 := opt_test_emit(&b, .INSERT, vec4_t, {v4, a, ir.Literal_Operand(1)})
+	ins2 := opt_test_emit(&b, .INSERT, vec4_t, {ins1, c, ir.Literal_Operand(2)})
+	e_match := opt_test_emit(&b, .EXTRACT, f32_t, {ins2, ir.Literal_Operand(1)})
+	// INSERT mismatch: peels both inserts down to v4
+	e_base := opt_test_emit(&b, .EXTRACT, f32_t, {ins2, ir.Literal_Operand(0)})
+
+	s := opt_test_emit(&b, .FADD, f32_t, {e_mixed, e_match})
+	ir.builder_terminate(&b, .RETURN, {opt_test_emit(&b, .FADD, f32_t, {s, e_base})})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Fold, .Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .CONSTRUCT), 0)
+	testing.expect_value(t, opt_test_count(b.function, .INSERT), 0)
+	testing.expect_value(t, opt_test_count(b.function, .EXTRACT), 1)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_fma_contraction :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	f32_t := ir.type_intern(&mod.types, ir.Scalar.F32)
+	vec4_t := ir.type_intern(&mod.types, ir.Vector{f32_t, 4})
+	entry, b := opt_test_function(&mod, f32_t, {f32_t, f32_t, f32_t, vec4_t})
+	params := ir.block_get(b.function, b.block).params
+	x, y, z, v := params[0].value, params[1].value, params[2].value, params[3].value
+
+	// Contract allowed on both sides (normal and commuted).
+	b.math, b.math_policy = {.Allow_Contract}, .Explicit_Flags
+	m1 := opt_test_emit(&b, .FMUL, f32_t, {x, y})
+	r1 := opt_test_emit(&b, .FADD, f32_t, {m1, z})
+	m2 := opt_test_emit(&b, .FMUL, f32_t, {y, z})
+	r2 := opt_test_emit(&b, .FADD, f32_t, {x, m2})
+	mv := opt_test_emit(&b, .FMUL, vec4_t, {v, v})
+	rv := opt_test_emit(&b, .FADD, vec4_t, {mv, v})
+	rv0 := opt_test_emit(&b, .EXTRACT, f32_t, {rv, ir.Literal_Operand(0)})
+
+	// Multi-use FMUL must NOT contract.
+	shared := opt_test_emit(&b, .FMUL, f32_t, {x, z})
+	u1 := opt_test_emit(&b, .FADD, f32_t, {shared, y})
+	u2 := opt_test_emit(&b, .FADD, f32_t, {shared, x})
+
+	// Strict FMUL must NOT contract even when FADD allows contract.
+	b.math_policy = .Explicit_Strict
+	strict_m := opt_test_emit(&b, .FMUL, f32_t, {x, y})
+	b.math, b.math_policy = {.Allow_Contract}, .Explicit_Flags
+	strict_r := opt_test_emit(&b, .FADD, f32_t, {strict_m, z})
+
+	// Sum without contracting the checks themselves.
+	b.math_policy = .Explicit_Strict
+	acc := opt_test_emit(&b, .FADD, f32_t, {r1, r2})
+	acc = opt_test_emit(&b, .FADD, f32_t, {acc, rv0})
+	acc = opt_test_emit(&b, .FADD, f32_t, {acc, u1})
+	acc = opt_test_emit(&b, .FADD, f32_t, {acc, u2})
+	ir.builder_terminate(&b, .RETURN, {opt_test_emit(&b, .FADD, f32_t, {acc, strict_r})})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .FMA), 3)
+	testing.expect_value(t, opt_test_count(b.function, .FMUL), 2) // shared + strict_m
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_readonly_load_cse :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	arr := ir.type_intern(&mod.types, ir.Array{word, u64(4)})
+	ro_ref := ir.type_intern(&mod.types, ir.Ref{arr, .Storage, .Read})
+	rw_ref := ir.type_intern(&mod.types, ir.Ref{word, .Storage, .Read_Write})
+	ro_elem_ref := ir.type_intern(&mod.types, ir.Ref{word, .Storage, .Read})
+
+	ro_buf := ir.global_add(&mod, {type = arr, binding = ir.Storage_Binding{0, 0}, access = .Read})
+	rw_buf := ir.global_add(&mod, {type = word, binding = ir.Storage_Binding{0, 1}, access = .Read_Write})
+	imm_buf := ir.global_add(&mod, {type = word, binding = ir.Immediate_Binding{0}, access = .Read})
+	const_buf := ir.global_add(&mod, {type = word, binding = ir.Constant_Binding{0, 2}, access = .Read})
+
+	entry, b := opt_test_function(&mod, word, {boolean})
+	cond := ir.block_get(b.function, b.block).params[0].value
+	ro_base := opt_test_emit(&b, .GLOBAL, ro_ref, {ro_buf})
+	rw_ptr := opt_test_emit(&b, .GLOBAL, rw_ref, {rw_buf})
+	imm_ptr := opt_test_emit(&b, .GLOBAL, ir.type_intern(&mod.types, ir.Ref{word, .Immediate, .Read}), {imm_buf})
+	const_ptr := opt_test_emit(&b, .GLOBAL, ir.type_intern(&mod.types, ir.Ref{word, .Constant, .Read}), {const_buf})
+
+	// Dominating read-only loads (through separate identical ACCESS chains, plus immediate & constant).
+	ro_p1 := opt_test_emit(&b, .ACCESS, ro_elem_ref, {ro_base, ir.Literal_Operand(1)})
+	ro_v1 := opt_test_emit(&b, .LOAD, word, {ro_p1})
+	imm_v1 := opt_test_emit(&b, .LOAD, word, {imm_ptr})
+	const_v1 := opt_test_emit(&b, .LOAD, word, {const_ptr})
+	rw_v1 := opt_test_emit(&b, .LOAD, word, {rw_ptr})
+	ir.builder_emit(&b, .BARRIER, 0, {.Workgroup, .Workgroup, .Sequential})
+	ro_p2 := opt_test_emit(&b, .ACCESS, ro_elem_ref, {ro_base, ir.Literal_Operand(1)})
+	ro_v2 := opt_test_emit(&b, .LOAD, word, {ro_p2})
+	imm_v2 := opt_test_emit(&b, .LOAD, word, {imm_ptr})
+	const_v2 := opt_test_emit(&b, .LOAD, word, {const_ptr})
+	rw_v2 := opt_test_emit(&b, .LOAD, word, {rw_ptr})
+
+	// Sibling branches load a different index from read-only storage: must NOT CSE across siblings.
+	left := ir.builder_block(&b)
+	right := ir.builder_block(&b)
+	merge := ir.builder_block(&b)
+	ir.builder_if(&b, cond, {target = left}, {target = right}, merge)
+	ir.builder_position(&b, left)
+	lp := opt_test_emit(&b, .ACCESS, ro_elem_ref, {ro_base, ir.Literal_Operand(2)})
+	lv := opt_test_emit(&b, .LOAD, word, {lp})
+	ir.builder_terminate(&b, .YIELD, edges = {{merge, {lv}}})
+	ir.builder_position(&b, right)
+	rp := opt_test_emit(&b, .ACCESS, ro_elem_ref, {ro_base, ir.Literal_Operand(2)})
+	rv := opt_test_emit(&b, .LOAD, word, {rp})
+	ir.builder_terminate(&b, .YIELD, edges = {{merge, {rv}}})
+	ir.builder_position(&b, merge)
+	branch_v := ir.builder_param(&b, word)
+
+	acc := opt_test_emit(&b, .IADD, word, {ro_v1, ro_v2})
+	acc = opt_test_emit(&b, .IADD, word, {acc, imm_v1})
+	acc = opt_test_emit(&b, .IADD, word, {acc, imm_v2})
+	acc = opt_test_emit(&b, .IADD, word, {acc, const_v1})
+	acc = opt_test_emit(&b, .IADD, word, {acc, const_v2})
+	acc = opt_test_emit(&b, .IADD, word, {acc, rw_v1})
+	acc = opt_test_emit(&b, .IADD, word, {acc, rw_v2})
+	ir.builder_terminate(&b, .RETURN, {opt_test_emit(&b, .IADD, word, {acc, branch_v})})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .CSE, .DCE}))
+	// 1 ro(idx 1) + 1 imm + 1 const + 2 rw + 2 sibling ro(idx 2) = 7 loads.
+	testing.expect_value(t, opt_test_count(b.function, .LOAD), 7)
+	opt_test_verify(t, &mod)
+}
