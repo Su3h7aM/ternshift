@@ -4,7 +4,7 @@ compile_kernel gemv_split
 link_gemv() {
   local name="$1" format="$2" op="$3" columns="${4:-M1}" geometry="${5:-Row4}"
   local entry=main
-  if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown|ExpertRows)$ ]]; then
+  if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown|ExpertRows|ExpertGateUp)$ ]]; then
     entry=aligned_k
   fi
   link_spv_variants "$name" --entry="$entry" \

@@ -85,6 +85,18 @@ fn dot_q8_strip(strip: Q8Strip, x: [array; 8]f32x4, acc: f32) -> f32 {
 	return std::fma(strip.scale, partial.x + partial.y + partial.z + partial.w, acc);
 }
 
+fn dot_unit_scalar(
+	weights: &storage [array; _]u32, base: u32, unit: u32,
+	x: [array; 8]f32x4, acc: f32, grid: &workgroup [array; const GRID_LEN]u32,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32,
+) -> f32 {
+	const if FMT == .Q8_0 {
+		return dot_q8_strip(load_q8_strip(weights, base, unit), x, acc);
+	} else {
+		return quant_decode::dot32(weights, base, unit, x, acc, grid, FMT, BLOCK_BYTES);
+	}
+}
+
 fn dot_unit(
 	weights: &storage [array; _]u32, base: u32, unit: u32,
 	x: [array; 8]f32x4, acc: f32x4, grid: &workgroup [array; const GRID_LEN]u32,
@@ -97,7 +109,7 @@ fn dot_unit(
 		let pair = quant_decode::unpack_bf16x8(quant_decode::load_u32x4(weights, (base >> 2) + unit * 4));
 		return std::fma(pair.v1, x[1], std::fma(pair.v0, x[0], acc));
 	} else const if FMT == .Q8_0 {
-		return f32x4 { dot_q8_strip(load_q8_strip(weights, base, unit), x, acc.x), 0.0, 0.0, 0.0 };
+		return f32x4 { dot_unit_scalar(weights, base, unit, x, acc.x, grid, FMT, BLOCK_BYTES), 0.0, 0.0, 0.0 };
 	} else const if VECTOR_K {
 		let block = base + (unit >> 3) * BLOCK_BYTES;
 		let lo = [array; 4]f32x4 { x[0], x[1], x[2], x[3] };
@@ -110,8 +122,7 @@ fn dot_unit(
 			return quant_decode::dot_q6_k_32_vec4(weights, block, unit & 7, lo, hi, acc);
 		}
 	} else {
-		let sum = quant_decode::dot32(weights, base, unit, x, acc.x, grid, FMT, BLOCK_BYTES);
-		return f32x4 { sum, 0.0, 0.0, 0.0 };
+		return f32x4 { dot_unit_scalar(weights, base, unit, x, acc.x, grid, FMT, BLOCK_BYTES), 0.0, 0.0, 0.0 };
 	}
 }
 
@@ -145,31 +156,44 @@ export fn strip(
 	const SECOND_BUFFER_AT: u32,
 ) -> [array; ROWS]f32 {
 	[[assume(step > 0)]];
-	let accum: [array; ROWS]f32x4;
-	const for let row: u32 = 0; row < ROWS; row += 1 {
-		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	}
-	let strip_count = limit;
-	for let unit: u32 = start; unit < strip_count; unit += step {
-		let input = activation_strip(x, x_base, unit, FMT);
+	const if (VECTOR_K && FMT != .Q8_0) || FMT == .F32 || FMT == .BF16 {
+		let accum: [array; ROWS]f32x4;
 		const for let row: u32 = 0; row < ROWS; row += 1 {
-			const if row < SECOND_BUFFER_AT {
-				accum[row] = dot_unit(weights, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES, VECTOR_K);
-			} else {
-				accum[row] = dot_unit(weights2, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES, VECTOR_K);
+			accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				const if row < SECOND_BUFFER_AT {
+					accum[row] = dot_unit(weights, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES, VECTOR_K);
+				} else {
+					accum[row] = dot_unit(weights2, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES, VECTOR_K);
+				}
 			}
 		}
-	}
-	let result: [array; ROWS]f32;
-	const for let row: u32 = 0; row < ROWS; row += 1 {
-		let sum = accum[row];
-		const if VECTOR_K || FMT == .F32 || FMT == .BF16 {
+		let result: [array; ROWS]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			let sum = accum[row];
 			result[row] = sum.x + sum.y + sum.z + sum.w;
-		} else {
-			result[row] = sum.x;
 		}
+		return result;
+	} else {
+		let accum: [array; ROWS]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			accum[row] = 0.0;
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				const if row < SECOND_BUFFER_AT {
+					accum[row] = dot_unit_scalar(weights, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES);
+				} else {
+					accum[row] = dot_unit_scalar(weights2, rows[row], unit, input, accum[row], grid, FMT, BLOCK_BYTES);
+				}
+			}
+		}
+		return accum;
 	}
-	return result;
 }
 
 // Activation strip for the fused HC pre-mix: reconstructs the normalized
@@ -366,44 +390,58 @@ export fn strip_aligned_k(
 	[[assume(step > 0)]];
 	[[assume((limit & 7) == 0)]];
 	let bases = rows * ((limit >> 3) * BLOCK_VECTORS) + weight_base;
-	let accum: [array; 4]f32x4;
-	const for let row: u32 = 0; row < 4; row += 1 {
-		accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	}
-	for let unit: u32 = start; unit < limit; unit += step {
-		let input = activation_strip(x, x_base, unit, FMT);
-		let sub = unit & 7;
-		let offset = (unit >> 3) * BLOCK_VECTORS;
+	const if FMT == .Q5_K {
+		let accum: [array; 4]f32x4;
 		const for let row: u32 = 0; row < 4; row += 1 {
-			let base = bases[row] + offset;
-			let slice: KSlice;
-			slice.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1);
-			slice.packed = weights[base + (BLOCK_VECTORS - 8) + sub];
-			const if FMT == .Q5_K {
-				slice.planes = weights[base + 1 + (sub & 1)];
-			} else {
-				slice.planes = u32x4 { 0, 0, 0, 0 };
-			}
-			const for let word: u32 = 0; word < 4; word += 1 {
-				let decoded = decode_k_word(slice, word, sub & 6, FMT);
-				const if FMT == .Q5_K {
+			accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			let sub = unit & 7;
+			let offset = (unit >> 3) * BLOCK_VECTORS;
+			const for let row: u32 = 0; row < 4; row += 1 {
+				let base = bases[row] + offset;
+				let slice = KSlice {
+					.packed = weights[base + (BLOCK_VECTORS - 8) + sub],
+					.planes = weights[base + 1 + (sub & 1)],
+					.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1),
+				};
+				const for let word: u32 = 0; word < 4; word += 1 {
+					let decoded = decode_k_word(slice, word, sub & 6, FMT);
 					accum[row] = quant_decode::accumulate_k_word_vec4(decoded, input[word], input[word + 4], accum[row]);
-				} else {
-					accum[row].x = quant_decode::accumulate_k_word_scalar(decoded, input[word], input[word + 4], accum[row].x);
 				}
 			}
 		}
-	}
-	let result: f32x4;
-	const for let row: u32 = 0; row < 4; row += 1 {
-		let sum = accum[row];
-		const if FMT == .Q5_K {
+		let result: f32x4;
+		const for let row: u32 = 0; row < 4; row += 1 {
+			let sum = accum[row];
 			result[row] = sum.x + sum.y + sum.z + sum.w;
-		} else {
-			result[row] = sum.x;
 		}
+		return result;
+	} else {
+		let accum: [array; 4]f32;
+		const for let row: u32 = 0; row < 4; row += 1 {
+			accum[row] = 0.0;
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			let sub = unit & 7;
+			let offset = (unit >> 3) * BLOCK_VECTORS;
+			const for let row: u32 = 0; row < 4; row += 1 {
+				let base = bases[row] + offset;
+				let slice = KSlice {
+					.packed = weights[base + (BLOCK_VECTORS - 8) + sub],
+					.planes = u32x4 { 0, 0, 0, 0 },
+					.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1),
+				};
+				const for let word: u32 = 0; word < 4; word += 1 {
+					let decoded = decode_k_word(slice, word, sub & 6, FMT);
+					accum[row] = quant_decode::accumulate_k_word_scalar(decoded, input[word], input[word + 4], accum[row]);
+				}
+			}
+		}
+		return f32x4 { accum[0], accum[1], accum[2], accum[3] };
 	}
-	return result;
 }
 
 fn fold_k_rows(
