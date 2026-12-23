@@ -19,10 +19,22 @@ export struct SoftmaxWeights4 {
 	weight: f32x4,
 }
 
+fn clamp_f16(value: f32) -> f32 {
+	let clamped = std::clamp(value, -65504.0, 65504.0);
+	return value == value ? clamped : 0.0;
+}
+
 // Online softmax (Milakov and Gimelshein, arXiv:1805.02867).
 export fn softmax_weights(peak: f32, score: f32) -> SoftmaxWeights {
-	let next = std::max(peak, score);
-	return SoftmaxWeights { next, merge_weight(peak, next), merge_weight(score, next) };
+	let safe_score = (score < std::uint_bits_to_float(0x7f800000)) ? score : -std::uint_bits_to_float(0x7f800000);
+	let delta = safe_score - peak;
+	let replaces = delta > 0.0;
+	let scale = std::exp(-std::abs(delta));
+	return SoftmaxWeights {
+		replaces ? safe_score : peak,
+		replaces ? scale : (peak == peak ? 1.0 : 0.0),
+		replaces ? 1.0 : (delta == delta ? scale : 0.0),
+	};
 }
 
 export fn softmax_weights4(peak: f32x4, score: f32x4) -> SoftmaxWeights4 {
@@ -38,7 +50,8 @@ export fn softmax_weights4(peak: f32x4, score: f32x4) -> SoftmaxWeights4 {
 }
 
 export fn merge_weight(peak: f32, merged_peak: f32) -> f32 {
-	return std::exp(peak - merged_peak);
+	let diff = peak - merged_peak;
+	return diff == diff ? std::exp(std::min(diff, 0.0)) : 0.0;
 }
 
 export fn tile_weight(peak: f32, merged_peak: f32) -> f32 {
@@ -719,8 +732,8 @@ export fn store_kv(
 		for let pair = lane; pair < (width >> 1); pair += 64 {
 			let dim = pair * 2;
 			let word = (cache_base >> 1) + pair;
-			keys[word] = std::pack_half2x16(f32x2 { row[dim], row[dim + 1] });
-			values[word] = std::pack_half2x16(f32x2 { value_source[value_base + dim], value_source[value_base + dim + 1] });
+			keys[word] = std::pack_half2x16(f32x2 { clamp_f16(row[dim]), clamp_f16(row[dim + 1]) });
+			values[word] = std::pack_half2x16(f32x2 { clamp_f16(value_source[value_base + dim]), clamp_f16(value_source[value_base + dim + 1]) });
 		}
 	} else {
 		for let dim = lane; dim < width; dim += 64 {

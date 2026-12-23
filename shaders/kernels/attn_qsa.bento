@@ -180,8 +180,12 @@ fn pool_score_cutoff(
 			let delta = remaining - prior;
 			let offset: u32 = delta <= a ? 0 : (delta <= a + b ? 1 : (delta <= a + b + c ? 2 : 3));
 			let skipped = prior + (offset == 0 ? 0 : (offset == 1 ? a : (offset == 2 ? a + b : a + b + c)));
-			let chosen = std::simdgroup_shuffle(bin - offset, selected_lane);
-			remaining -= std::simdgroup_shuffle(skipped, selected_lane);
+			let valid = selected_lane < 64;
+			let safe_lane = valid ? selected_lane : 0;
+			let chosen_cand = std::simdgroup_shuffle(bin - offset, safe_lane);
+			let skipped_cand = std::simdgroup_shuffle(skipped, safe_lane);
+			let chosen: u32 = valid ? chosen_cand : 0;
+			remaining -= valid ? skipped_cand : 0;
 			cutoff |= chosen << shift;
 		} else {
 			thread if lane == 0 {
@@ -346,13 +350,15 @@ fn index_key_f16_bits(value: f32) -> u32 {
 	let bits = std::float_bits_to_uint(value);
 	let sign_bit = (bits >> 16) & 0x8000;
 	let mag = bits & 0x7fffffff;
-	if mag >= 0x38800000 && mag < 0x47800000 {
+	if mag > 0x7f800000 {
+		return 0;
+	}
+	if mag >= 0x477fe000 {
+		return sign_bit | 0x7bff;
+	}
+	if mag >= 0x38800000 {
 		let rebased = mag - 0x38000000;
 		return sign_bit | ((rebased + 0xfff + ((rebased >> 13) & 1)) >> 13);
-	}
-	if mag >= 0x47800000 {
-		let nan_pay = mag > 0x7f800000 ? (0x200 | ((mag >> 13) & 0x3ff)) : 0;
-		return sign_bit | 0x7c00 | nan_pay;
 	}
 	if mag < 0x33000000 {
 		return sign_bit;
@@ -738,7 +744,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 						let q_slot = token * cs.pc.n_head + slot;
 						let out = q_slot * cs.pc.head_dim;
 						let gate = interleaved ? q_slot * q_stride + cs.pc.head_dim : out;
-						let inv_mass = 1.0 / partial.mass[head];
+						let inv_mass = partial.mass[head] > 0.0 ? (1.0 / partial.mass[head]) : 0.0;
 						let gv0 = interleaved ? cs.query_data[gate + dim] : cs.gate_or_index_projection[gate + dim];
 						let gv1 = interleaved ? cs.query_data[gate + dim + 1] : cs.gate_or_index_projection[gate + dim + 1];
 						let gv2 = interleaved ? cs.query_data[gate + dim + 128] : cs.gate_or_index_projection[gate + dim + 128];
@@ -799,7 +805,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				mass = std::fma(stats[index].y, weight, mass);
 				acc = std::fma(outputs[index], f32x4 { weight, weight, weight, weight }, acc);
 			}
-			let inv_mass = 1.0 / mass;
+			let inv_mass = mass > 0.0 ? (1.0 / mass) : 0.0;
 			let base = (token * cs.pc.n_head + head) * cs.pc.head_dim;
 			let gate = interleaved ? base * 2 + cs.pc.head_dim : base;
 			const for let slot: u32 = 0; slot < 4; slot += 1 {
@@ -889,7 +895,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				}
 			}
 
-			let inv_sum = 1.0 / rsum;
+			let inv_sum = rsum > 0.0 ? (1.0 / rsum) : 0.0;
 			let out0 = query_base + d0;
 			let out1 = query_base + d1;
 			let g0 = gate_base + d0;
@@ -937,7 +943,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			acc = std::fma(f32x4 { w, w, w, w }, vv, acc * corr);
 			rmax = weights.peak;
 		}
-		let inv_sum = 1.0 / rsum;
+		let inv_sum = rsum > 0.0 ? (1.0 / rsum) : 0.0;
 		let o0 = query_base + lane + 0;
 		let o1 = query_base + lane + 64;
 		let o2 = query_base + lane + 128;
@@ -1186,7 +1192,7 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 				rmax = weights.peak;
 			}
 		}
-		let inv_sum = 1.0 / rsum;
+		let inv_sum = rsum > 0.0 ? (1.0 / rsum) : 0.0;
 		let o0 = q_base + lane + 0;
 		let o1 = q_base + lane + 64;
 		let o2 = q_base + lane + 128;

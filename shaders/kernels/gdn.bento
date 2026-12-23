@@ -40,9 +40,19 @@ struct Bindings {
 const HEAD_DIM: u32 = 128;
 
 fn softplus(x: f32) -> f32 {
-	if x > 20.0 { return x; }
-	if x < -20.0 { return std::exp(x); }
-	return std::log(1.0 + std::exp(x));
+	let lo = std::log(1.0 + std::exp(std::max(x, -88.0)));
+	return x > 20.0 ? std::min(x, 1.0e20) : lo;
+}
+
+fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
+	let prod = a_log * softplus(raw_alpha);
+	let clamped = std::clamp(prod, -88.0, 0.0);
+	return prod == prod ? std::exp(clamped) : 0.0;
+}
+
+fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
+	let denom = sq + eps;
+	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;
 }
 
 fn load_state4(
@@ -143,9 +153,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					cs.snapshot[conv_snap_base + 1 * conv_channels + ch1] = h1_1;
 					cs.snapshot[conv_snap_base + 2 * conv_channels + ch1] = h2_1;
 				}
-				let scale = std::inverse_sqrt(subgroups::sum_row_64(a0 * a0 + a1 * a1, d, lane, lwave, &pred_sh) + cs.pc.eps);
-				cs.conv_input[row_in + ch0] = a0 * scale;
-				cs.conv_input[row_in + ch1] = a1 * scale;
+				let scale = safe_l2_scale(subgroups::sum_row_64(a0 * a0 + a1 * a1, d, lane, lwave, &pred_sh), cs.pc.eps);
+				cs.conv_input[row_in + ch0] = scale > 0.0 ? a0 * scale : 0.0;
+				cs.conv_input[row_in + ch1] = scale > 0.0 ? a1 * scale : 0.0;
 			}
 			cs.conv_state[0 * conv_channels + ch0] = h0_0;
 			cs.conv_state[1 * conv_channels + ch0] = h1_0;
@@ -236,7 +246,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 
 			let beta = norm_core::sigmoid(beta_raw);
-			let decay = std::exp(a_log * softplus(alpha_raw + bias));
+			let decay = gdn_decay(a_log, alpha_raw + bias);
 			s0 = s0 * decay; s1 = s1 * decay; s2 = s2 * decay; s3 = s3 * decay;
 			s4 = s4 * decay; s5 = s5 * decay; s6 = s6 * decay; s7 = s7 * decay;
 

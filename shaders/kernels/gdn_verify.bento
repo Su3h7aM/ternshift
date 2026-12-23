@@ -39,9 +39,19 @@ const WAVE_WIDTH: u32 = 64;
 const HEAD_DIM: u32 = 128;
 
 fn softplus(x: f32) -> f32 {
-	if x > 20.0 { return x; }
-	if x < -20.0 { return std::exp(x); }
-	return std::log(1.0 + std::exp(x));
+	let lo = std::log(1.0 + std::exp(std::max(x, -88.0)));
+	return x > 20.0 ? std::min(x, 1.0e20) : lo;
+}
+
+fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
+	let prod = a_log * softplus(raw_alpha);
+	let clamped = std::clamp(prod, -88.0, 0.0);
+	return prod == prod ? std::exp(clamped) : 0.0;
+}
+
+fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
+	let denom = sq + eps;
+	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;
 }
 
 fn convolve_gate(
@@ -128,12 +138,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			hist[1 * 256 + HEAD_DIM + d] = hist[2 * 256 + HEAD_DIM + d];
 			hist[2 * 256 + HEAD_DIM + d] = knew;
 		}
-		let q_scale = std::inverse_sqrt(subgroups::sum_row_64(qv0 * qv0 + qv1 * qv1, lane, lane, 0, &red) + cs.pc.eps);
-		let k_scale = std::inverse_sqrt(subgroups::sum_row_64(kv0 * kv0 + kv1 * kv1, lane, lane, 0, &red) + cs.pc.eps);
-		q_buf[t * HEAD_DIM + lane] = qv0 * q_scale;
-		q_buf[t * HEAD_DIM + lane + 64] = qv1 * q_scale;
-		k_buf[t * HEAD_DIM + lane] = kv0 * k_scale;
-		k_buf[t * HEAD_DIM + lane + 64] = kv1 * k_scale;
+		let q_scale = safe_l2_scale(subgroups::sum_row_64(qv0 * qv0 + qv1 * qv1, lane, lane, 0, &red), cs.pc.eps);
+		let k_scale = safe_l2_scale(subgroups::sum_row_64(kv0 * kv0 + kv1 * kv1, lane, lane, 0, &red), cs.pc.eps);
+		q_buf[t * HEAD_DIM + lane] = q_scale > 0.0 ? qv0 * q_scale : 0.0;
+		q_buf[t * HEAD_DIM + lane + 64] = q_scale > 0.0 ? qv1 * q_scale : 0.0;
+		k_buf[t * HEAD_DIM + lane] = k_scale > 0.0 ? kv0 * k_scale : 0.0;
+		k_buf[t * HEAD_DIM + lane + 64] = k_scale > 0.0 ? kv1 * k_scale : 0.0;
 	}
 
 	for let slot: u32 = 0; slot < 2; slot += 1 {
@@ -205,7 +215,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let gate_idx = (cs.pc.window_start + t) * 2 * cs.pc.n_v_heads + vh;
 				let beta = norm_core::sigmoid(cs.beta_alpha[gate_idx]);
-				let decay = std::exp(cs.ssm_a[vh] * softplus(cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]));
+				let decay = gdn_decay(cs.ssm_a[vh], cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]);
 				let pred: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 					let previous: f32 = 0.0;
