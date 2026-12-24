@@ -67,7 +67,7 @@ QWEN4_MTP_VK_ROWS_PER_LANE :: 4
 // allocated and written once per dispatch site, never reset or mutated while
 // in flight, and is reused until the state is destroyed.
 @(private)
-QWEN4_MTP_VK_MAX_SETS :: 160
+QWEN4_MTP_VK_MAX_SETS :: 256
 
 @(private)
 QWEN4_MTP_VK_MAX_BINDINGS :: 16
@@ -2216,6 +2216,11 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 	b.pool_keys, b.pool_scores, b.token_list = new_pool, new_scores, new_list
 	state.capacity = capacity
 	clear(&state.sets)
+	if reset_err := vk.descriptor_arena_reset(&state.ctx, &state.arena); reset_err != .None {
+		state.vk_error = reset_err
+		state.err = .Vulkan
+		return .Vulkan
+	}
 	return .None
 }
 
