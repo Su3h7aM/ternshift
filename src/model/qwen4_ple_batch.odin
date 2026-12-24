@@ -111,6 +111,24 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 	scratch^ = {}
 }
 
+qwen4_ple_fetch_rows :: proc(
+	cache: ^PLE_Cold_Cache,
+	scratch: ^Qwen4_Ple_Batch_Scratch,
+	rows: []u32,
+	out_embeddings: []f32,
+	pool: ^tensor.Thread_Pool = nil,
+) -> bool {
+	if scratch == nil || len(rows) > len(scratch.miss_rows) {
+		return false
+	}
+	tokens := scratch.miss_rows[:len(rows)]
+	for row, index in rows {
+		tokens[index] = i32(row)
+	}
+	_, _, _, ok := qwen4_ple_batch_fetch(cache, scratch, tokens, out_embeddings, pool)
+	return ok
+}
+
 // qwen4_ple_batch_fetch resolves the PLE embeddings of a whole batch in one
 // deduplicated, offset-sorted pass over `cache`, writing element `t` to
 // `out_embeddings[t * ple_dim : (t + 1) * ple_dim]` in the caller's order,
@@ -140,6 +158,7 @@ qwen4_ple_batch_fetch :: proc(
 	scratch: ^Qwen4_Ple_Batch_Scratch,
 	tokens: []i32,
 	out_embeddings: []f32,
+	pool: ^tensor.Thread_Pool = nil,
 ) -> (unique_rows: int, cache_hits: int, disk_reads: int, ok: bool) {
 	if cache == nil || scratch == nil {
 		return 0, 0, 0, false
@@ -215,7 +234,7 @@ qwen4_ple_batch_fetch :: proc(
 			row = scratch.unique_rows[cursor]
 			cursor += 1
 		}
-		if !ple_io_read(scratch, cache.table, rows) {
+		if !ple_io_read(scratch, cache.table, rows, pool) {
 			return unique_rows, cache_hits, disk_reads, false
 		}
 		for row, slot in rows {

@@ -8380,14 +8380,20 @@ qwen4_vk_hybrid_compute_ple_emb :: proc(
 		i64(cfg.ple.eos_token_id),
 		i64(cfg.ple.image_token_id),
 	)
-	dummy := [1]u32{0}
-	for head in 0 ..< heads {
-		row := int(s.ple_rows[head])
-		data, ok := ple_cold_cache_row(&ple.cache, row)
-		if !ok {
+	if executor.batch != nil && len(executor.batch.ple_scratch.pairs) >= heads {
+		if !qwen4_ple_fetch_rows(&ple.cache, &executor.batch.ple_scratch, s.ple_rows[:heads], s.ple_emb[:heads*dim]) {
 			return .Unsupported_Weights
 		}
-		cpu.qwen4_ple_embed_rows(s.ple_emb[head*dim:(head+1)*dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
+	} else {
+		dummy := [1]u32{0}
+		for head in 0 ..< heads {
+			row := int(s.ple_rows[head])
+			data, ok := ple_cold_cache_row(&ple.cache, row)
+			if !ok {
+				return .Unsupported_Weights
+			}
+			cpu.qwen4_ple_embed_rows(s.ple_emb[head*dim:(head+1)*dim], data, ple.cache.table.dtype, dummy[:], 1, dim)
+		}
 	}
 	mem.copy(executor.trunk_buffers.ple_emb_buf.mapped, raw_data(s.ple_emb[:heads*dim]), heads*dim*size_of(f32))
 	return .None

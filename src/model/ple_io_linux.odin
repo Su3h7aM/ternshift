@@ -46,10 +46,10 @@ ple_io_ring_read :: proc(state: ^Ple_IO_Ring, window: ^Ple_IO_Window) -> (ok, ha
 	ring := &state.ring
 	fd := linux.Fd(os.fd(shard.file))
 	base := shard.data_offset + info.offset
-	for row, slot in window.rows {
-		start := slot * table.row_bytes
-		dst := window.raw[start:start + table.row_bytes]
-		offset := base + u64(row) * u64(table.row_bytes)
+	for first, slot in window.run_first[:window.run_count] {
+		start := first * table.row_bytes
+		dst := window.raw[start:start + window.run_len[slot] * table.row_bytes]
+		offset := base + u64(window.rows[first]) * u64(table.row_bytes)
 		if _, queued := uring.read(ring, u64(slot), fd, dst, offset); !queued {
 			ple_io_ring_destroy(state)
 			return false, false
@@ -65,8 +65,8 @@ ple_io_ring_read :: proc(state: ^Ple_IO_Ring, window: ^Ple_IO_Window) -> (ok, ha
 			break
 		}
 	}
-	pending := len(window.rows) - int(uring.sq_ready(ring))
-	incomplete := pending != len(window.rows)
+	pending := window.run_count - int(uring.sq_ready(ring))
+	incomplete := pending != window.run_count
 	failed := false
 	completions: [PLE_IO_DEPTH]linux.IO_Uring_CQE
 	wait := u32(1)
@@ -78,7 +78,7 @@ ple_io_ring_read :: proc(state: ^Ple_IO_Ring, window: ^Ple_IO_Window) -> (ok, ha
 		}
 		pending -= int(count)
 		for event in completions[:count] {
-			if event.res <= 0 || int(event.res) > table.row_bytes {
+			if event.res <= 0 || int(event.res) > window.run_len[event.user_data] * table.row_bytes {
 				failed = true
 				continue
 			}
@@ -89,10 +89,11 @@ ple_io_ring_read :: proc(state: ^Ple_IO_Ring, window: ^Ple_IO_Window) -> (ok, ha
 		ple_io_ring_destroy(state)
 		return false, failed
 	}
-	for count, slot in window.read[:len(window.rows)] {
-		if count < table.row_bytes {
+	for count, slot in window.read[:window.run_count] {
+		size := window.run_len[slot] * table.row_bytes
+		if count < size {
 			ple_io_pread(slot, slot + 1, 0, window)
-			if window.read[slot] != table.row_bytes {
+			if window.read[slot] != size {
 				return false, true
 			}
 		}

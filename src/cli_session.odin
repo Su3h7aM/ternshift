@@ -694,7 +694,7 @@ open_session :: proc(
 		}
 
 		if selected_device == .Cpu {
-			if failure := open_qwen4_cpu_engine(session, positions, resources.threads); failure != "" {
+			if failure := open_qwen4_cpu_engine(session, positions, resources.threads, resources.ram_budget_bytes); failure != "" {
 				fmt.eprintfln("ternshift: %s", failure)
 				return nil, false
 			}
@@ -703,6 +703,7 @@ open_session :: proc(
 			positions,
 			resources.threads,
 			qwen4_vk_vram_budget_for(resources),
+			resources.ram_budget_bytes,
 			vk_profile,
 			resources.gpu.low_priority,
 			mtp_reserve,
@@ -714,7 +715,7 @@ open_session :: proc(
 				return nil, false
 			}
 			fmt.eprintfln("ternshift: Vulkan unavailable (%s), using the CPU for Qwen4", failure)
-			if fallback := open_qwen4_cpu_engine(session, positions, resources.threads); fallback != "" {
+			if fallback := open_qwen4_cpu_engine(session, positions, resources.threads, resources.ram_budget_bytes); fallback != "" {
 				fmt.eprintfln("ternshift: %s", fallback)
 				return nil, false
 			}
@@ -980,12 +981,12 @@ open_vk_engine :: proc(
 // of `budget` positions. It returns an empty string on success; on failure every
 // part already allocated is released and the message names the stage.
 @(private)
-open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int) -> (failure: string) {
+open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int, ram_budget_bytes: u64 = 0) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Cpu_Engine)
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 CPU engine: %v", allocation_err)
 	}
-	state, state_err := model.qwen4_state_init(&session.qwen4, budget)
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget, model.ple_cold_cache_bytes_for(ram_budget_bytes))
 	if state_err != .None {
 		free(engine)
 		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))
@@ -1045,6 +1046,7 @@ open_qwen4_vk_engine :: proc(
 	budget: int,
 	threads: int,
 	vram_budget_bytes: u64,
+	ram_budget_bytes: u64,
 	profile: bool,
 	low_priority: bool,
 	mtp_reserve: u64,
@@ -1054,7 +1056,7 @@ open_qwen4_vk_engine :: proc(
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
 	}
-	state, state_err := model.qwen4_state_init(&session.qwen4, budget)
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget, model.ple_cold_cache_bytes_for(ram_budget_bytes))
 	if state_err != .None {
 		free(engine)
 		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))

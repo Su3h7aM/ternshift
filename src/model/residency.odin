@@ -8,6 +8,19 @@ import tensor "../tensor"
 // PLE_COLD_CACHE_DEFAULT_BYTES is the default bound of the L3 per-layer
 // embedding row cache: 64 MiB, i.e. 932067 IQ4_NL rows of 72 bytes.
 PLE_COLD_CACHE_DEFAULT_BYTES :: u64(64 << 20)
+PLE_COLD_CACHE_MIN_BYTES :: u64(64 << 20)
+PLE_COLD_CACHE_MAX_BYTES :: u64(256 << 20)
+
+ple_cold_cache_bytes_for :: proc(ram_budget_bytes: u64) -> int {
+	if ram_budget_bytes == 0 {
+		return int(PLE_COLD_CACHE_DEFAULT_BYTES)
+	}
+	return int(clamp(ram_budget_bytes / 32, PLE_COLD_CACHE_MIN_BYTES, PLE_COLD_CACHE_MAX_BYTES))
+}
+
+RESIDENCY_SKETCH_COUNTERS :: 16384
+RESIDENCY_SKETCH_HALVE_WINDOW :: u64(8192)
+RESIDENCY_PREFILL_MIN_SKETCH :: u32(2)
 
 // RESIDENCY_HEADROOM_BYTES is held back from the VRAM budget on top of the dense
 // weights and the KV/SSM caches, so allocator fragmentation and driver
@@ -556,6 +569,9 @@ Residency_Manager :: struct {
 	spare_plus_one:          int,
 	slab_for_expert:         []i32,
 	access:                  []Expert_Access_Stat,
+	sketch:                  []u8,
+	sketch_window:           u64,
+	sketch_total:            u64,
 	slabs:                   []Expert_Slab,
 	decode_layers:           []Residency_Decode_Layer,
 	warm_start:              bool,
@@ -634,6 +650,11 @@ residency_manager_init :: proc(
 		return .Out_Of_Memory
 	}
 	built.access = access
+	sketch, sketch_err := make([]u8, RESIDENCY_SKETCH_COUNTERS / 2, allocator, loc)
+	if sketch_err != nil {
+		return .Out_Of_Memory
+	}
+	built.sketch = sketch
 	decode_layers, layer_err := make([]Residency_Decode_Layer, layer_count, allocator, loc)
 	if layer_err != nil {
 		return .Out_Of_Memory
@@ -666,11 +687,43 @@ residency_manager_destroy :: proc(manager: ^Residency_Manager, loc := #caller_lo
 	allocator := manager.allocator
 	delete(manager.slab_for_expert, allocator, loc)
 	delete(manager.access, allocator, loc)
+	delete(manager.sketch, allocator, loc)
 	delete(manager.slabs, allocator, loc)
 	delete(manager.decode_layers, allocator, loc)
 	delete(manager.pools, loc)
 	delete(manager.layer_pools, allocator, loc)
 	manager^ = {}
+}
+
+@(private)
+residency_sketch_slot :: proc(manager: ^Residency_Manager, layer, expert: int) -> (slot: int, shift: uint) {
+	index := (layer * manager.expert_count + expert) & (RESIDENCY_SKETCH_COUNTERS - 1)
+	return index >> 1, uint(index & 1) * 4
+}
+
+residency_sketch_count :: proc(manager: ^Residency_Manager, layer, expert: int) -> u32 {
+	slot, shift := residency_sketch_slot(manager, layer, expert)
+	return u32(manager.sketch[slot] >> shift) & 15
+}
+
+residency_sketch_add :: proc(manager: ^Residency_Manager, layer, expert: int, count: u32 = 1) {
+	slot, shift := residency_sketch_slot(manager, layer, expert)
+	manager.sketch_total += u64(count)
+	remaining := u64(count)
+	for remaining > 0 {
+		step := min(remaining, RESIDENCY_SKETCH_HALVE_WINDOW - manager.sketch_window)
+		current := (manager.sketch[slot] >> shift) & 15
+		manager.sketch[slot] += u8(min(step, u64(15 - current))) << shift
+		manager.sketch_window += step
+		remaining -= step
+		if manager.sketch_window < RESIDENCY_SKETCH_HALVE_WINDOW {
+			break
+		}
+		for &packed in manager.sketch {
+			packed = (packed >> 1) & 0x77
+		}
+		manager.sketch_window = 0
+	}
 }
 
 // residency_record_access feeds one routed expert selection into the placement
@@ -691,6 +744,7 @@ residency_record_access :: proc(
 	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
 		return .Miss
 	}
+	residency_sketch_add(manager, layer, expert)
 	if step != manager.step {
 		manager.step = step
 		manager.promotions_this_step = 0
@@ -1205,6 +1259,7 @@ residency_prefill_lookup :: proc(manager: ^Residency_Manager, layer, expert: int
 	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count || count == 0 {
 		return .Miss
 	}
+	residency_sketch_add(manager, layer, expert, count)
 	manager.access[layer*manager.expert_count+expert].touched = true
 	slab := residency_slab_for(manager, layer, expert)
 	if slab < 0 {
@@ -1228,7 +1283,9 @@ residency_prefill_admit :: proc(
 	if count == 0 || count < manager.promote_min_hits || manager.total_slabs == 0 {
 		return false
 	}
-	if manager.slab_for_expert[layer*manager.expert_count+expert] == RESIDENCY_UPLOAD_PENDING {
+	full_residency := residency_capacity(manager) >= len(manager.slab_for_expert)
+	if manager.slab_for_expert[layer*manager.expert_count+expert] != -1 ||
+	   (!full_residency && residency_sketch_count(manager, layer, expert) < RESIDENCY_PREFILL_MIN_SKETCH) {
 		return false
 	}
 	floor := manager.warm_start ? residency_decode_floor(manager) : 0

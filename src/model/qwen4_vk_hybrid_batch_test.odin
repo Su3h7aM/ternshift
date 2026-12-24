@@ -2644,6 +2644,8 @@ test_qwen4_vk_hybrid_batch_defers_staging_promoted_experts :: proc(t: ^testing.T
 	if !testing.expect(t, qwen4_batch_routes_build(&batch.routes, 1, []i32{1, 3}, []f32{0.25, 0.75})) {
 		return
 	}
+	residency_sketch_add(&executor.residency, 0, 1)
+	residency_sketch_add(&executor.residency, 0, 3)
 	gpu_entries, cpu_entries, err := qwen4_vk_hybrid_batch_moe_split(&executor, &batch, 0, true)
 	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
 	testing.expect_value(t, gpu_entries, 2)

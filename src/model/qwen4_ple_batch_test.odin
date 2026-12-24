@@ -14,6 +14,52 @@ import tensor "../tensor"
 @(private)
 PLE_BATCH_TEST_ROWS :: 64
 
+@(test)
+test_qwen4_ple_fetch_rows :: proc(t: ^testing.T) {
+	file, table, path, opened := ple_batch_setup(t, "ternshift_ple_decode.gguf")
+	if !opened {
+		delete(path)
+		return
+	}
+	defer ple_batch_teardown(file, path)
+	rows := [16]u32{32, 3, 1, 2, 3, 9, 11, 10, 31, 32, 40, 42, 43, 41, 60, 1}
+	tokens: [len(rows)]i32
+	for row, index in rows {
+		tokens[index] = i32(row)
+	}
+	want, got: [len(rows) * 128]f32
+	if !ple_batch_reference(t, table, tokens[:], want[:]) {
+		return
+	}
+	cache: PLE_Cold_Cache
+	if !testing.expect(t, ple_cold_cache_init(&cache, table, len(rows) * table.row_bytes) == .None) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+	scratch: Qwen4_Ple_Batch_Scratch
+	if !testing.expect(t, qwen4_ple_batch_init(&scratch, len(rows)) == .None) {
+		return
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+	pool: tensor.Thread_Pool
+	if !testing.expect(t, tensor.thread_pool_init(&pool, 2) == .None) {
+		return
+	}
+	defer tensor.thread_pool_destroy(&pool)
+	when ODIN_OS == .Linux {
+		ple_io_ring_destroy(&scratch.io.async)
+	}
+	_, hit := ple_cold_cache_row(&cache, 9)
+	testing.expect(t, hit)
+	testing.expect(t, qwen4_ple_fetch_rows(&cache, &scratch, rows[:], got[:], &pool))
+	testing.expect(t, ple_batch_expect_bits(t, got[:], want[:]))
+	testing.expect_value(t, cache.misses, u64(13))
+	testing.expect_value(t, cache.hits, u64(1))
+	for row, index in ([?]i32{1, 2, 3, 10, 11, 31, 32, 40, 41, 42, 43, 60}) {
+		testing.expect_value(t, scratch.miss_rows[index], row)
+	}
+}
+
 // ple_batch_put_u32 appends one little-endian u32 to a synthetic GGUF image.
 @(private)
 ple_batch_put_u32 :: proc(data: ^[dynamic]u8, value: u32) {

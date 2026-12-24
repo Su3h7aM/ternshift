@@ -582,6 +582,56 @@ residency_verify_disabled_ring_releases_failed_promotion :: proc(t: ^testing.T) 
 }
 
 @(test)
+residency_cache_budget :: proc(t: ^testing.T) {
+	testing.expect_value(t, ple_cold_cache_bytes_for(0), int(PLE_COLD_CACHE_DEFAULT_BYTES))
+	testing.expect_value(t, ple_cold_cache_bytes_for(1), 64 << 20)
+	testing.expect_value(t, ple_cold_cache_bytes_for(4 << 30), 128 << 20)
+	testing.expect_value(t, ple_cold_cache_bytes_for(8 << 30), 256 << 20)
+	testing.expect_value(t, ple_cold_cache_bytes_for(max(u64)), 256 << 20)
+}
+
+@(test)
+residency_sketch_decay :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 1, 8)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	residency_sketch_add(&manager, 0, 0, 31)
+	residency_sketch_add(&manager, 0, 1, 5)
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 0), u32(15))
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 1), u32(5))
+	residency_sketch_add(&manager, 0, 2, u32(RESIDENCY_SKETCH_HALVE_WINDOW) - 35)
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 0), u32(7))
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 1), u32(2))
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 2), u32(8))
+	testing.expect_value(t, manager.sketch_window, u64(1))
+	testing.expect_value(t, manager.sketch_total, RESIDENCY_SKETCH_HALVE_WINDOW + 1)
+}
+
+@(test)
+residency_prefill_resists_scan :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&manager, 2, 1, 64)) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 1
+	testing.expect_value(t, residency_record_access(&manager, 0, 0, 1), Residency_Access.Promoted)
+	testing.expect_value(t, residency_sketch_count(&manager, 0, 0), u32(1))
+	for expert in 1 ..< 64 {
+		_ = residency_prefill_lookup(&manager, 0, expert, 1)
+		testing.expect(t, !residency_prefill_admit(&manager, 0, expert, 1, 0))
+	}
+	for expert in 1 ..< 3 {
+		_ = residency_prefill_lookup(&manager, 0, expert, 1)
+		testing.expect(t, residency_prefill_admit(&manager, 0, expert, 1, 0))
+	}
+	testing.expect_value(t, manager.evictions, u64(1))
+	testing.expect(t, residency_slab_for(&manager, 0, 0) >= 0)
+}
+
+@(test)
 residency_decode_adopts_prefill_slabs_within_layer_floor :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {
@@ -593,6 +643,8 @@ residency_decode_adopts_prefill_slabs_within_layer_floor :: proc(t: ^testing.T) 
 	}
 	defer residency_manager_destroy(&manager)
 	manager.promote_min_hits = 2
+	_ = residency_prefill_lookup(&manager, 0, 0, 10)
+	_ = residency_prefill_lookup(&manager, 0, 1, 10)
 	testing.expect(t, residency_prefill_admit(&manager, 0, 0, 10, 3))
 	testing.expect(t, residency_prefill_admit(&manager, 0, 1, 10, 3))
 	testing.expect_value(t, manager.access[0].hits, u32(0))

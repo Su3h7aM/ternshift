@@ -5,6 +5,7 @@ import gguf "../gguf"
 import tensor "../tensor"
 
 PLE_IO_DEPTH :: 64
+PLE_IO_RUN_MAX_BYTES :: 64 << 10
 
 when ODIN_OS != .Linux {
 	Ple_IO_Ring :: struct {}
@@ -12,7 +13,6 @@ when ODIN_OS != .Linux {
 
 Ple_IO :: struct {
 	raw:   []u8,
-	pool:  ^tensor.Thread_Pool,
 	async: Ple_IO_Ring,
 }
 
@@ -22,6 +22,9 @@ Ple_IO_Window :: struct {
 	rows:  []i32,
 	raw:   []u8,
 	read:  [PLE_IO_DEPTH]int,
+	run_first: [PLE_IO_DEPTH]int,
+	run_len: [PLE_IO_DEPTH]int,
+	run_count: int,
 }
 
 @(private)
@@ -29,19 +32,35 @@ ple_io_destroy :: proc(state: ^Ple_IO, allocator: mem.Allocator) {
 	when ODIN_OS == .Linux {
 		ple_io_ring_destroy(&state.async)
 	}
-	if state.pool != nil {
-		tensor.thread_pool_destroy(state.pool)
-		free(state.pool, allocator)
-	}
 	delete(state.raw, allocator)
 }
 
 @(private)
-ple_io_read :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, table: Cold_Tensor_Ref, rows: []i32) -> bool {
+ple_io_runs :: proc(window: ^Ple_IO_Window) {
+	limit := max(1, PLE_IO_RUN_MAX_BYTES / window.table.row_bytes)
+	window.run_count = 0
+	for row, index in window.rows {
+		if index == 0 || row - 1 != window.rows[index-1] || window.run_len[window.run_count-1] >= limit {
+			window.run_first[window.run_count] = index
+			window.run_len[window.run_count] = 0
+			window.run_count += 1
+		}
+		window.run_len[window.run_count-1] += 1
+	}
+}
+
+@(private)
+ple_io_read :: proc(
+	scratch: ^Qwen4_Ple_Batch_Scratch,
+	table: Cold_Tensor_Ref,
+	rows: []i32,
+	pool: ^tensor.Thread_Pool = nil,
+) -> bool {
 	state := &scratch.io
 	width := table.row_bytes
 	depth := min(PLE_IO_DEPTH, scratch.max_tokens)
-	if width > max(int) / depth || u64(rows[len(rows)-1]) >= table.info.nbytes / u64(width) {
+	if len(rows) == 0 || len(rows) > depth || width <= 0 ||
+	   width > max(int) / depth || u64(rows[len(rows)-1]) >= table.info.nbytes / u64(width) {
 		return false
 	}
 	if len(state.raw) < width * depth {
@@ -53,27 +72,18 @@ ple_io_read :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, table: Cold_Tensor_Ref, r
 		state.raw = raw
 	}
 	window := Ple_IO_Window{table = table, rows = rows, raw = state.raw}
+	ple_io_runs(&window)
 	when ODIN_OS == .Linux {
-		if len(rows) >= 8 {
+		if window.run_count >= 4 {
 			ok, handled := ple_io_ring_read(&state.async, &window)
 			if handled {
 				return ok
 			}
 		}
 	}
-	if len(rows) >= 16 && state.pool == nil {
-		state.pool = new(tensor.Thread_Pool, scratch.allocator)
-		if state.pool != nil {
-			if tensor.thread_pool_init(state.pool, 4, scratch.allocator) != .None {
-				free(state.pool, scratch.allocator)
-				state.pool = nil
-			}
-		}
-	}
-	pool := len(rows) >= 16 ? state.pool : nil
-	tensor.parallel_for(pool, len(rows), rawptr(&window), ple_io_pread)
-	for count in window.read[:len(rows)] {
-		if count != width {
+	tensor.parallel_for(pool, window.run_count, rawptr(&window), ple_io_pread)
+	for count, slot in window.read[:window.run_count] {
+		if count != width * window.run_len[slot] {
 			return false
 		}
 	}
@@ -86,9 +96,14 @@ ple_io_pread :: proc(start, end, thread_idx: int, user_data: rawptr) {
 	table := window.table
 	for slot in start ..< end {
 		done := window.read[slot]
-		base := slot * table.row_bytes
-		dst := window.raw[base + done:base + table.row_bytes]
-		offset := u64(window.rows[slot]) * u64(table.row_bytes) + u64(done)
+		first := window.run_first[slot]
+		base := first * table.row_bytes
+		size := window.run_len[slot] * table.row_bytes
+		if done == size {
+			continue
+		}
+		dst := window.raw[base + done:base + size]
+		offset := u64(window.rows[first]) * u64(table.row_bytes) + u64(done)
 		count, err := gguf.read_tensor_range(table.file, table.info, offset, dst)
 		if err == .None {
 			window.read[slot] += count
