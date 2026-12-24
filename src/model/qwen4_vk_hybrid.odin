@@ -132,7 +132,7 @@ QWEN4_VK_HYBRID_ALIGNMENT_FLOOR :: 256
 QWEN4_VK_HYBRID_SLAB_CHUNK_BYTES :: u64(1 << 30)
 
 // QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR is the fraction of the free device heap
-// held back when the budget is auto-detected: 1/16, for allocator fragmentation
+// held back when the budget is auto-detected: 1/16 up to 64 MiB, for allocator fragmentation
 // and compositor growth between init and the end of the run.
 QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR :: u64(16)
 
@@ -3944,8 +3944,11 @@ qwen4_vk_hybrid_state_sizes :: proc(
 // logical ceiling of `max_seq` and an explicit request of `requested` rows
 // (zero selects the default), clamped into `1 .. max_seq`.
 @(private)
-qwen4_vk_hybrid_kv_initial_rows :: proc(max_seq, requested: int) -> int {
+qwen4_vk_hybrid_kv_initial_rows :: proc(max_seq, requested: int, budget: u64 = 0) -> int {
 	rows := requested > 0 ? requested : QWEN4_VK_HYBRID_KV_INITIAL_ROWS
+	if qwen4_vk_hybrid_tight_vram(budget) {
+		rows = min(rows, 1024)
+	}
 	return clamp(rows, 1, max(max_seq, 1))
 }
 
@@ -4029,6 +4032,14 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	return freed_chunks, .None
 }
 
+@(private)
+qwen4_vk_hybrid_slot_stride :: proc(cfg: ^Qwen4_Config) -> int {
+	if cfg.expert_used_count <= 1 {
+		return max(cfg.expert_ff_len, cfg.shared_ff_len)
+	}
+	return int(qwen4_vk_hybrid_align_up(u64(cfg.expert_ff_len), QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS))
+}
+
 // qwen4_vk_hybrid_prepare_layout sizes one expert slab, computes the bytes the
 // always-resident MoE weights occupy, and plans the global pool.
 @(private)
@@ -4058,14 +4069,6 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 				executor.max_seq = min(executor.max_seq, weights.cfg.context_length)
 			}
 		}
-		// The physical KV capacity starts small and grows on demand; the
-		// logical ceiling above only bounds positions. Budget the initial
-		// capacity so a large requested context never rejects the GPU trunk.
-		initial := options.kv_initial_rows
-		if initial <= 0 {
-			initial = QWEN4_VK_HYBRID_KV_INITIAL_ROWS
-		}
-		executor.kv_initial_rows = clamp(initial, 1, max(executor.max_seq, 1))
 	}
 
 	max_gate: u64
@@ -4160,14 +4163,14 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	state_bytes: u64
 	if executor.trunk_enabled {
-		_, state_bytes = qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment)
-		chunk := qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
-		score_words, list_words := qwen4_vk_qsa_scratch_words(&weights.cfg, executor.kv_initial_rows, chunk)
-		scratch_slots := max(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride), 1)
-		batch_reserve := saturating_add(qwen4_vk_hybrid_batch_reserve_bytes(chunk), u64(scratch_slots)*executor.slab_stride)
-		batch_reserve = saturating_add(batch_reserve, u64(score_words)*size_of(f32) + u64(list_words)*size_of(u32))
-		batch_reserve = saturating_add(batch_reserve, u64(chunk+3)*size_of([4]u32))
-		reserved = saturating_add(reserved, batch_reserve)
+		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(executor.max_seq, options.kv_initial_rows, plan_budget)
+		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment)
+		state_bytes = initial_bytes
+		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes(executor))
+		snapshot := sizes[.Recurrent].bytes + 2*sizes[.Conv].bytes + sizes[.Ple_Conv].bytes
+		reserved = saturating_add(reserved, snapshot)
+		slots := u64(weights.cfg.expert_used_count*qwen4_vk_hybrid_prefill_chunk(executor))
+		reserved = saturating_add(reserved, slots*u64(qwen4_vk_hybrid_slot_stride(&weights.cfg))*size_of(f32))
 	}
 	router_env, router_env_found := os.lookup_env("TERNSHIFT_QWEN4_GPU_ROUTER", context.temp_allocator)
 	router_disabled := router_env_found && router_env == "0"
@@ -4330,7 +4333,7 @@ qwen4_vk_hybrid_vram_budget :: proc(
 	if base == 0 {
 		return 0
 	}
-	budget := base-base/QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR
+	budget := base-min(base/QWEN4_VK_HYBRID_VRAM_RESERVE_DIVISOR, 64 << 20)
 	// With the GPU trunk resident the default plan stays under the 4,700 MiB
 	// envelope (dense + LM head + state + ~2 GiB of slabs); a caller that
 	// wants more passes an explicit total, which is honoured above.
@@ -4775,13 +4778,9 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 
 	executor.ff_capacity = max(cfg.expert_ff_len, cfg.shared_ff_len)
 	executor.batch_slots = 1
-	executor.slot_stride = executor.ff_capacity
+	executor.slot_stride = qwen4_vk_hybrid_slot_stride(cfg)
 	if cfg.expert_used_count > 1 {
 		executor.batch_slots = min(cfg.expert_used_count, QWEN4_VK_HYBRID_BATCH_SLOTS)
-		executor.slot_stride = int(qwen4_vk_hybrid_align_up(
-			u64(cfg.expert_ff_len),
-			QWEN4_VK_HYBRID_SLOT_ALIGN_FLOATS,
-		))
 	}
 	activation_floats := max(executor.ff_capacity, executor.slot_stride*(executor.batch_slots-1)+cfg.expert_ff_len)
 	cpu_gate, gate_err := make([]f32, executor.ff_capacity, executor.allocator, loc)
@@ -4869,7 +4868,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	verify_slots := cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	batched_slots := verify_slots
 	if executor.trunk_enabled && qwen4_vk_hybrid_iq_batch_supported(executor) {
-		batched_slots = cfg.expert_used_count*qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
+		batched_slots = cfg.expert_used_count*qwen4_vk_hybrid_prefill_chunk(executor)
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
@@ -7077,7 +7076,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	old_k_stride, old_idx_stride, old_pool_stride := bind.k_stride, bind.idx_raw_stride, bind.idx_pool_stride
 	free_bytes, known := qwen4_vk_hybrid_vram_free(executor)
 	capacity := qwen4_vk_hybrid_kv_grow_rows(old_capacity, needed, executor.max_seq, qwen4_vk_hybrid_kv_row_bytes(executor), free_bytes, known)
-	new_sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
+	new_sizes, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
 	old_sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment)
 	// Index_Pool grows with the capacity too (one pooled key per kpool rows);
 	// forwards only write new pools, so the valid pooled prefix is copied
@@ -7095,8 +7094,11 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// pool also absorbs that; the dense trunk and the initial caches already
 	// fit, so this never fails the growth itself.
 	if delta > 0 && !executor.slab_limit_pinned {
-		_, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
-		executor.residency.kv_ssm_bytes = new_state_bytes
+		tokens := qwen4_vk_hybrid_prefill_chunk(executor)
+		initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
+		scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
+		extra_words := max(scores+list-initial_scores-initial_list, 0)
+		executor.residency.kv_ssm_bytes = saturating_add(new_state_bytes, u64(extra_words)*size_of(f32))
 		_, shrink_err := qwen4_vk_hybrid_shrink_slab_pool(executor, executor.plan_budget_bytes)
 		if shrink_err != .None {
 			return shrink_err

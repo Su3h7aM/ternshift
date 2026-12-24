@@ -56,10 +56,6 @@ import vk "../vk"
 // GDN over saved projections, and selects the accepted PLE and residual rows.
 // With a generic base snapshot the commit replays the accepted tokens.
 // Continuation overwrites KV/indexer cells beyond the accepted prefix.
-// Total added VRAM (batch scratch plus
-// snapshot) is reserved in the residency layout by
-// `QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES`, keeping the default auto budget
-// under 4,750 MiB accounted.
 
 // QWEN4_VK_HYBRID_BATCH_MAX_TOKENS bounds every prefill chunk; the executor
 // sizes its scratch for `qwen4_vk_hybrid_batch_chunk_tokens`, chosen by the
@@ -74,17 +70,18 @@ QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 2048
 // small scratch and leaves the VRAM to expert slabs.
 QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS :: 512
 
-// qwen4_vk_hybrid_batch_chunk_tokens is the prefill chunk the executor
-// allocates for: the full chunk under Performance, the small one under
-// Balanced.
-qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool) -> int {
-	return QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS if low_priority else QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+qwen4_vk_hybrid_tight_vram :: proc(budget: u64) -> bool {
+	return budget > 0 && budget < (5 << 30)
+}
+
+qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool, budget: u64 = 0) -> int {
+	return QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS if low_priority || qwen4_vk_hybrid_tight_vram(budget) else QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 }
 
 // qwen4_vk_hybrid_prefill_chunk is the largest batch a caller should hand to
 // `qwen4_vk_hybrid_forward_batch` on this executor.
 qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
-	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
+	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority, executor.plan_budget_bytes)
 }
 QWEN4_BALANCED_PREFILL_ROWS :: 128
 QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
@@ -275,23 +272,6 @@ QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS :: 64
 QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES :: 8
 @(private)
 QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
-
-// QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES is layout space held back from the slab
-// pool for context-independent batch scratch and one snapshot (~63 MiB
-// recurrent snapshot plus token-major buffers). The 512-token buffers stay inside this reserve
-// by aliasing phase-disjoint device buffers onto shared allocations (see
-// `qwen4_vk_hybrid_batch_alloc_buffers`): PLE scratch rides the pre-mix
-// scratch, the QSA pack/attention rows ride the recurrent-only GDN buffers
-// (a layer is never both kinds), and the MoE gate/up/swizzle rows ride each
-// other in submission order.
-QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 :: u64(192) << 20
-
-// qwen4_vk_hybrid_batch_reserve_bytes scales the 512-token reserve to a
-// chunk of `tokens`; the token-major buffers grow linearly with it.
-@(private)
-qwen4_vk_hybrid_batch_reserve_bytes :: proc(tokens: int) -> u64 {
-	return QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 * u64(tokens) / 512
-}
 
 // Qwen4_Vk_Hybrid_Batch_Gemv_M_Params extends the plain GEMV plan with the
 // token count and the first activation row's offset in vec4 units.
@@ -1225,14 +1205,29 @@ qwen4_vk_hybrid_batch_alias_buffer :: proc(dst, owner: ^vk.Buffer, elems: int) {
 }
 
 @(private)
-qwen4_vk_hybrid_batch_alloc_buffers :: proc(
+Qwen4_Vk_Hybrid_Buffer_Spec :: struct {
+	buffer: ^vk.Buffer,
+	kind:   vk.Buffer_Kind,
+	elems:  int,
+}
+
+@(private)
+qwen4_vk_hybrid_batch_qsa_words :: proc(cfg: ^Qwen4_Config, capacity, tokens: int) -> (scores, list: int) {
+	scores, list = qwen4_vk_qsa_scratch_words(cfg, capacity, tokens)
+	splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
+	scores = max(scores, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * splits * cfg.head_count * (cfg.key_length + 2))
+	return
+}
+
+@(private)
+qwen4_vk_hybrid_batch_specs :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
-	state: ^Qwen4_State,
-) -> Qwen4_Vk_Hybrid_Error {
+	capacity: int,
+	gpu_router: bool,
+) -> [35]Qwen4_Vk_Hybrid_Buffer_Spec {
 	cfg := &executor.weights.cfg
-	max_tok := qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority)
-	batch.max_tokens = max_tok
+	max_tok := qwen4_vk_hybrid_prefill_chunk(executor)
 	width := cfg.embedding_length
 	streams := cfg.hc_count
 	hidden := streams*width
@@ -1245,19 +1240,14 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	idx_q_dim := cfg.indexer_head_count*cfg.indexer_key_length
 	// Sized for the physical capacity: QSA scores every visible pool before
 	// selecting top-k, so the scratch must cover the whole bound capacity.
-	capacity := executor.trunk_bind.max_seq
-	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, capacity, max_tok)
-	verify_max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
-	verify_split_words := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * verify_max_splits * cfg.head_count * (cfg.key_length + 2)
-	score_words = max(score_words, verify_split_words)
+	score_words, list_words := qwen4_vk_hybrid_batch_qsa_words(cfg, capacity, max_tok)
 	ple_in := max(2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length, 1)
-	batch.has_ple = len(cfg.ple.layers) > 0
 	dev := vk.Buffer_Kind.Device_Local
 	host := vk.Buffer_Kind.Host_Visible
 	readback := vk.Buffer_Kind.Readback
 	// Only owning buffers are allocated. Every other token-major buffer is a
-	// phase alias sharing an owner's handle at its own logical size (see the
-	// reserve comment): the phases within one layer submission, and across
+	// phase alias sharing an owner's handle at its own logical size:
+	// the phases within one layer submission, and across
 	// the dense/MoE/head submissions, never hold two aliased logical buffers
 	// live at once, and a barrier or a waited submission always separates a
 	// write into an alias from the next phase's reads of the same memory.
@@ -1271,11 +1261,8 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 			break
 		}
 	}
-	specs := [30]struct {
-		buffer: ^vk.Buffer,
-		kind:   vk.Buffer_Kind,
-		elems:  int,
-	}{
+	route_elems := max_tok*cfg.expert_used_count
+	specs := [35]Qwen4_Vk_Hybrid_Buffer_Spec{
 		{&batch.res_b, dev, hidden*max_tok},
 		{&batch.normed_down_b, dev, hidden*max_tok},
 		{&batch.normed_mix_b, dev, hidden*max_tok},
@@ -1306,29 +1293,56 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		{&batch.ones_b, host, low*max_tok},
 		{&batch.combine_routes_b, host, max_tok*cfg.expert_used_count*2},
 		{&batch.combine_shared_b, shared_kind, max_tok*width},
+		{&batch.row_ids_b, .Device_Mapped, route_elems+max_tok},
+		{}, {}, {}, {},
 	}
+	if gpu_router {
+		specs[31] = {&batch.router_logits_b, dev, max_tok*cfg.expert_count}
+		specs[32] = {&batch.router_ids_b, readback, route_elems}
+		specs[33] = {&batch.router_weights_b, readback, route_elems}
+	}
+	if executor.hadamard_enabled {
+		specs[34] = {&batch.moe_mixed_rot_b, dev, width*max_tok}
+	}
+	return specs
+}
+
+@(private)
+qwen4_vk_hybrid_batch_device_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
+	batch: Qwen4_Vk_Hybrid_Batch
+	total := u64(8 << 20)
+	for spec in qwen4_vk_hybrid_batch_specs(executor, &batch, executor.kv_initial_rows, true) {
+		if spec.kind == .Device_Local || spec.kind == .Device_Mapped {
+			total = saturating_add(total, u64(spec.elems)*size_of(f32))
+		}
+	}
+	slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes)
+	return saturating_add(total, u64(slots)*executor.slab_stride)
+}
+
+@(private)
+qwen4_vk_hybrid_batch_alloc_buffers :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	state: ^Qwen4_State,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	max_tok := qwen4_vk_hybrid_prefill_chunk(executor)
+	batch.max_tokens = max_tok
+	batch.has_ple = len(cfg.ple.layers) > 0
+	width := cfg.embedding_length
+	hidden := cfg.hc_count*width
+	q_dim := cfg.head_count*cfg.key_length
+	dev := vk.Buffer_Kind.Device_Local
+	specs := qwen4_vk_hybrid_batch_specs(executor, batch, executor.trunk_bind.max_seq, qwen4_router_on_gpu(executor.router_mode))
 	for spec in specs {
+		if spec.buffer == nil {
+			continue
+		}
 		if spec.elems <= 0 {
 			return .Invalid_Argument
 		}
 		if err := qwen4_vk_hybrid_create_buffer(executor, spec.buffer, u64(spec.elems)*size_of(f32), spec.kind); err != .None {
-			return err
-		}
-	}
-	if qwen4_router_on_gpu(executor.router_mode) {
-		route_elems := max_tok*cfg.expert_used_count
-		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.router_logits_b, u64(max_tok*cfg.expert_count)*size_of(f32), dev); err != .None {
-			return err
-		}
-		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.router_ids_b, u64(route_elems)*size_of(i32), readback); err != .None {
-			return err
-		}
-		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.router_weights_b, u64(route_elems)*size_of(f32), readback); err != .None {
-			return err
-		}
-	}
-	if executor.hadamard_enabled {
-		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.moe_mixed_rot_b, u64(width*max_tok)*size_of(f32), dev); err != .None {
 			return err
 		}
 	}
@@ -1351,7 +1365,6 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_layer_b, &batch.attn_mixed_b, width*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.moe_in_b, &batch.attn_mixed_b, width*max_tok)
 	batch.row_ids_identity = max_tok*cfg.expert_used_count
-	qwen4_vk_hybrid_create_buffer(executor, &batch.row_ids_b, u64(batch.row_ids_identity+max_tok)*size_of(u32), .Device_Mapped) or_return
 	row_ids := slice.from_ptr((^u32)(batch.row_ids_b.mapped), batch.row_ids_identity+max_tok)
 	for &value, index in row_ids[batch.row_ids_identity:] {
 		value = u32(index)
@@ -1378,7 +1391,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	if len(executor.slabs) > 0 && executor.slab_stride > 0 {
 		slots := int(QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES/executor.slab_stride)
 		slots = clamp(slots, 1, QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS)
-		scratch_slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride)
+		scratch_slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes)
 		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, u64(scratch_slots)*executor.slab_stride, dev); err != .None {
 			scratch_slots = 1
 			if fallback_err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, executor.slab_stride, dev); fallback_err != .None {
@@ -2520,10 +2533,11 @@ qwen4_vk_hybrid_batch_use_batched_mat :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_batch_offload_scratch_slots :: proc(slab_stride: u64) -> int {
+qwen4_vk_hybrid_batch_offload_scratch_slots :: proc(slab_stride: u64, budget: u64 = 0) -> int {
 	if slab_stride == 0 {
 		return 0
 	}
+	_ = budget
 	return clamp(int(QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_BYTES/slab_stride), 1, QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS)
 }
 

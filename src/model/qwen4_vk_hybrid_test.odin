@@ -2747,6 +2747,10 @@ test_qwen4_vk_hybrid_kv_capacity_growth :: proc(t: ^testing.T) {
 	// Initial rows: default window, clamped to the ceiling; an explicit
 	// request wins; a ceiling below the window allocates exactly the ceiling.
 	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 0), QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 0, (5 << 30)-1), 1024)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 0, 5 << 30), QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256, 0, 4 << 30), 256)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(4096, 128, 4 << 30), 128)
 	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 512), 512)
 	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(512, 0), 512)
 	testing.expect_value(t, qwen4_vk_hybrid_kv_initial_rows(256000, 999999), 256000)

@@ -20,6 +20,47 @@ import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
 
+QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 :: u64(192) << 20
+
+qwen4_vk_hybrid_batch_reserve_bytes :: proc(tokens: int) -> u64 {
+	return QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512 * u64(tokens) / 512
+}
+
+@(test)
+test_qwen4_batch_device_budget :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false, (5 << 30)-1), 512)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false, 5 << 30), 2048)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(true, 8 << 30), 512)
+	ratios := [1]i32{16}
+	weights := Qwen4_Weights{cfg = {
+		embedding_length = 2048, hc_count = 4, hc_low_rank = 64,
+		head_count = 16, head_count_kv = 2, key_length = 256,
+		indexer_head_count = 16, indexer_key_length = 128,
+		ssm_state_size = 128, ssm_time_step_rank = 32, compress_ratios = ratios[:],
+		expert_count = 256, expert_used_count = 8, expert_ff_len = 512, shared_ff_len = 512,
+		vocab_size = 151936,
+	}}
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, slab_stride = 1152 << 10, hadamard_enabled = true}
+	for budget in ([?]u64{2560 << 20, 3328 << 20, 8 << 30}) {
+		executor.plan_budget_bytes = budget
+		executor.ctx.low_priority = budget == 2560 << 20
+		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(8192, 0, budget)
+		tokens := qwen4_vk_hybrid_prefill_chunk(&executor)
+		slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, budget)
+		testing.expect_value(t, slots, QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS)
+		batch: Qwen4_Vk_Hybrid_Batch
+		actual := u64(slots)*executor.slab_stride
+		for spec in qwen4_vk_hybrid_batch_specs(&executor, &batch, executor.kv_initial_rows, true) {
+			if spec.kind == .Device_Local || spec.kind == .Device_Mapped {
+				actual += u64(spec.elems)*size_of(f32)
+			}
+		}
+		reserve := qwen4_vk_hybrid_batch_device_bytes(&executor)
+		testing.expect_value(t, reserve, actual + (8 << 20))
+		testing.expect(t, reserve < qwen4_vk_hybrid_batch_reserve_bytes(tokens))
+	}
+}
+
 @(test)
 test_qwen4_offload_wave_wrap_and_limits :: proc(t: ^testing.T) {
 	buckets: [12]Qwen4_Route_Bucket
