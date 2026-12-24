@@ -590,6 +590,7 @@ serve_kind_refusal :: proc(state: ^Serve_State, kind: Serve_Kind) -> string {
 serve_session_options :: proc(options: ^Options) -> Session_Options {
 	result := session_options(options)
 	result.allow_decision = true
+	result.serve_mode = true
 	return result
 }
 
@@ -1147,7 +1148,9 @@ serve_image_prefill :: proc(
 	}
 	clear(&state.cached)
 	state.checkpoint.valid = false
-	session_reset(session)
+	if reset_failure := serve_reset(session); reset_failure != "" {
+		return nil, decode_seconds, encode_seconds, 0, .Internal_Server_Error, reset_failure
+	}
 	prefill_started := time.tick_now()
 	ok: bool
 	logits, ok = session_forward_multimodal(session, vision.input)
@@ -1358,9 +1361,9 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 	} else {
 		started := time.tick_now()
-		prefill_err: model.Qwen4_Vk_Hybrid_Error
+		prefill_err: string
 		logits, reused, prefill_err = serve_prefill(state, job.prompt)
-		if prefill_err != .None {
+		if prefill_err != "" {
 			serve_forward_failure(state, job, "prefill", len(job.prompt), prefill_err)
 			return
 		}
@@ -1421,7 +1424,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 		pending = -1
 		if next < 0 {
-			serve_forward_failure(state, job, "sampling", position, .Non_Finite_Logits)
+			serve_forward_failure(state, job, "sampling", position, "Non_Finite_Logits")
 			return
 		}
 		generated += 1
@@ -1477,7 +1480,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 						// the rest of this request.
 						spec_armed = false
 						spec_queue_len, spec_queue_head = 0, 0
-						if err := serve_spec_recover(session, history[:position]); err != .None {
+						if err := serve_spec_recover(session, history[:position]); err != "" {
 							serve_forward_failure(state, job, "replay", position, err)
 							return
 						}
@@ -1506,7 +1509,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					)
 				}
 				if err != .None {
-					serve_forward_failure(state, job, "decode", position, err)
+					serve_forward_failure(state, job, "decode", position, fmt.tprintf("%v", err))
 					return
 				}
 			} else if cpu_engine, cpu := session.engine.(^Qwen4_Cpu_Engine); cpu {
@@ -1515,13 +1518,16 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					&session.qwen4, &cpu_engine.state, &cpu_engine.scratch, &cpu_engine.pool, next, position, true,
 				)
 				if !ok {
-					serve_forward_failure(state, job, "decode", position, .Non_Finite_Logits)
+					serve_forward_failure(state, job, "decode", position, "Non_Finite_Logits")
 					return
 				}
-			} else if device_greedy {
-				pending = session_greedy_token(session, next, position)
 			} else {
-				logits = session_forward_token(session, next, position)
+				failure: string
+				logits, pending, failure = serve_decode_token(session, next, position, device_greedy)
+				if failure != "" {
+					serve_forward_failure(state, job, "decode", position, failure)
+					return
+				}
 			}
 		}
 		if !multimodal {
@@ -1672,7 +1678,7 @@ serve_spec_round :: proc(
 // prefix is already fully populated by the trunk. The hook is re-attached
 // for later requests.
 @(private)
-serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: model.Qwen4_Vk_Hybrid_Error) {
+serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: string) {
 	position := len(history)
 	started := time.tick_now()
 	defer fmt.eprintfln("ternshift: speculative round failed, replay prefix=%d elapsed=%.1f ms result=%v", position, seconds_since(started)*1000, err)
@@ -1685,39 +1691,23 @@ serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: model.Qwe
 		engine.exec.mtp_prefill = nil
 		defer engine.exec.mtp_prefill = hook
 		defer model.qwen4_vk_spec_reset(session.spec)
-		session_reset(session)
-		_, err = serve_qwen4_prefill(session, history, 0, false)
-		return
-	}
-	if session.lfm_dflash2 != nil {
-		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
-		if !on_gpu {
+		if err = serve_reset(session); err != "" {
 			return
 		}
-		vk_check(model.lfm3_vk_reset(&engine.exec), "DFlash2 recovery")
-		_ = model.dflash2_vk_reset(&session.lfm_dflash2.drafter)
-		chunk := session_prefill_chunk(session)
-		if chunk <= 0 {
-			chunk = PREFILL_CHUNK
-		}
-		for start := 0; start < position; start += chunk {
-			session_forward_tokens(session, history[start:min(start+chunk, position)], start, false)
+		_, replay_err := serve_qwen4_prefill(session, history, 0, false)
+		if replay_err != .None {
+			return fmt.tprintf("%v", replay_err)
 		}
 		return
 	}
-	if session.lfm_spec != nil {
-		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
-		if !on_gpu {
+	if session.lfm_dflash2 != nil || session.lfm_spec != nil {
+		if err = serve_reset(session); err != "" {
 			return
 		}
-		vk_check(model.lfm3_vk_reset(&engine.exec), "speculative recovery")
-		chunk := session_prefill_chunk(session)
-		if chunk <= 0 {
-			chunk = PREFILL_CHUNK
+		if session.lfm_dflash2 != nil && !model.dflash2_vk_reset(&session.lfm_dflash2.drafter) {
+			return "DFlash2 reset failed"
 		}
-		for start := 0; start < position; start += chunk {
-			session_forward_tokens(session, history[start:min(start+chunk, position)], start, false)
-		}
+		_, err = serve_prefill_tokens(session, history, 0, false)
 	}
 	return
 }
@@ -1882,7 +1872,7 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 }
 
 @(private)
-serve_forward_failure :: proc(state: ^Serve_State, job: ^Serve_Job, stage: string, position: int, err: model.Qwen4_Vk_Hybrid_Error) {
+serve_forward_failure :: proc(state: ^Serve_State, job: ^Serve_Job, stage: string, position: int, err: string) {
 	clear(&state.cached)
 	state.checkpoint.valid = false
 	if state.session.spec != nil {
@@ -1928,13 +1918,110 @@ serve_qwen4_prefill :: proc(
 	return
 }
 
+@(private)
+serve_reset :: proc(session: ^Session) -> string {
+	#partial switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
+		if err := model.lfm3_vk_reset(&engine.exec); err != .None {
+			return model.lfm3_vk_error_string(err)
+		}
+	case ^Inkling2_Vk_Engine:
+		if err := model.inkling2_vk_reset(engine); err != .None {
+			return fmt.tprintf("%v", err)
+		}
+	case ^Qwen4_Vk_Engine:
+		if err := model.qwen4_vk_hybrid_wait_pending(&engine.exec); err != .None {
+			return fmt.tprintf("%v", err)
+		}
+		if err := model.qwen4_vk_hybrid_drain_promotions(&engine.exec); err != .None {
+			return fmt.tprintf("%v", err)
+		}
+		model.qwen4_state_reset(&engine.state)
+	case:
+		session_reset(session)
+	}
+	return ""
+}
+
+@(private)
+serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy: bool) -> ([]f32, i32, string) {
+	#partial switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
+		if greedy {
+			index, err := model.lfm3_vk_forward_token_argmax(&engine.exec, u32(token), position)
+			if err != .None {
+				return nil, -1, model.lfm3_vk_error_string(err)
+			}
+			return nil, i32(index), ""
+		}
+		logits, err := model.lfm3_vk_forward_batch(&engine.exec, []u32{u32(token)}, position, true)
+		if err != .None {
+			return nil, -1, model.lfm3_vk_error_string(err)
+		}
+		return logits, -1, ""
+	case ^Inkling2_Vk_Engine:
+		if greedy {
+			index, err := model.inkling2_vk_greedy(engine, token, position)
+			if err != .None {
+				return nil, -1, fmt.tprintf("%v", err)
+			}
+			return nil, index, ""
+		}
+		logits, err := model.inkling2_vk_forward(engine, []i32{token}, position, true)
+		if err != .None {
+			return nil, -1, fmt.tprintf("%v", err)
+		}
+		return logits, -1, ""
+	}
+	if greedy {
+		return nil, session_greedy_token(session, token, position), ""
+	}
+	return session_forward_token(session, token, position), -1, ""
+}
+
+@(private)
+serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compute_logits: bool) -> (logits: []f32, failure: string) {
+	#partial switch _ in session.engine {
+	case ^Qwen4_Vk_Engine, ^Qwen4_Cpu_Engine:
+		result, err := serve_qwen4_prefill(session, tokens, start, compute_logits)
+		if err != .None {
+			return nil, fmt.tprintf("%v", err)
+		}
+		return result, ""
+	}
+	chunk := session_prefill_chunk(session)
+	for offset := 0; offset < len(tokens); offset += chunk {
+		part := tokens[offset:min(offset+chunk, len(tokens))]
+		last := compute_logits && offset+len(part) == len(tokens)
+		step := metrics_step_begin(session, .Prefill)
+		defer metrics_step_end(session, .Prefill, step, start+offset, len(part))
+		#partial switch engine in session.engine {
+		case ^Lfm3_Vk_Engine:
+			result, err := session_lfm3_batch(engine, part, start+offset, last)
+			if err != .None {
+				return nil, model.lfm3_vk_error_string(err)
+			}
+			logits = result
+		case ^Inkling2_Vk_Engine:
+			result, err := model.inkling2_vk_forward(engine, part, start+offset, last)
+			if err != .None {
+				return nil, fmt.tprintf("%v", err)
+			}
+			logits = result
+		case:
+			logits = session_forward_tokens(session, part, start+offset, last)
+		}
+	}
+	return
+}
+
 // serve_prefill brings the engine to the end of `prompt` and returns the
 // logits of its last token and how many leading tokens were reused. A prompt
 // that extends what the engine holds runs only its new tokens; otherwise the
 // prompt checkpoint (on engines that have one) restores the previous prompt's
 // state, and failing both the engine starts over.
 @(private)
-serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int, err: model.Qwen4_Vk_Hybrid_Error) {
+serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int, err: string) {
 	session := state.session
 	common := 0
 	for common < min(len(prompt), len(state.cached)) && prompt[common] == state.cached[common] {
@@ -1945,7 +2032,9 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 	if session.lfm_dflash2 != nil {
 		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
 		if on_gpu {
-			session_reset(session)
+			if err = serve_reset(session); err != "" {
+				return
+			}
 			clear(&state.cached)
 			state.checkpoint.valid = false
 			prompt_u32 := make([]u32, len(prompt))
@@ -1954,9 +2043,12 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 				prompt_u32[index] = u32(token)
 			}
 			logits_buf := make([]f32, session_vocab_size(session))
-			vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, logits_buf), "DFlash2 prefill")
+			if failure := model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, logits_buf); failure != .None {
+				delete(logits_buf)
+				return nil, 0, model.lfm3_vk_error_string(failure)
+			}
 			append(&state.cached, ..prompt)
-			return logits_buf, 0, .None
+			return logits_buf, 0, ""
 		}
 	}
 	start := 0
@@ -1975,28 +2067,25 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 			if start == len(prompt) {
 				clear(&state.cached)
 				append(&state.cached, ..prompt)
-				return state.checkpoint.logits[:], start, .None
+				return state.checkpoint.logits[:], start, ""
 			}
 		} else {
 			checkpoint = "restore_failed"
 		}
 	}
 	if start == 0 {
-		session_reset(session)
+		if err = serve_reset(session); err != "" {
+			return
+		}
 	}
 	clear(&state.cached)
-	#partial switch _ in session.engine {
-	case ^Qwen4_Vk_Engine, ^Qwen4_Cpu_Engine:
-		logits, err = serve_qwen4_prefill(session, prompt[start:], start, true)
-		if err != .None {
-			return nil, start, err
-		}
-	case:
-		logits = prefill_tokens(session, prompt[start:], start)
+	logits, err = serve_prefill_tokens(session, prompt[start:], start, true)
+	if err != "" {
+		return nil, start, err
 	}
 	append(&state.cached, ..prompt)
 	serve_checkpoint_save(&state.checkpoint, session, prompt, logits)
-	return logits, start, .None
+	return logits, start, ""
 }
 
 @(private)

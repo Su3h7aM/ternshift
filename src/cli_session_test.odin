@@ -6,6 +6,40 @@ import model "./model"
 import quant "./quant"
 
 @(test)
+serve_watchdog_returns_errors :: proc(t: ^testing.T) {
+	options := run_options(nil)
+	defer options_destroy(&options)
+	testing.expect(t, session_watchdog(session_options(&options)) == fail_gpu_watchdog)
+	testing.expect(t, session_watchdog(serve_session_options(&options)) == nil)
+}
+
+@(test)
+serve_lfm3_submission_failure_is_not_fatal :: proc(t: ^testing.T) {
+	engine := new(Lfm3_Vk_Engine)
+	defer free(engine)
+	engine.exec.kernels_ready = true
+	engine.exec.submission_failed = true
+	session := Session{engine = engine}
+	state := Serve_State{session = &session}
+	defer delete(state.cached)
+	expected := model.lfm3_vk_error_string(.Submit_Failed)
+	prompt := []i32{1, 2}
+	_, _, reset_failure := serve_prefill(&state, prompt)
+	testing.expect_value(t, reset_failure, expected)
+	append(&state.cached, prompt[0])
+	_, reused, prefill_failure := serve_prefill(&state, prompt)
+	testing.expect_value(t, reused, 1)
+	testing.expect_value(t, prefill_failure, expected)
+	testing.expect_value(t, len(state.cached), 0)
+	for greedy in ([2]bool{false, true}) {
+		logits, pending, failure := serve_decode_token(&session, 1, 0, greedy)
+		testing.expect_value(t, failure, expected)
+		testing.expect_value(t, pending, i32(-1))
+		testing.expect(t, logits == nil)
+	}
+}
+
+@(test)
 cache_options_are_independent :: proc(t: ^testing.T) {
 	defaults := run_options(nil)
 	defer options_destroy(&defaults)

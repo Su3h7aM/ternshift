@@ -33,6 +33,7 @@ Device :: enum u8 {
 // `draft_tree` (--draft-tree, 1 ..= DFLASH2_MAX_TREE_NODES) sizes the
 // LFM3-DFlash2 draft tree per round; zero selects DFLASH2_DEFAULT_TREE_NODES.
 Session_Options :: struct {
+	serve_mode: bool,
 	vram_limit_bytes, ram_limit_bytes: u64,
 	mmproj_path: string,
 	lora_path: string,
@@ -444,6 +445,8 @@ open_session :: proc(
 	if options.vram_limit_bytes > 0 || options.ram_limit_bytes > 0 {
 		fmt.eprintfln("ternshift: profile budgets: VRAM %d MiB, RAM %d MiB", resources.vram_budget_bytes >> 20, resources.ram_budget_bytes >> 20)
 	}
+	// Profile budgets reserve headroom for transient allocations. Only an
+	// explicit limit caps the entire ledger, including those allocations.
 	if options.vram_limit_bytes > 0 {
 		session.vram_limited = true
 		vk.set_vram_limit(max(resources.vram_budget_bytes, 1))
@@ -538,7 +541,7 @@ open_session :: proc(
 		if decision.backend == .Vulkan {
 			engine := new(Inkling2_Vk_Engine)
 			err := model.inkling2_vk_init(engine, &session.inkling2, session.ctx, qwen4_vk_vram_budget_for(resources),
-				resources.gpu.low_priority, resources.threads, fail_gpu_watchdog, options.cache_type_k, options.cache_type_v, draft_weights)
+				resources.gpu.low_priority, resources.threads, session_watchdog(options), options.cache_type_k, options.cache_type_v, draft_weights)
 			if err == .None {
 				session.engine = engine
 				state = &engine.host
@@ -708,6 +711,7 @@ open_session :: proc(
 			resources.gpu.low_priority,
 			mtp_reserve,
 			qwen4_slab_limit,
+			options.serve_mode,
 		); failure != "" {
 			if selected_device == .Vk || qwen4_mtp || qwen4_slab_limit > 0 {
 				route := "--slab-limit" if qwen4_slab_limit > 0 else "--device vk"
@@ -958,7 +962,7 @@ open_vk_engine :: proc(
 			score_batch  = score_batch,
 			cache_type_k = options.cache_type_k,
 			cache_type_v = options.cache_type_v,
-			on_submit_timeout = fail_gpu_watchdog,
+			on_submit_timeout = session_watchdog(options),
 		},
 	)
 	if err != .None {
@@ -1051,6 +1055,7 @@ open_qwen4_vk_engine :: proc(
 	low_priority: bool,
 	mtp_reserve: u64,
 	slab_limit: int,
+	serve_mode: bool,
 ) -> (failure: string) {
 	engine, allocation_err := new(Qwen4_Vk_Engine)
 	if allocation_err != nil {
@@ -1090,7 +1095,7 @@ open_qwen4_vk_engine :: proc(
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
 	options.slab_limit = slab_limit
-	options.on_submit_timeout = fail_gpu_watchdog
+	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
 	options.profile_path = engine.profile_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
@@ -1433,12 +1438,7 @@ session_forward_tokens :: proc(
 			compute_last_logits = compute_last_logits,
 		)
 	case ^Lfm3_Vk_Engine:
-		ids := make([]u32, len(tokens))
-		defer delete(ids)
-		for token, index in tokens {
-			ids[index] = u32(token)
-		}
-		logits, err := model.lfm3_vk_forward_batch(&engine.exec, ids, start_pos, compute_last_logits)
+		logits, err := session_lfm3_batch(engine, tokens, start_pos, compute_last_logits)
 		vk_check(err, "prefill")
 		return logits
 	case ^Qwen4_Cpu_Engine:
@@ -1484,6 +1484,15 @@ session_forward_tokens :: proc(
 		return logits
 	}
 	return nil
+}
+
+session_lfm3_batch :: proc(engine: ^Lfm3_Vk_Engine, tokens: []i32, position: int, compute_logits: bool) -> ([]f32, model.LFM3_Vk_Error) {
+	ids := make([]u32, len(tokens))
+	defer delete(ids)
+	for token, index in tokens {
+		ids[index] = u32(token)
+	}
+	return model.lfm3_vk_forward_batch(&engine.exec, ids, position, compute_logits)
 }
 
 // session_forward_token runs one token at `position` and returns its full logits.
@@ -1803,6 +1812,14 @@ qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string, executor
 		fail(fmt.tprintf("Qwen4 %s failed: %s (%s)", stage, model.qwen4_vk_hybrid_error_string(err), vk.vk_error_string(executor.last_vk_error)))
 	}
 	fail(fmt.tprintf("Qwen4 %s failed: %s", stage, model.qwen4_vk_hybrid_error_string(err)))
+}
+
+@(private)
+session_watchdog :: proc(options: Session_Options) -> (callback: proc(timeout_ns: u64) -> !) {
+	if options.serve_mode {
+		return nil
+	}
+	return fail_gpu_watchdog
 }
 
 @(private)
