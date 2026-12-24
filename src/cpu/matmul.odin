@@ -432,7 +432,8 @@ mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 			switch job.n_tokens%MAT_TOKENS_PER_TILE {
 			case 1: mat_mul_tiles(job, base, tail_end, 1)
 			case 2: mat_mul_tiles(job, base, tail_end, 2)
-			case 3, 4: mat_mul_tiles(job, base, tail_end, 4)
+			case 3: mat_mul_tiles(job, base, tail_end, 3)
+			case 4: mat_mul_tiles(job, base, tail_end, 4)
 			case 5, 6, 7: mat_mul_tiles(job, base, tail_end, MAT_TOKENS_PER_TILE)
 			case: unreachable()
 			}
@@ -449,7 +450,8 @@ mat_mul_body :: proc(start, end, _: int, user_data: rawptr) {
 	switch job.n_tokens%MAT_TOKENS_PER_TILE {
 	case 1: mat_mul_tiles(job, tail_start, end, 1)
 	case 2: mat_mul_tiles(job, tail_start, end, 2)
-	case 3, 4: mat_mul_tiles(job, tail_start, end, 4)
+	case 3: mat_mul_tiles(job, tail_start, end, 3)
+	case 4: mat_mul_tiles(job, tail_start, end, 4)
 	case 5, 6, 7: mat_mul_tiles(job, tail_start, end, MAT_TOKENS_PER_TILE)
 	case: unreachable()
 	}
@@ -508,13 +510,20 @@ mat_mul_tiles :: proc(job: ^Mat_Mul_Job, start, end: int, $TL: int) {
 when AVX2_KERNELS {
 	@(private = "file")
 	Packed_Job :: struct {
-		mat: ^Mat_Mul_Job,
-		next: int,
+		mat:          ^Mat_Mul_Job,
+		ysums:        []i32,
+		exact_neg128: bool,
+		next:         int,
+	}
+
+	@(private)
+	is_packed_iq_dtype :: proc(dtype: tensor.DType) -> bool {
+		return dtype == .IQ2_XXS || dtype == .IQ2_XS || dtype == .IQ2_S || dtype == .IQ3_XXS || dtype == .IQ3_S
 	}
 
 	@(private)
 	is_packed_k_dtype :: proc(dtype: tensor.DType) -> bool {
-		return dtype == .Q2_K || dtype == .Q3_K || dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K || dtype == .IQ4_XS
+		return dtype == .Q2_K || dtype == .Q3_K || dtype == .Q4_K || dtype == .Q5_K || dtype == .Q6_K || dtype == .IQ4_XS || is_packed_iq_dtype(dtype)
 	}
 
 	@(private)
@@ -548,7 +557,17 @@ when AVX2_KERNELS {
 				case .Q6_K:
 					packed_k_rows(job, weight, dst, row, quant.Block_Q6_K, fuse)
 				case .IQ4_XS:
-					packed_k_rows(job, weight, dst, row, quant.Block_IQ4_XS, fuse)
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ4_XS, fuse, work.exact_neg128)
+				case .IQ2_XXS:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ2_XXS, fuse)
+				case .IQ2_XS:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ2_XS, fuse)
+				case .IQ2_S:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ2_S, fuse)
+				case .IQ3_XXS:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ3_XXS, fuse)
+				case .IQ3_S:
+					packed_k_rows(job, weight, dst, row, quant.Block_IQ3_S, fuse)
 				case:
 					unreachable()
 				}
@@ -559,6 +578,10 @@ when AVX2_KERNELS {
 	@(private = "file")
 	packed_k_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 		work := Packed_Job{mat = job}
+		need_iq4_xs := job.weight.dtype == .IQ4_XS || (job_has_pair(job) && job.weight_pair.dtype == .IQ4_XS)
+		if need_iq4_xs {
+			work.exact_neg128 = q8_k_has_minus_128(job.q8_k[:job.n_tokens*job.blocks_k])
+		}
 		tensor.parallel_for(pool, job.weight.rows/8, rawptr(&work), packed_k_body)
 	}
 
@@ -578,13 +601,13 @@ when AVX2_KERNELS {
 				fuse := job.fuse_swiglu && side == 1
 				#partial switch weight.dtype {
 				case .Q8_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_Q8_0, fuse)
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q8_0, nil, fuse)
 				case .Q4_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_Q4_0, fuse)
+					packed_q8_rows(job, weight, dst, row, quant.Block_Q4_0, work.ysums, fuse)
 				case .IQ4_NL:
-					packed_q8_rows(job, weight, dst, row, quant.Block_IQ4_NL, fuse)
+					packed_q8_rows(job, weight, dst, row, quant.Block_IQ4_NL, nil, fuse)
 				case .PTQ1_0:
-					packed_q8_rows(job, weight, dst, row, quant.Block_PTQ1_0, fuse)
+					packed_q8_rows(job, weight, dst, row, quant.Block_PTQ1_0, nil, fuse)
 				case:
 					unreachable()
 				}
@@ -594,7 +617,15 @@ when AVX2_KERNELS {
 
 	@(private = "file")
 	packed_q8_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
+		MAX_YSUMS :: 32768
 		work := Packed_Job{mat = job}
+		need_ysums := job.weight.dtype == .Q4_0 || (job_has_pair(job) && job.weight_pair.dtype == .Q4_0)
+		ysums_buf: [MAX_YSUMS]i32 = ---
+		if need_ysums && job.n_tokens*job.blocks_q8_0 <= MAX_YSUMS {
+			n := job.n_tokens * job.blocks_q8_0
+			compute_q8_0_ysums(job.q8_0[:n], ysums_buf[:n])
+			work.ysums = ysums_buf[:n]
+		}
 		tensor.parallel_for(pool, job.weight.rows/8, rawptr(&work), packed_q8_body)
 	}
 }
@@ -602,7 +633,8 @@ when AVX2_KERNELS {
 @(private)
 mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	when AVX2_KERNELS {
-		if job.n_tokens >= 16 && job.weight.rows%8 == 0 && job.blocks_k <= PACKED_K_BLOCKS &&
+		min_k_tokens := 8 if is_packed_iq_dtype(job.weight.dtype) && (!job_has_pair(job) || is_packed_iq_dtype(job.weight_pair.dtype)) else 16
+		if job.n_tokens >= min_k_tokens && job.weight.rows%8 == 0 && job.blocks_k <= PACKED_K_BLOCKS &&
 		   is_packed_k_dtype(job.weight.dtype) &&
 		   (!job_has_pair(job) || is_packed_k_dtype(job.weight_pair.dtype)) {
 			packed_k_dispatch(job, pool)
@@ -618,6 +650,12 @@ mat_mul_dispatch :: proc(job: ^Mat_Mul_Job, pool: ^tensor.Thread_Pool) {
 	token_tiles := (job.n_tokens + MAT_TOKENS_PER_TILE - 1)/MAT_TOKENS_PER_TILE
 	tiles := job.row_tiles*token_tiles
 	streamed := job.weight.rows*(job.row_bytes + job.row_bytes_pair)*token_tiles
+	// Weight low-GB/s IQ formats by compute intensity so 512x2048 IQ1_S/IQ1_M
+	// still parallelize across cores instead of sitting on one thread.
+	if job.weight.dtype == .IQ1_S || job.weight.dtype == .IQ1_M ||
+	   (job_has_pair(job) && (job.weight_pair.dtype == .IQ1_S || job.weight_pair.dtype == .IQ1_M)) {
+		streamed *= 4
+	}
 	if pool_can_parallelize(pool, tiles, streamed) {
 		job.threads = pool.num_threads
 		job.next_full = 0

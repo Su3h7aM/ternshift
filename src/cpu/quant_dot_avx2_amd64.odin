@@ -68,7 +68,7 @@ when AVX2_KERNELS {
 		return min(min(min(a[0], a[4]), min(a[1], a[5])), min(min(a[2], a[6]), min(a[3], a[7])))
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	load_u8x32 :: #force_inline proc "c" (p: rawptr) -> x86.__m256i {
 		return x86._mm256_loadu_si256(cast(^x86.__m256i)p)
 	}
@@ -533,7 +533,7 @@ when AVX2_KERNELS {
 			for r in 0..<4 {
 				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r])
 			}
-		} else when TL == 2 || TL == 4 || TL == 8 {
+		} else when TL == 2 || TL == 3 || TL == 4 || TL == 8 {
 			for r in 0..<4 {
 				q4k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
 			}
@@ -576,7 +576,6 @@ when AVX2_KERNELS {
 			sc64, mins16 := decode_k_scales_gpr(&wb.scales[0])
 			d := quant.f16_to_f32(wb.d)
 			dmin := -quant.f16_to_f32(wb.dmin)
-			hbits := load_u8x32(&wb.qh[0])
 			sumi: [NR]x86.__m256i
 			#unroll for t in 0..<NR {
 				y := &ys[t][bi]
@@ -588,8 +587,8 @@ when AVX2_KERNELS {
 					min_acc[t],
 				)
 			}
+			hbits := load_u8x32(&wb.qh[0])
 			for j in 0..<nj {
-				hbits := load_u8x32(&wb.qh[0])
 				hb: x86.__m256i
 				switch j {
 				case 0: hb = x86._mm256_slli_epi16(hbits, 4)
@@ -638,7 +637,7 @@ when AVX2_KERNELS {
 			for r in 0..<4 {
 				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r])
 			}
-		} else when TL == 2 || TL == 4 || TL == 8 {
+		} else when TL == 2 || TL == 3 || TL == 4 || TL == 8 {
 			for r in 0..<4 {
 				q5k_row_n(w[r], nb, quant.QK_K/64, ys, &out[r*TL])
 			}
@@ -762,7 +761,7 @@ when AVX2_KERNELS {
 			for r in 0..<4 {
 				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r])
 			}
-		} else when TL == 2 || TL == 4 || TL == 8 {
+		} else when TL == 2 || TL == 3 || TL == 4 || TL == 8 {
 			for r in 0..<4 {
 				q6k_row_n(w[r], nb, quant.QK_K/128, ys, &out[r*TL])
 			}
@@ -807,7 +806,7 @@ when AVX2_KERNELS {
 		return x86._mm256_maddubs_epi16(ax, sb)
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	iq_apply_signs :: #force_inline proc "c" (
 		grid: x86.__m256i,
 		flags: i32,
@@ -833,7 +832,7 @@ when AVX2_KERNELS {
 		return
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	iq_code_signs :: #force_inline proc "c" (codes: u32) -> x86.__m256i {
 		return x86._mm256_setr_epi64x(
 			iq_sign_lanes[codes & 127],
@@ -843,17 +842,24 @@ when AVX2_KERNELS {
 		)
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	iq3xxs_grid_scalar :: #force_inline proc "c" (qs: []u8) -> x86.__m256i #no_bounds_check {
 		// Scalar L1 loads avoid Zen 3's microcoded vpgatherdd (~55% faster).
 		g := &quant.IQ3XXS_GRID
+		q := intrinsics.unaligned_load(cast(^u64)raw_data(qs))
 		return x86._mm256_setr_epi32(
-			i32(g[qs[0]]), i32(g[qs[1]]), i32(g[qs[2]]), i32(g[qs[3]]),
-			i32(g[qs[4]]), i32(g[qs[5]]), i32(g[qs[6]]), i32(g[qs[7]]),
+			i32(g[q & 0xff]),
+			i32(g[(q >> 8) & 0xff]),
+			i32(g[(q >> 16) & 0xff]),
+			i32(g[(q >> 24) & 0xff]),
+			i32(g[(q >> 32) & 0xff]),
+			i32(g[(q >> 40) & 0xff]),
+			i32(g[(q >> 48) & 0xff]),
+			i32(g[q >> 56]),
 		)
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	iq3s_grid_scalar :: #force_inline proc "c" (qs: []u8, qh_byte: u8) -> x86.__m256i #no_bounds_check {
 		g := &quant.IQ3S_GRID
 		qh := u32(qh_byte)
@@ -869,7 +875,7 @@ when AVX2_KERNELS {
 		)
 	}
 
-	@(private = "file", enable_target_feature = VEC_FEATURES)
+	@(private, enable_target_feature = VEC_FEATURES)
 	iq_unpack_group :: #force_inline proc "c" (
 		block: ^$W,
 		group: int,
@@ -1095,9 +1101,9 @@ when AVX2_KERNELS {
 			return
 		}
 		// Up to 8 activation rows share one grid/sign unpack. TL=8 is the Qwen4
-		// prefill tile; 4 narrower tiles keep their old shape.
+		// prefill tile; narrower tiles (including TL=3 for MTP verify) keep
+		// their exact token width with zero padding.
 		Lanes :: min(TL, 8)
-		#assert(TL % Lanes == 0)
 		for row in 0..<Rows {
 			for start := 0; start < TL; start += Lanes {
 				sums: [Lanes]x86.__m256
@@ -1311,7 +1317,6 @@ when AVX2_KERNELS {
 		sm := x86._mm256_setr_epi64x(0x0808080808080808, transmute(i64)u64(0x8080808080808080), 0x0808080808080808, transmute(i64)u64(0x8080808080808080))
 		sb := x86._mm256_setr_epi64x(0, 0, 0x0101010101010101, 0x0101010101010101)
 		Lanes :: min(TL, 8)
-		#assert(TL % Lanes == 0)
 		for row in 0..<4 {
 			for start := 0; start < TL; start += Lanes {
 				sums: [Lanes]f32
@@ -1452,7 +1457,6 @@ when AVX2_KERNELS {
 		}
 		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
 		Lanes :: min(TL, 8)
-		#assert(TL % Lanes == 0)
 		for row in 0..<4 {
 			for start := 0; start < TL; start += Lanes {
 				sums: [Lanes]f32
@@ -1610,7 +1614,7 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		when TL == 1 {
 			iq4_xs_decode_4row(w, nb, ys[0], out)
-		} else when TL == 2 || TL == 4 || TL == 8 {
+		} else when TL == 2 || TL == 3 || TL == 4 || TL == 8 {
 			for r in 0..<4 {
 				iq4_xs_row_n(w[r], nb, ys, &out[r*TL])
 			}
@@ -1779,7 +1783,7 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		when TL == 1 {
 			iq4_nl_decode_4row(w, nb, ys[0], out)
-		} else when TL == 2 || TL == 4 {
+		} else when TL == 2 || TL == 3 || TL == 4 {
 			for r0 := 0; r0 < 4; r0 += 2 {
 				iq4_nl_2row_n(w[r0], w[r0+1], nb, ys, &out[r0*TL], &out[(r0+1)*TL])
 			}
@@ -1967,6 +1971,14 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		when TL == 1 {
 			q4_0_decode_4row(w, nb, ys[0], out)
+		} else when TL == 3 {
+			group := [2][^]quant.Block_Q8_0{ys[0], ys[1]}
+			q4_0_4row_2t(w, nb, group, &out[0], TL)
+			tail: [4]f32
+			q4_0_decode_4row(w, nb, ys[2], &tail[0])
+			for r in 0..<4 {
+				out[r*TL+2] = tail[r]
+			}
 		} else {
 			#assert(TL % 2 == 0)
 			for t0 := 0; t0 < TL; t0 += 2 {
@@ -2143,6 +2155,14 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		when TL == 1 {
 			q4_1_decode_4row(w, nb, ys[0], out)
+		} else when TL == 3 {
+			group := [2][^]quant.Block_Q8_0{ys[0], ys[1]}
+			q4_1_4row_2t(w, nb, group, &out[0], TL)
+			tail: [4]f32
+			q4_1_decode_4row(w, nb, ys[2], &tail[0])
+			for r in 0..<4 {
+				out[r*TL+2] = tail[r]
+			}
 		} else {
 			#assert(TL % 2 == 0)
 			for t0 := 0; t0 < TL; t0 += 2 {
@@ -2235,7 +2255,7 @@ when AVX2_KERNELS {
 	) #no_bounds_check {
 		when TL == 1 {
 			q8_0_decode_4row(w, nb, ys[0], out)
-		} else when TL == 2 || TL == 4 || TL == 8 {
+		} else when TL == 2 || TL == 3 || TL == 4 || TL == 8 {
 			for r in 0..<4 {
 				q8_0_row_n(w[r], nb, ys, &out[r*TL])
 			}

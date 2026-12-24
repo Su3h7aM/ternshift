@@ -2101,3 +2101,256 @@ avx2_decode_edge_and_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+packed_iq_matches_scalar_edge_and_multi :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		ROWS :: 16
+		COLS :: 2 * quant.QK_K
+		NB :: 2
+		check_iq :: proc(
+			t: ^testing.T,
+			$W: typeid,
+			dtype: tensor.DType,
+			scalar: proc(w: []W, a: []quant.Block_Q8_K) -> f32,
+		) {
+			blocks: [ROWS * NB]W
+			for &b, i in blocks {
+				bytes := ([^]u8)(&b)[:size_of(W)]
+				for &v, j in bytes {
+					v = u8((i*73 + j*41 + 19) % 256)
+				}
+				b.d = quant.f32_to_f16(f32((i%7)+1)*0.03125)
+			}
+			weight := Mat_Weight{data = slice.reinterpret([]u8, blocks[:]), dtype = dtype, rows = ROWS, cols = COLS}
+			for tokens in ([]int{8, 9, 16, 17}) {
+				scratch: Scratch
+				testing.expect_value(t, scratch_init(&scratch, COLS, tokens), nil)
+				defer scratch_destroy(&scratch)
+				for tok in 0..<tokens {
+					for bi in 0..<NB {
+						act := &scratch.q8_k[tok*NB+bi]
+						act.d = f32((tok%5)+1)*0.015625
+						for g in 0..<16 {
+							sum: i32
+							for j in 0..<16 {
+								idx := g*16 + j
+								val: i8
+								if tok == 0 {
+									val = -128
+								} else if tok == 1 {
+									val = 127 if idx%2 == 0 else -128
+								} else {
+									val = i8((idx*37 + tok*17 + bi*13)%256 - 128)
+								}
+								act.qs[idx] = val
+								sum += i32(val)
+							}
+							act.bsums[g] = i16(sum)
+						}
+					}
+				}
+				out := make([]f32, tokens*ROWS)
+				defer delete(out)
+				dummy_x := make([]f32, tokens*COLS)
+				defer delete(dummy_x)
+				mat_mul_prepared(out, weight, dummy_x, tokens, &scratch)
+				for tok in 0..<tokens {
+					acts := scratch.q8_k[tok*NB:][:NB]
+					for r in 0..<ROWS {
+						got := out[tok*ROWS+r]
+						want := scalar(blocks[r*NB:][:NB], acts)
+						testing.expectf(t, abs(got-want) <= 1e-4 + 1e-5*abs(want), "%v tok=%d row=%d got %v want %v", tensor.dtype_name(dtype), tok, r, got, want)
+					}
+				}
+			}
+		}
+		check_iq(t, quant.Block_IQ2_XXS, .IQ2_XXS, dot_iq2_xxs_q8_k)
+		check_iq(t, quant.Block_IQ2_XS, .IQ2_XS, dot_iq2_xs_q8_k)
+		check_iq(t, quant.Block_IQ2_S, .IQ2_S, dot_iq2_s_q8_k)
+		check_iq(t, quant.Block_IQ3_XXS, .IQ3_XXS, dot_iq3_xxs_q8_k)
+		check_iq(t, quant.Block_IQ3_S, .IQ3_S, dot_iq3_s_q8_k)
+	}
+}
+
+@(test)
+packed_q4_0_and_iq4_xs_edge_minus_128 :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		ROWS :: 16
+		COLS :: 2 * quant.QK_K
+		TOKENS :: 17
+		dummy_x := make([]f32, TOKENS*COLS)
+		defer delete(dummy_x)
+		scratch: Scratch
+		testing.expect_value(t, scratch_init(&scratch, COLS, TOKENS), nil)
+		defer scratch_destroy(&scratch)
+
+		// Populate extreme -128/+127 Q8_0 and Q8_K activations directly.
+		nb0 := COLS / quant.QK8_0
+		for tok in 0..<TOKENS {
+			for bi in 0..<nb0 {
+				act := &scratch.q8_0[tok*nb0+bi]
+				act.d = quant.f32_to_f16(f32((tok%5)+1)*0.03125)
+				for j in 0..<quant.QK8_0 {
+					if tok == 0 {
+						act.qs[j] = -128
+					} else if tok == 1 {
+						act.qs[j] = 127 if j%2 == 0 else -128
+					} else {
+						act.qs[j] = i8((j*29 + tok*19 + bi*7)%256 - 128)
+					}
+				}
+			}
+		}
+		nbk := COLS / quant.QK_K
+		for tok in 0..<TOKENS {
+			for bi in 0..<nbk {
+				act := &scratch.q8_k[tok*nbk+bi]
+				act.d = f32((tok%5)+1)*0.015625
+				for g in 0..<16 {
+					sum: i32
+					for j in 0..<16 {
+						idx := g*16 + j
+						val: i8
+						if tok == 0 {
+							val = -128
+						} else if tok == 1 {
+							val = 127 if idx%2 == 0 else -128
+						} else {
+							val = i8((idx*37 + tok*17 + bi*13)%256 - 128)
+						}
+						act.qs[idx] = val
+						sum += i32(val)
+					}
+					act.bsums[g] = i16(sum)
+				}
+			}
+		}
+
+		// Q4_0 packed (+8 unsigned + ysums)
+		{
+			blocks: [ROWS * 16]quant.Block_Q4_0
+			for &b, i in blocks {
+				b.d = quant.f32_to_f16(f32((i%7)+1)*0.03125)
+				for &q, j in b.qs { q = u8((i*31 + j*17) % 256) }
+			}
+			w := Mat_Weight{data = slice.reinterpret([]u8, blocks[:]), dtype = .Q4_0, rows = ROWS, cols = COLS}
+			out := make([]f32, TOKENS*ROWS)
+			defer delete(out)
+			mat_mul_prepared(out, w, dummy_x, TOKENS, &scratch)
+			for tok in 0..<TOKENS {
+				acts := scratch.q8_0[tok*nb0:][:nb0]
+				for r in 0..<ROWS {
+					want := dot_decoded_q8(w.data[r*nb0*size_of(quant.Block_Q4_0):][:nb0*size_of(quant.Block_Q4_0)], acts, quant.dequantize_q4_0)
+					testing.expectf(t, abs(out[tok*ROWS+r]-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 tok=%d row=%d got %v want %v", tok, r, out[tok*ROWS+r], want)
+				}
+			}
+		}
+
+		// IQ4_XS packed (-128 edge safety)
+		{
+			blocks: [ROWS * 2]quant.Block_IQ4_XS
+			for &b, i in blocks {
+				b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125)
+				b.scales_h = u16((i*0x3175 + 0x1234) & 0xffff)
+				for &s, j in b.scales_l { s = u8((i*41 + j*19) % 256) }
+				for &q, j in b.qs { q = u8((i*53 + j*29) % 256) }
+			}
+			w := Mat_Weight{data = slice.reinterpret([]u8, blocks[:]), dtype = .IQ4_XS, rows = ROWS, cols = COLS}
+			out := make([]f32, TOKENS*ROWS)
+			defer delete(out)
+			mat_mul_prepared(out, w, dummy_x, TOKENS, &scratch)
+			for tok in 0..<TOKENS {
+				acts := scratch.q8_k[tok*nbk:][:nbk]
+				for r in 0..<ROWS {
+					want := dot_iq4_xs_q8_k(blocks[r*nbk:][:nbk], acts)
+					testing.expectf(t, abs(out[tok*ROWS+r]-want) <= 1e-4 + 1e-5*abs(want), "IQ4_XS tok=%d row=%d got %v want %v", tok, r, out[tok*ROWS+r], want)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+tl3_matches_tl1_across_quant_formats :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		COLS :: 2 * quant.QK_K
+		ROWS :: 4
+		scratch: Scratch
+		testing.expect_value(t, scratch_init(&scratch, COLS, 3), nil)
+		defer scratch_destroy(&scratch)
+		x := make([]f32, 3*COLS)
+		defer delete(x)
+		fill_random(x, 733)
+		for dt in ([]tensor.DType{
+			.Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K,
+			.IQ4_XS, .IQ4_NL, .Q4_0, .Q4_1, .Q8_0,
+			.IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S,
+			.IQ1_S, .IQ1_M,
+		}) {
+			row_bytes := tensor.dtype_byte_size(dt, COLS)
+			data := make([]u8, ROWS*row_bytes)
+			for &b, i in data { b = u8((i*109 + (i/17)*37 + 13) % 256) }
+			// Set finite f16 scales so byte-pattern payloads never produce NaN.
+			#partial switch dt {
+			case .Q2_K:
+				for &b, i in slice.reinterpret([]quant.Block_Q2_K, data) {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125); b.dmin = quant.f32_to_f16(0.015625)
+				}
+			case .Q4_K:
+				for &b, i in slice.reinterpret([]quant.Block_Q4_K, data) {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125); b.dmin = quant.f32_to_f16(0.015625)
+				}
+			case .Q5_K:
+				for &b, i in slice.reinterpret([]quant.Block_Q5_K, data) {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125); b.dmin = quant.f32_to_f16(0.015625)
+				}
+			case .Q3_K:
+				for &b, i in slice.reinterpret([]quant.Block_Q3_K, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .Q6_K:
+				for &b, i in slice.reinterpret([]quant.Block_Q6_K, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ4_XS:
+				for &b, i in slice.reinterpret([]quant.Block_IQ4_XS, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ4_NL:
+				for &b, i in slice.reinterpret([]quant.Block_IQ4_NL, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .Q4_0:
+				for &b, i in slice.reinterpret([]quant.Block_Q4_0, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .Q4_1:
+				for &b, i in slice.reinterpret([]quant.Block_Q4_1, data) {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125); b.m = quant.f32_to_f16(0.015625)
+				}
+			case .Q8_0:
+				for &b, i in slice.reinterpret([]quant.Block_Q8_0, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ2_XXS:
+				for &b, i in slice.reinterpret([]quant.Block_IQ2_XXS, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ2_XS:
+				for &b, i in slice.reinterpret([]quant.Block_IQ2_XS, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ2_S:
+				for &b, i in slice.reinterpret([]quant.Block_IQ2_S, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ3_XXS:
+				for &b, i in slice.reinterpret([]quant.Block_IQ3_XXS, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ3_S:
+				for &b, i in slice.reinterpret([]quant.Block_IQ3_S, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			case .IQ1_S:
+				for &b, i in slice.reinterpret([]quant.Block_IQ1_S, data) { b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125) }
+			}
+			w := Mat_Weight{data = data, dtype = dt, rows = ROWS, cols = COLS}
+			mat_mul_prepare_rows(x, 3, COLS, dt, dt, &scratch)
+			out3: [3*ROWS]f32
+			out1: [ROWS]f32
+			mat_mul_prepared(out3[:], w, x, 3, &scratch)
+			for tok in 0..<3 {
+				blocks_k := tensor.dtype_block_count(.Q8_K, COLS)
+				blocks_q8_0 := tensor.dtype_block_count(.Q8_0, COLS)
+				rs := Scratch{
+					max_cols = COLS, max_rows = 1,
+					q8_k = scratch.q8_k[tok*blocks_k:][:blocks_k],
+					q8_0 = scratch.q8_0[tok*blocks_q8_0:][:blocks_q8_0],
+				}
+				mat_mul_prepared(out1[:], w, x[tok*COLS:][:COLS], 1, &rs)
+				expect_exact(t, out3[tok*ROWS:][:ROWS], out1[:], tensor.dtype_name(dt))
+			}
+			delete(data)
+		}
+	}
+}

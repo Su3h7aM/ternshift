@@ -603,11 +603,68 @@ qwen4_moe_cpu_run_buckets :: proc(
 	}
 	pool_threads := pool.num_threads if job.units > 0 && pool != nil else 0
 	bucket_count := len(routes.cpu_buckets)
-	if pool_threads > 1 && bucket_count > 0 && bucket_count < pool_threads && bucket_count*4 < pool_threads*3 {
-		job.units = 1
-		job.pool = pool
-		qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
-	} else {
+	MAX_SORTED_BUCKETS :: 256
+	order_buf: [MAX_SORTED_BUCKETS]int = ---
+	start_bucket := 0
+	total_entries := 0
+	if bucket_count > 1 && bucket_count <= MAX_SORTED_BUCKETS {
+		for i in 0 ..< bucket_count {
+			order_buf[i] = i
+			c := int(routes.cpu_buckets[i].count)
+			if c > 0 {
+				total_entries += c
+			}
+		}
+		// Insertion sort descending by bucket token count (LPT scheduling) so
+		// large buckets start first and small buckets fill the tail evenly.
+		for i in 1 ..< bucket_count {
+			key := order_buf[i]
+			key_count := routes.cpu_buckets[key].count
+			j := i - 1
+			for j >= 0 && routes.cpu_buckets[order_buf[j]].count < key_count {
+				order_buf[j + 1] = order_buf[j]
+				j -= 1
+			}
+			order_buf[j + 1] = key
+		}
+		job.bucket_order = order_buf[:bucket_count]
+	}
+	if pool_threads > 1 && bucket_count > 0 {
+		if bucket_count < pool_threads {
+			// Fewer buckets than threads: stream every bucket cooperatively so
+			// no core sits idle (e.g. 3 buckets on 4 cores).
+			job.units = 1
+			job.pool = pool
+			job.next_bucket = 0
+			qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
+			start_bucket = bucket_count
+		} else if job.bucket_order != nil && total_entries > 0 {
+			// Stream dominant leading buckets cooperatively across all cores
+			// before dispatching the remaining balanced buckets one per worker.
+			dominant_end := 0
+			for dominant_end < bucket_count {
+				c := int(routes.cpu_buckets[job.bucket_order[dominant_end]].count)
+				if c < 16 || c * pool_threads < total_entries * 2 {
+					break
+				}
+				dominant_end += 1
+			}
+			if dominant_end > 0 {
+				job.units = 1
+				job.pool = pool
+				job.next_bucket = 0
+				job.end_bucket = dominant_end
+				qwen4_moe_cpu_buckets_body(0, 1, 0, rawptr(&job))
+				start_bucket = dominant_end
+			}
+		}
+	}
+	remaining := bucket_count - start_bucket
+	if remaining > 0 {
+		job.units = min(remaining, workers)
+		job.pool = nil
+		job.next_bucket = start_bucket
+		job.end_bucket = bucket_count
 		tensor.parallel_for(pool, job.units, rawptr(&job), qwen4_moe_cpu_buckets_body)
 	}
 	if valid_slots == 0 && (all_routes_on_cpu || sparse_routes) {
@@ -726,8 +783,10 @@ Qwen4_Moe_Cpu_Buckets_Job :: struct {
 	token_count:    int,
 	units:          int,
 	route_partials: []f32,
-	pool:           ^tensor.Thread_Pool,
-	next_bucket:    int,
+	pool:             ^tensor.Thread_Pool,
+	bucket_order:     []int,
+	next_bucket:      int,
+	end_bucket:       int,
 	prepared:         bool,
 	lora:             ^LoRA_Adapter,
 	had_down:         bool,
@@ -781,13 +840,15 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 	up_kind, _ := cpu.activation_kind(job.block.ffn_up_exps.dtype)
 	lora_gate_up := qwen4_moe_cpu_lora_active_on_view(job.lora, job.block.ffn_gate_exps) ||
 		qwen4_moe_cpu_lora_active_on_view(job.lora, job.block.ffn_up_exps)
+	end_bucket := job.end_bucket if job.end_bucket > 0 else len(job.routes.cpu_buckets)
 	for slot in start ..< end {
 		worker := &ws.workers[slot]
 		for {
-			bucket_index := sync.atomic_add_explicit(&job.next_bucket, 1, .Relaxed)
-			if bucket_index >= len(job.routes.cpu_buckets) {
+			queue_index := sync.atomic_add_explicit(&job.next_bucket, 1, .Relaxed)
+			if queue_index >= end_bucket {
 				break
 			}
+			bucket_index := job.bucket_order[queue_index] if job.bucket_order != nil else queue_index
 			bucket := job.routes.cpu_buckets[bucket_index]
 			count := int(bucket.count)
 			if count <= 0 {

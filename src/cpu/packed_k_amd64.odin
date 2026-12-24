@@ -57,7 +57,15 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	pack_k_rows :: proc(packed: []Packed_K, weights: [^]$Weight) {
+	pack_k_rows :: proc(packed: []Packed_K, weights: [^]$Weight) #no_bounds_check {
+		IQ_BIAS :: i32(62) when Weight == quant.Block_IQ3_XXS else (i32(15) when Weight == quant.Block_IQ3_S else i32(43))
+		IS_IQ :: Weight == quant.Block_IQ2_XXS || Weight == quant.Block_IQ2_XS || Weight == quant.Block_IQ2_S || Weight == quant.Block_IQ3_XXS || Weight == quant.Block_IQ3_S
+		IQ_SCALE :: f32(0.25) when Weight == quant.Block_IQ3_XXS else (f32(1) when Weight == quant.Block_IQ3_S else f32(0.125))
+		when IS_IQ {
+			bias_vec := x86._mm256_set1_epi8(i8(IQ_BIAS))
+			sign_bits := x86._mm256_set1_epi64x(transmute(i64)u64(0x8040201008040201)) when (Weight == quant.Block_IQ2_S || Weight == quant.Block_IQ3_S) else x86.__m256i{}
+			sign_bytes := x86._mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303) when (Weight == quant.Block_IQ2_S || Weight == quant.Block_IQ3_S) else x86.__m256i{}
+		}
 		for &block, index in packed {
 			sources: [8]^Weight
 			when Weight == quant.Block_Q5_K || Weight == quant.Block_Q3_K {
@@ -71,7 +79,11 @@ when AVX2_KERNELS {
 				} else when Weight == quant.Block_Q3_K {
 					high[lane] = x86._mm256_loadu_si256(cast(^x86.__m256i)&source.hmask[0])
 				}
-				block.scale[lane] = quant.f16_to_f32(source.d)
+				when IS_IQ {
+					block.scale[lane] = IQ_SCALE * quant.f16_to_f32(source.d)
+				} else {
+					block.scale[lane] = quant.f16_to_f32(source.d)
+				}
 				when Weight == quant.Block_Q6_K {
 					for scale, group in source.scales {
 						block.scales[group][lane] = i32(u32(u16(i16(scale))) * 0x10001)
@@ -97,6 +109,8 @@ when AVX2_KERNELS {
 						scale := i16(i32(low | (high_s << 4)) - 32)
 						block.scales[group][lane] = i32(u32(u16(scale)) * 0x10001)
 					}
+				} else when IS_IQ {
+					// IQ scales and bias mins are filled alongside grid unpack below.
 				} else {
 					block.minimum[lane] = -quant.f16_to_f32(source.dmin)
 					#unroll for group in 0 ..< 8 {
@@ -110,7 +124,44 @@ when AVX2_KERNELS {
 				high = transpose_words(high)
 			}
 			mask := x86._mm256_set1_epi8(15)
-			when Weight == quant.Block_Q6_K {
+			when IS_IQ {
+				for group in 0 ..< 8 {
+					words: [8]x86.__m256i
+					#unroll for lane in 0 ..< 8 {
+						source := sources[lane]
+						signed_grid, _ := iq_unpack_group(source, group, sign_bits, sign_bytes)
+						words[lane] = x86._mm256_add_epi8(signed_grid, bias_vec)
+						when Weight == quant.Block_IQ2_XXS {
+							sign_scales := intrinsics.unaligned_load(cast(^u32)&source.qs[group*4+2])
+							ls := i32(1 + 2*(sign_scales >> 28))
+							block.scales[group][lane] = ls * 0x10001
+							block.mins[group][lane][0] = i16(ls * IQ_BIAS)
+							block.mins[group][lane][1] = i16(ls * IQ_BIAS)
+						} else when Weight == quant.Block_IQ2_XS || Weight == quant.Block_IQ2_S {
+							sc_byte := source.scales[group]
+							ls_lo := i32(1 + 2*(sc_byte & 15))
+							ls_hi := i32(1 + 2*(sc_byte >> 4))
+							block.scales[2*group+0][lane] = ls_lo * 0x10001
+							block.scales[2*group+1][lane] = ls_hi * 0x10001
+							block.mins[group][lane][0] = i16(ls_lo * IQ_BIAS)
+							block.mins[group][lane][1] = i16(ls_hi * IQ_BIAS)
+						} else when Weight == quant.Block_IQ3_XXS {
+							aux32 := intrinsics.unaligned_load(cast(^u32)&source.qs[quant.QK_K/4+group*4])
+							ls := i32(1 + 2*(aux32 >> 28))
+							block.scales[group][lane] = ls * 0x10001
+							block.mins[group][lane][0] = i16(ls * IQ_BIAS)
+							block.mins[group][lane][1] = i16(ls * IQ_BIAS)
+						} else when Weight == quant.Block_IQ3_S {
+							sc_n := (source.scales[group/2] >> u8(4*(group%2))) & 15
+							ls := i32(2*sc_n + 1)
+							block.scales[group][lane] = ls * 0x10001
+							block.mins[group][lane][0] = i16(ls * IQ_BIAS)
+							block.mins[group][lane][1] = i16(ls * IQ_BIAS)
+						}
+					}
+					block.codes[group] = transpose_words(words)
+				}
+			} else when Weight == quant.Block_Q6_K {
 				for group in 0 ..< 8 {
 					words: [8]x86.__m256i
 					#unroll for lane in 0 ..< 8 {
@@ -329,7 +380,16 @@ when AVX2_KERNELS {
 				scale: [8]f32
 				for lane in 0 ..< 8 {
 					source := &weights[lane * len(packed) + index]
-					when Weight == quant.Block_Q8_0 {
+					when Weight == quant.Block_Q4_0 {
+					raw := x86._mm_loadu_si128(cast(^x86.__m128i)&source.qs[0])
+					lo := x86._mm_and_si128(raw, m4)
+					hi := x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4)
+					words[lane] = x86._mm256_inserti128_si256(
+						x86._mm256_castsi128_si256(lo),
+						hi,
+						1,
+					)
+				} else when Weight == quant.Block_Q8_0 {
 						words[lane] = x86._mm256_loadu_si256(cast(^x86.__m256i)&source.qs[0])
 					} else when Weight == quant.Block_Q4_0 {
 						raw := x86._mm_loadu_si128(cast(^x86.__m128i)&source.qs[0])
@@ -393,6 +453,71 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
+	packed_q8_compute_ysums :: proc(q8: []quant.Block_Q8_0, ysums: []i32) #no_bounds_check {
+		xor80 := x86._mm256_set1_epi8(transmute(i8)u8(0x80))
+		zero := x86._mm256_setzero_si256()
+		for bi in 0 ..< len(ysums) {
+			sad := transmute([4]i64)x86._mm256_sad_epu8(
+				x86._mm256_xor_si256(load_u8x32(&q8[bi].qs[0]), xor80),
+				zero,
+			)
+			ysums[bi] = i32(sad[0] + sad[1] + sad[2] + sad[3]) - 4096
+		}
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	compute_q8_0_ysums :: proc(q8: []quant.Block_Q8_0, ysums: []i32) {
+		packed_q8_compute_ysums(q8, ysums)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	packed_q4_0_tile :: proc(
+		packed: []Packed_Q8,
+		acts: [^]quant.Block_Q8_0,
+		ysums: [^]i32,
+		dst: []f32,
+		rows: int,
+		fuse_swiglu := false,
+		skip := 0,
+	) #no_bounds_check {
+		ones16 := x86._mm256_set1_epi16(1)
+		acc: [4]x86.__m256
+		nb := len(packed)
+		for &block, index in packed {
+			prod: [4]x86.__m256i
+			#unroll for part in 0 ..< 8 {
+				codes := block.codes[part]
+				#unroll for token in 0 ..< 4 {
+					word := intrinsics.unaligned_load(
+						cast(^i32)&acts[token * nb + index].qs[part * 4],
+					)
+					prod[token] = x86._mm256_add_epi16(
+						prod[token],
+						x86._mm256_maddubs_epi16(codes, x86._mm256_set1_epi32(word)),
+					)
+				}
+			}
+			scale_vec := x86._mm256_loadu_ps(&block.scale[0])
+			#unroll for token in 0 ..< 4 {
+				act := &acts[token * nb + index]
+				ys := ysums[token * nb + index]
+				sum := x86._mm256_sub_epi32(
+					x86._mm256_madd_epi16(prod[token], ones16),
+					x86._mm256_set1_epi32(8 * ys),
+				)
+				d := quant.f16_to_f32(act.d)
+				scale := x86._mm256_mul_ps(scale_vec, x86._mm256_set1_ps(d))
+				acc[token] = x86._mm256_fmadd_ps(
+					scale,
+					x86._mm256_cvtepi32_ps(sum),
+					acc[token],
+				)
+			}
+		}
+		packed_store_tiles(acc, dst, rows, fuse_swiglu, skip)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
 	packed_q8_tile :: proc(
 		packed: []Packed_Q8,
 		acts: [^]quant.Block_Q8_0,
@@ -449,6 +574,7 @@ when AVX2_KERNELS {
 		dst: []f32,
 		row: int,
 		$Weight: typeid,
+		ysums: []i32 = nil,
 		fuse_swiglu := false,
 	) {
 		buffer: [PACKED_Q8_BLOCKS]Packed_Q8 = ---
@@ -457,6 +583,20 @@ when AVX2_KERNELS {
 		pack_q8_rows(packed, cast([^]Weight)&weight.data[row * blocks_w * size_of(Weight)])
 		for token := 0; token < job.n_tokens; token += 4 {
 			first := min(token, job.n_tokens - 4)
+			when Weight == quant.Block_Q4_0 {
+				if ysums != nil {
+					packed_q4_0_tile(
+						packed,
+						cast([^]quant.Block_Q8_0)&job.q8_0[first * job.blocks_q8_0],
+						cast([^]i32)&ysums[first * job.blocks_q8_0],
+						dst[first * weight.rows + row:],
+						weight.rows,
+						fuse_swiglu,
+						token - first,
+					)
+					continue
+				}
+			}
 			packed_q8_tile(
 				packed,
 				cast([^]quant.Block_Q8_0)&job.q8_0[first * job.blocks_q8_0],
@@ -468,6 +608,21 @@ when AVX2_KERNELS {
 		}
 	}
 
+	@(private, enable_target_feature = VEC_FEATURES)
+	q8_k_has_minus_128 :: proc(acts: []quant.Block_Q8_K) -> bool #no_bounds_check {
+		neg128 := x86._mm256_set1_epi8(-128)
+		for &b in acts {
+			hit := x86._mm256_setzero_si256()
+			#unroll for i in 0 ..< 8 {
+				hit = x86._mm256_or_si256(hit, x86._mm256_cmpeq_epi8(load_u8x32(&b.qs[i*32]), neg128))
+			}
+			if x86._mm256_movemask_epi8(hit) != 0 {
+				return true
+			}
+		}
+		return false
+	}
+
 	@(private = "file", enable_target_feature = VEC_FEATURES)
 	packed_k_products :: #force_inline proc(
 		block: ^Packed_K,
@@ -475,12 +630,13 @@ when AVX2_KERNELS {
 		stride, group, start: int,
 		$Parts: int,
 		$Weight: typeid,
+		$Exact_Neg128: bool,
 	) -> (
 		products: [4]x86.__m256i,
 	) {
 		#unroll for part in 0 ..< Parts {
 			codes := block.codes[group][start + part]
-			when Weight == quant.Block_IQ4_XS {
+			when Weight == quant.Block_IQ4_XS && !Exact_Neg128 {
 				abs_codes := x86._mm256_sign_epi8(codes, codes)
 			}
 			#unroll for token in 0 ..< 4 {
@@ -488,8 +644,19 @@ when AVX2_KERNELS {
 					cast(^i32)&acts[token * stride].qs[group * 32 + 4 * (start + part)],
 				)
 				when Weight == quant.Block_IQ4_XS {
-					signed_act := x86._mm256_sign_epi8(x86._mm256_set1_epi32(word), codes)
-					products[token] = x86._mm256_maddubs_epi16(abs_codes, signed_act)
+					act_v := x86._mm256_set1_epi32(word)
+					when Exact_Neg128 {
+						abs_act := x86._mm256_sign_epi8(act_v, act_v)
+						products[token] = x86._mm256_maddubs_epi16(
+							abs_act,
+							x86._mm256_sign_epi8(codes, act_v),
+						)
+					} else {
+						products[token] = x86._mm256_maddubs_epi16(
+							abs_codes,
+							x86._mm256_sign_epi8(act_v, codes),
+						)
+					}
 				} else {
 					pairs := x86._mm256_maddubs_epi16(codes, x86._mm256_set1_epi32(word))
 					products[token] = x86._mm256_add_epi16(products[token], pairs)
@@ -508,14 +675,17 @@ when AVX2_KERNELS {
 		$Weight: typeid,
 		fuse_swiglu := false,
 		skip := 0,
+		$Exact_Neg128: bool,
 	) {
+		IS_IQ :: Weight == quant.Block_IQ2_XXS || Weight == quant.Block_IQ2_XS || Weight == quant.Block_IQ2_S || Weight == quant.Block_IQ3_XXS || Weight == quant.Block_IQ3_S
 		acc, correction: [4]x86.__m256
 		for &block, index in packed {
 			sums: [4]x86.__m256i
 			for group in 0 ..< 8 {
 				Parts ::
-					8 when Weight ==
-					quant.Block_Q4_K else (2 when Weight == quant.Block_Q6_K else (1 when Weight == quant.Block_IQ4_XS else 4))
+					8 when Weight == quant.Block_Q4_K else (
+					4 when (Weight == quant.Block_Q5_K || Weight == quant.Block_Q3_K || Weight == quant.Block_Q2_K || Weight == quant.Block_IQ3_S) else (
+					2 when Weight == quant.Block_Q6_K else 1))
 				#unroll for pass in 0 ..< (8 / Parts) {
 					products := packed_k_products(
 						&block,
@@ -525,11 +695,12 @@ when AVX2_KERNELS {
 						pass * Parts,
 						Parts,
 						Weight,
+						Exact_Neg128,
 					)
 					sub :=
-						group * 2 +
-						pass / 2 when Weight ==
-						quant.Block_Q6_K else (group * 2 + pass when Weight == quant.Block_Q2_K || Weight == quant.Block_Q3_K else group)
+						group * 2 + pass / 2 when Weight == quant.Block_Q6_K else (
+						group * 2 + pass when Weight == quant.Block_Q2_K || Weight == quant.Block_Q3_K else (
+						group * 2 + pass / 4 when Weight == quant.Block_IQ2_XS || Weight == quant.Block_IQ2_S else group))
 					factor := x86._mm256_loadu_si256(cast(^x86.__m256i)&block.scales[sub])
 					#unroll for token in 0 ..< 4 {
 						when Weight == quant.Block_Q6_K {
@@ -561,6 +732,18 @@ when AVX2_KERNELS {
 			}
 			#unroll for token in 0 ..< 4 {
 				act := &acts[index + token * len(packed)]
+				when IS_IQ {
+					pairs := intrinsics.unaligned_load(cast(^[8]i32)&act.bsums[0])
+					offset := x86._mm256_setzero_si256()
+					#unroll for pair in 0 ..< 8 {
+						minimum := x86._mm256_loadu_si256(cast(^x86.__m256i)&block.mins[pair])
+						offset = x86._mm256_add_epi32(
+							offset,
+							x86._mm256_madd_epi16(minimum, x86._mm256_set1_epi32(pairs[pair])),
+						)
+					}
+					sums[token] = x86._mm256_sub_epi32(sums[token], offset)
+				}
 				scale := x86._mm256_set1_ps(act.d)
 				products := x86._mm256_mul_ps(scale, transmute(x86.__m256)block.scale)
 				acc[token] = x86._mm256_fmadd_ps(
@@ -619,12 +802,28 @@ when AVX2_KERNELS {
 		row: int,
 		$Weight: typeid,
 		fuse_swiglu := false,
+		exact_neg128 := false,
 	) {
 		buffer: [PACKED_K_BLOCKS]Packed_K = ---
 		packed := buffer[:job.blocks_k]
 		pack_k_rows(packed, cast([^]Weight)&weight.data[row * job.blocks_k * size_of(Weight)])
 		for token := 0; token < job.n_tokens; token += 4 {
 			first := min(token, job.n_tokens - 4)
+			when Weight == quant.Block_IQ4_XS {
+				if exact_neg128 {
+					packed_k_tile(
+						packed,
+						cast([^]quant.Block_Q8_K)&job.q8_k[first * job.blocks_k],
+						dst[first * weight.rows + row:],
+						weight.rows,
+						Weight,
+						fuse_swiglu,
+						token - first,
+						true,
+					)
+					continue
+				}
+			}
 			packed_k_tile(
 				packed,
 				cast([^]quant.Block_Q8_K)&job.q8_k[first * job.blocks_k],
@@ -633,6 +832,7 @@ when AVX2_KERNELS {
 				Weight,
 				fuse_swiglu,
 				token - first,
+				false,
 			)
 		}
 	}

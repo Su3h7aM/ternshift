@@ -1520,3 +1520,79 @@ qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
 		stream_bytes/(1 << 20),
 	)
 }
+
+@(test)
+qwen4_moe_cpu_buckets_dominant_and_three_on_four :: proc(t: ^testing.T) {
+	dim :: 256
+	ff :: 256
+	experts :: 8
+	top_k :: 2
+	tokens :: 24
+
+	fixture: Moe_Cpu_Fixture
+	if !moe_cpu_fixture_init(&fixture, 1, experts, dim, ff, .IQ3_XXS) {
+		testing.expect(t, false, "fixture build failed")
+		return
+	}
+	defer moe_cpu_fixture_destroy(&fixture)
+
+	workspace: Qwen4_Moe_Cpu_Scratch
+	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, experts, tokens, 4, route_slots = top_k) {
+		testing.expect(t, false, "workspace init failed")
+		return
+	}
+	defer qwen4_moe_cpu_scratch_destroy(&workspace)
+
+	pool: tensor.Thread_Pool
+	testing.expect_value(t, tensor.thread_pool_init(&pool, 4), tensor.Pool_Error.None)
+	defer tensor.thread_pool_destroy(&pool)
+
+	x := make([]f32, tokens*dim)
+	defer delete(x)
+	moe_cpu_fill_input(x, 0xA11CE_404)
+
+	// Case 1: 3 buckets on 4 threads (cooperative path for bucket_count < pool_threads).
+	{
+		routes: Qwen4_Batch_Routes
+		testing.expect(t, qwen4_batch_routes_init(&routes, 4, experts, top_k))
+		defer qwen4_batch_routes_destroy(&routes)
+		misses := [?]Moe_Cpu_Test_Miss{
+			{token = 0, slot = 0, expert = 0, weight = 0.5},
+			{token = 1, slot = 0, expert = 1, weight = 0.4},
+			{token = 2, slot = 0, expert = 2, weight = 0.6},
+			{token = 3, slot = 0, expert = 0, weight = 0.3},
+		}
+		testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, 4, misses[:]))
+		got := make([]f32, 4*dim)
+		want := make([]f32, 4*dim)
+		defer delete(got)
+		defer delete(want)
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x[:4*dim], got, &pool, sparse_routes = true))
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x[:4*dim], want, nil, sparse_routes = true))
+		testing.expect_value(t, mem.compare(mem.slice_to_bytes(got), mem.slice_to_bytes(want)), 0)
+	}
+
+	// Case 2: skewed heterogeneous buckets (1 dominant bucket of 20 tokens + 4 buckets of 2 tokens).
+	{
+		routes: Qwen4_Batch_Routes
+		testing.expect(t, qwen4_batch_routes_init(&routes, tokens, experts, top_k))
+		defer qwen4_batch_routes_destroy(&routes)
+		misses := make([dynamic]Moe_Cpu_Test_Miss)
+		defer delete(misses)
+		for tok in 0..<20 {
+			append(&misses, Moe_Cpu_Test_Miss{token = tok, slot = 0, expert = 5, weight = f32(tok%5+1)*0.1})
+		}
+		for b in 0..<4 {
+			append(&misses, Moe_Cpu_Test_Miss{token = b*2, slot = 1, expert = b, weight = 0.25})
+			append(&misses, Moe_Cpu_Test_Miss{token = b*2+1, slot = 1, expert = b, weight = 0.35})
+		}
+		testing.expect(t, moe_cpu_test_build_sparse_routes(&routes, tokens, misses[:]))
+		got := make([]f32, tokens*dim)
+		want := make([]f32, tokens*dim)
+		defer delete(got)
+		defer delete(want)
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, got, &pool, sparse_routes = true))
+		testing.expect(t, qwen4_moe_cpu_run_buckets(&workspace, &fixture.blocks[0], 0, &routes, x, want, nil, sparse_routes = true))
+		testing.expect_value(t, mem.compare(mem.slice_to_bytes(got), mem.slice_to_bytes(want)), 0)
+	}
+}
