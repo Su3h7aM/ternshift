@@ -393,7 +393,7 @@ qwen4_moe_cpu_run_decode :: proc(
 	out: []f32,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> bool {
-	return qwen4_moe_cpu_decode(ws, block, layer, x, refs, out, pool, share_down_encoding = false)
+	return qwen4_moe_cpu_decode(ws, block, layer, x, refs, out, pool, share_down_encoding = true)
 }
 
 @(private)
@@ -846,6 +846,7 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 				}
 				continue
 			}
+			need_tile_x := !job.prepared || lora_gate_up || gate_kind == .None || up_kind == .None
 			for base := 0; base < count; base += ws.worker_tile_cap {
 				chunk := min(ws.worker_tile_cap, count-base)
 				valid_entries: [QWEN4_MOE_CPU_BUCKET_TILE]Qwen4_Route_Entry
@@ -856,7 +857,9 @@ qwen4_moe_cpu_buckets_body :: proc(start, end, _: int, user_data: rawptr) {
 					if token < 0 || token >= job.token_count {
 						continue
 					}
-					copy(worker.tile_x[valid*dim:][:dim], job.x[token*dim:][:dim])
+					if need_tile_x {
+						copy(worker.tile_x[valid*dim:][:dim], job.x[token*dim:][:dim])
+					}
 					if job.prepared {
 						if gate_kind == .Q8_K || up_kind == .Q8_K {
 							copy(worker.scratch.q8_k[valid*blocks_k:][:blocks_k], ws.batch_in_scratch.q8_k[token*blocks_k:][:blocks_k])
