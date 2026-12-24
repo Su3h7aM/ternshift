@@ -83,63 +83,119 @@ fn store_out(
 	}
 }
 
+struct Vec8 {
+	lo: f32x4,
+	hi: f32x4,
+}
+
+fn vec8_zero() -> Vec8 {
+	let z = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	return Vec8 { .lo = z, .hi = z };
+}
+
+fn vec8_get(v: Vec8, idx: u32) -> f32 {
+	let a = (idx & 1) == 0 ? v.lo.x : v.lo.y;
+	let b = (idx & 1) == 0 ? v.lo.z : v.lo.w;
+	let c = (idx & 1) == 0 ? v.hi.x : v.hi.y;
+	let d = (idx & 1) == 0 ? v.hi.z : v.hi.w;
+	let lo = (idx & 2) == 0 ? a : b;
+	let hi = (idx & 2) == 0 ? c : d;
+	return (idx & 4) == 0 ? lo : hi;
+}
+
+fn vec8_set(v: Vec8, idx: u32, x: f32) -> Vec8 {
+	return Vec8 {
+		.lo = f32x4 {
+			idx == 0 ? x : v.lo.x,
+			idx == 1 ? x : v.lo.y,
+			idx == 2 ? x : v.lo.z,
+			idx == 3 ? x : v.lo.w,
+		},
+		.hi = f32x4 {
+			idx == 4 ? x : v.hi.x,
+			idx == 5 ? x : v.hi.y,
+			idx == 6 ? x : v.hi.z,
+			idx == 7 ? x : v.hi.w,
+		},
+	};
+}
+
+struct Step4Out {
+	res: f32,
+	w0:  f32,
+	w1:  f32,
+	w2:  f32,
+}
+
 fn step_len4(
 	value: f32,
 	k0: f32, k1: f32, k2: f32, k3: f32,
-	w0: &thread f32, w1: &thread f32, w2: &thread f32,
-	t0: f32, t1: f32, t2: f32, t3: f32,
+	w0: f32, w1: f32, w2: f32,
+	t: f32x4,
 	dynamic: b32,
 	factor: f32,
-) -> f32 {
+) -> Step4Out {
 	let sum = value * k3;
-	sum = std::fma(*w0, k0, sum);
-	sum = std::fma(*w1, k1, sum);
-	sum = std::fma(*w2, k2, sum);
+	sum = std::fma(w0, k0, sum);
+	sum = std::fma(w1, k1, sum);
+	sum = std::fma(w2, k2, sum);
 	if dynamic {
-		sum = std::fma(value, t0, sum);
-		sum = std::fma(*w2, t1, sum);
-		sum = std::fma(*w1, t2, sum);
-		sum = std::fma(*w0, t3, sum);
+		sum = std::fma(value, t.x, sum);
+		sum = std::fma(w2, t.y, sum);
+		sum = std::fma(w1, t.z, sum);
+		sum = std::fma(w0, t.w, sum);
 	}
-	*w0 = *w1;
-	*w1 = *w2;
-	*w2 = value;
-	return (value + sum) * factor;
+	return Step4Out {
+		.res = (value + sum) * factor,
+		.w0  = w1,
+		.w1  = w2,
+		.w2  = value,
+	};
+}
+
+struct StepGenOut {
+	res: f32,
+	win: Vec8,
 }
 
 fn step_generic(
 	value: f32,
-	kernel: &thread [array; MAX_LENGTH]f32,
-	window: &thread [array; MAX_LENGTH]f32,
-	taps_buf: &thread [array; MAX_LENGTH]f32,
+	kernel: Vec8,
+	window_in: Vec8,
+	taps_buf: Vec8,
 	length: u32,
 	past: u32,
 	dynamic: b32,
 	factor: f32,
-) -> f32 {
-	let sum = value * (*kernel)[past];
+) -> StepGenOut {
+	let win = window_in;
+	let sum = value * vec8_get(kernel, past);
 	const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
 		if j < past {
-			sum = std::fma((*window)[j], (*kernel)[j], sum);
+			sum = std::fma(vec8_get(win, j), vec8_get(kernel, j), sum);
 		}
 	}
 	if dynamic {
-		sum = std::fma(value, (*taps_buf)[0], sum);
+		sum = std::fma(value, taps_buf.lo.x, sum);
 		const for let lag: u32 = 1; lag < MAX_LENGTH; lag += 1 {
 			if lag < length {
-				sum = std::fma((*window)[past - lag], (*taps_buf)[lag], sum);
+				sum = std::fma(vec8_get(win, past - lag), vec8_get(taps_buf, lag), sum);
 			}
 		}
 	}
+	let next_win = vec8_zero();
 	const for let j: u32 = 0; j + 2 < MAX_LENGTH; j += 1 {
 		if j + 1 < past {
-			(*window)[j] = (*window)[j + 1];
+			next_win = vec8_set(next_win, j, vec8_get(win, j + 1));
 		}
 	}
 	if past > 0 {
-		(*window)[past - 1] = value;
+		next_win = vec8_set(next_win, past - 1, value);
 	}
-	return (value + sum) * factor;
+	return StepGenOut {
+		.res = (value + sum) * factor,
+		.win = next_win,
+	};
 }
 
 fn load_taps_local(
@@ -152,23 +208,36 @@ fn load_taps_local(
 	local_t: u32,
 	length: u32,
 	use_tile_taps: b32,
-	out_taps: &thread [array; MAX_LENGTH]f32,
-) {
+) -> Vec8 {
+	let out = vec8_zero();
 	if use_tile_taps {
 		let base = local_t * length;
 		const for let lag: u32 = 0; lag < MAX_LENGTH; lag += 1 {
 			if lag < length {
-				(*out_taps)[lag] = (*tile_taps)[base + lag];
+				out = vec8_set(out, lag, (*tile_taps)[base + lag]);
 			}
 		}
 	} else {
 		let base = taps_offset + token * taps_stride + tap_head;
 		const for let lag: u32 = 0; lag < MAX_LENGTH; lag += 1 {
 			if lag < length {
-				(*out_taps)[lag] = taps[base + lag];
+				out = vec8_set(out, lag, taps[base + lag]);
 			}
 		}
 	}
+	return out;
+}
+
+fn load_taps4_len4(
+	taps: &storage [array; _]f32,
+	tile_taps: &workgroup [array; TILE_TOKENS * MAX_LENGTH]f32,
+	tb: u32,
+	use_tile_taps: b32,
+) -> f32x4 {
+	if use_tile_taps {
+		return f32x4 { (*tile_taps)[tb], (*tile_taps)[tb + 1], (*tile_taps)[tb + 2], (*tile_taps)[tb + 3] };
+	}
+	return f32x4 { taps[tb], taps[tb + 1], taps[tb + 2], taps[tb + 3] };
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -207,12 +276,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		}
 	}
 
-	let kernel: [array; MAX_LENGTH]f32;
-	let window: [array; MAX_LENGTH]f32;
-	const for let j: u32 = 0; j < MAX_LENGTH; j += 1 {
-		kernel[j] = 0.0;
-		window[j] = 0.0;
-	}
+	let kernel = vec8_zero();
+	let window = vec8_zero();
 
 	let k0: f32 = 0.0;
 	let k1: f32 = 0.0;
@@ -237,12 +302,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			let kb = channel * length;
 			const for let j: u32 = 0; j < MAX_LENGTH; j += 1 {
 				if j < length {
-					kernel[j] = cs.weight[kb + j];
+					kernel = vec8_set(kernel, j, cs.weight[kb + j]);
 				}
 			}
 			const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
 				if j < past {
-					window[j] = cs.history[j * channels + channel];
+					window = vec8_set(window, j, cs.history[j * channels + channel]);
 				}
 			}
 		}
@@ -252,6 +317,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let v_stride = cs.pc.value_stride;
 	let t_off = cs.pc.taps_offset;
 	let t_stride = cs.pc.taps_stride;
+	let zero4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 
 	workgroup for let tile_base: u32 = 0; tile_base < tokens; tile_base += TILE_TOKENS {
 		let tile_end = std::min(tile_base + TILE_TOKENS, tokens);
@@ -281,39 +347,38 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 					let v2 = cs.values[a0 + 2 * v_stride];
 					let v3 = cs.values[a0 + 3 * v_stride];
 
-					let t0: [array; 4]f32;
-					let t1: [array; 4]f32;
-					let t2: [array; 4]f32;
-					let t3: [array; 4]f32;
+					let t0 = zero4;
+					let t1 = zero4;
+					let t2 = zero4;
+					let t3 = zero4;
 					if dynamic {
 						if use_tile_taps {
 							let tb = local_t * 4;
-							const for let u: u32 = 0; u < 4; u += 1 {
-								t0[u] = tile_taps[tb + u];
-								t1[u] = tile_taps[tb + 4 + u];
-								t2[u] = tile_taps[tb + 8 + u];
-								t3[u] = tile_taps[tb + 12 + u];
-							}
+							t0 = load_taps4_len4(&cs.taps, &tile_taps, tb, true);
+							t1 = load_taps4_len4(&cs.taps, &tile_taps, tb + 4, true);
+							t2 = load_taps4_len4(&cs.taps, &tile_taps, tb + 8, true);
+							t3 = load_taps4_len4(&cs.taps, &tile_taps, tb + 12, true);
 						} else {
 							let tb = t_off + token * t_stride + tap_head;
-							const for let u: u32 = 0; u < 4; u += 1 {
-								t0[u] = cs.taps[tb + u];
-								t1[u] = cs.taps[tb + t_stride + u];
-								t2[u] = cs.taps[tb + 2 * t_stride + u];
-								t3[u] = cs.taps[tb + 3 * t_stride + u];
-							}
+							t0 = load_taps4_len4(&cs.taps, &tile_taps, tb, false);
+							t1 = load_taps4_len4(&cs.taps, &tile_taps, tb + t_stride, false);
+							t2 = load_taps4_len4(&cs.taps, &tile_taps, tb + 2 * t_stride, false);
+							t3 = load_taps4_len4(&cs.taps, &tile_taps, tb + 3 * t_stride, false);
 						}
 					}
 
-					let r0 = step_len4(v0, k0, k1, k2, k3, &w0, &w1, &w2, t0[0], t0[1], t0[2], t0[3], dynamic, factor);
-					let r1 = step_len4(v1, k0, k1, k2, k3, &w0, &w1, &w2, t1[0], t1[1], t1[2], t1[3], dynamic, factor);
-					let r2 = step_len4(v2, k0, k1, k2, k3, &w0, &w1, &w2, t2[0], t2[1], t2[2], t2[3], dynamic, factor);
-					let r3 = step_len4(v3, k0, k1, k2, k3, &w0, &w1, &w2, t3[0], t3[1], t3[2], t3[3], dynamic, factor);
+					let s0 = step_len4(v0, k0, k1, k2, k3, w0, w1, w2, t0, dynamic, factor);
+					let s1 = step_len4(v1, k0, k1, k2, k3, s0.w0, s0.w1, s0.w2, t1, dynamic, factor);
+					let s2 = step_len4(v2, k0, k1, k2, k3, s1.w0, s1.w1, s1.w2, t2, dynamic, factor);
+					let s3 = step_len4(v3, k0, k1, k2, k3, s2.w0, s2.w1, s2.w2, t3, dynamic, factor);
+					w0 = s3.w0;
+					w1 = s3.w1;
+					w2 = s3.w2;
 
-					store_out(cs.pc, &cs.values, &cs.dst, token, channel, r0);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, r1);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, r2);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, r3);
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, s0.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, s1.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, s2.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, s3.res);
 				}
 
 				for ; token < tile_end; token += 1 {
@@ -324,31 +389,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 						cs.history[snapshot + 2 * channels] = w2;
 					}
 					let val = cs.values[v_base + token * v_stride];
-					let t: [array; 4]f32;
+					let t = zero4;
 					if dynamic {
 						if use_tile_taps {
-							let tb = (token - tile_base) * 4;
-							t[0] = tile_taps[tb];
-							t[1] = tile_taps[tb + 1];
-							t[2] = tile_taps[tb + 2];
-							t[3] = tile_taps[tb + 3];
+							t = load_taps4_len4(&cs.taps, &tile_taps, (token - tile_base) * 4, true);
 						} else {
-							let tb = t_off + token * t_stride + tap_head;
-							t[0] = cs.taps[tb];
-							t[1] = cs.taps[tb + 1];
-							t[2] = cs.taps[tb + 2];
-							t[3] = cs.taps[tb + 3];
+							t = load_taps4_len4(&cs.taps, &tile_taps, t_off + token * t_stride + tap_head, false);
 						}
 					}
-					let res = step_len4(val, k0, k1, k2, k3, &w0, &w1, &w2, t[0], t[1], t[2], t[3], dynamic, factor);
-					store_out(cs.pc, &cs.values, &cs.dst, token, channel, res);
+					let st = step_len4(val, k0, k1, k2, k3, w0, w1, w2, t, dynamic, factor);
+					w0 = st.w0;
+					w1 = st.w1;
+					w2 = st.w2;
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, st.res);
 				}
 			} else {
-				let tb0: [array; MAX_LENGTH]f32;
-				let tb1: [array; MAX_LENGTH]f32;
-				let tb2: [array; MAX_LENGTH]f32;
-				let tb3: [array; MAX_LENGTH]f32;
-
 				for ; token + 4 <= batch_end; token += 4 {
 					let local_t = token - tile_base;
 					let a0 = v_base + token * v_stride;
@@ -357,22 +412,27 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 					let v2 = cs.values[a0 + 2 * v_stride];
 					let v3 = cs.values[a0 + 3 * v_stride];
 
+					let tb0 = vec8_zero();
+					let tb1 = vec8_zero();
+					let tb2 = vec8_zero();
+					let tb3 = vec8_zero();
 					if dynamic {
-						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, local_t, length, use_tile_taps, &tb0);
-						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 1, local_t + 1, length, use_tile_taps, &tb1);
-						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 2, local_t + 2, length, use_tile_taps, &tb2);
-						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 3, local_t + 3, length, use_tile_taps, &tb3);
+						tb0 = load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, local_t, length, use_tile_taps);
+						tb1 = load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 1, local_t + 1, length, use_tile_taps);
+						tb2 = load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 2, local_t + 2, length, use_tile_taps);
+						tb3 = load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 3, local_t + 3, length, use_tile_taps);
 					}
 
-					let r0 = step_generic(v0, &kernel, &window, &tb0, length, past, dynamic, factor);
-					let r1 = step_generic(v1, &kernel, &window, &tb1, length, past, dynamic, factor);
-					let r2 = step_generic(v2, &kernel, &window, &tb2, length, past, dynamic, factor);
-					let r3 = step_generic(v3, &kernel, &window, &tb3, length, past, dynamic, factor);
+					let s0 = step_generic(v0, kernel, window, tb0, length, past, dynamic, factor);
+					let s1 = step_generic(v1, kernel, s0.win, tb1, length, past, dynamic, factor);
+					let s2 = step_generic(v2, kernel, s1.win, tb2, length, past, dynamic, factor);
+					let s3 = step_generic(v3, kernel, s2.win, tb3, length, past, dynamic, factor);
+					window = s3.win;
 
-					store_out(cs.pc, &cs.values, &cs.dst, token, channel, r0);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, r1);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, r2);
-					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, r3);
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, s0.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, s1.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, s2.res);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, s3.res);
 				}
 
 				for ; token < tile_end; token += 1 {
@@ -380,16 +440,18 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 						let snapshot = (1 + (cs.pc.position + token) % depth) * past * channels + channel;
 						const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
 							if j < past {
-								cs.history[snapshot + j * channels] = window[j];
+								cs.history[snapshot + j * channels] = vec8_get(window, j);
 							}
 						}
 					}
 					let val = cs.values[v_base + token * v_stride];
+					let tb0 = vec8_zero();
 					if dynamic {
-						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, token - tile_base, length, use_tile_taps, &tb0);
+						tb0 = load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, token - tile_base, length, use_tile_taps);
 					}
-					let res = step_generic(val, &kernel, &window, &tb0, length, past, dynamic, factor);
-					store_out(cs.pc, &cs.values, &cs.dst, token, channel, res);
+					let st = step_generic(val, kernel, window, tb0, length, past, dynamic, factor);
+					window = st.win;
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, st.res);
 				}
 			}
 		}
@@ -407,7 +469,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		} else {
 			const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
 				if j < past {
-					cs.history[j * channels + channel] = window[j];
+					cs.history[j * channels + channel] = vec8_get(window, j);
 				}
 			}
 		}

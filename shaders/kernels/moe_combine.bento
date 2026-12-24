@@ -62,7 +62,7 @@ fn main(cs: Bindings) with (d: std::Dispatch, wg: std::WorkGroup) {
 	}
 	let output_index = token * cs.pc.width + channel;
 	const if CombineSpec.Shared {
-		let shared_gate = 1.0 / (1.0 + std::exp(-cs.shared_gates[token]));
+		let shared_gate = 1.0 / (1.0 + std::exp2(-cs.shared_gates[token] * 1.4426950408889634));
 		sum = std::fma(shared_gate, cs.shared_expert[output_index], sum);
 	}
 	if has_cpu {

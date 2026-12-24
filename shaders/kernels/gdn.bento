@@ -40,7 +40,7 @@ struct Bindings {
 const HEAD_DIM: u32 = 128;
 
 fn softplus(x: f32) -> f32 {
-	let lo = std::log(1.0 + std::exp(std::max(x, -88.0)));
+	let lo = std::log(1.0 + std::exp2(std::max(x, -88.0) * norm_core::LOG2E));
 	return x > 20.0 ? std::min(x, 1.0e20) : lo;
 }
 
@@ -48,7 +48,7 @@ fn softplus(x: f32) -> f32 {
 fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
 	let prod = a_log * softplus(raw_alpha);
 	let clamped = std::clamp(prod, -88.0, 0.0);
-	return prod == prod ? std::exp(clamped) : 0.0;
+	return prod == prod ? std::exp2(clamped * norm_core::LOG2E) : 0.0;
 }
 
 [[math()]]

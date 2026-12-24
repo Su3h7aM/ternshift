@@ -1444,7 +1444,7 @@ export fn strip_multi_grid(
 }
 
 export fn silu(x: f32) -> f32 {
-	return x / (1.0 + std::exp(-x));
+	return x / (1.0 + std::exp2(-x * 1.4426950408889634));
 }
 
 export fn conv1d(

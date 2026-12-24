@@ -84,7 +84,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let limit = matvec_core::units(hidden, FORMAT);
 	let row_base = group_row * 4;
 	let bases: [array; 4]u32;
-	for let offset: u32 = 0; offset < 4; offset += 1 {
+	const for let offset: u32 = 0; offset < 4; offset += 1 {
 		let row = std::min(row_base + offset, rows - 1);
 		bases[offset] = row * stride;
 	}
@@ -97,7 +97,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	);
 	let total = reduce(sum, lane, lanes, &scratch);
 	thread if lane_unit == 0 {
-		for let offset: u32 = 0; offset < 4; offset += 1 {
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
 			let row = row_base + offset;
 			thread if row < rows {
 				let value = total[offset];

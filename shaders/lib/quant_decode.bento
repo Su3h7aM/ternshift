@@ -316,8 +316,9 @@ fn scale_pair(scales: u32x3, index: u32) -> u32 {
 	return (word >> ((index & 3) * 8)) & 0xffff;
 }
 
-// Decode Q4_K / Q5_K superblock scale and min pairs for chunk 0..3.
-export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
+// Decode Q4_K / Q5_K superblock scale and min pairs for chunk 0..3 as scalars
+// (4 VGPRs instead of 16 VGPRs for KScales).
+export fn decode_k_scales_scalar(header: u32x4, chunk: u32) -> KScalesScalar {
 	let group = chunk * 2;
 	let dm = std::unpack_half2x16(header.x);
 	let scales = u32x3 { header.y, header.z, header.w };
@@ -341,7 +342,23 @@ export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
 		mn_low = ((min_pair >> 4) & 0x0f) | ((min_top & 0xc0) >> 2);
 		mn_high = (((min_pair >> 8) >> 4) & 0x0f) | (((min_top >> 8) & 0xc0) >> 2);
 	}
-	return expand_k_scales(dm, sc_low, sc_high, mn_low, mn_high);
+	return KScalesScalar {
+		.sl = dm.x * (sc_low as f32),
+		.sh = dm.x * (sc_high as f32),
+		.nl = -(dm.y * (mn_low as f32)),
+		.nh = -(dm.y * (mn_high as f32)),
+	};
+}
+
+// Decode Q4_K / Q5_K superblock scale and min pairs for chunk 0..3.
+export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
+	let s = decode_k_scales_scalar(header, chunk);
+	return KScales {
+		.scale_low  = f32x4 { s.sl, s.sl, s.sl, s.sl },
+		.scale_high = f32x4 { s.sh, s.sh, s.sh, s.sh },
+		.nbias_low  = f32x4 { s.nl, s.nl, s.nl, s.nl },
+		.nbias_high = f32x4 { s.nh, s.nh, s.nh, s.nh },
+	};
 }
 
 export struct KScalesScalar {
@@ -566,23 +583,48 @@ export fn decode_q6_word(
 	};
 }
 
-export fn decode_q6_scales_words(
+export fn decode_q6_scales_scalar_words(
 	s0: u32, s1: u32, s2: u32, d_word: u32, shift: u32, quarter: u32,
-) -> KScales {
+) -> f32x2 {
 	let d = std::unpack_half2x16((d_word >> shift) & 0xffff).x;
 	let sc_lo_b = (funnel_u32(s0, s1, shift) >> (quarter * 8)) & 0xff;
 	let sc_hi_b = (funnel_u32(s1, s2, shift) >> (quarter * 8)) & 0xff;
 	// Sign-extend bytes in f32 without signed bitcast / arithmetic shift.
-	let sl_s = d * (((sc_lo_b ^ 0x80) as f32) - 128.0);
-	let sh_s = d * (((sc_hi_b ^ 0x80) as f32) - 128.0);
-	let sl = f32x4 { sl_s, sl_s, sl_s, sl_s };
-	let sh = f32x4 { sh_s, sh_s, sh_s, sh_s };
+	return f32x2 {
+		d * (((sc_lo_b ^ 0x80) as f32) - 128.0),
+		d * (((sc_hi_b ^ 0x80) as f32) - 128.0),
+	};
+}
+
+export fn decode_q6_scales_words(
+	s0: u32, s1: u32, s2: u32, d_word: u32, shift: u32, quarter: u32,
+) -> KScales {
+	let s = decode_q6_scales_scalar_words(s0, s1, s2, d_word, shift, quarter);
+	let sl = f32x4 { s.x, s.x, s.x, s.x };
+	let sh = f32x4 { s.y, s.y, s.y, s.y };
 	return KScales {
 		.scale_low  = sl,
 		.scale_high = sh,
 		.nbias_low  = sl * -32.0,
 		.nbias_high = sh * -32.0,
 	};
+}
+
+export fn decode_q6_scales_scalar(
+	weights: &storage [array; _]u32,
+	block_byte: u32,
+	half_idx: u32,
+	quarter: u32,
+) -> f32x2 {
+	let shift = (block_byte & 3) * 8;
+	let d_word = weights[(block_byte + 208) >> 2];
+	let sc_w = (block_byte + 192 + half_idx * 8) >> 2;
+	return decode_q6_scales_scalar_words(weights[sc_w], weights[sc_w + 1], weights[sc_w + 2], d_word, shift, quarter);
+}
+
+// Map packed 6-bit unsigned codes [0..63] to exact signed i8 [-32..31] without carry.
+export fn q6_unsigned_to_signed_f32x4(q: u32) -> f32x4 {
+	return unpack_i8x4((q + 0x60606060) ^ 0x80808080);
 }
 
 export fn decode_q6_scales(
@@ -707,6 +749,40 @@ export fn dot_q6_k_32(
 ) -> f32 {
 	let v = dot_q6_k_32_vec4(weights, block_byte, vec_in_block, x_lo, x_hi, f32x4 { 0.0, 0.0, 0.0, 0.0 });
 	return acc + (v.x + v.y + v.z + v.w);
+}
+
+export fn stage_q6_k_vec(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	ql0123: u32x4, ql4: u32,
+	qh0123: u32x4, qh4: u32,
+	sc012: u32x3,
+	w_d: u32,
+	w_shift: u32,
+	quarter: u32,
+) {
+	let shift_low = (quarter >> 1) * 2;
+	let shift_high = shift_low + 4;
+	let sc = decode_q6_scales_scalar_words(sc012.x, sc012.y, sc012.z, w_d, w_shift, quarter);
+	let q_lo = [array; 4]u32 {
+		funnel_u32(ql0123.x, ql0123.y, w_shift),
+		funnel_u32(ql0123.y, ql0123.z, w_shift),
+		funnel_u32(ql0123.z, ql0123.w, w_shift),
+		funnel_u32(ql0123.w, ql4, w_shift),
+	};
+	let q_hi = [array; 4]u32 {
+		funnel_u32(qh0123.x, qh0123.y, w_shift),
+		funnel_u32(qh0123.y, qh0123.z, w_shift),
+		funnel_u32(qh0123.z, qh0123.w, w_shift),
+		funnel_u32(qh0123.w, qh4, w_shift),
+	};
+	const for let w4: u32 = 0; w4 < 4; w4 += 1 {
+		let lo_u = (q_lo[w4] & 0x0f0f0f0f) | (((q_hi[w4] >> shift_low) & 0x03030303) << 4);
+		let hi_u = ((q_lo[w4] >> 4) & 0x0f0f0f0f) | (((q_hi[w4] >> shift_high) & 0x03030303) << 4);
+		let lo = q6_unsigned_to_signed_f32x4(lo_u) * sc.x;
+		let hi = q6_unsigned_to_signed_f32x4(hi_u) * sc.y;
+		stage_k_word(tile_w, slot, w4, KWord { .low = lo, .high = hi });
+	}
 }
 
 export fn stage_q6_k_words(
@@ -1076,6 +1152,26 @@ export fn dot_q8_0_row(
 		}
 	}
 	return sum;
+}
+
+export fn stage_q8_0_vec(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	hdr: u32,
+	w_lo: u32x4,
+	w_hi: u32x4,
+) {
+	let d = std::unpack_half2x16(hdr).x;
+	const for let w: u32 = 0; w < 4; w += 1 {
+		let q = unpack_i8x4(w_lo[w]) * d;
+		tile_w[slot + w * 2] = q.xy;
+		tile_w[slot + w * 2 + 1] = q.zw;
+	}
+	const for let w: u32 = 0; w < 4; w += 1 {
+		let q = unpack_i8x4(w_hi[w]) * d;
+		tile_w[slot + (w + 4) * 2] = q.xy;
+		tile_w[slot + (w + 4) * 2 + 1] = q.zw;
+	}
 }
 
 // `w_q8[0]` is the block's header word and `w_q8[1..8]` its payload words.
@@ -2668,6 +2764,22 @@ export fn dot_bf16_32(
 	s = dot_bf16_8(weights, word_base + 4, x[2], x[3], s);
 	s = dot_bf16_8(weights, word_base + 8, x[4], x[5], s);
 	return dot_bf16_8(weights, word_base + 12, x[6], x[7], s);
+}
+
+export fn stage_bf16_vec(
+	tile_w: &workgroup [array; const TILE_LEN]f32x2,
+	slot: u32,
+	w0: u32x4,
+	w1: u32x4,
+	w2: u32x4,
+	w3: u32x4,
+) {
+	const for let w: u32 = 0; w < 4; w += 1 {
+		tile_w[slot + w] = unpack_bf16x2(w0[w]);
+		tile_w[slot + 4 + w] = unpack_bf16x2(w1[w]);
+		tile_w[slot + 8 + w] = unpack_bf16x2(w2[w]);
+		tile_w[slot + 12 + w] = unpack_bf16x2(w3[w]);
+	}
 }
 
 export fn stage_bf16_words(

@@ -65,6 +65,8 @@ struct Bindings {
 	[[storage(12)]]  bias:        [array; _]f32,
 }
 
+const LOG2E: f32 = 1.4426950408889634;
+
 fn clear_winner(mask: u32, winner: u32, lane: u32) -> u32 {
 	return (winner & 63) == lane ? mask & ~(1 << (winner >> 6)) : mask;
 }
@@ -106,7 +108,7 @@ fn route(
 	let local_sum: f32 = 0.0;
 	const for let part: u32 = 0; part < 4; part += 1 {
 		thread if (mask & (1 << part)) != 0 {
-			let mass = std::exp(scores[part] - max_logit);
+			let mass = std::exp2((scores[part] - max_logit) * LOG2E);
 			scores[part] = mass;
 			local_sum += mass;
 		}
@@ -171,7 +173,7 @@ fn route_sigmoid(
 				invalid = 1.0;
 				score = 0.0;
 			}
-			let prob = 1.0 / (1.0 + std::exp(-score));
+			let prob = 1.0 / (1.0 + std::exp2(-score * LOG2E));
 			probs[expert] = prob;
 			selection[part] = prob + bias[expert];
 			mask |= 1 << part;
@@ -275,7 +277,7 @@ fn route_resident(
 				if rank == 0 {
 					peak = best.score;
 				}
-				let mass = std::exp(best.score - peak);
+				let mass = std::exp2((best.score - peak) * LOG2E);
 				weights[rank] = mass;
 				total += mass;
 				let gate_stride = pc.floor_bits;

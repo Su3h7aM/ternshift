@@ -61,6 +61,94 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	let sq: f32 = 0.0;
+	let inv_streams = 1.0 / (streams as f32);
+	workgroup if width4 <= 1024 {
+		// Cache up to 4 f32x4 vectors per thread (width <= 4096) to avoid a second
+		// global read of `residual` (mirrors Round 3 norm.bento).
+		let zero4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let c0 = zero4;
+		let c1 = zero4;
+		let c2 = zero4;
+		let c3 = zero4;
+		thread if tid < width4 {
+			let v = cs.residual[data_base + tid];
+			if inject {
+				v = v + cs.expand_input[expand_base + tid] * injection;
+				cs.residual[data_base + tid] = v;
+			}
+			c0 = v;
+			sq += std::dot(v, v);
+		}
+		thread if tid + 256 < width4 {
+			let v = cs.residual[data_base + tid + 256];
+			if inject {
+				v = v + cs.expand_input[expand_base + tid + 256] * injection;
+				cs.residual[data_base + tid + 256] = v;
+			}
+			c1 = v;
+			sq += std::dot(v, v);
+		}
+		thread if tid + 512 < width4 {
+			let v = cs.residual[data_base + tid + 512];
+			if inject {
+				v = v + cs.expand_input[expand_base + tid + 512] * injection;
+				cs.residual[data_base + tid + 512] = v;
+			}
+			c2 = v;
+			sq += std::dot(v, v);
+		}
+		thread if tid + 768 < width4 {
+			let v = cs.residual[data_base + tid + 768];
+			if inject {
+				v = v + cs.expand_input[expand_base + tid + 768] * injection;
+				cs.residual[data_base + tid + 768] = v;
+			}
+			c3 = v;
+			sq += std::dot(v, v);
+		}
+		let inv_rms = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.width, cs.pc.eps);
+		thread if tid < width4 {
+			let n = c0 * inv_rms;
+			let nw = cs.norm_weight[weight_base + tid];
+			cs.normed[data_base + tid] = n * nw;
+			if op == 8 {
+				cs.projection[data_base + tid] = n * (nw * inv_streams);
+			} else if op == 6 || inject {
+				cs.projection[data_base + tid] = n * cs.down_inject[weight_base + tid];
+			}
+		}
+		thread if tid + 256 < width4 {
+			let n = c1 * inv_rms;
+			let nw = cs.norm_weight[weight_base + tid + 256];
+			cs.normed[data_base + tid + 256] = n * nw;
+			if op == 8 {
+				cs.projection[data_base + tid + 256] = n * (nw * inv_streams);
+			} else if op == 6 || inject {
+				cs.projection[data_base + tid + 256] = n * cs.down_inject[weight_base + tid + 256];
+			}
+		}
+		thread if tid + 512 < width4 {
+			let n = c2 * inv_rms;
+			let nw = cs.norm_weight[weight_base + tid + 512];
+			cs.normed[data_base + tid + 512] = n * nw;
+			if op == 8 {
+				cs.projection[data_base + tid + 512] = n * (nw * inv_streams);
+			} else if op == 6 || inject {
+				cs.projection[data_base + tid + 512] = n * cs.down_inject[weight_base + tid + 512];
+			}
+		}
+		thread if tid + 768 < width4 {
+			let n = c3 * inv_rms;
+			let nw = cs.norm_weight[weight_base + tid + 768];
+			cs.normed[data_base + tid + 768] = n * nw;
+			if op == 8 {
+				cs.projection[data_base + tid + 768] = n * (nw * inv_streams);
+			} else if op == 6 || inject {
+				cs.projection[data_base + tid + 768] = n * cs.down_inject[weight_base + tid + 768];
+			}
+		}
+		return;
+	}
 	for let i: u32 = tid; i < width4; i += 256 {
 		let v = cs.residual[data_base + i];
 		if inject {
@@ -70,7 +158,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		sq += std::dot(v, v);
 	}
 	let inv_rms = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.width, cs.pc.eps);
-	let inv_streams = 1.0 / (streams as f32);
 
 	for let i: u32 = tid; i < width4; i += 256 {
 		let n = cs.residual[data_base + i] * inv_rms;

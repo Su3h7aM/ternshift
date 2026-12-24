@@ -19,27 +19,52 @@ const TOKEN_GROUPS: u32 = 16;
 export const ROW_SLOTS: u32 = 17;
 const WG_ORDERED: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
 
+const LOG2E: f32 = 1.4426950408889634;
+
+// Pure-vector/scalar carry struct (no arrays, returned by value) so Bento
+// keeps all prefetched words in SSA registers with zero Function OpVariables.
 struct WeightSlice {
 	header: u32x4,
 	low: u32x4,
 	high: u32x4,
-	ql: [array; 5]u32,
-	qh: [array; 5]u32,
-	scales: [array; 3]u32,
+	ql: u32x4,
+	qh: u32x4,
+	ql4: u32,
+	qh4: u32,
+	sc: u32x4,
 	d: u32,
 	shift: u32,
-	q8: [array; 9]u32,
-	bf16: [array; 16]u32,
+	bf0: u32x4,
+	bf1: u32x4,
+	bf2: u32x4,
+	bf3: u32x4,
 }
 
 fn prefetch_weight(
 	weights: &storage [array; _]u32,
-	carry: &thread WeightSlice,
+	prev_header: u32x4,
 	row_bytes: u32, slice: u32, first: u32,
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 	const SINGLE_PART: b32,
-) {
+) -> WeightSlice {
+	let zero4 = u32x4 { 0, 0, 0, 0 };
+	let carry = WeightSlice {
+		.header = prev_header,
+		.low = zero4,
+		.high = zero4,
+		.ql = zero4,
+		.qh = zero4,
+		.ql4 = 0,
+		.qh4 = 0,
+		.sc = zero4,
+		.d = 0,
+		.shift = 0,
+		.bf0 = zero4,
+		.bf1 = zero4,
+		.bf2 = zero4,
+		.bf3 = zero4,
+	};
 	const if FMT == .Q4_K || FMT == .Q5_K {
 		let base = (row_bytes + (slice >> 3) * BLOCK_BYTES) >> 2;
 		let in_block = slice & 7;
@@ -59,26 +84,24 @@ fn prefetch_weight(
 		let low = (base + in_block * 16) >> 2;
 		let high = (base + 128 + half * 32 + (slice & 1) * 16) >> 2;
 		let scales = (base + 192 + half * 8) >> 2;
-		const for let i: u32 = 0; i < 5; i += 1 {
-			carry.ql[i] = weights[low + i];
-			carry.qh[i] = weights[high + i];
-		}
-		const for let i: u32 = 0; i < 3; i += 1 {
-			carry.scales[i] = weights[scales + i];
-		}
+		carry.ql = quant_decode::load_u32x4(weights, low);
+		carry.ql4 = weights[low + 4];
+		carry.qh = quant_decode::load_u32x4(weights, high);
+		carry.qh4 = weights[high + 4];
+		carry.sc = u32x4 { weights[scales], weights[scales + 1], weights[scales + 2], 0 };
 		carry.d = weights[(base + 208) >> 2];
 		carry.shift = (base & 3) * 8;
 	} else const if FMT == .Q8_0 {
-		let base = row_bytes + slice * BLOCK_BYTES;
-		const for let i: u32 = 0; i < 9; i += 1 {
-			carry.q8[i] = weights[(base >> 2) + i];
-		}
-		carry.shift = 0;
+		let base = (row_bytes + slice * BLOCK_BYTES) >> 2;
+		carry.d = weights[base];
+		carry.low = quant_decode::load_u32x4(weights, base + 1);
+		carry.high = quant_decode::load_u32x4(weights, base + 5);
 	} else const if FMT == .BF16 {
 		let base = (row_bytes + slice * BLOCK_BYTES) >> 2;
-		const for let i: u32 = 0; i < 16; i += 1 {
-			carry.bf16[i] = weights[base + i];
-		}
+		carry.bf0 = quant_decode::load_u32x4(weights, base);
+		carry.bf1 = quant_decode::load_u32x4(weights, base + 4);
+		carry.bf2 = quant_decode::load_u32x4(weights, base + 8);
+		carry.bf3 = quant_decode::load_u32x4(weights, base + 12);
 	} else const if FMT == .IQ4_XS {
 		let block_word = (row_bytes + (slice >> 3) * BLOCK_BYTES) >> 2;
 		let ib32 = slice & 7;
@@ -97,37 +120,37 @@ fn prefetch_weight(
 			let aux_shift: u32 = (bbase & 2) != 0 ? 0 : 16;
 			let aux_w = payload + 16 + ib32;
 			carry.d = weights[bbase >> 2];
-			carry.ql[0] = weights[(bbase + 2 + ib32 * 8 + first * 2) >> 2];
-			carry.scales[0] = weights[aux_w];
-			carry.scales[1] = weights[aux_w + (aux_shift >> 4)];
+			carry.ql.x = weights[(bbase + 2 + ib32 * 8 + first * 2) >> 2];
+			carry.sc.x = weights[aux_w];
+			carry.sc.y = weights[aux_w + (aux_shift >> 4)];
 		} else {
 			let raw = quant_decode::load_iq3_xxs_raw(weights, bbase, ib32);
 			carry.d = raw.d_w;
-			carry.ql[0] = raw.q0;
-			carry.ql[1] = raw.q1;
-			carry.ql[2] = raw.q2;
-			carry.scales[0] = raw.aux0;
-			carry.scales[1] = raw.aux1;
+			carry.ql.x = raw.q0;
+			carry.ql.y = raw.q1;
+			carry.ql.z = raw.q2;
+			carry.sc.x = raw.aux0;
+			carry.sc.y = raw.aux1;
 		}
 	} else const if FMT == .IQ3_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		let ib32 = slice & 7;
 		const if SINGLE_PART {
 			carry.d = weights[bbase >> 2];
-			carry.ql[0] = weights[(bbase + 2 + ib32 * 8 + first * 2) >> 2];
-			carry.qh[0] = weights[(bbase + 66 + ib32) >> 2];
-			carry.scales[0] = weights[(bbase + 74 + ib32 * 4 + first) >> 2];
-			carry.scales[2] = weights[(bbase + 106 + (ib32 >> 1)) >> 2];
+			carry.ql.x = weights[(bbase + 2 + ib32 * 8 + first * 2) >> 2];
+			carry.qh.x = weights[(bbase + 66 + ib32) >> 2];
+			carry.sc.x = weights[(bbase + 74 + ib32 * 4 + first) >> 2];
+			carry.sc.z = weights[(bbase + 106 + (ib32 >> 1)) >> 2];
 		} else {
 			let raw = quant_decode::load_iq3_s_raw(weights, bbase, ib32);
 			carry.d = raw.d_w;
-			carry.ql[0] = raw.q0;
-			carry.ql[1] = raw.q1;
-			carry.ql[2] = raw.q2;
-			carry.qh[0] = raw.qh_w;
-			carry.scales[0] = raw.sg0;
-			carry.scales[1] = raw.sg1;
-			carry.scales[2] = raw.sc_w;
+			carry.ql.x = raw.q0;
+			carry.ql.y = raw.q1;
+			carry.ql.z = raw.q2;
+			carry.qh.x = raw.qh_w;
+			carry.sc.x = raw.sg0;
+			carry.sc.y = raw.sg1;
+			carry.sc.z = raw.sc_w;
 		}
 	} else const if FMT == .IQ2_XXS {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
@@ -142,14 +165,14 @@ fn prefetch_weight(
 		const if SINGLE_PART {
 			carry.d = weights[bbase >> 2];
 			carry.low.x = weights[(bbase + 2 + (ib32 * 4 + first) * 2) >> 2];
-			carry.scales[0] = weights[(bbase + 66 + ib32) >> 2];
+			carry.sc.x = weights[(bbase + 66 + ib32) >> 2];
 		} else {
 			let raw = quant_decode::load_iq2_xs_raw(weights, bbase, ib32);
 			carry.d = raw.d_w;
 			carry.low.x = raw.w0;
 			carry.low.y = raw.w1;
 			carry.low.z = raw.w2;
-			carry.scales[0] = raw.sc_w;
+			carry.sc.x = raw.sc_w;
 		}
 	} else const if FMT == .IQ2_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
@@ -158,37 +181,38 @@ fn prefetch_weight(
 			let q_w = (bbase + 2 + ib32 * 4 + first) >> 2;
 			let hs_w = (bbase + 66 + ib32) >> 2;
 			carry.d = weights[bbase >> 2];
-			carry.ql[0] = weights[q_w];
-			carry.scales[0] = weights[q_w + 8];
-			carry.qh[0] = weights[hs_w];
-			carry.scales[2] = weights[hs_w + 2];
+			carry.ql.x = weights[q_w];
+			carry.sc.x = weights[q_w + 8];
+			carry.qh.x = weights[hs_w];
+			carry.sc.z = weights[hs_w + 2];
 		} else {
 			let raw = quant_decode::load_iq2_s_raw(weights, bbase, ib32);
 			carry.d = raw.d_w;
-			carry.ql[0] = raw.qs0;
-			carry.ql[1] = raw.qs1;
-			carry.scales[0] = raw.sg0;
-			carry.scales[1] = raw.sg1;
-			carry.qh[0] = raw.qh_w;
-			carry.scales[2] = raw.sc_w;
+			carry.ql.x = raw.qs0;
+			carry.ql.y = raw.qs1;
+			carry.sc.x = raw.sg0;
+			carry.sc.y = raw.sg1;
+			carry.qh.x = raw.qh_w;
+			carry.sc.z = raw.sc_w;
 		}
 	} else const if FMT == .IQ1_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		let raw = quant_decode::load_iq1_s_raw(weights, bbase, slice & 7);
 		carry.d = raw.d_w;
-		carry.ql[0] = raw.qs0;
-		carry.ql[1] = raw.qs1;
-		carry.qh[0] = raw.qh_w;
+		carry.ql.x = raw.qs0;
+		carry.ql.y = raw.qs1;
+		carry.qh.x = raw.qh_w;
 	} else const if FMT == .IQ1_M {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		let raw = quant_decode::load_iq1_m_raw(weights, bbase, slice & 7);
-		carry.ql[0] = raw.qs0;
-		carry.ql[1] = raw.qs1;
-		carry.qh[0] = raw.qh_w;
-		carry.scales[0] = raw.sc0;
-		carry.scales[1] = raw.sc1;
-		carry.scales[2] = raw.sc2;
+		carry.ql.x = raw.qs0;
+		carry.ql.y = raw.qs1;
+		carry.qh.x = raw.qh_w;
+		carry.sc.x = raw.sc0;
+		carry.sc.y = raw.sc1;
+		carry.sc.z = raw.sc2;
 	}
+	return carry;
 }
 
 fn stage_weight(
@@ -197,7 +221,7 @@ fn stage_weight(
 	first: u32, count: u32,
 	weights: &storage [array; _]u32,
 	grid: &workgroup [array; const GRID_LEN]u32,
-	carry: &thread WeightSlice,
+	carry: WeightSlice,
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 	const SINGLE_PART: b32,
@@ -207,11 +231,11 @@ fn stage_weight(
 	} else const if FMT == .Q5_K {
 		quant_decode::stage_q5_k_words(tile, slot, carry.header, carry.high, carry.low, (slice & 7) >> 1);
 	} else const if FMT == .Q6_K {
-		quant_decode::stage_q6_k_words(tile, slot, &carry.ql, &carry.qh, &carry.scales, carry.d, carry.shift, slice & 3);
+		quant_decode::stage_q6_k_vec(tile, slot, carry.ql, carry.ql4, carry.qh, carry.qh4, carry.sc.xyz, carry.d, carry.shift, slice & 3);
 	} else const if FMT == .Q8_0 {
-		quant_decode::stage_q8_0_words(tile, slot, &carry.q8);
+		quant_decode::stage_q8_0_vec(tile, slot, carry.d, carry.low, carry.high);
 	} else const if FMT == .BF16 {
-		quant_decode::stage_bf16_words(tile, slot, &carry.bf16);
+		quant_decode::stage_bf16_vec(tile, slot, carry.bf0, carry.bf1, carry.bf2, carry.bf3);
 	} else const if FMT == .IQ4_XS {
 		const if SINGLE_PART {
 			quant_decode::stage_iq4_xs_word_grid(tile, slot, grid, carry.header.x, carry.header.y, carry.low.x, slice & 7, first);
@@ -221,16 +245,16 @@ fn stage_weight(
 	} else const if FMT == .IQ3_XXS {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq3_xxs_word(tile, slot, grid, bbase, first, carry.d, carry.ql[0], carry.scales[0], carry.scales[1]);
+			quant_decode::stage_iq3_xxs_word(tile, slot, grid, bbase, first, carry.d, carry.ql.x, carry.sc.x, carry.sc.y);
 		} else {
-			quant_decode::stage_iq3_xxs_words(tile, slot, grid, bbase, carry.d, carry.ql[0], carry.ql[1], carry.ql[2], carry.scales[0], carry.scales[1]);
+			quant_decode::stage_iq3_xxs_words(tile, slot, grid, bbase, carry.d, carry.ql.x, carry.ql.y, carry.ql.z, carry.sc.x, carry.sc.y);
 		}
 	} else const if FMT == .IQ3_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq3_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql[0], carry.qh[0], carry.scales[0], carry.scales[2]);
+			quant_decode::stage_iq3_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql.x, carry.qh.x, carry.sc.x, carry.sc.z);
 		} else {
-			quant_decode::stage_iq3_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql[0], carry.ql[1], carry.ql[2], carry.qh[0], carry.scales[0], carry.scales[1], carry.scales[2]);
+			quant_decode::stage_iq3_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql.x, carry.ql.y, carry.ql.z, carry.qh.x, carry.sc.x, carry.sc.y, carry.sc.z);
 		}
 	} else const if FMT == .IQ2_XXS {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
@@ -242,30 +266,30 @@ fn stage_weight(
 	} else const if FMT == .IQ2_XS {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq2_xs_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.low.x, carry.scales[0]);
+			quant_decode::stage_iq2_xs_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.low.x, carry.sc.x);
 		} else {
-			quant_decode::stage_iq2_xs_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.low.x, carry.low.y, carry.low.z, carry.scales[0]);
+			quant_decode::stage_iq2_xs_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.low.x, carry.low.y, carry.low.z, carry.sc.x);
 		}
 	} else const if FMT == .IQ2_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq2_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql[0], carry.scales[0], carry.qh[0], carry.scales[2]);
+			quant_decode::stage_iq2_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql.x, carry.sc.x, carry.qh.x, carry.sc.z);
 		} else {
-			quant_decode::stage_iq2_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql[0], carry.ql[1], carry.scales[0], carry.scales[1], carry.qh[0], carry.scales[2]);
+			quant_decode::stage_iq2_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql.x, carry.ql.y, carry.sc.x, carry.sc.y, carry.qh.x, carry.sc.z);
 		}
 	} else const if FMT == .IQ1_S {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq1_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql[0], carry.ql[1], carry.qh[0]);
+			quant_decode::stage_iq1_s_word(tile, slot, grid, bbase, slice & 7, first, carry.d, carry.ql.x, carry.ql.y, carry.qh.x);
 		} else {
-			quant_decode::stage_iq1_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql[0], carry.ql[1], carry.qh[0]);
+			quant_decode::stage_iq1_s_words(tile, slot, grid, bbase, slice & 7, carry.d, carry.ql.x, carry.ql.y, carry.qh.x);
 		}
 	} else const if FMT == .IQ1_M {
 		let bbase = row_bytes + (slice >> 3) * BLOCK_BYTES;
 		const if SINGLE_PART {
-			quant_decode::stage_iq1_m_word(tile, slot, grid, bbase, slice & 7, first, carry.ql[0], carry.ql[1], carry.qh[0], carry.scales[0], carry.scales[1], carry.scales[2]);
+			quant_decode::stage_iq1_m_word(tile, slot, grid, bbase, slice & 7, first, carry.ql.x, carry.ql.y, carry.qh.x, carry.sc.x, carry.sc.y, carry.sc.z);
 		} else {
-			quant_decode::stage_iq1_m_words(tile, slot, grid, bbase, slice & 7, carry.ql[0], carry.ql[1], carry.qh[0], carry.scales[0], carry.scales[1], carry.scales[2]);
+			quant_decode::stage_iq1_m_words(tile, slot, grid, bbase, slice & 7, carry.ql.x, carry.ql.y, carry.qh.x, carry.sc.x, carry.sc.y, carry.sc.z);
 		}
 	} else const if FMT == .PTQ1_0 {
 		let base = row_bytes + (slice >> 2) * BLOCK_BYTES;
@@ -285,13 +309,41 @@ fn activation_slice_offset(slice: u32, quarter: u32, const FMT: quant_decode::Fo
 	}
 }
 
+// SSA accumulator structs (returned by value, zero OpVariable Function).
+struct Acc8 {
+	r0: f32x4, r1: f32x4, r2: f32x4, r3: f32x4,
+	r4: f32x4, r5: f32x4, r6: f32x4, r7: f32x4,
+}
+
+struct Acc4 {
+	r0: f32x4, r1: f32x4, r2: f32x4, r3: f32x4,
+}
+
+fn fma_row(acc: f32x4, w: f32x2, xx: f32x4, xy: f32x4, const LIVE: u32) -> f32x4 {
+	let out = acc;
+	const if LIVE == 4 {
+		return std::fma(f32x4 { w.y, w.y, w.y, w.y }, xy, std::fma(f32x4 { w.x, w.x, w.x, w.x }, xx, out));
+	} else const if LIVE == 3 {
+		out.xyz = std::fma(f32x3 { w.y, w.y, w.y }, xy.xyz, std::fma(f32x3 { w.x, w.x, w.x }, xx.xyz, out.xyz));
+		return out;
+	} else const if LIVE == 2 {
+		out.xy = std::fma(f32x2 { w.y, w.y }, xy.xy, std::fma(f32x2 { w.x, w.x }, xx.xy, out.xy));
+		return out;
+	} else {
+		out.x = std::fma(w.y, xy.x, std::fma(w.x, xx.x, out.x));
+		return out;
+	}
+}
+
 fn accumulate(
-	acc: &thread [array; 8]f32x4,
+	acc_in: Acc8,
 	tile_w: &workgroup [array; const TILE_LEN]f32x2,
 	tile_x: &workgroup [array; TILE_TOKENS * ROW_SLOTS]f32x2,
 	row_group: u32, token_group: u32,
 	const LIVE: u32,
-) requires LIVE <= 4 && TILE_LEN <= TILE_ROWS * ROW_SLOTS {
+) -> Acc8 requires LIVE <= 4 && TILE_LEN <= TILE_ROWS * ROW_SLOTS {
+	let acc = acc_in;
+	const ROWS: u32 = TILE_LEN / ROW_SLOTS / ROW_GROUPS;
 	for let kstep: u32 = 0; kstep < 16; kstep += 1 {
 		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -300,19 +352,16 @@ fn accumulate(
 			xx[col] = x.x;
 			xy[col] = x.y;
 		}
-		const for let row: u32 = 0; row < TILE_LEN / ROW_SLOTS / ROW_GROUPS; row += 1 {
-			let w = tile_w[(row_group + row * ROW_GROUPS) * ROW_SLOTS + kstep];
-			const if LIVE == 4 {
-				acc[row] = std::fma(f32x4 { w.y, w.y, w.y, w.y }, xy, std::fma(f32x4 { w.x, w.x, w.x, w.x }, xx, acc[row]));
-			} else const if LIVE == 3 {
-				acc[row].xyz = std::fma(f32x3 { w.y, w.y, w.y }, xy.xyz, std::fma(f32x3 { w.x, w.x, w.x }, xx.xyz, acc[row].xyz));
-			} else const if LIVE == 2 {
-				acc[row].xy = std::fma(f32x2 { w.y, w.y }, xy.xy, std::fma(f32x2 { w.x, w.x }, xx.xy, acc[row].xy));
-			} else {
-				acc[row].x = std::fma(w.y, xy.x, std::fma(w.x, xx.x, acc[row].x));
-			}
-		}
+		const if ROWS > 0 { acc.r0 = fma_row(acc.r0, tile_w[(row_group + 0 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 1 { acc.r1 = fma_row(acc.r1, tile_w[(row_group + 1 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 2 { acc.r2 = fma_row(acc.r2, tile_w[(row_group + 2 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 3 { acc.r3 = fma_row(acc.r3, tile_w[(row_group + 3 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 4 { acc.r4 = fma_row(acc.r4, tile_w[(row_group + 4 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 5 { acc.r5 = fma_row(acc.r5, tile_w[(row_group + 5 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 6 { acc.r6 = fma_row(acc.r6, tile_w[(row_group + 6 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
+		const if ROWS > 7 { acc.r7 = fma_row(acc.r7, tile_w[(row_group + 7 * ROW_GROUPS) * ROW_SLOTS + kstep], xx, xy, LIVE); }
 	}
+	return acc;
 }
 
 fn store_row(
@@ -392,8 +441,23 @@ export fn run_gemm(
 	quant_decode::load_grid(grid, tid, THREADS, FMT);
 
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	let acc = [array; 8]f32x4 { zero, zero, zero, zero, zero, zero, zero, zero };
-	let carry: WeightSlice;
+	let acc = Acc8 { zero, zero, zero, zero, zero, zero, zero, zero };
+	let carry = WeightSlice {
+		.header = u32x4 { 0, 0, 0, 0 },
+		.low = u32x4 { 0, 0, 0, 0 },
+		.high = u32x4 { 0, 0, 0, 0 },
+		.ql = u32x4 { 0, 0, 0, 0 },
+		.qh = u32x4 { 0, 0, 0, 0 },
+		.ql4 = 0,
+		.qh4 = 0,
+		.sc = u32x4 { 0, 0, 0, 0 },
+		.d = 0,
+		.shift = 0,
+		.bf0 = u32x4 { 0, 0, 0, 0 },
+		.bf1 = u32x4 { 0, 0, 0, 0 },
+		.bf2 = u32x4 { 0, 0, 0, 0 },
+		.bf3 = u32x4 { 0, 0, 0, 0 },
+	};
 	let coop_f32: [array; 4]f32x4;
 	let coop_f8: [array; 4]u32;
 	let coop_row0 = tid >> 3;
@@ -418,7 +482,7 @@ export fn run_gemm(
 			}
 		} else {
 			thread if stages_weight {
-				prefetch_weight(weights, &carry, row_bytes, 0, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
+				carry = prefetch_weight(weights, carry.header, row_bytes, 0, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
 			}
 		}
 		thread if token_live {
@@ -450,7 +514,7 @@ export fn run_gemm(
 			thread if weight_lane_live {
 				let slot = weight_lane * ROW_SLOTS;
 				if stages_weight {
-					stage_weight(tile_w, slot, slice, row_bytes, weight_part, weight_count, weights, grid, &carry, FMT, BLOCK_BYTES, SINGLE_PART);
+					stage_weight(tile_w, slot, slice, row_bytes, weight_part, weight_count, weights, grid, carry, FMT, BLOCK_BYTES, SINGLE_PART);
 				} else {
 					for let step: u32 = weight_part * 4; step < (weight_part + weight_count) * 4; step += 1 {
 						tile_w[slot + step] = f32x2 { 0.0, 0.0 };
@@ -483,7 +547,7 @@ export fn run_gemm(
 				}
 			} else {
 				thread if stages_weight {
-					prefetch_weight(weights, &carry, row_bytes, next, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
+					carry = prefetch_weight(weights, carry.header, row_bytes, next, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
 				}
 			}
 			thread if token_live {
@@ -496,20 +560,25 @@ export fn run_gemm(
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
 		if remaining > 3 * TOKEN_GROUPS {
-			accumulate(&acc, tile_w, &tile_x, row_group, token_group, 4);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 4);
 		} else if remaining > 2 * TOKEN_GROUPS {
-			accumulate(&acc, tile_w, &tile_x, row_group, token_group, 3);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 3);
 		} else if remaining > TOKEN_GROUPS {
-			accumulate(&acc, tile_w, &tile_x, row_group, token_group, 2);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 2);
 		} else {
-			accumulate(&acc, tile_w, &tile_x, row_group, token_group, 1);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 1);
 		}
 	}
 
-	const for let row: u32 = 0; row < TILE_LEN / ROW_SLOTS / ROW_GROUPS; row += 1 {
-		store_row(output_data, rows, row_base + row_group + row * ROW_GROUPS,
-			token_base + token_group, token_end, output_offset, acc[row]);
-	}
+	const OUT_ROWS: u32 = TILE_LEN / ROW_SLOTS / ROW_GROUPS;
+	const if OUT_ROWS > 0 { store_row(output_data, rows, row_base + row_group + 0 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r0); }
+	const if OUT_ROWS > 1 { store_row(output_data, rows, row_base + row_group + 1 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r1); }
+	const if OUT_ROWS > 2 { store_row(output_data, rows, row_base + row_group + 2 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r2); }
+	const if OUT_ROWS > 3 { store_row(output_data, rows, row_base + row_group + 3 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r3); }
+	const if OUT_ROWS > 4 { store_row(output_data, rows, row_base + row_group + 4 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r4); }
+	const if OUT_ROWS > 5 { store_row(output_data, rows, row_base + row_group + 5 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r5); }
+	const if OUT_ROWS > 6 { store_row(output_data, rows, row_base + row_group + 6 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r6); }
+	const if OUT_ROWS > 7 { store_row(output_data, rows, row_base + row_group + 7 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r7); }
 }
 
 fn stage_gate_up_weight(
@@ -517,7 +586,7 @@ fn stage_gate_up_weight(
 	slot: u32, slice: u32, row_bytes: u32,
 	weights: &storage [array; _]u32,
 	grid: &workgroup [array; const GRID_LEN]u32,
-	carry: &thread WeightSlice,
+	carry: WeightSlice,
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 ) {
@@ -532,15 +601,21 @@ fn stage_gate_up_weight(
 	}
 }
 
+struct GateUpAcc {
+	gate: Acc4,
+	up: Acc4,
+}
+
 fn accumulate_gate_up(
-	acc_gate: &thread [array; 4]f32x4,
-	acc_up: &thread [array; 4]f32x4,
+	acc_in: GateUpAcc,
 	tile_w_gate: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
 	tile_w_up: &workgroup [array; GATE_UP_TILE_ROWS * ROW_SLOTS]f32x2,
 	tile_x: &workgroup [array; GATE_UP_TILE_TOKENS * ROW_SLOTS]f32x2,
 	row_group: u32, token_group: u32,
 	const LIVE: u32,
-) requires LIVE <= 4 {
+) -> GateUpAcc requires LIVE <= 4 {
+	let g = acc_in.gate;
+	let u = acc_in.up;
 	for let kstep: u32 = 0; kstep < 16; kstep += 1 {
 		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -549,22 +624,34 @@ fn accumulate_gate_up(
 			xx[col] = x.x;
 			xy[col] = x.y;
 		}
-		const for let row: u32 = 0; row < GATE_UP_TILE_ROWS / ROW_GROUPS; row += 1 {
-			let w_idx = (row_group + row * ROW_GROUPS) * ROW_SLOTS + kstep;
-			let wg = tile_w_gate[w_idx];
-			let wu = tile_w_up[w_idx];
-			const if LIVE == 4 {
-				acc_gate[row] = std::fma(f32x4 { wg.y, wg.y, wg.y, wg.y }, xy, std::fma(f32x4 { wg.x, wg.x, wg.x, wg.x }, xx, acc_gate[row]));
-				acc_up[row] = std::fma(f32x4 { wu.y, wu.y, wu.y, wu.y }, xy, std::fma(f32x4 { wu.x, wu.x, wu.x, wu.x }, xx, acc_up[row]));
-			} else const if LIVE == 3 {
-				acc_gate[row].xyz = std::fma(f32x3 { wg.y, wg.y, wg.y }, xy.xyz, std::fma(f32x3 { wg.x, wg.x, wg.x }, xx.xyz, acc_gate[row].xyz));
-				acc_up[row].xyz = std::fma(f32x3 { wu.y, wu.y, wu.y }, xy.xyz, std::fma(f32x3 { wu.x, wu.x, wu.x }, xx.xyz, acc_up[row].xyz));
-			} else const if LIVE == 2 {
-				acc_gate[row].xy = std::fma(f32x2 { wg.y, wg.y }, xy.xy, std::fma(f32x2 { wg.x, wg.x }, xx.xy, acc_gate[row].xy));
-				acc_up[row].xy = std::fma(f32x2 { wu.y, wu.y }, xy.xy, std::fma(f32x2 { wu.x, wu.x }, xx.xy, acc_up[row].xy));
-			} else {
-				acc_gate[row].x = std::fma(wg.y, xy.x, std::fma(wg.x, xx.x, acc_gate[row].x));
-				acc_up[row].x = std::fma(wu.y, xy.x, std::fma(wu.x, xx.x, acc_up[row].x));
+		let i0 = (row_group + 0 * ROW_GROUPS) * ROW_SLOTS + kstep;
+		let i1 = (row_group + 1 * ROW_GROUPS) * ROW_SLOTS + kstep;
+		let i2 = (row_group + 2 * ROW_GROUPS) * ROW_SLOTS + kstep;
+		let i3 = (row_group + 3 * ROW_GROUPS) * ROW_SLOTS + kstep;
+		g.r0 = fma_row(g.r0, tile_w_gate[i0], xx, xy, LIVE);
+		u.r0 = fma_row(u.r0, tile_w_up[i0], xx, xy, LIVE);
+		g.r1 = fma_row(g.r1, tile_w_gate[i1], xx, xy, LIVE);
+		u.r1 = fma_row(u.r1, tile_w_up[i1], xx, xy, LIVE);
+		g.r2 = fma_row(g.r2, tile_w_gate[i2], xx, xy, LIVE);
+		u.r2 = fma_row(u.r2, tile_w_up[i2], xx, xy, LIVE);
+		g.r3 = fma_row(g.r3, tile_w_gate[i3], xx, xy, LIVE);
+		u.r3 = fma_row(u.r3, tile_w_up[i3], xx, xy, LIVE);
+	}
+	return GateUpAcc { .gate = g, .up = u };
+}
+
+fn store_gate_up_row(
+	output_data: &storage [array; _]f32,
+	rows: u32, out_row: u32, token_first: u32, token_end: u32, output_offset: u32,
+	gate_v: f32x4, up_v: f32x4,
+) {
+	thread if out_row < rows {
+		const for let col: u32 = 0; col < 4; col += 1 {
+			let token = token_first + col * TOKEN_GROUPS;
+			if token < token_end {
+				let g = gate_v[col];
+				output_data[(output_offset + token) * rows + out_row] =
+					(g / (1.0 + std::exp2(-g * LOG2E))) * up_v[col];
 			}
 		}
 	}
@@ -615,17 +702,34 @@ export fn run_gemm_gate_up(
 	quant_decode::load_grid(grid, tid, THREADS, FMT);
 
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	let acc_gate = [array; 4]f32x4 { zero, zero, zero, zero };
-	let acc_up = [array; 4]f32x4 { zero, zero, zero, zero };
-	let carry: WeightSlice;
+	let acc = GateUpAcc {
+		.gate = Acc4 { zero, zero, zero, zero },
+		.up = Acc4 { zero, zero, zero, zero },
+	};
+	let carry = WeightSlice {
+		.header = u32x4 { 0, 0, 0, 0 },
+		.low = u32x4 { 0, 0, 0, 0 },
+		.high = u32x4 { 0, 0, 0, 0 },
+		.ql = u32x4 { 0, 0, 0, 0 },
+		.qh = u32x4 { 0, 0, 0, 0 },
+		.ql4 = 0,
+		.qh4 = 0,
+		.sc = u32x4 { 0, 0, 0, 0 },
+		.d = 0,
+		.shift = 0,
+		.bf0 = u32x4 { 0, 0, 0, 0 },
+		.bf1 = u32x4 { 0, 0, 0, 0 },
+		.bf2 = u32x4 { 0, 0, 0, 0 },
+		.bf3 = u32x4 { 0, 0, 0, 0 },
+	};
 	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	if slices > 0 {
 		thread if stages_weight {
 			if is_up {
-				prefetch_weight(weights_up, &carry, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
+				carry = prefetch_weight(weights_up, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
 			} else {
-				prefetch_weight(weights, &carry, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
+				carry = prefetch_weight(weights, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
 			}
 		}
 		thread if token_live {
@@ -643,17 +747,17 @@ export fn run_gemm_gate_up(
 			let slot = weight_lane * ROW_SLOTS;
 			if stages_weight {
 				if is_up {
-					stage_gate_up_weight(tile_w_up, slot, slice, row_bytes, weights_up, grid, &carry, FMT, BLOCK_BYTES);
+					stage_gate_up_weight(tile_w_up, slot, slice, row_bytes, weights_up, grid, carry, FMT, BLOCK_BYTES);
 				} else {
-					stage_gate_up_weight(tile_w_gate, slot, slice, row_bytes, weights, grid, &carry, FMT, BLOCK_BYTES);
+					stage_gate_up_weight(tile_w_gate, slot, slice, row_bytes, weights, grid, carry, FMT, BLOCK_BYTES);
 				}
 			} else {
 				if is_up {
-					for let step: u32 = 0; step < 16; step += 1 {
+					const for let step: u32 = 0; step < 16; step += 1 {
 						tile_w_up[slot + step] = f32x2 { 0.0, 0.0 };
 					}
 				} else {
-					for let step: u32 = 0; step < 16; step += 1 {
+					const for let step: u32 = 0; step < 16; step += 1 {
 						tile_w_gate[slot + step] = f32x2 { 0.0, 0.0 };
 					}
 				}
@@ -668,9 +772,9 @@ export fn run_gemm_gate_up(
 		if next < slices {
 			thread if stages_weight {
 				if is_up {
-					prefetch_weight(weights_up, &carry, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
+					carry = prefetch_weight(weights_up, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
 				} else {
-					prefetch_weight(weights, &carry, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
+					carry = prefetch_weight(weights, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
 				}
 			}
 			thread if token_live {
@@ -683,30 +787,20 @@ export fn run_gemm_gate_up(
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
 		if remaining > 3 * TOKEN_GROUPS {
-			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 4);
+			acc = accumulate_gate_up(acc, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 4);
 		} else if remaining > 2 * TOKEN_GROUPS {
-			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 3);
+			acc = accumulate_gate_up(acc, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 3);
 		} else if remaining > TOKEN_GROUPS {
-			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 2);
+			acc = accumulate_gate_up(acc, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 2);
 		} else {
-			accumulate_gate_up(&acc_gate, &acc_up, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 1);
+			acc = accumulate_gate_up(acc, tile_w_gate, tile_w_up, &tile_x, row_group, token_group, 1);
 		}
 	}
 
-	const for let row: u32 = 0; row < GATE_UP_TILE_ROWS / ROW_GROUPS; row += 1 {
-		let out_row = row_base + row_group + row * ROW_GROUPS;
-		thread if out_row < rows {
-			const for let col: u32 = 0; col < 4; col += 1 {
-				let token = token_base + token_group + col * TOKEN_GROUPS;
-				if token < token_end {
-					let g = acc_gate[row][col];
-					let u = acc_up[row][col];
-					output_data[(output_offset + token) * rows + out_row] =
-						(g / (1.0 + std::exp(-g))) * u;
-				}
-			}
-		}
-	}
+	store_gate_up_row(output_data, rows, row_base + row_group + 0 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.gate.r0, acc.up.r0);
+	store_gate_up_row(output_data, rows, row_base + row_group + 1 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.gate.r1, acc.up.r1);
+	store_gate_up_row(output_data, rows, row_base + row_group + 2 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.gate.r2, acc.up.r2);
+	store_gate_up_row(output_data, rows, row_base + row_group + 3 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.gate.r3, acc.up.r3);
 }
 
 fn small_m_swizzle_k4(k4: u32, const FMT: quant_decode::Format) -> u32 {
@@ -737,7 +831,7 @@ fn small_m_fma4(w: f32x4, x: f32x4, acc: f32) -> f32 {
 }
 
 fn small_m_silu(x: f32) -> f32 {
-	return x / (1.0 + std::exp(-x));
+	return x / (1.0 + std::exp2(-x * LOG2E));
 }
 
 fn small_m_reduce8_vec4(v: f32x4) -> f32x4 with (simd: std::SimdGroup) {
@@ -778,7 +872,7 @@ fn small_m_load_q45(
 }
 
 struct SmallMQ6 {
-	ks: quant_decode::KScales,
+	sc: f32x2,
 	ql: u32x4,
 	qh: u32x4,
 }
@@ -791,15 +885,15 @@ fn small_m_load_q6(
 	let blk = r_byte + block * BLOCK_BYTES;
 	let align = (blk & 3) * 8;
 	return SmallMQ6 {
-		.ks = quant_decode::decode_q6_scales(weights, blk, half, quarter),
+		.sc = quant_decode::decode_q6_scales_scalar(weights, blk, half, quarter),
 		.ql = quant_decode::load_unaligned4(weights, (blk + sub * 16) >> 2, align),
 		.qh = quant_decode::load_unaligned4(weights, (blk + 128 + half * 32 + (quarter & 1) * 16) >> 2, align),
 	};
 }
 
 struct SmallMQ40 {
-	d:      f32x4,
-	bias:   f32x4,
+	d:      f32,
+	bias:   f32,
 	packed: u32x4,
 }
 
@@ -812,8 +906,8 @@ fn small_m_load_q40(
 	let d = std::unpack_half2x16(quant_decode::read_u16(weights, blk)).x;
 	let qbase = blk + 2;
 	return SmallMQ40 {
-		.d    = f32x4 { d, d, d, d },
-		.bias = f32x4 { -8.0 * d, -8.0 * d, -8.0 * d, -8.0 * d },
+		.d    = d,
+		.bias = -8.0 * d,
 		.packed = u32x4 {
 			quant_decode::read_u32(weights, qbase),
 			quant_decode::read_u32(weights, qbase + 4),
@@ -824,8 +918,9 @@ fn small_m_load_q40(
 }
 
 struct SmallMQ80 {
-	d:     f32x4,
-	wbase: u32,
+	d:  f32,
+	lo: u32x4,
+	hi: u32x4,
 }
 
 fn small_m_load_q80(
@@ -835,9 +930,11 @@ fn small_m_load_q80(
 ) -> SmallMQ80 {
 	let blk = r_byte + (block * 8 + sub) * BLOCK_BYTES;
 	let hdr = quant_decode::load_q8_0_header(weights, blk);
+	let qbase = hdr.word_base + 1;
 	return SmallMQ80 {
-		.d     = f32x4 { hdr.d, hdr.d, hdr.d, hdr.d },
-		.wbase = hdr.word_base + 1,
+		.d  = hdr.d,
+		.lo = quant_decode::load_u32x4(weights, qbase),
+		.hi = quant_decode::load_u32x4(weights, qbase + 4),
 	};
 }
 
@@ -1051,19 +1148,21 @@ export fn run_gemm_small_m(
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			let shift = (sub >> 1) * 2;
-			let ks: [array; ROWS_PER_GROUP]quant_decode::KScales;
+			let ks: [array; ROWS_PER_GROUP]quant_decode::KScalesScalar;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				ks[r] = quant_decode::decode_k_scales(headers[r], sub >> 1);
+				ks[r] = quant_decode::decode_k_scales_scalar(headers[r], sub >> 1);
 			}
 			const for let w: u32 = 0; w < 4; w += 1 {
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					let sl = ks[r].sl;
+					let nl = ks[r].nl;
 					const if FMT == .Q4_K {
 						let q = packed[r][w] & 0x0f0f0f0f;
-						wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+						wlo[r] = std::fma(f32x4 { sl, sl, sl, sl }, quant_decode::unpack_u8x4(q), f32x4 { nl, nl, nl, nl });
 					} else {
 						let q = (packed[r][w] & 0x0f0f0f0f) | (((planes[r][w] >> shift) & 0x01010101) << 4);
-						wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+						wlo[r] = std::fma(f32x4 { sl, sl, sl, sl }, quant_decode::unpack_u8x4(q), f32x4 { nl, nl, nl, nl });
 					}
 				}
 				let k_lo = x_k_base[w];
@@ -1075,12 +1174,14 @@ export fn run_gemm_small_m(
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+					let sh = ks[r].sh;
+					let nh = ks[r].nh;
 					const if FMT == .Q4_K {
 						let q = (packed[r][w] >> 4) & 0x0f0f0f0f;
-						whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+						whi[r] = std::fma(f32x4 { sh, sh, sh, sh }, quant_decode::unpack_u8x4(q), f32x4 { nh, nh, nh, nh });
 					} else {
 						let q = ((packed[r][w] >> 4) & 0x0f0f0f0f) | (((planes[r][w] >> (shift + 1)) & 0x01010101) << 4);
-						whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+						whi[r] = std::fma(f32x4 { sh, sh, sh, sh }, quant_decode::unpack_u8x4(q), f32x4 { nh, nh, nh, nh });
 					}
 				}
 				let k_hi = k_lo + 8;
@@ -1095,7 +1196,7 @@ export fn run_gemm_small_m(
 			let half = sub >> 2;
 			let quarter = sub & 3;
 			let shift = (quarter >> 1) * 2;
-			let ks: [array; ROWS_PER_GROUP]quant_decode::KScales;
+			let sc: [array; ROWS_PER_GROUP]f32x2;
 			let ql: [array; ROWS_PER_GROUP]u32x4;
 			let qh: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
@@ -1105,7 +1206,7 @@ export fn run_gemm_small_m(
 				} else {
 					loaded = small_m_load_q6(weights, r_bytes[r], block, sub, half, quarter, BLOCK_BYTES);
 				}
-				ks[r] = loaded.ks;
+				sc[r] = loaded.sc;
 				ql[r] = loaded.ql;
 				qh[r] = loaded.qh;
 			}
@@ -1114,7 +1215,7 @@ export fn run_gemm_small_m(
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 					let q = (ql[r][w] & 0x0f0f0f0f) | (((qh[r][w] >> shift) & 0x03030303) << 4);
-					wlo[r] = std::fma(ks[r].scale_low, quant_decode::unpack_u8x4(q), ks[r].nbias_low);
+					wlo[r] = quant_decode::q6_unsigned_to_signed_f32x4(q) * sc[r].x;
 				}
 				let k_lo = x_k_base[w];
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -1126,7 +1227,7 @@ export fn run_gemm_small_m(
 				let whi: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 					let q = ((ql[r][w] >> 4) & 0x0f0f0f0f) | (((qh[r][w] >> (shift + 4)) & 0x03030303) << 4);
-					whi[r] = std::fma(ks[r].scale_high, quant_decode::unpack_u8x4(q), ks[r].nbias_high);
+					whi[r] = quant_decode::q6_unsigned_to_signed_f32x4(q) * sc[r].y;
 				}
 				let k_hi = k_lo + 16;
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -1137,8 +1238,8 @@ export fn run_gemm_small_m(
 				}
 			}
 		} else const if FMT == .Q4_0 {
-			let d_vec: [array; ROWS_PER_GROUP]f32x4;
-			let bias: [array; ROWS_PER_GROUP]f32x4;
+			let d_val: [array; ROWS_PER_GROUP]f32;
+			let bias: [array; ROWS_PER_GROUP]f32;
 			let packed_all: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 				let loaded: SmallMQ40;
@@ -1147,7 +1248,7 @@ export fn run_gemm_small_m(
 				} else {
 					loaded = small_m_load_q40(weights, r_bytes[r], block, sub, BLOCK_BYTES);
 				}
-				d_vec[r] = loaded.d;
+				d_val[r] = loaded.d;
 				bias[r] = loaded.bias;
 				packed_all[r] = loaded.packed;
 			}
@@ -1155,7 +1256,9 @@ export fn run_gemm_small_m(
 			const for let w: u32 = 0; w < 4; w += 1 {
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					wlo[r] = std::fma(d_vec[r], quant_decode::unpack_u8x4(packed_all[r][w] & 0x0f0f0f0f), bias[r]);
+					let dv = d_val[r];
+					let bv = bias[r];
+					wlo[r] = std::fma(f32x4 { dv, dv, dv, dv }, quant_decode::unpack_u8x4(packed_all[r][w] & 0x0f0f0f0f), f32x4 { bv, bv, bv, bv });
 				}
 				let k_lo = x_k_base[w];
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -1166,7 +1269,9 @@ export fn run_gemm_small_m(
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					whi[r] = std::fma(d_vec[r], quant_decode::unpack_u8x4((packed_all[r][w] >> 4) & 0x0f0f0f0f), bias[r]);
+					let dv = d_val[r];
+					let bv = bias[r];
+					whi[r] = std::fma(f32x4 { dv, dv, dv, dv }, quant_decode::unpack_u8x4((packed_all[r][w] >> 4) & 0x0f0f0f0f), f32x4 { bv, bv, bv, bv });
 				}
 				let k_hi = k_lo ^ 4;
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -1177,8 +1282,9 @@ export fn run_gemm_small_m(
 				}
 			}
 		} else const if FMT == .Q8_0 {
-			let d_vec: [array; ROWS_PER_GROUP]f32x4;
-			let wbase: [array; ROWS_PER_GROUP]u32;
+			let d_val: [array; ROWS_PER_GROUP]f32;
+			let q_lo: [array; ROWS_PER_GROUP]u32x4;
+			let q_hi: [array; ROWS_PER_GROUP]u32x4;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 				let loaded: SmallMQ80;
 				const if FUSED_GATE_UP && r == 1 {
@@ -1186,18 +1292,15 @@ export fn run_gemm_small_m(
 				} else {
 					loaded = small_m_load_q80(weights, r_bytes[r], block, sub, BLOCK_BYTES);
 				}
-				d_vec[r] = loaded.d;
-				wbase[r] = loaded.wbase;
+				d_val[r] = loaded.d;
+				q_lo[r] = loaded.lo;
+				q_hi[r] = loaded.hi;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 			const for let w: u32 = 0; w < 4; w += 1 {
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					const if FUSED_GATE_UP && r == 1 {
-						wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights_up[wbase[r] + w]);
-					} else {
-						wlo[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + w]);
-					}
+					wlo[r] = quant_decode::unpack_i8x4(q_lo[r][w]) * d_val[r];
 				}
 				let k_lo = x_k_base[w];
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
@@ -1208,11 +1311,7 @@ export fn run_gemm_small_m(
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					const if FUSED_GATE_UP && r == 1 {
-						whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights_up[wbase[r] + 4 + w]);
-					} else {
-						whi[r] = d_vec[r] * quant_decode::unpack_i8x4(weights[wbase[r] + 4 + w]);
-					}
+					whi[r] = quant_decode::unpack_i8x4(q_hi[r][w]) * d_val[r];
 				}
 				let k_hi = k_lo ^ 4;
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {

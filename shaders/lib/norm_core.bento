@@ -2,8 +2,10 @@ module norm_core;
 
 import std;
 
+export const LOG2E: f32 = 1.4426950408889634;
+
 export fn sigmoid(value: f32) -> f32 {
-	return 1.0 / (1.0 + std::exp(-value));
+	return 1.0 / (1.0 + std::exp2(-value * LOG2E));
 }
 
 export fn silu(value: f32) -> f32 {
@@ -19,9 +21,9 @@ export fn conv4(history: f32x4, weight: f32x4) -> f32 {
 		std::fma(history.z, weight.z, std::fma(history.y, weight.y, history.x * weight.x)));
 }
 
-// tanh that stays finite for every input: exp only sees non-positive arguments.
+// tanh that stays finite for every input: exp2 only sees non-positive arguments.
 export fn tanh(value: f32) -> f32 {
-	let decay = std::exp(-2.0 * std::abs(value));
+	let decay = std::exp2(-2.0 * LOG2E * std::abs(value));
 	let magnitude = (1.0 - decay) / (1.0 + decay);
 	return value < 0.0 ? -magnitude : magnitude;
 }
@@ -31,7 +33,7 @@ export fn erf(value: f32) -> f32 {
 	let x = std::abs(value);
 	let t = 1.0 / (1.0 + 0.3275911 * x);
 	let poly = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t) - 0.284496736) * t + 0.254829592) * t;
-	let y = 1.0 - poly * std::exp(-x * x);
+	let y = 1.0 - poly * std::exp2(-LOG2E * x * x);
 	return value < 0.0 ? -y : y;
 }
 
