@@ -272,6 +272,9 @@ Qwen4_Mtp_Vk_Options :: struct {
 	// vram_budget optionally supplies the executor's VRAM budget (bytes) so
 	// tight budgets (< 5 GiB) use compact KV and batched KV prefill scratch.
 	vram_budget:        u64,
+	// vram_reserve holds bytes the caller has not allocated yet (for example
+	// lazy prefill batch buffers) so the MTP expert bank leaves room for them.
+	vram_reserve:       u64,
 	shortlist_capacity: int,
 	router_mode:        Qwen4_Router_Mode,
 	gpu:                Qwen4_Mtp_Gpu_Options,
@@ -700,7 +703,14 @@ qwen4_mtp_vk_init :: proc(
 		return gpu_err
 	}
 	if usage.vram_hard_limit_bytes > 0 && built.gpu.active > 0 {
+		BANK_HEADROOM_BYTES :: u64(16 << 20)
 		remaining := vk.vram_remaining(usage)
+		reserve := options.vram_reserve + BANK_HEADROOM_BYTES
+		if reserve >= remaining {
+			remaining = 0
+		} else {
+			remaining -= reserve
+		}
 		fixed_with_kv := qwen4_mtp_vk_fixed_device_bytes(dims, &built.block, built.capacity, true, built.kv_batch.rows, true)
 		if remaining < fixed_with_kv {
 			built.kv_batch.rows = 0

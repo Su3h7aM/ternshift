@@ -83,7 +83,7 @@ qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool, budget: u64 = 0) 
 // `qwen4_vk_hybrid_forward_batch` on this executor.
 qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
 	if !executor.ctx.low_priority && qwen4_vk_hybrid_tight_vram(executor.plan_budget_bytes) &&
-	   len(executor.slabs) > 0 && os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) != "0" {
+	   len(executor.slabs) > 0 && os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) == "1" {
 		return QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 	}
 	return qwen4_vk_hybrid_resident_chunk(executor)

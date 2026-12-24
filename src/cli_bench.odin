@@ -672,6 +672,9 @@ bench_pass :: proc(
 			if round_err != .None {
 				qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
 				if spec.qwen.last_mtp_err != .None {
+					if spec.qwen.last_mtp_err == .Vulkan && spec.qwen.mtp.vk_error != .None {
+						fail(fmt.tprintf("Qwen4 MTP draft failed: %s (%s)", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err), vk.vk_error_string(spec.qwen.mtp.vk_error)))
+					}
 					fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err)))
 				}
 				fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(round_err)))

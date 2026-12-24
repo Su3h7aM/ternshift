@@ -750,10 +750,12 @@ qwen4_vk_spec_init :: proc(
 	built.embed_buf = embed_buf
 
 	if built.enable_mtp {
+		batch_reserve := qwen4_vk_hybrid_batch_device_bytes_at(executor, qwen4_vk_hybrid_resident_chunk(executor)) if executor.batch == nil else 0
 		mtp_options := Qwen4_Mtp_Vk_Options {
 			ctx              = &executor.ctx,
 			initial_capacity = executor.kv_initial_rows,
 			vram_budget      = executor.plan_budget_bytes,
+			vram_reserve     = batch_reserve,
 			router_mode      = executor.router_mode,
 			gpu              = options.mtp_gpu,
 		}
