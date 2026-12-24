@@ -238,7 +238,7 @@ _server_thread_run :: proc(server: ^Server, server_thread: ^Server_Thread) -> (e
 
 	current_thread.accept = nbio.accept_poly(server.tcp_socket, server, on_accept)
 	if current_thread == &server.threads[0] && server.interrupt_read != nil {
-		current_thread.interrupt = nbio.poll_poly(net.TCP_Socket(os.fd(server.interrupt_read)), .Receive, server, on_interrupt)
+		current_thread.interrupt = nbio.poll_poly(net.TCP_Socket(os.fd(server.interrupt_read)), {.Receive}, server, on_interrupt)
 	}
 
 	for !atomic_load(&server.closing) {
@@ -376,6 +376,8 @@ Connection :: struct {
 	temp_allocator: virtual.Arena,
 	loop:           Loop,
 	close_deadline: time.Time,
+	linger_buffer:  [256]u8,
+	linger_started: bool,
 }
 
 // Loop/request cycle state.
@@ -384,6 +386,19 @@ Loop :: struct {
 	connection: ^Connection,
 	request:    Request,
 	response:   Response,
+}
+
+// connection_begin_linger starts the half-close read after no recv is still
+// using the scanner buffer.
+@(private)
+connection_begin_linger :: proc(connection: ^Connection) {
+	if connection.linger_started { return }
+	connection.linger_started = true
+	// A failed half-close changes nothing: the linger read still ends the
+	// connection, and the socket closes after it.
+	_ = net.shutdown(connection.socket, .Send)
+	connection.close_deadline = time.time_add(nbio.now(), CLOSE_LINGER)
+	nbio.recv_poly(connection.socket, {connection.linger_buffer[:]}, connection, on_linger_read, timeout = CLOSE_LINGER)
 }
 
 // connection_close ends a connection in the stages RFC 9112 9.6 describes: it
@@ -396,29 +411,24 @@ connection_close :: proc(connection: ^Connection, loc := #caller_location) {
 	if connection.state >= .Closing { return }
 	connection.state = .Closing
 
-	// A read still waiting for the next request must never complete into a
-	// closing connection.
+	// A read still waiting for the next request may be touching the scanner
+	// buffer until its cancellation callback runs. Finish the close there.
 	if connection.scanner.recv != nil {
-		nbio.remove(connection.scanner.recv)
+		recv := connection.scanner.recv
 		connection.scanner.recv = nil
-	}
-	if len(connection.scanner.buffer) == 0 && resize(&connection.scanner.buffer, INIT_BUF_SIZE) != nil {
-		connection_release(connection)
+		connection.scanner.callback = nil
+		connection.scanner.user_data = nil
+		nbio.cancel(recv)
 		return
 	}
-
-	// A failed half-close changes nothing: the linger read still ends the
-	// connection, and the socket closes after it.
-	_ = net.shutdown(connection.socket, .Send)
-	connection.close_deadline = time.time_add(nbio.now(), CLOSE_LINGER)
-	nbio.recv_poly(connection.socket, {connection.scanner.buffer[:]}, connection, on_linger_read, timeout = CLOSE_LINGER)
+	connection_begin_linger(connection)
 }
 
 @(private)
 on_linger_read :: proc(op: ^nbio.Operation, connection: ^Connection) {
 	remaining := time.diff(nbio.now(), connection.close_deadline)
 	if op.recv.err == nil && op.recv.received > 0 && remaining > 0 {
-		nbio.recv_poly(connection.socket, {connection.scanner.buffer[:]}, connection, on_linger_read, timeout = remaining)
+		nbio.recv_poly(connection.socket, {connection.linger_buffer[:]}, connection, on_linger_read, timeout = remaining)
 		return
 	}
 	connection_release(connection)

@@ -282,6 +282,8 @@ WebSocket :: struct {
 	close_sent:   bool,
 	remote_close: bool,
 	ended:        bool,
+	end_pending:  bool,
+	end_finished: bool,
 	failed:       Atomic(bool),
 	input:        [dynamic]u8,
 	recv_buffer:  [8192]u8,
@@ -429,6 +431,25 @@ on_ws_sent :: proc(op: ^nbio.Operation, ws: ^WebSocket) {
 }
 
 @(private)
+ws_finish_end :: proc(ws: ^WebSocket) {
+	sync.mutex_lock(&ws.mutex)
+	if ws.end_finished {
+		sync.mutex_unlock(&ws.mutex)
+		return
+	}
+	ws.end_finished = true
+	ws.end_pending = false
+	sync.mutex_unlock(&ws.mutex)
+	if ws.callbacks.on_close != nil {
+		ws.callbacks.on_close(ws.callbacks.user_data)
+	}
+	connection := ws.connection
+	ws.connection = nil
+	connection_release(connection)
+	websocket_release(ws)
+}
+
+@(private)
 ws_end :: proc(ws: ^WebSocket) {
 	already := false
 	tick: ^nbio.Operation
@@ -448,16 +469,13 @@ ws_end :: proc(ws: ^WebSocket) {
 		nbio.remove(tick)
 	}
 	if ws.recv != nil {
-		nbio.remove(ws.recv)
-		ws.recv = nil
+		// The kernel may still write the recv buffer until cancellation
+		// completes. Keep the websocket alive until its callback runs.
+		ws.end_pending = true
+		nbio.cancel(ws.recv)
+		return
 	}
-	if ws.callbacks.on_close != nil {
-		ws.callbacks.on_close(ws.callbacks.user_data)
-	}
-	connection := ws.connection
-	ws.connection = nil
-	connection_release(connection)
-	websocket_release(ws)
+	ws_finish_end(ws)
 }
 
 @(private)
@@ -616,8 +634,13 @@ on_ws_read :: proc(op: ^nbio.Operation, ws: ^WebSocket) {
 	ws.recv = nil
 	sync.mutex_lock(&ws.mutex)
 	ended := ws.ended
+	end_pending := ws.end_pending
 	sync.mutex_unlock(&ws.mutex)
 	if ended {
+		if end_pending { ws_finish_end(ws) }
+		return
+	}
+	if op.canceled {
 		return
 	}
 	if op.recv.err != nil || op.recv.received == 0 {
@@ -709,8 +732,9 @@ ws_handle_frame :: proc(ws: ^WebSocket, frame: WebSocket_Frame) {
 		}
 		sync.mutex_unlock(&ws.mutex)
 		if ws.recv != nil {
-			nbio.remove(ws.recv)
-			ws.recv = nil
+			// Let the cancellation callback clear ws.recv; ws_end waits for it
+			// before freeing the websocket and its recv buffer.
+			nbio.cancel(ws.recv)
 		}
 	case .Text, .Binary:
 		if ws.fragmented {

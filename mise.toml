@@ -1,3 +1,6 @@
 # Tasks are executable files in scripts/ (mise file tasks); run `mise tasks` to list them.
 [task_config]
 includes = ["scripts"]
+
+[tools]
+odin = "latest"

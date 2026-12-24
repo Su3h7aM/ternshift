@@ -144,6 +144,10 @@ scanner_scan :: proc(scanner: ^Scanner, user_data: rawptr, callback: Scan_Callba
 
 scanner_on_read :: proc(op: ^nbio.Operation, scanner: ^Scanner) {
 	scanner.recv = nil
+	if op.canceled || scanner.callback == nil {
+		if scanner.connection.state >= .Closing { connection_begin_linger(scanner.connection) }
+		return
+	}
 	previous_temp := context.temp_allocator
 	context.temp_allocator = virtual.arena_allocator(&scanner.connection.temp_allocator)
 	defer context.temp_allocator = previous_temp
