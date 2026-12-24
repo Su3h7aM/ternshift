@@ -139,54 +139,60 @@ Tensor_View_Error :: enum {
 @(private)
 tensor_view_build :: proc(file: ^gguf.File, info: ^gguf.Tensor, max_dims: int) -> (result: Tensor_View, failure: Tensor_View_Error) {
 	ensure(file != nil, "file must not be nil")
-	view := tensor_view_layout(info, max_dims) or_return
+	view, expected_bytes := tensor_view_layout(info, max_dims) or_return
 	data, mapped := gguf.tensor_bytes(file, info)
 	if !mapped {
 		return {}, .Unmapped
+	}
+	if len(data) != expected_bytes {
+		return {}, .Invalid_Shape
 	}
 	view.data = data
 	return view, .None
 }
 
 @(private)
-tensor_view_layout :: proc(info: ^gguf.Tensor, max_dims: int) -> (Tensor_View, Tensor_View_Error) {
+tensor_view_layout :: proc(info: ^gguf.Tensor, max_dims: int) -> (Tensor_View, int, Tensor_View_Error) {
 	ensure(info != nil, "tensor info must not be nil")
 	dtype, supported := dtype_from_ggml(info.type)
 	if !supported {
-		return {}, .Invalid_Type
+		return {}, 0, .Invalid_Type
 	}
 	if int(info.n_dims) > len(info.dims) {
-		return {}, .Invalid_Shape
+		return {}, 0, .Invalid_Shape
 	}
 	dims := gguf.tensor_dims(info)
 	if len(dims) == 0 || len(dims) > max_dims {
-		return {}, .Invalid_Shape
+		return {}, 0, .Invalid_Shape
 	}
 	if dims[0] == 0 || dims[0] > u64(max(int)) {
-		return {}, .Invalid_Shape
+		return {}, 0, .Invalid_Shape
 	}
 	cols := int(dims[0])
 	rows := 1
 	for dim in dims[1:] {
 		if dim == 0 || dim > u64(max(int)) || rows > max(int) / int(dim) {
-			return {}, .Invalid_Shape
+			return {}, 0, .Invalid_Shape
 		}
 		rows *= int(dim)
 	}
 	if cols % tensor.dtype_block_elements(dtype) != 0 || rows > max(int) / cols {
-		return {}, .Invalid_Shape
+		return {}, 0, .Invalid_Shape
 	}
 	blocks := rows * cols / tensor.dtype_block_elements(dtype)
 	block_bytes := tensor.dtype_block_bytes(dtype)
-	if blocks > max(int) / block_bytes || info.nbytes != u64(blocks * block_bytes) {
-		return {}, .Invalid_Shape
+	if blocks > max(int) / block_bytes {
+		return {}, 0, .Invalid_Shape
 	}
-	return Tensor_View{info = info, dtype = dtype, rows = rows, cols = cols}, .None
+	return Tensor_View{info = info, dtype = dtype, rows = rows, cols = cols}, blocks * block_bytes, .None
 }
 
 @(private)
 tensor_view_selective :: proc(file: ^gguf.File, info: ^gguf.Tensor, mapping: ^[]u8) -> (result: Tensor_View, failure: Tensor_View_Error) {
-	view := tensor_view_layout(info, 3) or_return
+	view, expected_bytes := tensor_view_layout(info, 3) or_return
+	if info.nbytes != u64(expected_bytes) {
+		return {}, .Invalid_Shape
+	}
 	if data, mapped := gguf.tensor_bytes(file, info); mapped {
 		view.data = data
 		return view, .None
@@ -213,8 +219,8 @@ tensor_view_selective :: proc(file: ^gguf.File, info: ^gguf.Tensor, mapping: ^[]
 
 @(private)
 tensor_view_cold_expert :: proc(file: ^gguf.File, info: ^gguf.Tensor, ref: ^Cold_Expert_Ref) -> (result: Tensor_View, failure: Tensor_View_Error) {
-	view := tensor_view_layout(info, 3) or_return
-	if info.n_dims != 3 || int(info.shard) >= len(file.shards) {
+	view, expected_bytes := tensor_view_layout(info, 3) or_return
+	if info.n_dims != 3 || info.nbytes != u64(expected_bytes) || int(info.shard) >= len(file.shards) {
 		return {}, .Invalid_Shape
 	}
 	shard := &file.shards[info.shard]
