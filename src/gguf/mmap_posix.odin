@@ -7,6 +7,19 @@ import "core:c"
 import "core:os"
 import "core:sys/posix"
 
+when ODIN_OS == .Linux {
+	@(private)
+	open_direct :: proc(path: cstring, name: string) -> ^os.File {
+		O_DIRECT :: 1 << 16 when ODIN_ARCH == .arm64 || ODIN_ARCH == .arm32 else 1 << 14
+		flags := posix.O_Flags{.CLOEXEC} + transmute(posix.O_Flags)c.int(O_DIRECT)
+		fd := posix.open(path, flags)
+		if fd < 0 {
+			return nil
+		}
+		return os.new_file(uintptr(fd), name)
+	}
+}
+
 // fadvise64 syscall numbers from core:sys/linux. That package is not imported
 // because this file also builds for BSD and Darwin, where it does not exist.
 when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
@@ -24,6 +37,18 @@ when ODIN_OS == .Linux && ODIN_ARCH == .amd64 {
 // fault stream, which is the only prefetching a mapped shard gets.
 @(private)
 map_read_only :: proc(file: ^os.File, size: u64) -> ([]u8, Error) {
+	return map_at(file, 0, size)
+}
+
+map_shard_range :: proc(shard: ^Shard, offset, size: u64) -> ([]u8, Error) {
+	if offset > shard.size || size > shard.size - offset {
+		return nil, .Tensor_Out_Of_Bounds
+	}
+	return map_at(shard.file, offset, size)
+}
+
+@(private)
+map_at :: proc(file: ^os.File, offset, size: u64) -> ([]u8, Error) {
 	if size == 0 {
 		return nil, .None
 	}
@@ -31,7 +56,7 @@ map_read_only :: proc(file: ^os.File, size: u64) -> ([]u8, Error) {
 		return nil, .Unsupported
 	}
 	length := c.size_t(size)
-	addr := posix.mmap(nil, length, {.READ}, {.PRIVATE}, posix.FD(os.fd(file)), 0)
+	addr := posix.mmap(nil, length, {.READ}, {.PRIVATE}, posix.FD(os.fd(file)), posix.off_t(offset))
 	if addr == nil || addr == posix.MAP_FAILED {
 		return nil, .Open_Failed
 	}
@@ -39,7 +64,6 @@ map_read_only :: proc(file: ^os.File, size: u64) -> ([]u8, Error) {
 }
 
 // unmap_read_only drops a mapping created by map_read_only.
-@(private)
 unmap_read_only :: proc(mapped: []u8) {
 	if len(mapped) == 0 {
 		return

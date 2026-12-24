@@ -4,6 +4,36 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 
+cold_read_aligned :: proc(shard: ^Shard, offset: u64, size: int, bounce: []u8) -> ([]u8, Error) {
+	if size < 0 || size > len(bounce) {
+		return nil, .Invalid_Argument
+	}
+	if offset > shard.size || u64(size) > shard.size - offset {
+		return nil, .Tensor_Out_Of_Bounds
+	}
+	if size == 0 {
+		return nil, .None
+	}
+	if shard.direct_fd != nil {
+		mask := u64(shard.direct_align - 1)
+		prefix := offset & mask
+		end := prefix + u64(size)
+		span := (end + mask) &~ mask
+		if span > u64(len(bounce)) || u64(uintptr(raw_data(bounce))) & mask != 0 {
+			return nil, .Invalid_Argument
+		}
+		count, _ := os.read_at(shard.direct_fd, bounce[:span], i64(offset - prefix))
+		if count >= int(end) {
+			return bounce[prefix:end], .None
+		}
+	}
+	count, err := os.read_at(shard.file, bounce[:size], i64(offset))
+	if err != nil || count != size {
+		return nil, .Read_Failed
+	}
+	return bounce[:size], .None
+}
+
 // File is a parsed GGUF model: every shard, the metadata table and the tensor
 // table of the whole model, not just of shard 0. All memory it owns is released
 // by `close`, which also frees the `File` itself.

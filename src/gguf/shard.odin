@@ -12,6 +12,8 @@ import "core:strings"
 Shard :: struct {
 	path:        string,
 	file:        ^os.File,
+	direct_fd:   ^os.File,
+	direct_align: int,
 	size:        u64,
 	mapped:      []u8,
 	data_offset: u64,
@@ -20,6 +22,25 @@ Shard :: struct {
 	split_no:    u32,
 	split_count: u32,
 	n_tensors:   u32,
+}
+
+enable_direct_io :: proc(shard: ^Shard) -> bool {
+	if shard.direct_fd != nil {
+		return true
+	}
+	when ODIN_OS == .Linux {
+		if shard.file == nil {
+			return false
+		}
+		name: [64]u8
+		path := fmt.bprintf(name[:], "/proc/self/fd/%d", os.fd(shard.file))
+		shard.direct_fd = open_direct(cstring(raw_data(path)), shard.path)
+		if shard.direct_fd != nil {
+			shard.direct_align = 4096
+			return true
+		}
+	}
+	return false
 }
 
 // choose_mode resolves `.Auto` per shard: shard 0 is mapped because metadata
@@ -107,6 +128,9 @@ shard_open :: proc(
 @(private)
 shard_destroy :: proc(shard: ^Shard, allocator: mem.Allocator) {
 	unmap_read_only(shard.mapped)
+	if shard.direct_fd != nil {
+		os.close(shard.direct_fd)
+	}
 	if shard.file != nil {
 		os.close(shard.file)
 	}

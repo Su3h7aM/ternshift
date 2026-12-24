@@ -7,6 +7,52 @@ import "core:os"
 import "core:path/filepath"
 import "core:testing"
 
+@(test)
+selective_cold_read :: proc(t: ^testing.T) {
+	file, err := os.create_temp_file("", "ternshift-cold-*")
+	if !testing.expect(t, err == nil) {
+		return
+	}
+	defer os.close(file)
+	defer os.remove(os.name(file))
+	data: [65536 + 4173]u8
+	for &value, index in data {
+		value = u8(index * 17 + index / 251)
+	}
+	written, write_err := os.write(file, data[:])
+	if !testing.expect(t, write_err == nil && written == len(data)) {
+		return
+	}
+	shard, open_err := shard_open(os.name(file), .Cold_Fd, 0, context.allocator)
+	if !testing.expect(t, open_err == .None) {
+		return
+	}
+	defer shard_destroy(&shard, context.allocator)
+	testing.expect(t, shard.direct_fd == nil && len(shard.mapped) == 0)
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+		view, map_err := map_shard_range(&shard, 65536, 4096)
+		defer unmap_read_only(view)
+		testing.expect(t, map_err == .None && bytes.equal(view, data[65536:65536 + 4096]))
+		_, bounds_err := map_shard_range(&shard, 65536, 8192)
+		testing.expect(t, bounds_err == .Tensor_Out_Of_Bounds)
+	}
+	storage: [16384]u8
+	bounce := (cast([^]u8)mem.align_forward(&storage[0], 4096))[:12288]
+	expected: [4180]u8
+	count, read_err := os.read_at(file, expected[:], 65529)
+	testing.expect(t, read_err == nil && count == len(expected))
+	for direct in ([]bool{false, true}) {
+		if direct && enable_direct_io(&shard) {
+			_, small_err := cold_read_aligned(&shard, 65529, len(expected), bounce[:8192])
+			testing.expect(t, small_err == .Invalid_Argument)
+		}
+		actual, range_err := cold_read_aligned(&shard, 65529, len(expected), bounce)
+		testing.expect(t, range_err == .None && bytes.equal(actual, expected[:]))
+	}
+	_, read_bounds_err := cold_read_aligned(&shard, shard.size, 1, bounce)
+	testing.expect(t, read_bounds_err == .Tensor_Out_Of_Bounds)
+}
+
 // SPLIT_FIRST_NAME and SPLIT_SECOND_NAME follow the split shard convention.
 @(private)
 SPLIT_FIRST_NAME :: "ternshift_gguf_split-00001-of-00002.gguf"
