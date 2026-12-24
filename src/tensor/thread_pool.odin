@@ -27,8 +27,8 @@ POOL_SPIN_US :: #config(TERNSHIFT_POOL_SPIN_US, 40)
 // starts no threads.
 //
 // A dispatch publishes the job to the helpers with assigned chunks. Each
-// helper reads the job after acquiring its own Ready state and returns to Idle
-// before posting its completion. The caller waits for all completions before
+// helper reads the job after acquiring its own Ready or Joining state and
+// publishes completion by returning to Idle. The caller waits for all helpers before
 // another dispatch can replace the job.
 //
 // Safe to call from anywhere: a caller that finds the pool already dispatching
@@ -52,15 +52,10 @@ Thread_Pool :: struct {
 	// a dispatcher, which falls back to running inline if it is taken.
 	dispatch: sync.Mutex,
 	job: Pool_Job,
-	// Completions the current job still owes the calling thread.
-	pending: u32,
-	// Set while the calling thread is parked on `pending`, so the last worker
-	// only pays for a futex wake when someone is actually sleeping.
-	waiter: u32,
 }
 
 @(private)
-Pool_Job :: struct {
+Pool_Job :: struct #align(64) {
 	total:     int,
 	chunks:    int,
 	body:      Parallel_For_Proc,
@@ -72,16 +67,16 @@ Pool_Worker_State :: enum u32 {
 	Idle,
 	Parked,
 	Ready,
+	Joining,
 	Shutdown,
 }
 
 @(private)
-Pool_Worker :: struct {
+Pool_Worker :: struct #align(64) {
 	pool: ^Thread_Pool,
 	// thread_idx reported to the work body.
 	index: int,
 	state: Pool_Worker_State,
-	_pad: [44]u8,
 }
 
 @(private)
@@ -114,8 +109,6 @@ thread_pool_init :: proc(
 	pool.allocator = allocator
 	pool.num_threads = num_threads
 	pool.job = {}
-	pool.pending = 0
-	pool.waiter = 0
 
 	if helper_count > 0 {
 		workers := make([]Pool_Worker, helper_count, allocator, loc)
@@ -192,8 +185,6 @@ thread_pool_destroy :: proc(pool: ^Thread_Pool) {
 	pool.num_threads = 0
 	pool.allocator = {}
 	pool.job = {}
-	pool.pending = 0
-	pool.waiter = 0
 	sync.unlock(&pool.dispatch)
 }
 
@@ -240,7 +231,6 @@ parallel_for :: proc(
 		body(0, total_items, 0, user_data)
 		return
 	}
-	sync.atomic_store_explicit(&pool.pending, u32(chunks - 1), .Relaxed)
 	pool.job = Pool_Job {
 		total     = total_items,
 		chunks    = chunks,
@@ -254,35 +244,26 @@ parallel_for :: proc(
 	start, end := chunk_bounds(0, total_items, chunks)
 	body(start, end, 0, user_data)
 
-	// Workers finish their last chunk within a few microseconds of the
-	// caller. Spin briefly before paying for futex sleep and wake on every
-	// projection; the waiter flag keeps the common path free of the wake
-	// syscall too.
 	spin_start := time.tick_now()
-	for {
-		remaining := sync.atomic_load_explicit(&pool.pending, .Acquire)
-		if remaining == 0 {
-			return
-		}
-		for _ in 0..<32 {
-			intrinsics.cpu_relax()
-			if sync.atomic_load_explicit(&pool.pending, .Acquire) == 0 {
-				return
+	for &worker in pool.workers[:chunks-1] {
+		for sync.atomic_load_explicit(&worker.state, .Acquire) == .Ready {
+			if time.tick_since(spin_start) >= POOL_SPIN_US*time.Microsecond {
+				_, waiting := sync.atomic_compare_exchange_strong_explicit(&worker.state, .Ready, .Joining, .Acq_Rel, .Acquire)
+				if waiting {
+					for sync.atomic_load_explicit(&worker.state, .Acquire) == .Joining {
+						sync.futex_wait(cast(^sync.Futex)&worker.state, u32(Pool_Worker_State.Joining))
+					}
+				}
+				break
+			}
+			for _ in 0..<32 {
+				intrinsics.cpu_relax()
+				if sync.atomic_load_explicit(&worker.state, .Relaxed) != .Ready {
+					break
+				}
 			}
 		}
-		if time.tick_since(spin_start) >= POOL_SPIN_US*time.Microsecond {
-			break
-		}
 	}
-	sync.atomic_store_explicit(&pool.waiter, 1, .Release)
-	for {
-		remaining := sync.atomic_load_explicit(&pool.pending, .Acquire)
-		if remaining == 0 {
-			break
-		}
-		sync.futex_wait(cast(^sync.Futex)&pool.pending, remaining)
-	}
-	sync.atomic_store_explicit(&pool.waiter, 0, .Release)
 }
 
 // Returns the half-open range of chunk `chunk` when `total` items are split into
@@ -306,26 +287,27 @@ chunk_bounds :: proc(chunk, total, chunks: int) -> (start, end: int) {
 pool_worker_main :: proc(handle: ^thread.Thread) {
 	worker := (^Pool_Worker)(handle.data)
 	pool := worker.pool
+	spin_us := POOL_SPIN_US
 	for {
 		switch sync.atomic_load_explicit(&worker.state, .Acquire) {
 		case .Shutdown:
 			return
 		case .Idle:
-			sync.atomic_compare_exchange_strong_explicit(&worker.state, .Idle, .Parked, .Relaxed, .Relaxed)
+			_, parked := sync.atomic_compare_exchange_strong_explicit(&worker.state, .Idle, .Parked, .Release, .Relaxed)
+			if parked {
+				spin_us = POOL_SPIN_US / 2
+			}
 			continue
 		case .Parked:
 			sync.futex_wait(cast(^sync.Futex)&worker.state, u32(Pool_Worker_State.Parked))
 			continue
-		case .Ready:
+		case .Ready, .Joining:
 			job := pool.job
 			start, end := chunk_bounds(worker.index, job.total, job.chunks)
 			job.body(start, end, worker.index, job.user_data)
 		}
-		sync.atomic_store_explicit(&worker.state, .Idle, .Relaxed)
-		if sync.atomic_sub_explicit(&pool.pending, 1, .Acq_Rel) == 1 {
-			if sync.atomic_load_explicit(&pool.waiter, .Acquire) != 0 {
-				sync.futex_signal(cast(^sync.Futex)&pool.pending)
-			}
+		if sync.atomic_exchange_explicit(&worker.state, .Idle, .Release) == .Joining {
+			sync.futex_signal(cast(^sync.Futex)&worker.state)
 		}
 		when POOL_SPIN_US > 0 {
 			if sync.atomic_load_explicit(&worker.state, .Relaxed) == .Idle {
@@ -337,11 +319,12 @@ pool_worker_main :: proc(handle: ^thread.Thread) {
 							break spin
 						}
 					}
-					if time.tick_since(start) >= POOL_SPIN_US*time.Microsecond {
+					if time.tick_since(start) >= time.Duration(spin_us)*time.Microsecond {
 						break
 					}
 				}
 			}
+			spin_us = POOL_SPIN_US
 		}
 	}
 }

@@ -4,6 +4,7 @@ import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 @(private)
 Probe :: struct {
@@ -219,6 +220,67 @@ thread_pool_rapid_tiny_dispatches :: proc(t: ^testing.T) {
 }
 
 @(test)
+thread_pool_parks_between_bursts :: proc(t: ^testing.T) {
+	pool: Thread_Pool
+	testing.expect_value(t, thread_pool_init(&pool, 4), Pool_Error.None)
+	defer thread_pool_destroy(&pool)
+
+	hits: [4]i32
+	probe := Probe{hits = hits[:]}
+	for burst in 0..=4 {
+		start := time.tick_now()
+		for &worker in pool.workers {
+			for sync.atomic_load(&worker.state) != .Parked {
+				if time.tick_since(start) > 5*time.Second {
+					testing.expectf(t, false, "worker %d failed to park after burst %d", worker.index, burst)
+					return
+				}
+				time.sleep(time.Millisecond)
+			}
+		}
+		if burst == 4 {
+			break
+		}
+		for _ in 0..<1_000 {
+			parallel_for(&pool, len(hits), &probe, probe_body)
+		}
+		for count, index in hits {
+			want := i32((burst + 1) * 1_000)
+			testing.expect_value(t, count, want)
+			testing.expect_value(t, probe.seen[index], want)
+		}
+	}
+}
+
+@(test)
+thread_pool_slow_helper_wakes_joiner :: proc(t: ^testing.T) {
+	pool: Thread_Pool
+	testing.expect_value(t, thread_pool_init(&pool, 2), Pool_Error.None)
+	defer thread_pool_destroy(&pool)
+
+	Join_Probe :: struct {
+		pool:   ^Thread_Pool,
+		joined: bool,
+	}
+	probe := Join_Probe{pool = &pool}
+	parallel_for(&pool, 2, &probe, proc(_, _, index: int, data: rawptr) {
+		if index == 1 {
+			probe := (^Join_Probe)(data)
+			worker := &probe.pool.workers[0]
+			start := time.tick_now()
+			for sync.atomic_load(&worker.state) != .Joining {
+				if time.tick_since(start) > 5*time.Second {
+					return
+				}
+				time.sleep(time.Millisecond)
+			}
+			probe.joined = true
+		}
+	})
+	testing.expect(t, probe.joined)
+}
+
+@(test)
 thread_pool_rapid_create_dispatch_destroy :: proc(t: ^testing.T) {
 	tracking: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&tracking, context.allocator)
@@ -396,7 +458,10 @@ thread_pool_rapid_dispatch_and_custom_allocator_destroy :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expect_value(t, sync.atomic_load(&pool.pending), 0)
+	for &worker in pool.workers {
+		state := sync.atomic_load(&worker.state)
+		testing.expect(t, state == .Idle || state == .Parked)
+	}
 
 	// Destroy under a different ambient allocator: frees must go back to the
 	// pool's own allocator.
