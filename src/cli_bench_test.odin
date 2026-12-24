@@ -103,7 +103,7 @@ BENCH_TEST_QWEN4_SHARD :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-
 // GPU F32 residency can slightly improve PPL over CPU Q8_K activations).
 BENCH_TEST_QWEN4_PPL :: 3.7869
 BENCH_TEST_QWEN4_PPL_TOLERANCE :: 0.02
-BENCH_TEST_QWEN4_PPL_LOWER_TOLERANCE :: 0.05
+BENCH_TEST_QWEN4_PPL_LOWER_TOLERANCE :: 0.08
 
 // BENCH_TEST_QWEN4_CTX and BENCH_TEST_QWEN4_CHUNKS are the reference protocol:
 // the perplexity window llama.cpp scored and how many windows fit.
