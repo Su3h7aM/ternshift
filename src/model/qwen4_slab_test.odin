@@ -4,6 +4,40 @@ import "core:mem"
 import "core:testing"
 
 @(test)
+test_qwen4_slab_marginal_heat :: proc(t: ^testing.T) {
+	classes: [2]Qwen4_Slab_Class
+	classes[0].layers = 1
+	classes[0].slab_stride = 3
+	classes[1].layers = 1
+	classes[1].slab_stride = 2
+	layers := [2]^Qwen4_Slab_Class{&classes[0], &classes[1]}
+	scores: [24]f32
+	for expert in 0 ..< 12 {
+		scores[expert] = expert >= 8 ? 28 : 1
+		scores[12+expert] = 10
+	}
+	profile := Residency_Profile{layer_count = 2, expert_count = 12, scores = scores[:]}
+	uniform, _ := qwen4_slab_partition(classes[:], 2, 12, 16, 4, 40)
+	testing.expect_value(t, uniform, 16)
+	baseline := 112 + classes[0].count-4 + classes[1].count*10
+	total, chunks := qwen4_slab_partition(classes[:], 2, 12, 16, 4, 40, &profile, layers[:])
+	testing.expect_value(t, total, 16)
+	testing.expect_value(t, chunks, 4)
+	testing.expect_value(t, classes[0].count, 4)
+	testing.expect_value(t, classes[1].count, 12)
+	testing.expect_value(t, classes[1].first, 4)
+	testing.expect(t, classes[0].count*3+classes[1].count*2 <= 40)
+	testing.expect(t, 112+classes[1].count*10 > baseline)
+	scores[0] = -1
+	_, _ = qwen4_slab_partition(classes[:], 2, 12, 16, 4, 40, &profile, layers[:])
+	testing.expect_value(t, classes[0].count, 8)
+	scores[0] = 1
+	total, _ = qwen4_slab_partition(classes[:], 2, 12, 0, 4, 27, &profile, layers[:])
+	testing.expect_value(t, total, 11)
+	testing.expect_value(t, classes[1].count, 7)
+}
+
+@(test)
 test_qwen4_slab_mixed :: proc(t: ^testing.T) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
 	defer qwen4_vk_hybrid_fixture_destroy(&fixture)

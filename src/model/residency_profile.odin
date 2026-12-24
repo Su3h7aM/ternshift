@@ -6,6 +6,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -452,6 +453,41 @@ residency_profile_top_experts :: proc(
 	return buffer[:filled], .None
 }
 
+@(private)
+residency_profile_marginals :: proc(profile: ^Residency_Profile, floor: int) -> []Expert_Heat {
+	for score in profile.scores {
+		if !profile_score_valid(score) {
+			return nil
+		}
+	}
+	before :: proc(left, right: Expert_Heat) -> bool {
+		if left.score != right.score {
+			return left.score > right.score
+		}
+		return left.layer < right.layer || (left.layer == right.layer && left.expert < right.expert)
+	}
+	width := profile.expert_count
+	ranked, err := make([]Expert_Heat, profile.layer_count*(width-floor))
+	if err != nil {
+		return nil
+	}
+	row, row_err := make([]Expert_Heat, width)
+	if row_err != nil {
+		delete(ranked)
+		return nil
+	}
+	defer delete(row)
+	for layer in 0 ..< profile.layer_count {
+		for &entry, expert in row {
+			entry = {layer, expert, profile.scores[layer*width+expert]}
+		}
+		slice.sort_by(row, before)
+		copy(ranked[layer*(width-floor):], row[floor:])
+	}
+	slice.sort_by(ranked, before)
+	return ranked
+}
+
 // residency_profile_disk_cache_disabled reports whether TERNSHIFT_NO_DISK_CACHE=1
 // (the pipeline-cache switch) also suppresses profile loads and saves.
 residency_profile_disk_cache_disabled :: proc() -> bool {
@@ -459,7 +495,7 @@ residency_profile_disk_cache_disabled :: proc() -> bool {
 	return found && value == "1"
 }
 
-// residency_preload_into_manager fills free slabs by estimated miss savings,
+// residency_preload_into_manager fills free slabs by marginal heat,
 // prioritizing layers below the decode floor.
 // Seeding alone only promotes an expert on its first routed access; preloading
 // places it in a slab before token 1 (the caller uploads each newly placed
@@ -485,7 +521,10 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 		layer := best/manager.expert_count
 		residency_place_expert(manager, residency_next_slab(manager, layer), layer, best%manager.expert_count)
 		stat := &manager.access[best]
-		stat.hits = max(stat.hits, profile_hits_from_f32(scores[best]))
+		if stat.hits == 0 {
+			stat.hits = profile_hits_from_f32(scores[best])
+			stat.decay_epoch = manager.step / RESIDENCY_DECAY_INTERVAL
+		}
 		stat.last_step = manager.step
 		stat.demoted = false
 		filled += 1
@@ -516,7 +555,7 @@ residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) 
 		if !below_floor && !shared_space {
 			continue
 		}
-		value := residency_decode_benefit(manager, layer, f64(score))
+		value := f64(score)
 		if (below_floor && !best_below_floor) || (below_floor == best_below_floor && value > best_value) {
 			best = index
 			best_value = value

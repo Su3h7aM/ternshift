@@ -29,6 +29,7 @@ Qwen4_Slab_Packing :: struct {
 @(private)
 qwen4_slab_init :: proc(
 	manager: ^Residency_Manager, packing: Qwen4_Slab_Packing, available: u64, loc := #caller_location,
+	profile: ^Residency_Profile = nil,
 ) -> Qwen4_Error {
 	if len(packing.blocks) != manager.layer_count || packing.per_chunk <= 0 || packing.alignment < 16 {
 		return .Invalid_Argument
@@ -62,6 +63,7 @@ qwen4_slab_init :: proc(
 	}
 	manager.total_slabs, manager.pool_chunks = qwen4_slab_partition(
 		manager.pools[:], manager.layer_count, manager.expert_count, packing.limit, packing.per_chunk, available,
+		profile, layers,
 	)
 	return .None
 }
@@ -77,6 +79,7 @@ qwen4_slab_layout :: proc(gate, up, down, alignment: u64) -> Qwen4_Slab_Layout {
 @(private)
 qwen4_slab_partition :: proc(
 	classes: []Qwen4_Slab_Class, layer_count, experts, limit, per_chunk: int, budget: u64,
+	profile: ^Residency_Profile = nil, layer_pools: []^Qwen4_Slab_Class = nil,
 ) -> (total, chunks: int) {
 	round_bytes: u64
 	for pool in classes {
@@ -87,10 +90,34 @@ qwen4_slab_partition :: proc(
 		capacity = min(capacity, limit)
 	}
 	rounds := min(capacity/layer_count, int(budget/round_bytes))
+	floor := RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR
+	ranked: []Expert_Heat
+	if len(classes) > 1 && rounds >= floor && experts > floor && len(layer_pools) == layer_count &&
+	   profile != nil && profile.layer_count == layer_count && profile.expert_count == experts &&
+	   len(profile.scores) == layer_count*experts {
+		ranked = residency_profile_marginals(profile, floor)
+	}
+	defer if ranked != nil {
+		delete(ranked)
+	}
+	if len(ranked) > 0 {
+		rounds = floor
+	}
 	available := budget-u64(rounds)*round_bytes
 	total = rounds*layer_count
 	for &pool in classes {
 		pool.count = rounds*pool.layers
+	}
+	for candidate in ranked {
+		if total == capacity || candidate.score == 0 {
+			break
+		}
+		pool := layer_pools[candidate.layer]
+		if pool.slab_stride <= available {
+			pool.count += 1
+			available -= pool.slab_stride
+			total += 1
+		}
 	}
 	for total < capacity {
 		best := -1

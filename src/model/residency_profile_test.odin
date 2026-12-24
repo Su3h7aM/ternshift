@@ -458,6 +458,38 @@ residency_preload_ranks_remaining_slabs_globally :: proc(t: ^testing.T) {
 }
 
 @(test)
+residency_skewed_preload_and_decay :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout{expert_slab_bytes = 1024, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+16*1024}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 2, 12), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	scores: [24]f32
+	for index in 0 ..< 12 {
+		scores[index] = 2
+		scores[12+index] = 20
+	}
+	testing.expect_value(t, residency_profile_seed_table(&manager, scores[:]), Residency_Profile_Error.None)
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 16)
+	testing.expect_value(t, manager.decode_layers[0].protected_slabs, 4)
+	testing.expect_value(t, manager.decode_layers[1].protected_slabs, 12)
+	covered: f32
+	for slab, index in manager.slab_for_expert {
+		if slab >= 0 {
+			covered += scores[index]
+		}
+	}
+	testing.expect(t, covered > 8*(2+20))
+	victim := residency_decode_victim(&manager, 1, 1, 100, 1, nil)
+	testing.expect(t, victim >= 0 && manager.slabs[victim].layer == 1)
+	manager.step = RESIDENCY_DECAY_INTERVAL
+	testing.expect_value(t, residency_profile_export_table(&manager, scores[:]), Residency_Profile_Error.None)
+	testing.expect_value(t, scores[12], f32(5))
+	testing.expect_value(t, scores[0], f32(0))
+}
+
+@(test)
 residency_decode_global_floor_hysteresis_and_cooldown :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {

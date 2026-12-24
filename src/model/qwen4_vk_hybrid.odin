@@ -4228,6 +4228,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		executor.allocator,
 		loc,
 		packing,
+		profile = executor.residency_profile,
 	); err != .None {
 		return .Residency_Init_Failed
 	}

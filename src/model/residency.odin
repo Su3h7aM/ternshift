@@ -45,7 +45,7 @@ RESIDENCY_DEFAULT_MAX_PROMOTIONS_PER_STEP :: 8
 RESIDENCY_DECAY_INTERVAL :: u64(64)
 
 RESIDENCY_DECODE_INITIAL_CPU_NS :: 50_000.0
-RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR :: 8
+RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR :: 4
 
 // PLE_COLD_SLOT_BUCKETS_MIN is the smallest hash bucket count. The table is
 // always a power of two so the bucket index is a mask.
@@ -604,6 +604,7 @@ residency_manager_init :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 	packing: Qwen4_Slab_Packing = {},
+	profile: ^Residency_Profile = nil,
 ) -> (err: Qwen4_Error) {
 	if manager == nil {
 		return .Invalid_Argument
@@ -661,7 +662,7 @@ residency_manager_init :: proc(
 	}
 	built.decode_layers = decode_layers
 	if len(packing.blocks) > 0 {
-		qwen4_slab_init(&built, packing, plan.available_bytes, loc) or_return
+		qwen4_slab_init(&built, packing, plan.available_bytes, loc, profile) or_return
 	}
 	if built.total_slabs > 0 {
 		slabs, slabs_err := make([]Expert_Slab, built.total_slabs, allocator, loc)
