@@ -316,6 +316,10 @@ dot_row_group :: proc(
 			dot_f16_avx2(mat_tile_weight_rows(base, offsets, u16), weight.cols, act_ptrs, dst)
 		case .BF16:
 			dot_bf16_avx2(mat_tile_weight_rows(base, offsets, u16), weight.cols, act_ptrs, dst)
+		case .Q4_0:
+			dot_q4_0_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q4_0), len(q8_0[0]), q8_ptrs, dst)
+		case .Q4_1:
+			dot_q4_1_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q4_1), len(q8_0[0]), q8_ptrs, dst)
 		case .Q8_0:
 			dot_q8_0_avx2(mat_tile_weight_rows(base, offsets, quant.Block_Q8_0), len(q8_0[0]), q8_ptrs, dst)
 		case .Q2_0:
@@ -345,20 +349,11 @@ dot_row_group :: proc(
 			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_XXS), len(q8_k[0]), k_ptrs, dst)
 		case .IQ3_S:
 			dot_iq_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ3_S), len(q8_k[0]), k_ptrs, dst)
-		case .IQ1_S, .IQ1_M:
-			when TL == 1 {
-				for row in 0..<MAT_ROWS_PER_TILE {
-					out[row][0] = row_dot(weight, row_bytes, min(n0+row, weight.rows-1), acts[0], q8_k[0], q8_0[0])
-				}
-			} else {
-				#partial switch weight.dtype {
-				case .IQ1_S:
-					dot_iq1_s_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_S), len(q8_k[0]), k_ptrs, dst)
-				case .IQ1_M:
-					dot_iq1_m_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_M), len(q8_k[0]), k_ptrs, dst)
-				}
-			}
-		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_1,
+		case .IQ1_S:
+			dot_iq1_s_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_S), len(q8_k[0]), k_ptrs, dst)
+		case .IQ1_M:
+			dot_iq1_m_multi_avx2(mat_tile_weight_rows(base, offsets, quant.Block_IQ1_M), len(q8_k[0]), k_ptrs, dst)
+		case .Q5_0, .Q5_1, .Q8_1,
 		     .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q8_K:
 			for lane in 0..<TL {
 				for row in 0..<MAT_ROWS_PER_TILE {

@@ -97,6 +97,24 @@ when AVX2_KERNELS {
 		intrinsics.prefetch_read_data(p, 3)
 	}
 
+	// Unpacks the 12 packed q4_K/q5_K scale bytes into 8 scale bytes (in GPRs)
+	// and 8 unsigned minimums (as i16 lanes in an XMM register), matching
+	// quant.get_scale_min_k4 without the vector broadcast/shuffle overhead.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	decode_k_scales_gpr :: #force_inline proc "c" (scales: [^]u8) -> (sc64: u64, mins16: x86.__m128i) {
+		KMASK1 :: 0x3f3f3f3f
+		KMASK2 :: 0x0f0f0f0f
+		KMASK3 :: 0x03030303
+		u0 := intrinsics.unaligned_load(cast(^u32)&scales[0])
+		u1 := intrinsics.unaligned_load(cast(^u32)&scales[4])
+		u2 := intrinsics.unaligned_load(cast(^u32)&scales[8])
+		s_hi := (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4)
+		m_hi := ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4)
+		sc64 = u64(u0 & KMASK1) | (u64(s_hi) << 32)
+		mins16 = x86._mm_cvtepu8_epi16(x86._mm_set_epi32(0, 0, i32(m_hi), i32(u1 & KMASK1)))
+		return
+	}
+
 	// Expands the 12 packed q4_K/q5_K scale bytes into 8 unsigned scales and 8
 	// unsigned minimums, matching quant.get_scale_min_k4.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
@@ -391,7 +409,11 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) {
 		when TL == 1 {
-			low_bit_tile(weights, nb, acts, out)
+			// Stream one weight row at a time to avoid 4-row YMM spills and
+			// keep hardware prefetching linear across blocks.
+			for row in 0..<4 {
+				low_bit_tile([1][^]Weight{weights[row]}, nb, acts, &out[row])
+			}
 		} else {
 			NR :: min(TL, 4)
 			for row in 0..<4 {
@@ -424,9 +446,7 @@ when AVX2_KERNELS {
 		min_acc: [NR]x86.__m128
 		for bi in 0..<nb {
 			wb := &w[bi]
-			decoded := decode_k_scales(&wb.scales[0])
-			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
-			mins16 := x86._mm256_extracti128_si256(decoded, 1)
+			sc64, mins16 := decode_k_scales_gpr(&wb.scales[0])
 			d := quant.f16_to_f32(wb.d)
 			dmin := -quant.f16_to_f32(wb.dmin)
 			sumi: [NR]x86.__m256i
@@ -440,17 +460,39 @@ when AVX2_KERNELS {
 					min_acc[t],
 				)
 			}
-			for j in 0..<nj {
-				q4bits := load_u8x32(&wb.qs[32*j])
-				q4l := x86._mm256_and_si256(q4bits, m4)
-				q4h := x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits, 4), m4)
-				scale_l, scale_h := scale_pair(scales_dup, 2*j)
-				#unroll for t in 0..<NR {
-					y := &ys[t][bi]
-					p := x86._mm256_maddubs_epi16(q4l, load_u8x32(&y.qs[64*j]))
-					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_l, p))
-					p = x86._mm256_maddubs_epi16(q4h, load_u8x32(&y.qs[64*j+32]))
-					sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_h, p))
+			when NR == 1 {
+				// Issue all four qs loads upfront when decoding one token.
+				qs := [4]x86.__m256i{
+					load_u8x32(&wb.qs[0]),
+					load_u8x32(&wb.qs[32]),
+					load_u8x32(&wb.qs[64]),
+					load_u8x32(&wb.qs[96]),
+				}
+				y := &ys[0][bi]
+				#unroll for j in 0..<4 {
+					q4bits := qs[j]
+					q4l := x86._mm256_and_si256(q4bits, m4)
+					q4h := x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits, 4), m4)
+					scale_l := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j)) & 0xff))
+					scale_h := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j+8)) & 0xff))
+					pl := x86._mm256_madd_epi16(scale_l, x86._mm256_maddubs_epi16(q4l, load_u8x32(&y.qs[64*j])))
+					ph := x86._mm256_madd_epi16(scale_h, x86._mm256_maddubs_epi16(q4h, load_u8x32(&y.qs[64*j+32])))
+					sumi[0] = x86._mm256_add_epi32(sumi[0], x86._mm256_add_epi32(pl, ph))
+				}
+			} else {
+				for j in 0..<nj {
+					q4bits := load_u8x32(&wb.qs[32*j])
+					q4l := x86._mm256_and_si256(q4bits, m4)
+					q4h := x86._mm256_and_si256(x86._mm256_srli_epi16(q4bits, 4), m4)
+					scale_l := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j)) & 0xff))
+					scale_h := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j+8)) & 0xff))
+					#unroll for t in 0..<NR {
+						y := &ys[t][bi]
+						p := x86._mm256_maddubs_epi16(q4l, load_u8x32(&y.qs[64*j]))
+						sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_l, p))
+						p = x86._mm256_maddubs_epi16(q4h, load_u8x32(&y.qs[64*j+32]))
+						sumi[t] = x86._mm256_add_epi32(sumi[t], x86._mm256_madd_epi16(scale_h, p))
+					}
 				}
 			}
 			#unroll for t in 0..<NR {
@@ -512,13 +554,12 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		m4 := x86._mm256_set1_epi8(0x0f)
+		fifth := x86._mm256_set1_epi8(16)
 		acc: [NR]x86.__m256
 		min_acc: [NR]x86.__m128
 		for bi in 0..<nb {
 			wb := &w[bi]
-			decoded := decode_k_scales(&wb.scales[0])
-			scales_dup := x86._mm256_broadcastsi128_si256(x86._mm256_castsi256_si128(decoded))
-			mins16 := x86._mm256_extracti128_si256(decoded, 1)
+			sc64, mins16 := decode_k_scales_gpr(&wb.scales[0])
 			d := quant.f16_to_f32(wb.d)
 			dmin := -quant.f16_to_f32(wb.dmin)
 			hbits := load_u8x32(&wb.qh[0])
@@ -535,29 +576,20 @@ when AVX2_KERNELS {
 			}
 			for j in 0..<nj {
 				q5bits := load_u8x32(&wb.qs[32*j])
-
-				// Bit 2j of `qh` extends the low nibble and bit 2j+1 the high one.
-				mask_l := load_u8x32(&Q5_HIGH_MASKS[j][0])
-				mask_h := load_u8x32(&Q5_HIGH_MASKS[4+j][0])
-				shift := x86._mm_cvtsi32_si128(i32(2*j))
-				q5h_l := x86._mm256_slli_epi16(
-					x86._mm256_srl_epi16(x86._mm256_and_si256(hbits, mask_l), shift),
-					4,
-				)
-				q5h_h := x86._mm256_slli_epi16(
-					x86._mm256_srl_epi16(
-						x86._mm256_and_si256(hbits, mask_h),
-						x86._mm_cvtsi32_si128(i32(2*j+1)),
-					),
-					4,
-				)
-				q5l := x86._mm256_add_epi8(x86._mm256_and_si256(q5bits, m4), q5h_l)
-				q5h := x86._mm256_add_epi8(
+				hb: x86.__m256i
+				switch j {
+				case 0: hb = x86._mm256_slli_epi16(hbits, 4)
+				case 1: hb = x86._mm256_slli_epi16(hbits, 2)
+				case 2: hb = hbits
+				case:   hb = x86._mm256_srli_epi16(hbits, 2)
+				}
+				q5l := x86._mm256_or_si256(x86._mm256_and_si256(q5bits, m4), x86._mm256_and_si256(hb, fifth))
+				q5h := x86._mm256_or_si256(
 					x86._mm256_and_si256(x86._mm256_srli_epi16(q5bits, 4), m4),
-					q5h_h,
+					x86._mm256_and_si256(x86._mm256_srli_epi16(hb, 1), fifth),
 				)
-
-				scale_l, scale_h := scale_pair(scales_dup, 2*j)
+				scale_l := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j)) & 0xff))
+				scale_h := x86._mm256_set1_epi16(i16((sc64 >> uint(16*j+8)) & 0xff))
 				#unroll for t in 0..<NR {
 					y := &ys[t][bi]
 					p := x86._mm256_maddubs_epi16(q5l, load_u8x32(&y.qs[64*j]))
@@ -619,9 +651,8 @@ when AVX2_KERNELS {
 	// Multiplies the 16 pair sums of one 32-value group by the two 16-value
 	// scales that cover it.
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	q6k_scale :: #force_inline proc "c" (p, scales: x86.__m256i, group: int) -> x86.__m256i {
+	q6k_scale :: #force_inline proc "c" (p, scales: x86.__m256i, group: int, shuffle: x86.__m256i) -> x86.__m256i {
 		pair := x86._mm256_permutevar8x32_epi32(scales, x86._mm256_set1_epi32(i32(group)))
-		shuffle := x86._mm256_set_m128i(x86._mm_set1_epi16(0x0302), x86._mm_set1_epi16(0x0100))
 		return x86._mm256_madd_epi16(x86._mm256_shuffle_epi8(pair, shuffle), p)
 	}
 
@@ -638,6 +669,7 @@ when AVX2_KERNELS {
 		m48 := x86._mm256_set1_epi8(0x30)
 		mc0 := x86._mm256_set1_epi8(-64)
 		m15 := x86._mm256_set1_epi8(0x0f)
+		shuffle := x86._mm256_set_m128i(x86._mm_set1_epi16(0x0302), x86._mm_set1_epi16(0x0100))
 		acc: [NR]x86.__m256
 		for bi in 0..<nb {
 			wb := &w[bi]
@@ -672,22 +704,10 @@ when AVX2_KERNELS {
 					p1 := x86._mm256_maddubs_epi16(q4_1, load_u8x32(&y.qs[128*half+32]))
 					p2 := x86._mm256_maddubs_epi16(q4_2, load_u8x32(&y.qs[128*half+64]))
 					p3 := x86._mm256_maddubs_epi16(q4_3, load_u8x32(&y.qs[128*half+96]))
-					sumi[t] = x86._mm256_add_epi32(
-						sumi[t],
-						q6k_scale(p0, scales16, group),
-					)
-					sumi[t] = x86._mm256_add_epi32(
-						sumi[t],
-						q6k_scale(p1, scales16, group+1),
-					)
-					sumi[t] = x86._mm256_add_epi32(
-						sumi[t],
-						q6k_scale(p2, scales16, group+2),
-					)
-					sumi[t] = x86._mm256_add_epi32(
-						sumi[t],
-						q6k_scale(p3, scales16, group+3),
-					)
+					sumi[t] = x86._mm256_add_epi32(sumi[t], q6k_scale(p0, scales16, group, shuffle))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], q6k_scale(p1, scales16, group+1, shuffle))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], q6k_scale(p2, scales16, group+2, shuffle))
+					sumi[t] = x86._mm256_add_epi32(sumi[t], q6k_scale(p3, scales16, group+3, shuffle))
 				}
 			}
 			d := quant.f16_to_f32(wb.d)
@@ -837,8 +857,8 @@ when AVX2_KERNELS {
 	) -> (signed_grid, scales: x86.__m256i) #no_bounds_check {
 		when W == quant.Block_IQ2_XXS {
 			base := group*4
-			indices := u32(block.qs[base]) | (u32(block.qs[base+1]) << 16)
-			sign_scales := u32(block.qs[base+2]) | (u32(block.qs[base+3]) << 16)
+			indices := intrinsics.unaligned_load(cast(^u32)&block.qs[base])
+			sign_scales := intrinsics.unaligned_load(cast(^u32)&block.qs[base+2])
 			grids: [4]u64
 			#unroll for part in 0..<4 {
 				grids[part] = quant.IQ2XXS_GRID[(indices >> u32(8*part)) & 255]
@@ -915,8 +935,8 @@ when AVX2_KERNELS {
 	) -> (signed_grid, scales: x86.__m256i) #no_bounds_check {
 		when W == quant.Block_IQ2_XXS {
 			base := group*4
-			indices := u32(block.qs[base]) | (u32(block.qs[base+1]) << 16)
-			sign_scales := u32(block.qs[base+2]) | (u32(block.qs[base+3]) << 16)
+			indices := intrinsics.unaligned_load(cast(^u32)&block.qs[base])
+			sign_scales := intrinsics.unaligned_load(cast(^u32)&block.qs[base+2])
 			grids: [4]u64
 			#unroll for part in 0..<4 {
 				grids[part] = quant.IQ2XXS_GRID[(indices >> u32(8*part)) & 255]
@@ -1122,70 +1142,134 @@ when AVX2_KERNELS {
 		return
 	}
 
+	// Fuses 8*grid + delta into signed i8 bytes in [-9, 9] so callers can fold
+	// y's sign into the weight vector and hoist abs(y) across paired rows.
+	// Exact for all i8 activations including -128 (9*128 = 1152, pair <= 2304).
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	iq1_m_unpack_group :: #force_inline proc "c" (
-		block: ^quant.Block_IQ1_M,
-		sc: [4]u16,
-		group: int,
-	) -> (grid, delta_vec, scales: x86.__m256i) #no_bounds_check {
-		qh0 := u32(block.qh[2*group+0])
-		qh1 := u32(block.qh[2*group+1])
-		base := 4*group
-		grid = x86._mm256_setr_epi64x(
-			i64(quant.IQ1S_GRID[u32(block.qs[base+0]) | ((qh0 << 8) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+1]) | ((qh0 << 4) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+2]) | ((qh1 << 8) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+3]) | ((qh1 << 4) & 0x700)]),
+	iq1_m_group_fused :: #force_inline proc "c" (
+		b: ^quant.Block_IQ1_M,
+		g: int,
+		yq, abs_y, mask_f8, sm, sb, ones8: x86.__m256i,
+	) -> x86.__m256i #no_bounds_check {
+		qh01 := u32(intrinsics.unaligned_load(cast(^u16)&b.qh[2*g]))
+		qs4 := intrinsics.unaligned_load(cast(^u32)&b.qs[4*g])
+		qh0 := qh01 & 0xff
+		qh1 := qh01 >> 8
+		g_tbl := &quant.IQ1S_GRID
+		grid := x86._mm256_setr_epi64x(
+			i64(g_tbl[(qs4 & 0xff) | ((qh0 << 8) & 0x700)]),
+			i64(g_tbl[((qs4 >> 8) & 0xff) | ((qh0 << 4) & 0x700)]),
+			i64(g_tbl[((qs4 >> 16) & 0xff) | ((qh1 << 8) & 0x700)]),
+			i64(g_tbl[(qs4 >> 24) | ((qh1 << 4) & 0x700)]),
 		)
-		pos :: i64(0x0001000100010001)
-		delta_vec = x86._mm256_setr_epi64x(
-			i64(-1) if qh0&0x08 != 0 else pos,
-			i64(-1) if qh0&0x80 != 0 else pos,
-			i64(-1) if qh1&0x08 != 0 else pos,
-			i64(-1) if qh1&0x80 != 0 else pos,
+		is_neg := x86._mm256_cmpeq_epi8(
+			x86._mm256_and_si256(x86._mm256_shuffle_epi8(x86._mm256_set1_epi16(i16(qh01)), sb), sm),
+			sm,
 		)
-		sc_w := sc[group/2]
-		ls1 := i16(2*((sc_w >> u16(6*(group%2)+0)) & 7) + 1)
-		ls2 := i16(2*((sc_w >> u16(6*(group%2)+3)) & 7) + 1)
-		lo := x86._mm_set1_epi16(ls1)
-		hi := x86._mm_set1_epi16(ls2)
+		dv := x86._mm256_or_si256(is_neg, ones8)
+		w8 := x86._mm256_add_epi8(x86._mm256_and_si256(x86._mm256_slli_epi16(grid, 3), mask_f8), dv)
+		sc_w := u32(intrinsics.unaligned_load(cast(^u16)&b.scales[2*(g/2)]))
+		if g & 1 != 0 {
+			sc_w >>= 6
+		}
+		lo := x86._mm_set1_epi16(i16(2*(sc_w & 7) + 1))
+		hi := x86._mm_set1_epi16(i16(2*((sc_w >> 3) & 7) + 1))
+		scales := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
+		return x86._mm256_madd_epi16(x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(w8, yq)), scales)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_m_unpack_fused :: #force_inline proc "c" (
+		b: ^quant.Block_IQ1_M,
+		g: int,
+		mask_f8, sm, sb, ones8: x86.__m256i,
+	) -> (w8, scales: x86.__m256i) #no_bounds_check {
+		qh01 := u32(intrinsics.unaligned_load(cast(^u16)&b.qh[2*g]))
+		qs4 := intrinsics.unaligned_load(cast(^u32)&b.qs[4*g])
+		qh0 := qh01 & 0xff
+		qh1 := qh01 >> 8
+		g_tbl := &quant.IQ1S_GRID
+		grid := x86._mm256_setr_epi64x(
+			i64(g_tbl[(qs4 & 0xff) | ((qh0 << 8) & 0x700)]),
+			i64(g_tbl[((qs4 >> 8) & 0xff) | ((qh0 << 4) & 0x700)]),
+			i64(g_tbl[((qs4 >> 16) & 0xff) | ((qh1 << 8) & 0x700)]),
+			i64(g_tbl[(qs4 >> 24) | ((qh1 << 4) & 0x700)]),
+		)
+		is_neg := x86._mm256_cmpeq_epi8(
+			x86._mm256_and_si256(x86._mm256_shuffle_epi8(x86._mm256_set1_epi16(i16(qh01)), sb), sm),
+			sm,
+		)
+		dv := x86._mm256_or_si256(is_neg, ones8)
+		w8 = x86._mm256_add_epi8(x86._mm256_and_si256(x86._mm256_slli_epi16(grid, 3), mask_f8), dv)
+		sc_w := u32(intrinsics.unaligned_load(cast(^u16)&b.scales[2*(g/2)]))
+		if g & 1 != 0 {
+			sc_w >>= 6
+		}
+		lo := x86._mm_set1_epi16(i16(2*(sc_w & 7) + 1))
+		hi := x86._mm_set1_epi16(i16(2*((sc_w >> 3) & 7) + 1))
 		scales = x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(lo), hi, 1)
 		return
 	}
 
-	// Combines 8*sum(q8*grid) + sum(q8*delta) per 16-bit pair before applying the
-	// group scale, so one i32 accumulator covers both terms without overflow and
-	// multiplies by IQ1M_DELTA (0.125) once per block.
-	@(private = "file", enable_target_feature = VEC_FEATURES)
-	iq1_m_accum_group :: #force_inline proc "c" (
-		acc, act_qs, grid, delta_vec, scales, ones: x86.__m256i,
-	) -> x86.__m256i {
-		pairs1 := mul_add_i8(act_qs, grid)
-		pairs2 := x86._mm256_maddubs_epi16(ones, act_qs)
-		combined := x86._mm256_add_epi16(
-			x86._mm256_slli_epi16(pairs1, 3),
-			x86._mm256_sign_epi16(pairs2, delta_vec),
-		)
-		return x86._mm256_add_epi32(acc, x86._mm256_madd_epi16(combined, scales))
-	}
-
 	@(private, enable_target_feature = VEC_FEATURES)
-	dot_iq1_m_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_M, acts: []quant.Block_Q8_K) -> f32 {
+	dot_iq1_m_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_M, acts: []quant.Block_Q8_K) -> f32 #no_bounds_check {
 		assert(len(weights) == len(acts))
-		ones := x86._mm256_set1_epi8(1)
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
+		ones8 := x86._mm256_set1_epi8(1)
+		sm := x86._mm256_setr_epi64x(0x0808080808080808, transmute(i64)u64(0x8080808080808080), 0x0808080808080808, transmute(i64)u64(0x8080808080808080))
+		sb := x86._mm256_setr_epi64x(0, 0, 0x0101010101010101, 0x0101010101010101)
 		sum: f32
 		for &block, index in weights {
 			act := &acts[index]
-			d, sc := iq1_m_block_scales(&block)
 			acc := x86._mm256_setzero_si256()
 			for group in 0..<quant.QK_K/32 {
-				grid, delta_vec, scales := iq1_m_unpack_group(&block, sc, group)
-				acc = iq1_m_accum_group(acc, load_u8x32(&act.qs[group*32]), grid, delta_vec, scales, ones)
+				yq := load_u8x32(&act.qs[group*32])
+				abs_y := x86._mm256_sign_epi8(yq, yq)
+				acc = x86._mm256_add_epi32(acc, iq1_m_group_fused(&block, group, yq, abs_y, mask_f8, sm, sb, ones8))
 			}
+			d, _ := iq1_m_block_scales(&block)
 			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
 			sum += (d*act.d)*(quant.IQ1M_DELTA*f32(hsum_i32x4(halves)))
 		}
 		return sum
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_m_decode_4row :: proc(
+		weights: [4][^]quant.Block_IQ1_M,
+		nb: int,
+		act_base: [^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
+		ones8 := x86._mm256_set1_epi8(1)
+		sm := x86._mm256_setr_epi64x(0x0808080808080808, transmute(i64)u64(0x8080808080808080), 0x0808080808080808, transmute(i64)u64(0x8080808080808080))
+		sb := x86._mm256_setr_epi64x(0, 0, 0x0101010101010101, 0x0101010101010101)
+		for r0 := 0; r0 < 4; r0 += 2 {
+			sum0, sum1: f32
+			w0 := weights[r0]
+			w1 := weights[r0+1]
+			for bi in 0..<nb {
+				act := &act_base[bi]
+				a0 := x86._mm256_setzero_si256()
+				a1 := x86._mm256_setzero_si256()
+				for group in 0..<quant.QK_K/32 {
+					yq := load_u8x32(&act.qs[group*32])
+					abs_y := x86._mm256_sign_epi8(yq, yq)
+					a0 = x86._mm256_add_epi32(a0, iq1_m_group_fused(&w0[bi], group, yq, abs_y, mask_f8, sm, sb, ones8))
+					a1 = x86._mm256_add_epi32(a1, iq1_m_group_fused(&w1[bi], group, yq, abs_y, mask_f8, sm, sb, ones8))
+				}
+				yd := act.d
+				d0, _ := iq1_m_block_scales(&w0[bi])
+				d1, _ := iq1_m_block_scales(&w1[bi])
+				h0 := x86._mm_add_epi32(x86._mm256_castsi256_si128(a0), x86._mm256_extracti128_si256(a0, 1))
+				h1 := x86._mm_add_epi32(x86._mm256_castsi256_si128(a1), x86._mm256_extracti128_si256(a1, 1))
+				sum0 += (d0*yd)*(quant.IQ1M_DELTA*f32(hsum_i32x4(h0)))
+				sum1 += (d1*yd)*(quant.IQ1M_DELTA*f32(hsum_i32x4(h1)))
+			}
+			out[r0] = sum0
+			out[r0+1] = sum1
+		}
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
@@ -1195,19 +1279,28 @@ when AVX2_KERNELS {
 		acts: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		ones := x86._mm256_set1_epi8(1)
+		when TL == 1 {
+			dot_iq1_m_decode_4row(weights, nb, acts[0], out)
+			return
+		}
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
+		ones8 := x86._mm256_set1_epi8(1)
+		sm := x86._mm256_setr_epi64x(0x0808080808080808, transmute(i64)u64(0x8080808080808080), 0x0808080808080808, transmute(i64)u64(0x8080808080808080))
+		sb := x86._mm256_setr_epi64x(0, 0, 0x0101010101010101, 0x0101010101010101)
 		for row in 0..<4 {
 			for start := 0; start < TL; start += 2 {
 				sums: [2]f32
 				for bi in 0..<nb {
 					block := &weights[row][bi]
-					d, sc := iq1_m_block_scales(block)
+					d, _ := iq1_m_block_scales(block)
 					acc: [2]x86.__m256i
 					for group in 0..<quant.QK_K/32 {
-						grid, delta_vec, scales := iq1_m_unpack_group(block, sc, group)
+						w8, scales := iq1_m_unpack_fused(block, group, mask_f8, sm, sb, ones8)
 						#unroll for lane in 0..<2 {
-							act_qs := load_u8x32(&acts[start+lane][bi].qs[group*32])
-							acc[lane] = iq1_m_accum_group(acc[lane], act_qs, grid, delta_vec, scales, ones)
+							yq := load_u8x32(&acts[start+lane][bi].qs[group*32])
+							abs_y := x86._mm256_sign_epi8(yq, yq)
+							pairs := x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(w8, yq))
+							acc[lane] = x86._mm256_add_epi32(acc[lane], x86._mm256_madd_epi16(pairs, scales))
 						}
 					}
 					#unroll for lane in 0..<2 {
@@ -1223,41 +1316,99 @@ when AVX2_KERNELS {
 	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
-	iq1_s_unpack_group :: #force_inline proc "c" (
-		block: ^quant.Block_IQ1_S,
-		group: int,
-	) -> (grid, delta_vec, scales: x86.__m256i) #no_bounds_check {
-		qh := u32(block.qh[group])
-		base := 4*group
-		grid = x86._mm256_setr_epi64x(
-			i64(quant.IQ1S_GRID[u32(block.qs[base+0]) | ((qh << 8) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+1]) | ((qh << 5) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+2]) | ((qh << 2) & 0x700)]),
-			i64(quant.IQ1S_GRID[u32(block.qs[base+3]) | ((qh >> 1) & 0x700)]),
+	iq1_s_group_fused :: #force_inline proc "c" (
+		b: ^quant.Block_IQ1_S,
+		g: int,
+		yq, abs_y, mask_f8: x86.__m256i,
+	) -> x86.__m256i #no_bounds_check {
+		qh := u32(b.qh[g])
+		qs4 := intrinsics.unaligned_load(cast(^u32)&b.qs[4*g])
+		g_tbl := &quant.IQ1S_GRID
+		grid := x86._mm256_setr_epi64x(
+			i64(g_tbl[(qs4 & 0xff) | ((qh << 8) & 0x700)]),
+			i64(g_tbl[((qs4 >> 8) & 0xff) | ((qh << 5) & 0x700)]),
+			i64(g_tbl[((qs4 >> 16) & 0xff) | ((qh << 2) & 0x700)]),
+			i64(g_tbl[(qs4 >> 24) | ((qh >> 1) & 0x700)]),
 		)
-		delta_vec = x86._mm256_set1_epi16(-1 if (qh & 0x8000) != 0 else 1)
-		ls := i16(2*((qh >> 12) & 7) + 1)
-		scales = x86._mm256_set1_epi16(ls)
+		dv := x86._mm256_set1_epi8(-1 if (qh & 0x8000) != 0 else 1)
+		w8 := x86._mm256_add_epi8(x86._mm256_and_si256(x86._mm256_slli_epi16(grid, 3), mask_f8), dv)
+		sc := x86._mm256_set1_epi16(i16(2*((qh >> 12) & 7) + 1))
+		return x86._mm256_madd_epi16(x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(w8, yq)), sc)
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq1_s_unpack_fused :: #force_inline proc "c" (
+		b: ^quant.Block_IQ1_S,
+		g: int,
+		mask_f8: x86.__m256i,
+	) -> (w8, scales: x86.__m256i) #no_bounds_check {
+		qh := u32(b.qh[g])
+		qs4 := intrinsics.unaligned_load(cast(^u32)&b.qs[4*g])
+		g_tbl := &quant.IQ1S_GRID
+		grid := x86._mm256_setr_epi64x(
+			i64(g_tbl[(qs4 & 0xff) | ((qh << 8) & 0x700)]),
+			i64(g_tbl[((qs4 >> 8) & 0xff) | ((qh << 5) & 0x700)]),
+			i64(g_tbl[((qs4 >> 16) & 0xff) | ((qh << 2) & 0x700)]),
+			i64(g_tbl[(qs4 >> 24) | ((qh >> 1) & 0x700)]),
+		)
+		dv := x86._mm256_set1_epi8(-1 if (qh & 0x8000) != 0 else 1)
+		w8 = x86._mm256_add_epi8(x86._mm256_and_si256(x86._mm256_slli_epi16(grid, 3), mask_f8), dv)
+		scales = x86._mm256_set1_epi16(i16(2*((qh >> 12) & 7) + 1))
 		return
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
-	dot_iq1_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_S, acts: []quant.Block_Q8_K) -> f32 {
+	dot_iq1_s_q8_k_avx2 :: proc(weights: []quant.Block_IQ1_S, acts: []quant.Block_Q8_K) -> f32 #no_bounds_check {
 		assert(len(weights) == len(acts))
-		ones := x86._mm256_set1_epi8(1)
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
 		sum: f32
 		for &block, index in weights {
 			act := &acts[index]
 			d := quant.f16_to_f32(block.d)
 			acc := x86._mm256_setzero_si256()
 			for group in 0..<quant.QK_K/32 {
-				grid, delta_vec, scales := iq1_s_unpack_group(&block, group)
-				acc = iq1_m_accum_group(acc, load_u8x32(&act.qs[group*32]), grid, delta_vec, scales, ones)
+				yq := load_u8x32(&act.qs[group*32])
+				abs_y := x86._mm256_sign_epi8(yq, yq)
+				acc = x86._mm256_add_epi32(acc, iq1_s_group_fused(&block, group, yq, abs_y, mask_f8))
 			}
 			halves := x86._mm_add_epi32(x86._mm256_castsi256_si128(acc), x86._mm256_extracti128_si256(acc, 1))
 			sum += (d*act.d)*(quant.IQ1S_DELTA*f32(hsum_i32x4(halves)))
 		}
 		return sum
+	}
+
+	@(private, enable_target_feature = VEC_FEATURES)
+	dot_iq1_s_decode_4row :: proc(
+		weights: [4][^]quant.Block_IQ1_S,
+		nb: int,
+		act_base: [^]quant.Block_Q8_K,
+		out: [^]f32,
+	) #no_bounds_check {
+		// Pair 2 rows (instead of 4) to avoid spilling YMM accumulators on AVX2.
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
+		for r0 := 0; r0 < 4; r0 += 2 {
+			sum0, sum1: f32
+			w0 := weights[r0]
+			w1 := weights[r0+1]
+			for bi in 0..<nb {
+				act := &act_base[bi]
+				a0 := x86._mm256_setzero_si256()
+				a1 := x86._mm256_setzero_si256()
+				for group in 0..<quant.QK_K/32 {
+					yq := load_u8x32(&act.qs[group*32])
+					abs_y := x86._mm256_sign_epi8(yq, yq)
+					a0 = x86._mm256_add_epi32(a0, iq1_s_group_fused(&w0[bi], group, yq, abs_y, mask_f8))
+					a1 = x86._mm256_add_epi32(a1, iq1_s_group_fused(&w1[bi], group, yq, abs_y, mask_f8))
+				}
+				yd := act.d
+				h0 := x86._mm_add_epi32(x86._mm256_castsi256_si128(a0), x86._mm256_extracti128_si256(a0, 1))
+				h1 := x86._mm_add_epi32(x86._mm256_castsi256_si128(a1), x86._mm256_extracti128_si256(a1, 1))
+				sum0 += (quant.f16_to_f32(w0[bi].d)*yd)*(quant.IQ1S_DELTA*f32(hsum_i32x4(h0)))
+				sum1 += (quant.f16_to_f32(w1[bi].d)*yd)*(quant.IQ1S_DELTA*f32(hsum_i32x4(h1)))
+			}
+			out[r0] = sum0
+			out[r0+1] = sum1
+		}
 	}
 
 	@(private, enable_target_feature = VEC_FEATURES)
@@ -1267,7 +1418,11 @@ when AVX2_KERNELS {
 		acts: [$TL][^]quant.Block_Q8_K,
 		out: [^]f32,
 	) #no_bounds_check {
-		ones := x86._mm256_set1_epi8(1)
+		when TL == 1 {
+			dot_iq1_s_decode_4row(weights, nb, acts[0], out)
+			return
+		}
+		mask_f8 := x86._mm256_set1_epi8(transmute(i8)u8(0xf8))
 		for row in 0..<4 {
 			for start := 0; start < TL; start += 2 {
 				sums: [2]f32
@@ -1276,10 +1431,12 @@ when AVX2_KERNELS {
 					d := quant.f16_to_f32(block.d)
 					acc: [2]x86.__m256i
 					for group in 0..<quant.QK_K/32 {
-						grid, delta_vec, scales := iq1_s_unpack_group(block, group)
+						w8, scales := iq1_s_unpack_fused(block, group, mask_f8)
 						#unroll for lane in 0..<2 {
-							act_qs := load_u8x32(&acts[start+lane][bi].qs[group*32])
-							acc[lane] = iq1_m_accum_group(acc[lane], act_qs, grid, delta_vec, scales, ones)
+							yq := load_u8x32(&acts[start+lane][bi].qs[group*32])
+							abs_y := x86._mm256_sign_epi8(yq, yq)
+							pairs := x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(w8, yq))
+							acc[lane] = x86._mm256_add_epi32(acc[lane], x86._mm256_madd_epi16(pairs, scales))
 						}
 					}
 					#unroll for lane in 0..<2 {
@@ -1464,35 +1621,121 @@ when AVX2_KERNELS {
 		ys: [$NR][^]quant.Block_Q8_0,
 		out: [^]f32,
 	) #no_bounds_check {
-		values := load_u8x16(&quant.KVALUES_IQ4NL[0])
+		values128 := load_u8x16(&quant.KVALUES_IQ4NL[0])
+		values := x86._mm256_broadcastsi128_si256(values128)
+		m4 := x86._mm256_set1_epi8(0x0f)
 		ones := x86._mm256_set1_epi16(1)
 		acc: [NR]x86.__m256
-		for bi in 0..<nb {
-			when NR == 1 {
-				// Decode streams whole rows from DRAM; a deeper lookahead keeps the
-				// memory system busy while the kernel works on the current block.
-				prefetch_block(rawptr(&w[bi+16]))
-			} else {
-				}
+		bi := 0
+		for ; bi+1 < nb; bi += 2 {
+			qs := x86._mm256_inserti128_si256(
+				x86._mm256_castsi128_si256(load_u8x16(&w[bi].qs[0])),
+				load_u8x16(&w[bi+1].qs[0]),
+				1,
+			)
+			bl := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(qs, m4))
+			bh := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4))
+			wd0 := quant.f16_to_f32(w[bi].d)
+			wd1 := quant.f16_to_f32(w[bi+1].d)
+			#unroll for t in 0..<NR {
+				y := ys[t]
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				pl := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(x86._mm256_sign_epi8(yl, yl), x86._mm256_sign_epi8(bl, yl)))
+				ph := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(x86._mm256_sign_epi8(yh, yh), x86._mm256_sign_epi8(bh, yh)))
+				d0 := wd0*quant.f16_to_f32(y[bi].d)
+				d1 := wd1*quant.f16_to_f32(y[bi+1].d)
+				acc[t] = x86._mm256_fmadd_ps(
+					x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)),
+					x86._mm256_cvtepi32_ps(x86._mm256_add_epi32(pl, ph)),
+					acc[t],
+				)
+			}
+		}
+		for ; bi < nb; bi += 1 {
 			wb := &w[bi]
-			q4b := iq4_nibbles(values, load_u8x16(&wb.qs[0]))
-			d := quant.f16_to_f32(wb.d)
-			sumi: [NR]x86.__m256i
+			q4b := iq4_nibbles(values128, load_u8x16(&wb.qs[0]))
+			wd := quant.f16_to_f32(wb.d)
 			#unroll for t in 0..<NR {
 				y := &ys[t][bi]
-				p := mul_add_i8(q4b, load_u8x32(&y.qs[0]))
-				sumi[t] = x86._mm256_madd_epi16(ones, p)
-			}
-			#unroll for t in 0..<NR {
+				yq := load_u8x32(&y.qs[0])
+				s := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(x86._mm256_sign_epi8(yq, yq), x86._mm256_sign_epi8(q4b, yq)))
 				acc[t] = x86._mm256_fmadd_ps(
-					x86._mm256_set1_ps(d*quant.f16_to_f32(ys[t][bi].d)),
-					x86._mm256_cvtepi32_ps(sumi[t]),
+					x86._mm256_set1_ps(wd*quant.f16_to_f32(y.d)),
+					x86._mm256_cvtepi32_ps(s),
 					acc[t],
 				)
 			}
 		}
 		#unroll for t in 0..<NR {
 			out[t] = hsum_f32x8(acc[t])
+		}
+	}
+
+	// Single-token decode for IQ4_NL: pairs two output rows and two blocks per
+	// pass using 256-bit vpshufb, hoisting abs(y) across both rows.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	iq4_nl_decode_4row :: proc "c" (
+		w: [4][^]quant.Block_IQ4_NL,
+		nb: int,
+		y: [^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		values128 := load_u8x16(&quant.KVALUES_IQ4NL[0])
+		values := x86._mm256_broadcastsi128_si256(values128)
+		m4 := x86._mm256_set1_epi8(0x0f)
+		ones := x86._mm256_set1_epi16(1)
+		for r0 := 0; r0 < 4; r0 += 2 {
+			a0 := x86._mm256_setzero_ps()
+			a1 := x86._mm256_setzero_ps()
+			w0 := w[r0]
+			w1 := w[r0+1]
+			bi := 0
+			for ; bi+1 < nb; bi += 2 {
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				ayl := x86._mm256_sign_epi8(yl, yl)
+				ayh := x86._mm256_sign_epi8(yh, yh)
+				yd0 := quant.f16_to_f32(y[bi].d)
+				yd1 := quant.f16_to_f32(y[bi+1].d)
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w0[bi].qs[0])), load_u8x16(&w0[bi+1].qs[0]), 1)
+					bl := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(qs, m4))
+					bh := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4))
+					pl := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ayl, x86._mm256_sign_epi8(bl, yl)))
+					ph := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ayh, x86._mm256_sign_epi8(bh, yh)))
+					d0 := quant.f16_to_f32(w0[bi].d)*yd0
+					d1 := quant.f16_to_f32(w0[bi+1].d)*yd1
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), x86._mm256_cvtepi32_ps(x86._mm256_add_epi32(pl, ph)), a0)
+				}
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w1[bi].qs[0])), load_u8x16(&w1[bi+1].qs[0]), 1)
+					bl := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(qs, m4))
+					bh := x86._mm256_shuffle_epi8(values, x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4))
+					pl := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ayl, x86._mm256_sign_epi8(bl, yl)))
+					ph := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ayh, x86._mm256_sign_epi8(bh, yh)))
+					d0 := quant.f16_to_f32(w1[bi].d)*yd0
+					d1 := quant.f16_to_f32(w1[bi+1].d)*yd1
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), x86._mm256_cvtepi32_ps(x86._mm256_add_epi32(pl, ph)), a1)
+				}
+			}
+			for ; bi < nb; bi += 1 {
+				yq := load_u8x32(&y[bi].qs[0])
+				abs_y := x86._mm256_sign_epi8(yq, yq)
+				yd := quant.f16_to_f32(y[bi].d)
+				q0 := iq4_nibbles(values128, load_u8x16(&w0[bi].qs[0]))
+				s0 := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(q0, yq)))
+				a0 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w0[bi].d)*yd), x86._mm256_cvtepi32_ps(s0), a0)
+				q1 := iq4_nibbles(values128, load_u8x16(&w1[bi].qs[0]))
+				s1 := x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(abs_y, x86._mm256_sign_epi8(q1, yq)))
+				a1 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w1[bi].d)*yd), x86._mm256_cvtepi32_ps(s1), a1)
+			}
+			out[r0] = hsum_f32x8(a0)
+			out[r0+1] = hsum_f32x8(a1)
 		}
 	}
 
@@ -1504,10 +1747,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_0 = {ys[0]}
-			for r in 0..<4 {
-				iq4_nl_row_n(w[r], nb, one, &out[r])
-			}
+			iq4_nl_decode_4row(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				iq4_nl_row_n(w[r], nb, ys, &out[r*TL])
@@ -1531,8 +1771,385 @@ when AVX2_KERNELS {
 	}
 
 	// -----------------------------------------------------------------------
+	// Q4_0 / Q4_1 . Q8_0
+	// -----------------------------------------------------------------------
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q4_0_decode_4row :: proc "c" (
+		w: [4][^]quant.Block_Q4_0,
+		nb: int,
+		y: [^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		m4 := x86._mm256_set1_epi8(0x0f)
+		m4_128 := x86._mm_set1_epi8(0x0f)
+		ones := x86._mm256_set1_epi16(1)
+		ones8 := x86._mm256_set1_epi8(1)
+		for r0 := 0; r0 < 4; r0 += 2 {
+			a0 := x86._mm256_setzero_ps()
+			a1 := x86._mm256_setzero_ps()
+			w0 := w[r0]
+			w1 := w[r0+1]
+			bi := 0
+			for ; bi+1 < nb; bi += 2 {
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				// Unsigned 0..15 nibbles allow maddubs directly; 8*sum(y) is shared across rows.
+				ysum := x86._mm256_slli_epi32(
+					x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(
+						x86._mm256_maddubs_epi16(ones8, yl),
+						x86._mm256_maddubs_epi16(ones8, yh),
+					)),
+					3,
+				)
+				yd0 := quant.f16_to_f32(y[bi].d)
+				yd1 := quant.f16_to_f32(y[bi+1].d)
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w0[bi].qs[0])), load_u8x16(&w0[bi+1].qs[0]), 1)
+					pl := x86._mm256_maddubs_epi16(x86._mm256_and_si256(qs, m4), yl)
+					ph := x86._mm256_maddubs_epi16(x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4), yh)
+					s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)), ysum)
+					d0 := quant.f16_to_f32(w0[bi].d)*yd0
+					d1 := quant.f16_to_f32(w0[bi+1].d)*yd1
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), x86._mm256_cvtepi32_ps(s), a0)
+				}
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w1[bi].qs[0])), load_u8x16(&w1[bi+1].qs[0]), 1)
+					pl := x86._mm256_maddubs_epi16(x86._mm256_and_si256(qs, m4), yl)
+					ph := x86._mm256_maddubs_epi16(x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4), yh)
+					s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)), ysum)
+					d0 := quant.f16_to_f32(w1[bi].d)*yd0
+					d1 := quant.f16_to_f32(w1[bi+1].d)*yd1
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), x86._mm256_cvtepi32_ps(s), a1)
+				}
+			}
+			for ; bi < nb; bi += 1 {
+				yq := load_u8x32(&y[bi].qs[0])
+				yd := quant.f16_to_f32(y[bi].d)
+				ysum := x86._mm256_slli_epi32(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ones8, yq)), 3)
+				{
+					raw := load_u8x16(&w0[bi].qs[0])
+					q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+					s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)), ysum)
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w0[bi].d)*yd), x86._mm256_cvtepi32_ps(s), a0)
+				}
+				{
+					raw := load_u8x16(&w1[bi].qs[0])
+					q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+					s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)), ysum)
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w1[bi].d)*yd), x86._mm256_cvtepi32_ps(s), a1)
+				}
+			}
+			out[r0] = hsum_f32x8(a0)
+			out[r0+1] = hsum_f32x8(a1)
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q4_0_row_n :: proc "c" (
+		w: [^]quant.Block_Q4_0,
+		nb: int,
+		ys: [$NR][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		m4 := x86._mm256_set1_epi8(0x0f)
+		m4_128 := x86._mm_set1_epi8(0x0f)
+		ones := x86._mm256_set1_epi16(1)
+		ones8 := x86._mm256_set1_epi8(1)
+		acc: [NR]x86.__m256
+		bi := 0
+		for ; bi+1 < nb; bi += 2 {
+			qs := x86._mm256_inserti128_si256(
+				x86._mm256_castsi128_si256(load_u8x16(&w[bi].qs[0])),
+				load_u8x16(&w[bi+1].qs[0]),
+				1,
+			)
+			ql := x86._mm256_and_si256(qs, m4)
+			qh := x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4)
+			wd0 := quant.f16_to_f32(w[bi].d)
+			wd1 := quant.f16_to_f32(w[bi+1].d)
+			#unroll for t in 0..<NR {
+				y := ys[t]
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				ysum := x86._mm256_slli_epi32(
+					x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(
+						x86._mm256_maddubs_epi16(ones8, yl),
+						x86._mm256_maddubs_epi16(ones8, yh),
+					)),
+					3,
+				)
+				pl := x86._mm256_maddubs_epi16(ql, yl)
+				ph := x86._mm256_maddubs_epi16(qh, yh)
+				s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)), ysum)
+				d0 := wd0*quant.f16_to_f32(y[bi].d)
+				d1 := wd1*quant.f16_to_f32(y[bi+1].d)
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), x86._mm256_cvtepi32_ps(s), acc[t])
+			}
+		}
+		for ; bi < nb; bi += 1 {
+			raw := load_u8x16(&w[bi].qs[0])
+			q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+			wd := quant.f16_to_f32(w[bi].d)
+			#unroll for t in 0..<NR {
+				y := &ys[t][bi]
+				yq := load_u8x32(&y.qs[0])
+				ysum := x86._mm256_slli_epi32(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ones8, yq)), 3)
+				s := x86._mm256_sub_epi32(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)), ysum)
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set1_ps(wd*quant.f16_to_f32(y.d)), x86._mm256_cvtepi32_ps(s), acc[t])
+			}
+		}
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
+		}
+	}
+
+	@(enable_target_feature = VEC_FEATURES)
+	dot_q4_0_avx2 :: proc "c" (
+		w: [4][^]quant.Block_Q4_0,
+		nb: int,
+		ys: [$TL][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		when TL == 1 {
+			q4_0_decode_4row(w, nb, ys[0], out)
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q4_0_row_n(w[r], nb, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_0
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					q4_0_row_n(w[r], nb, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
+			}
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q4_1_decode_4row :: proc "c" (
+		w: [4][^]quant.Block_Q4_1,
+		nb: int,
+		y: [^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		m4 := x86._mm256_set1_epi8(0x0f)
+		m4_128 := x86._mm_set1_epi8(0x0f)
+		ones := x86._mm256_set1_epi16(1)
+		ones8 := x86._mm256_set1_epi8(1)
+		for r0 := 0; r0 < 4; r0 += 2 {
+			a0 := x86._mm256_setzero_ps()
+			a1 := x86._mm256_setzero_ps()
+			w0 := w[r0]
+			w1 := w[r0+1]
+			bi := 0
+			for ; bi+1 < nb; bi += 2 {
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				ysum_f := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(
+					x86._mm256_maddubs_epi16(ones8, yl),
+					x86._mm256_maddubs_epi16(ones8, yh),
+				)))
+				yd0 := quant.f16_to_f32(y[bi].d)
+				yd1 := quant.f16_to_f32(y[bi+1].d)
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w0[bi].qs[0])), load_u8x16(&w0[bi+1].qs[0]), 1)
+					pl := x86._mm256_maddubs_epi16(x86._mm256_and_si256(qs, m4), yl)
+					ph := x86._mm256_maddubs_epi16(x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4), yh)
+					s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)))
+					d0 := quant.f16_to_f32(w0[bi].d)*yd0
+					d1 := quant.f16_to_f32(w0[bi+1].d)*yd1
+					m0 := quant.f16_to_f32(w0[bi].m)*yd0
+					m1 := quant.f16_to_f32(w0[bi+1].m)*yd1
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), s, a0)
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(m1), x86._mm_set1_ps(m0)), ysum_f, a0)
+				}
+				{
+					qs := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(load_u8x16(&w1[bi].qs[0])), load_u8x16(&w1[bi+1].qs[0]), 1)
+					pl := x86._mm256_maddubs_epi16(x86._mm256_and_si256(qs, m4), yl)
+					ph := x86._mm256_maddubs_epi16(x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4), yh)
+					s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)))
+					d0 := quant.f16_to_f32(w1[bi].d)*yd0
+					d1 := quant.f16_to_f32(w1[bi+1].d)*yd1
+					m0 := quant.f16_to_f32(w1[bi].m)*yd0
+					m1 := quant.f16_to_f32(w1[bi+1].m)*yd1
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), s, a1)
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(m1), x86._mm_set1_ps(m0)), ysum_f, a1)
+				}
+			}
+			for ; bi < nb; bi += 1 {
+				yq := load_u8x32(&y[bi].qs[0])
+				yd := quant.f16_to_f32(y[bi].d)
+				ysum_f := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ones8, yq)))
+				{
+					raw := load_u8x16(&w0[bi].qs[0])
+					q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+					s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)))
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w0[bi].d)*yd), s, a0)
+					a0 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w0[bi].m)*yd), ysum_f, a0)
+				}
+				{
+					raw := load_u8x16(&w1[bi].qs[0])
+					q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+					s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)))
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w1[bi].d)*yd), s, a1)
+					a1 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w1[bi].m)*yd), ysum_f, a1)
+				}
+			}
+			out[r0] = hsum_f32x8(a0)
+			out[r0+1] = hsum_f32x8(a1)
+		}
+	}
+
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q4_1_row_n :: proc "c" (
+		w: [^]quant.Block_Q4_1,
+		nb: int,
+		ys: [$NR][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		m4 := x86._mm256_set1_epi8(0x0f)
+		m4_128 := x86._mm_set1_epi8(0x0f)
+		ones := x86._mm256_set1_epi16(1)
+		ones8 := x86._mm256_set1_epi8(1)
+		acc: [NR]x86.__m256
+		bi := 0
+		for ; bi+1 < nb; bi += 2 {
+			qs := x86._mm256_inserti128_si256(
+				x86._mm256_castsi128_si256(load_u8x16(&w[bi].qs[0])),
+				load_u8x16(&w[bi+1].qs[0]),
+				1,
+			)
+			ql := x86._mm256_and_si256(qs, m4)
+			qh := x86._mm256_and_si256(x86._mm256_srli_epi16(qs, 4), m4)
+			wd0 := quant.f16_to_f32(w[bi].d)
+			wd1 := quant.f16_to_f32(w[bi+1].d)
+			wm0 := quant.f16_to_f32(w[bi].m)
+			wm1 := quant.f16_to_f32(w[bi+1].m)
+			#unroll for t in 0..<NR {
+				y := ys[t]
+				y0 := load_u8x32(&y[bi].qs[0])
+				y1 := load_u8x32(&y[bi+1].qs[0])
+				yl := x86._mm256_permute2x128_si256(y0, y1, 0x20)
+				yh := x86._mm256_permute2x128_si256(y0, y1, 0x31)
+				ysum_f := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(
+					x86._mm256_maddubs_epi16(ones8, yl),
+					x86._mm256_maddubs_epi16(ones8, yh),
+				)))
+				pl := x86._mm256_maddubs_epi16(ql, yl)
+				ph := x86._mm256_maddubs_epi16(qh, yh)
+				s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_add_epi16(pl, ph)))
+				yd0 := quant.f16_to_f32(y[bi].d)
+				yd1 := quant.f16_to_f32(y[bi+1].d)
+				d0 := wd0*yd0
+				d1 := wd1*yd1
+				m0 := wm0*yd0
+				m1 := wm1*yd1
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(d1), x86._mm_set1_ps(d0)), s, acc[t])
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set_m128(x86._mm_set1_ps(m1), x86._mm_set1_ps(m0)), ysum_f, acc[t])
+			}
+		}
+		for ; bi < nb; bi += 1 {
+			raw := load_u8x16(&w[bi].qs[0])
+			q := x86._mm256_inserti128_si256(x86._mm256_castsi128_si256(x86._mm_and_si128(raw, m4_128)), x86._mm_and_si128(x86._mm_srli_epi16(raw, 4), m4_128), 1)
+			wd := quant.f16_to_f32(w[bi].d)
+			wm := quant.f16_to_f32(w[bi].m)
+			#unroll for t in 0..<NR {
+				y := &ys[t][bi]
+				yq := load_u8x32(&y.qs[0])
+				yd := quant.f16_to_f32(y.d)
+				ysum_f := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(ones8, yq)))
+				s := x86._mm256_cvtepi32_ps(x86._mm256_madd_epi16(ones, x86._mm256_maddubs_epi16(q, yq)))
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set1_ps(wd*yd), s, acc[t])
+				acc[t] = x86._mm256_fmadd_ps(x86._mm256_set1_ps(wm*yd), ysum_f, acc[t])
+			}
+		}
+		#unroll for t in 0..<NR {
+			out[t] = hsum_f32x8(acc[t])
+		}
+	}
+
+	@(enable_target_feature = VEC_FEATURES)
+	dot_q4_1_avx2 :: proc "c" (
+		w: [4][^]quant.Block_Q4_1,
+		nb: int,
+		ys: [$TL][^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		when TL == 1 {
+			q4_1_decode_4row(w, nb, ys[0], out)
+		} else when TL == 2 {
+			for r in 0..<4 {
+				q4_1_row_n(w[r], nb, ys, &out[r*TL])
+			}
+		} else {
+			group: [4][^]quant.Block_Q8_0
+			for r in 0..<4 {
+				for t0 := 0; t0 < TL; t0 += 4 {
+					n := min(4, TL-t0)
+					for i in 0..<4 {
+						group[i] = ys[t0 + min(i, n-1)]
+					}
+					res: [4]f32
+					q4_1_row_n(w[r], nb, group, &res[0])
+					for i in 0..<n {
+						out[r*TL+t0+i] = res[i]
+					}
+				}
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
 	// Q8_0 . Q8_0
 	// -----------------------------------------------------------------------
+
+	// Pairs two output rows per pass in single-token decode to share each
+	// activation block load and f16 scale conversion without register spills.
+	@(private = "file", enable_target_feature = VEC_FEATURES)
+	q8_0_decode_4row :: proc "c" (
+		w: [4][^]quant.Block_Q8_0,
+		nb: int,
+		y: [^]quant.Block_Q8_0,
+		out: [^]f32,
+	) #no_bounds_check {
+		ones := x86._mm256_set1_epi16(1)
+		for r0 := 0; r0 < 4; r0 += 2 {
+			a0 := x86._mm256_setzero_ps()
+			a1 := x86._mm256_setzero_ps()
+			w0 := w[r0]
+			w1 := w[r0+1]
+			for bi in 0..<nb {
+				if bi+16 < nb {
+					prefetch_block(rawptr(&w0[bi+16]))
+					prefetch_block(rawptr(&w1[bi+16]))
+				}
+				yq := load_u8x32(&y[bi].qs[0])
+				yd := quant.f16_to_f32(y[bi].d)
+				s0 := x86._mm256_madd_epi16(ones, mul_add_i8(load_u8x32(&w0[bi].qs[0]), yq))
+				s1 := x86._mm256_madd_epi16(ones, mul_add_i8(load_u8x32(&w1[bi].qs[0]), yq))
+				a0 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w0[bi].d)*yd), x86._mm256_cvtepi32_ps(s0), a0)
+				a1 = x86._mm256_fmadd_ps(x86._mm256_set1_ps(quant.f16_to_f32(w1[bi].d)*yd), x86._mm256_cvtepi32_ps(s1), a1)
+			}
+			out[r0] = hsum_f32x8(a0)
+			out[r0+1] = hsum_f32x8(a1)
+		}
+	}
 
 	@(private = "file", enable_target_feature = VEC_FEATURES)
 	q8_0_row_n :: #force_inline proc "c" (
@@ -1579,10 +2196,7 @@ when AVX2_KERNELS {
 		out: [^]f32,
 	) #no_bounds_check {
 		when TL == 1 {
-			one: [1][^]quant.Block_Q8_0 = {ys[0]}
-			for r in 0..<4 {
-				q8_0_row_n(w[r], nb, one, &out[r])
-			}
+			q8_0_decode_4row(w, nb, ys[0], out)
 		} else when TL == 2 {
 			for r in 0..<4 {
 				q8_0_row_n(w[r], nb, ys, &out[r*TL])

@@ -1633,3 +1633,251 @@ ptq1_lanes_and_fused_swiglu_parity :: proc(t: ^testing.T) {
 		expect_exact(t, got[:rows], want[:rows], "mat_vec_swiglu_prepared")
 	}
 }
+
+@(test)
+avx2_decode_edge_and_parity :: proc(t: ^testing.T) {
+	when AVX2_KERNELS {
+		// Edge activations include -128 across every lane and mixed patterns.
+		for nb in ([]int{1, 2, 3, 4, 5}) {
+			// Q4_0 and Q4_1 (tests both paired 256-bit path and odd-block tail)
+			acts := make([]quant.Block_Q8_0, nb)
+			defer delete(acts)
+			for &a, bi in acts {
+				a.d = quant.f32_to_f16(f32(bi+1)*0.03125)
+				for &q, j in a.qs {
+					switch bi % 3 {
+					case 0: q = -128
+					case 1: q = 127 if (j & 1) == 0 else -128
+					case:   q = i8((j*37 + bi*11)%256 - 128)
+					}
+				}
+			}
+
+			// Q4_0
+			{
+				w := make([]quant.Block_Q4_0, 4*nb)
+				defer delete(w)
+				for &b, i in w {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.0625)
+					for &q, j in b.qs {
+						q = u8((i*29 + j*17) & 0xff)
+					}
+				}
+				wptrs := [4][^]quant.Block_Q4_0{&w[0], &w[nb], &w[2*nb], &w[3*nb]}
+				act1 := [1][^]quant.Block_Q8_0{raw_data(acts)}
+				act2 := [2][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts)}
+				act4 := [4][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
+				out1: [4]f32
+				out2: [8]f32
+				out4: [16]f32
+				dot_q4_0_avx2(wptrs, nb, act1, &out1[0])
+				dot_q4_0_avx2(wptrs, nb, act2, &out2[0])
+				dot_q4_0_avx2(wptrs, nb, act4, &out4[0])
+				for r in 0..<4 {
+					want := f64(0)
+					for bi in 0..<nb {
+						vals := quant.dequantize_q4_0(w[r*nb+bi])
+						yd := f64(quant.f16_to_f32(acts[bi].d))
+						for j in 0..<quant.QK8_0 {
+							want += f64(vals[j])*yd*f64(acts[bi].qs[j])
+						}
+					}
+					testing.expectf(t, abs(f64(out1[r])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=1 nb=%d r=%d got=%v want=%v", nb, r, out1[r], want)
+					testing.expectf(t, abs(f64(out2[r*2])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=2 nb=%d r=%d got=%v want=%v", nb, r, out2[r*2], want)
+					testing.expectf(t, abs(f64(out4[r*4])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=4 nb=%d r=%d got=%v want=%v", nb, r, out4[r*4], want)
+				}
+			}
+
+			// Q4_1
+			{
+				w := make([]quant.Block_Q4_1, 4*nb)
+				defer delete(w)
+				for &b, i in w {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.0625)
+					b.m = quant.f32_to_f16(f32((i%7)-3)*0.03125)
+					for &q, j in b.qs {
+						q = u8((i*31 + j*19) & 0xff)
+					}
+				}
+				wptrs := [4][^]quant.Block_Q4_1{&w[0], &w[nb], &w[2*nb], &w[3*nb]}
+				act1 := [1][^]quant.Block_Q8_0{raw_data(acts)}
+				act2 := [2][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts)}
+				act4 := [4][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
+				out1: [4]f32
+				out2: [8]f32
+				out4: [16]f32
+				dot_q4_1_avx2(wptrs, nb, act1, &out1[0])
+				dot_q4_1_avx2(wptrs, nb, act2, &out2[0])
+				dot_q4_1_avx2(wptrs, nb, act4, &out4[0])
+				for r in 0..<4 {
+					want := f64(0)
+					for bi in 0..<nb {
+						vals := quant.dequantize_q4_1(w[r*nb+bi])
+						yd := f64(quant.f16_to_f32(acts[bi].d))
+						for j in 0..<quant.QK8_0 {
+							want += f64(vals[j])*yd*f64(acts[bi].qs[j])
+						}
+					}
+					testing.expectf(t, abs(f64(out1[r])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=1 nb=%d r=%d got=%v want=%v", nb, r, out1[r], want)
+					testing.expectf(t, abs(f64(out2[r*2])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=2 nb=%d r=%d got=%v want=%v", nb, r, out2[r*2], want)
+					testing.expectf(t, abs(f64(out4[r*4])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=4 nb=%d r=%d got=%v want=%v", nb, r, out4[r*4], want)
+				}
+			}
+
+			// IQ4_NL (including odd nb tail and -128 edge activations)
+			{
+				w := make([]quant.Block_IQ4_NL, 4*nb)
+				defer delete(w)
+				for &b, i in w {
+					b.d = quant.f32_to_f16(f32((i%5)+1)*0.03125)
+					for &q, j in b.qs {
+						q = u8((i*41 + j*23) & 0xff)
+					}
+				}
+				wptrs := [4][^]quant.Block_IQ4_NL{&w[0], &w[nb], &w[2*nb], &w[3*nb]}
+				act1 := [1][^]quant.Block_Q8_0{raw_data(acts)}
+				out1: [4]f32
+				dot_iq4_nl_avx2(wptrs, nb, act1, &out1[0])
+				for r in 0..<4 {
+					want := dot_iq4_nl_q8_0(w[r*nb:][:nb], acts)
+					testing.expectf(t, abs(f64(out1[r])-f64(want)) <= 1e-4 + 1e-5*abs(f64(want)), "IQ4_NL TL=1 nb=%d r=%d got=%v want=%v", nb, r, out1[r], want)
+				}
+			}
+		}
+
+		// IQ1_S and IQ1_M TL=1 4-row decode bit-exact against portable dot with -128 activations.
+		{
+			NB :: 3
+			acts: [NB]quant.Block_Q8_K
+			acts[0].d = 0.0625
+			acts[1].d = -0.03125
+			acts[2].d = 0.125
+			for i in 0..<quant.QK_K {
+				acts[0].qs[i] = -128
+				acts[1].qs[i] = 127 if (i & 1) == 0 else -128
+				acts[2].qs[i] = i8((i*29)%256 - 128)
+			}
+			act1 := [1][^]quant.Block_Q8_K{&acts[0]}
+
+			// IQ1_S
+			{
+				w: [4][NB]quant.Block_IQ1_S
+				wptrs: [4][^]quant.Block_IQ1_S
+				for &row, r in w {
+					wptrs[r] = &row[0]
+					for &b, bi in row {
+						b.d = quant.f32_to_f16(f32(r+bi+1)*0.03125)
+						for i in 0..<len(b.qs) {
+							b.qs[i] = u8((r*67 + bi*31 + i*37) & 0xff)
+						}
+						for i in 0..<len(b.qh) {
+							b.qh[i] = u16((r*251 + bi*97 + i*193) & 0xffff)
+						}
+					}
+				}
+				out: [4]f32
+				dot_iq1_s_multi_avx2(wptrs, NB, act1, &out[0])
+				for r in 0..<4 {
+					testing.expect_value(t, out[r], dot_iq1_s_q8_k(w[r][:], acts[:]))
+				}
+			}
+
+			// IQ1_M
+			{
+				w: [4][NB]quant.Block_IQ1_M
+				wptrs: [4][^]quant.Block_IQ1_M
+				for &row, r in w {
+					wptrs[r] = &row[0]
+					for &b, bi in row {
+						for &v, i in b.qs {
+							v = u8((i*31 + r*17 + bi*13) % 256)
+						}
+						for &v, i in b.qh {
+							v = u8((i*53 + r*23 + bi*7) % 256)
+						}
+						d_u16 := quant.f32_to_f16(f32(r+bi+1)*0.0625)
+						for k in 0..<4 {
+							word := u16(((r*13 + bi*19 + k*29) & 0x0fff) | (int((d_u16 >> u16(4*k)) & 0x000f) << 12))
+							b.scales[2*k+0] = u8(word & 0xff)
+							b.scales[2*k+1] = u8(word >> 8)
+						}
+					}
+				}
+				out: [4]f32
+				dot_iq1_m_multi_avx2(wptrs, NB, act1, &out[0])
+				for r in 0..<4 {
+					testing.expect_value(t, out[r], dot_iq1_m_q8_k(w[r][:], acts[:]))
+				}
+			}
+
+			// Q4_K, Q5_K, Q6_K TL=1 parity against portable kernels with -128 activations.
+			for &a, bi in acts {
+				for j in 0..<len(a.bsums) {
+					s: i16
+					for k in 0..<16 {
+						s += i16(a.qs[j*16+k])
+					}
+					a.bsums[j] = s
+				}
+			}
+			{
+				w: [4][NB]quant.Block_Q4_K
+				wptrs: [4][^]quant.Block_Q4_K
+				for &row, r in w {
+					wptrs[r] = &row[0]
+					for &b, bi in row {
+						b.d = quant.f32_to_f16(f32(r+bi+1)*0.03125)
+						b.dmin = quant.f32_to_f16(f32(r+bi+1)*0.015625)
+						for &v, i in b.scales { v = u8((r*23 + bi*17 + i*13) % 256) }
+						for &v, i in b.qs { v = u8((r*41 + bi*29 + i*19) % 256) }
+					}
+				}
+				out: [4]f32
+				dot_q4_k_avx2(wptrs, NB, act1, &out[0])
+				for r in 0..<4 {
+					want := dot_q4_k_q8_k(w[r][:], acts[:])
+					testing.expectf(t, abs(f64(out[r])-f64(want)) <= 1e-4 + 1e-5*abs(f64(want)), "Q4_K TL=1 r=%d got=%v want=%v", r, out[r], want)
+				}
+			}
+			{
+				w: [4][NB]quant.Block_Q5_K
+				wptrs: [4][^]quant.Block_Q5_K
+				for &row, r in w {
+					wptrs[r] = &row[0]
+					for &b, bi in row {
+						b.d = quant.f32_to_f16(f32(r+bi+1)*0.03125)
+						b.dmin = quant.f32_to_f16(f32(r+bi+1)*0.015625)
+						for &v, i in b.scales { v = u8((r*23 + bi*17 + i*13) % 256) }
+						for &v, i in b.qh { v = u8((r*37 + bi*11 + i*7) % 256) }
+						for &v, i in b.qs { v = u8((r*41 + bi*29 + i*19) % 256) }
+					}
+				}
+				out: [4]f32
+				dot_q5_k_avx2(wptrs, NB, act1, &out[0])
+				for r in 0..<4 {
+					want := dot_q5_k_q8_k(w[r][:], acts[:])
+					testing.expectf(t, abs(f64(out[r])-f64(want)) <= 1e-4 + 1e-5*abs(f64(want)), "Q5_K TL=1 r=%d got=%v want=%v", r, out[r], want)
+				}
+			}
+			{
+				w: [4][NB]quant.Block_Q6_K
+				wptrs: [4][^]quant.Block_Q6_K
+				for &row, r in w {
+					wptrs[r] = &row[0]
+					for &b, bi in row {
+						b.d = quant.f32_to_f16(f32(r+bi+1)*0.03125)
+						for &v, i in b.ql { v = u8((r*41 + bi*29 + i*19) % 256) }
+						for &v, i in b.qh { v = u8((r*37 + bi*11 + i*7) % 256) }
+						for &v, i in b.scales { v = i8((r*13 + bi*7 + i*5)%256 - 128) }
+					}
+				}
+				out: [4]f32
+				dot_q6_k_avx2(wptrs, NB, act1, &out[0])
+				for r in 0..<4 {
+					want := dot_q6_k_q8_k(w[r][:], acts[:])
+					testing.expectf(t, abs(f64(out[r])-f64(want)) <= 1e-4 + 1e-5*abs(f64(want)), "Q6_K TL=1 r=%d got=%v want=%v", r, out[r], want)
+				}
+			}
+		}
+	}
+}
