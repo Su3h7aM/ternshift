@@ -4013,8 +4013,9 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 		}
 	}
 	for chunk in keep_chunks ..< len(executor.slab_pool) {
+		released := executor.slab_pool[chunk].size
 		vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
-		executor.vram_accounted_bytes -= executor.slab_pool[chunk].size
+		executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, released)
 		freed_chunks += 1
 	}
 	if freed_chunks > 0 {
