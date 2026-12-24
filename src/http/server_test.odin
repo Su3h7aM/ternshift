@@ -10,6 +10,22 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
+@(test)
+stream_abort_preserves_queued_tick :: proc(t: ^testing.T) {
+	for _ in 0 ..< 1024 {
+		stream := Stream{scheduled = true, chunked = true, max_pending = 32}
+		testing.expect(t, stream_write_string(&stream, "hello"))
+		testing.expect(t, !stream_write_string(&stream, "another chunk"))
+		testing.expect(t, stream_failed(&stream))
+		stream_finish(&stream)
+		stream_send(&stream)
+		testing.expect(t, stream.scheduled && stream.finished && !stream.in_flight)
+		testing.expect_value(t, len(stream.sending), 0)
+		delete(stream.pending)
+		delete(stream.sending)
+	}
+}
+
 // TEST_BOUND bounds every client read, so a server that never answers fails
 // the test instead of hanging it.
 TEST_BOUND :: 5 * time.Second

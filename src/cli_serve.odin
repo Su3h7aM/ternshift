@@ -30,6 +30,7 @@ SERVE_BODY_LIMIT :: 64 * mem.Megabyte
 // SERVE_HTTP_THREADS is the number of server threads. Generation runs on its
 // own worker, so the server threads only parse, tokenize and send.
 SERVE_HTTP_THREADS :: 4
+SERVE_QUEUE_LIMIT :: 2 * SERVE_HTTP_THREADS
 
 // Serve_Kind names the API a job answers.
 Serve_Kind :: enum u8 {
@@ -605,8 +606,7 @@ Serve_Body_Context :: struct {
 }
 
 // serve_on_body validates a completion request, tokenizes its prompt and
-// queues it. It runs on the server thread, so errors become a plain 4xx
-// response and the stream, when asked for, starts here.
+// queues it. Streaming starts only after successful prefill.
 @(private)
 serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) {
 	context_data := (^Serve_Body_Context)(user_data)
@@ -616,7 +616,19 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 		serve_respond_error(response, http.body_error_status(err), "cannot read the request body", "invalid_request_error")
 		return
 	}
-	job := new(Serve_Job, runtime.heap_allocator())
+	busy: bool
+	if sync.mutex_guard(&state.mutex) {
+		busy = state.stopping || len(state.queue) >= SERVE_QUEUE_LIMIT
+	}
+	if busy {
+		serve_respond_error(response, .Service_Unavailable, "generation queue unavailable", "server_error")
+		return
+	}
+	job, alloc_err := new(Serve_Job, runtime.heap_allocator())
+	if alloc_err != nil {
+		serve_respond_error(response, .Service_Unavailable, "out of memory", "server_error")
+		return
+	}
 	if arena_err := virtual.arena_init_growing(&job.arena); arena_err != nil {
 		free(job, runtime.heap_allocator())
 		serve_respond_error(response, .Internal_Server_Error, "out of memory", "server_error")
@@ -650,15 +662,18 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 	}
 	job.response = response
 	job.loop = nbio.current_thread_event_loop()
-	if job.request.stream && len(job.images) == 0 && len(job.audios) == 0 {
-		serve_begin_stream(job)
-		if job.stream == nil {
-			serve_job_free(job)
-			return
+	queued := false
+	if sync.mutex_guard(&state.mutex) {
+		if !state.stopping && len(state.queue) < SERVE_QUEUE_LIMIT {
+			_, queue_err := append(&state.queue, job)
+			queued = queue_err == nil
 		}
 	}
-	if sync.mutex_guard(&state.mutex) {
-		append(&state.queue, job)
+	if !queued {
+		serve_release_decision(state, job)
+		serve_job_free(job)
+		serve_respond_error(response, .Service_Unavailable, "generation queue unavailable", "server_error")
+		return
 	}
 	sync.cond_signal(&state.cond)
 }
@@ -670,6 +685,9 @@ serve_begin_stream :: proc(job: ^Serve_Job) {
 	_, _ = http.headers_set(&response.headers, "cache-control", "no-cache")
 	response.status = .OK
 	job.stream = http.stream_begin(response, runtime.heap_allocator())
+	if job.stream != nil {
+		job.stream.max_pending = 1024 * 1024
+	}
 }
 
 // serve_prepare parses the body into the job's arena and turns it into
@@ -1108,7 +1126,21 @@ serve_worker :: proc(state: ^Serve_State) {
 			}
 			job = pop_front(&state.queue)
 		}
-		serve_run(state, job)
+		if job.kind == .Realtime {
+			context.allocator = job.allocator
+			if http.server_closing(&state.server) {
+				if job.realtime != nil {
+					realtime_release(job.realtime)
+				}
+				serve_job_free(job)
+			} else {
+				realtime_run_job(state, job)
+			}
+		} else {
+			serve_run(state, job)
+			serve_release_decision(state, job)
+			serve_dispatch(job)
+		}
 		free_all(context.temp_allocator)
 	}
 }
@@ -1171,16 +1203,6 @@ serve_image_prefill :: proc(
 serve_run_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	context.allocator = job.allocator
 	width := session_vocab_size(state.session)
-	vk_vision: ^model.Vision_Vk
-	if vk_engine, on_vk := state.session.engine.(^Lfm3_Vk_Engine); on_vk {
-		vk_vision = &vk_engine.vision
-	}
-	defer if vk_vision != nil {
-		for &out in job.decision_device {
-			model.vision_vk_output_destroy(vk_vision, &out)
-		}
-		job.decision_device = nil
-	}
 	spans := make([]model.Embedding_Span, len(job.decision_images))
 	for image, index in job.decision_images {
 		if index >= len(job.plan.image_spans) {
@@ -1303,22 +1325,36 @@ serve_run_speech :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	serve_finish(job, .OK, string(wav))
 }
 
+@(private)
+serve_release_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	if len(job.decision_device) == 0 {
+		return
+	}
+	if engine, ok := state.session.engine.(^Lfm3_Vk_Engine); ok {
+		for &out in job.decision_device {
+			model.vision_vk_output_destroy(&engine.vision, &out)
+		}
+	}
+	job.decision_device = nil
+}
+
 // serve_run generates one job's answer.
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	context.allocator = job.allocator
 	session := state.session
-	if job.stream != nil && http.stream_failed(job.stream) || http.server_closing(&state.server) {
-		serve_finish(job, .Service_Unavailable, "the server is shutting down or the client left")
+	if http.server_closing(&state.server) {
+		serve_finish(job, .Service_Unavailable, "the server is shutting down")
 		return
 	}
 
-	if job.kind == .Realtime {
-		realtime_run_job(state, job)
-		return
-	}
 	if job.kind == .Lora_Control {
 		serve_run_lora(state, job)
+		return
+	}
+	if failure := session_submission_failure(session); failure != "" {
+		serve_discard_prefix(state)
+		serve_finish(job, .Service_Unavailable, failure)
 		return
 	}
 	state.session_serial += 1
@@ -1340,24 +1376,11 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		failure: string
 		logits, image_decode_seconds, image_encode_seconds, prompt_seconds, status, failure = serve_image_prefill(state, job)
 		if status != .OK {
+			if status == .Internal_Server_Error {
+				serve_discard_prefix(state)
+			}
 			serve_finish(job, status, failure)
 			return
-		}
-		if http.server_closing(&state.server) {
-			serve_finish(job, .Service_Unavailable, "the server is shutting down or the client left")
-			return
-		}
-		if job.request.stream {
-			sync.wait_group_add(&job.stream_ready, 1)
-			nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
-				serve_begin_stream(job)
-				sync.wait_group_done(&job.stream_ready)
-			}, job.loop)
-			sync.wait_group_wait(&job.stream_ready)
-			if job.stream == nil {
-				serve_job_free(job)
-				return
-			}
 		}
 	} else {
 		started := time.tick_now()
@@ -1376,6 +1399,28 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		return
 	}
 	defer model.sampler_destroy(&sampler)
+	history, history_err := make([dynamic]i32, 0, len(job.prompt) + job.max_tokens + 1)
+	if history_err != nil {
+		serve_finish(job, .Service_Unavailable, "cannot allocate token history")
+		return
+	}
+	append(&history, ..job.prompt)
+	if http.server_closing(&state.server) {
+		serve_finish(job, .Service_Unavailable, "the server is shutting down")
+		return
+	}
+	if job.request.stream {
+		sync.wait_group_add(&job.stream_ready, 1)
+		nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
+			serve_begin_stream(job)
+			sync.wait_group_done(&job.stream_ready)
+		}, job.loop)
+		sync.wait_group_wait(&job.stream_ready)
+		if job.stream == nil {
+			job.response = nil
+			return
+		}
+	}
 
 	output := Serve_Output {
 		job       = job,
@@ -1396,8 +1441,6 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		bytes   = make([dynamic]u8),
 	}
 
-	history := make([dynamic]i32, 0, len(job.prompt) + job.max_tokens + 1)
-	append(&history, ..job.prompt)
 	device_greedy := greedy_on_device(session, job.params)
 	// Speculative rounds run on both greedy (zero-readback argmax fast path)
 	// and sampled requests (exact speculative sampling). The rounds truncate
@@ -1462,6 +1505,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					spec_begun = true
 					if !serve_spec_begin(session, job.prompt, next) {
 						spec_armed = false
+						if err := serve_spec_recover(session, history[:position]); err != "" {
+							serve_forward_failure(state, job, "replay", position, err)
+							return
+						}
 					}
 				}
 				if spec_armed {
@@ -1873,13 +1920,18 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 
 @(private)
 serve_forward_failure :: proc(state: ^Serve_State, job: ^Serve_Job, stage: string, position: int, err: string) {
+	serve_discard_prefix(state)
+	fmt.eprintfln("ternshift: %s failed at token %d (%v), discarded prefix", stage, position, err)
+	serve_finish(job, .Internal_Server_Error, fmt.tprintf("%s failed (%v)", stage, err))
+}
+
+@(private)
+serve_discard_prefix :: proc(state: ^Serve_State) {
 	clear(&state.cached)
 	state.checkpoint.valid = false
 	if state.session.spec != nil {
 		model.qwen4_vk_spec_reset(state.session.spec)
 	}
-	fmt.eprintfln("ternshift: %s failed at token %d (%v), discarded prefix", stage, position, err)
-	serve_finish(job, .Internal_Server_Error, fmt.tprintf("%s failed (%v)", stage, err))
 }
 
 @(private)
@@ -2037,12 +2089,11 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 			}
 			clear(&state.cached)
 			state.checkpoint.valid = false
-			prompt_u32 := make([]u32, len(prompt))
-			defer delete(prompt_u32)
-			for token, index in prompt {
-				prompt_u32[index] = u32(token)
+			prompt_u32 := slice.reinterpret([]u32, prompt)
+			logits_buf, alloc_err := make([]f32, session_vocab_size(session))
+			if alloc_err != nil {
+				return nil, 0, model.lfm3_vk_error_string(.Out_Of_Memory)
 			}
-			logits_buf := make([]f32, session_vocab_size(session))
 			if failure := model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, logits_buf); failure != .None {
 				delete(logits_buf)
 				return nil, 0, model.lfm3_vk_error_string(failure)
@@ -2439,7 +2490,8 @@ serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: stri
 			}
 		}
 		http.stream_finish(job.stream)
-		serve_job_free(job)
+		job.stream = nil
+		job.response = nil
 		return
 	}
 	job.status = status
@@ -2448,6 +2500,14 @@ serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: stri
 	} else {
 		kind := status == .Bad_Request ? "invalid_request_error" : "server_error"
 		job.body = serve_error_json(status, body_or_message, kind, job.allocator)
+	}
+}
+
+@(private)
+serve_dispatch :: proc(job: ^Serve_Job) {
+	if job.response == nil {
+		serve_job_free(job)
+		return
 	}
 	nbio.next_tick_poly(job, proc(_: ^nbio.Operation, job: ^Serve_Job) {
 		if job.content_type != "" {

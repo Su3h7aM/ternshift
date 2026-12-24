@@ -258,7 +258,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		if submission_wait_failed(ctx) {
 			return submission_owner(ctx).wait_error
 		}
-		if ctx.queue != nil && !ctx.device_lost {
+		if ctx.queue != nil && !submission_owner(ctx).device_lost {
 			if err := wait_queued_work(ctx, "device drain", include_transfer = true); err != .None && err != .Device_Lost {
 				return err
 			}
@@ -275,7 +275,9 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		if ctx.metrics != nil {
 			metrics_destroy(ctx, ctx.metrics)
 		}
-		save_pipeline_cache(ctx)
+		if !submission_owner(ctx).device_lost {
+			save_pipeline_cache(ctx)
+		}
 		if ctx.pipeline_cache != 0 {
 			vulkan.DestroyPipelineCache(ctx.device, ctx.pipeline_cache, nil)
 		}

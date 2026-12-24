@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -1326,6 +1327,20 @@ session_profile_name :: proc(session: ^Session) -> string {
 	return "balanced"
 }
 
+session_submission_failure :: proc(session: ^Session) -> string {
+	status: vk.Vk_Error
+	#partial switch engine in session.engine {
+	case ^Lfm3_Vk_Engine:
+		status = vk.submission_status(&engine.exec.ctx)
+		if status == .None && engine.exec.submission_failed {
+			return model.lfm3_vk_error_string(.Submit_Failed)
+		}
+	case ^Qwen4_Vk_Engine:
+		status = vk.submission_status(&engine.exec.ctx)
+	}
+	return status == .None ? "" : vk.vk_error_string(status)
+}
+
 // session_prefill_chunk is the caller's batch size. Vulkan executors may split
 // the batch further according to the model work and device grid limits.
 session_prefill_chunk :: proc(session: ^Session) -> int {
@@ -1487,11 +1502,7 @@ session_forward_tokens :: proc(
 }
 
 session_lfm3_batch :: proc(engine: ^Lfm3_Vk_Engine, tokens: []i32, position: int, compute_logits: bool) -> ([]f32, model.LFM3_Vk_Error) {
-	ids := make([]u32, len(tokens))
-	defer delete(ids)
-	for token, index in tokens {
-		ids[index] = u32(token)
-	}
+	ids := slice.reinterpret([]u32, tokens)
 	return model.lfm3_vk_forward_batch(&engine.exec, ids, position, compute_logits)
 }
 

@@ -39,6 +39,7 @@ Stream :: struct {
 	will_close: bool,
 	// chunked is false for an HTTP/1.0 client, whose body ends at close.
 	chunked:    bool,
+	max_pending: int,
 }
 
 // stream_begin sends the response head with chunked framing and returns the
@@ -104,6 +105,9 @@ stream_write :: proc(stream: ^Stream, content: []byte) -> bool {
 	if atomic_load(&stream.failed) { return false }
 	sync.guard(&stream.mutex)
 	assert(!stream.finished, "stream_write after stream_finish")
+	if stream.max_pending > 0 && len(content) > stream.max_pending-len(stream.pending)-(stream.chunked ? 20 : 0) {
+		return stream_fail_locked(stream)
+	}
 	if stream.chunked {
 		size_text: [16]byte
 		if _, err := append(&stream.pending, ..transmute([]byte)strconv.write_int(size_text[:], i64(len(content)), 16)); err != nil {
@@ -175,7 +179,7 @@ stream_send :: proc(stream: ^Stream) {
 		if len(stream.sending) == 0 {
 			stream.sending, stream.pending = stream.pending, stream.sending
 		}
-		finished = stream.finished
+		finished = stream.finished && !stream.scheduled
 	}
 	if atomic_load(&stream.failed) {
 		clear(&stream.sending)
