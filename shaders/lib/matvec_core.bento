@@ -61,28 +61,30 @@ fn activation_strip(x: &storage [array; _]f32x4, base: u32, unit: u32, const FMT
 	return strip;
 }
 
-struct Q8Strip {
+struct Q8RawStrip {
 	scale: f32,
-	values: [array; 8]f32x4,
+	q: [array; 8]u32,
 }
 
-// One whole Q8_0 block (32 values): the header is folded once and both
-// 16-value halves share it, so a lane pays one header load per block.
-fn load_q8_strip(weights: &storage [array; _]u32, base: u32, unit: u32) -> Q8Strip {
+// One whole Q8_0 block (32 values) kept packed in 8 u32 words (9 VGPRs total
+// instead of 33 unpacked floats) so multi-column GEMV reuses the raw block
+// across columns without blowing register pressure.
+fn load_q8_raw_strip(weights: &storage [array; _]u32, base: u32, unit: u32) -> Q8RawStrip {
 	let header = quant_decode::load_q8_0_header(weights, base + unit * quant_decode::Q8_0_BLOCK_BYTES);
-	let values: [array; 8]f32x4;
+	let wb = header.word_base + 1;
+	let q: [array; 8]u32;
 	const for let word: u32 = 0; word < 8; word += 1 {
-		values[word] = quant_decode::unpack_i8x4(weights[header.word_base + word + 1]);
+		q[word] = weights[wb + word];
 	}
-	return Q8Strip { .scale = header.d, .values = values };
+	return Q8RawStrip { .scale = header.d, .q = q };
 }
 
-fn dot_q8_strip(strip: Q8Strip, x: [array; 8]f32x4, acc: f32) -> f32 {
-	let partial = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+fn dot_q8_raw_strip(strip: Q8RawStrip, x: [array; 8]f32x4, acc: f32) -> f32 {
+	let bdot: f32 = 0.0;
 	const for let word: u32 = 0; word < 8; word += 1 {
-		partial = std::fma(strip.values[word], x[word], partial);
+		bdot += std::dot(quant_decode::unpack_i8x4(strip.q[word]), x[word]);
 	}
-	return std::fma(strip.scale, partial.x + partial.y + partial.z + partial.w, acc);
+	return std::fma(strip.scale, bdot, acc);
 }
 
 fn dot_unit_scalar(
@@ -91,7 +93,7 @@ fn dot_unit_scalar(
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32,
 ) -> f32 {
 	const if FMT == .Q8_0 {
-		return dot_q8_strip(load_q8_strip(weights, base, unit), x, acc);
+		return quant_decode::dot_q8_0_32(weights, base + unit * quant_decode::Q8_0_BLOCK_BYTES, x, acc);
 	} else {
 		return quant_decode::dot32(weights, base, unit, x, acc, grid, FMT, BLOCK_BYTES);
 	}
@@ -156,7 +158,27 @@ export fn strip(
 	const SECOND_BUFFER_AT: u32,
 ) -> [array; ROWS]f32 {
 	[[assume(step > 0)]];
-	const if (VECTOR_K && FMT != .Q8_0) || FMT == .F32 || FMT == .BF16 {
+	const if FMT == .Q6_K {
+		let accum: [array; ROWS]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			accum[row] = 0.0;
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			let lo = [array; 4]f32x4 { input[0], input[1], input[2], input[3] };
+			let hi = [array; 4]f32x4 { input[4], input[5], input[6], input[7] };
+			let block_off = (unit >> 3) * BLOCK_BYTES;
+			let sub = unit & 7;
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				const if row < SECOND_BUFFER_AT {
+					accum[row] = quant_decode::dot_q6_k_32_factored(weights, rows[row] + block_off, sub, lo, hi, accum[row]);
+				} else {
+					accum[row] = quant_decode::dot_q6_k_32_factored(weights2, rows[row] + block_off, sub, lo, hi, accum[row]);
+				}
+			}
+		}
+		return accum;
+	} else const if (VECTOR_K && FMT != .Q8_0) || FMT == .F32 || FMT == .BF16 {
 		let accum: [array; ROWS]f32x4;
 		const for let row: u32 = 0; row < ROWS; row += 1 {
 			accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -353,7 +375,7 @@ fn load_k_slice(weights: &storage [array; _]u32, block: u32, sub: u32, const FMT
 		};
 	} else {
 		let word = block >> 2;
-		let scales = quant_decode::decode_k_scales(quant_decode::load_u32x4(weights, word), sub >> 1);
+		let scales = quant_decode::decode_aligned_k_scales(quant_decode::load_u32x4(weights, word), sub >> 1);
 		const if FMT == .Q5_K {
 			return KSlice {
 				.packed = quant_decode::load_u32x4(weights, word + (3 + sub) * 4),
@@ -382,66 +404,144 @@ fn decode_k_word(slice: KSlice, component: u32, shift: u32, const FMT: quant_dec
 	}
 }
 
+fn u32x4_at(v: u32x4, const IDX: u32) -> u32 {
+	const if IDX == 0 {
+		return v.x;
+	} else const if IDX == 1 {
+		return v.y;
+	} else const if IDX == 2 {
+		return v.z;
+	} else {
+		return v.w;
+	}
+}
+
+fn dot_q4_unpacked_pair(lo: f32x4, hi: f32x4, xlo: f32x4, xhi: f32x4, dlo: f32, dhi: f32) -> f32x2 {
+	let a = std::fma(lo.w, xlo.w, std::fma(lo.z, xlo.z, std::fma(lo.y, xlo.y, std::fma(lo.x, xlo.x, dlo))));
+	let b = std::fma(hi.w, xhi.w, std::fma(hi.z, xhi.z, std::fma(hi.y, xhi.y, std::fma(hi.x, xhi.x, dhi))));
+	return f32x2 { a, b };
+}
+
+fn dot_q4_u32_pair(packed: u32, xlo: f32x4, xhi: f32x4, dlo: f32, dhi: f32) -> f32x2 {
+	let lo = quant_decode::unpack_u8x4(packed & 0x0f0f0f0f);
+	let hi = quant_decode::unpack_u8x4((packed >> 4) & 0x0f0f0f0f);
+	return dot_q4_unpacked_pair(lo, hi, xlo, xhi, dlo, dhi);
+}
+
+fn dot_q5_u32_pair(packed: u32, plane: u32, shift_lo: u32, shift_hi: u32, xlo: f32x4, xhi: f32x4, dlo: f32, dhi: f32) -> f32x2 {
+	let lo = quant_decode::unpack_u8x4((packed & 0x0f0f0f0f) | (((plane >> shift_lo) & 0x01010101) << 4));
+	let hi = quant_decode::unpack_u8x4(((packed >> 4) & 0x0f0f0f0f) | (((plane >> shift_hi) & 0x01010101) << 4));
+	let a = std::fma(lo.w, xlo.w, std::fma(lo.z, xlo.z, std::fma(lo.y, xlo.y, std::fma(lo.x, xlo.x, dlo))));
+	let b = std::fma(hi.w, xhi.w, std::fma(hi.z, xhi.z, std::fma(hi.y, xhi.y, std::fma(hi.x, xhi.x, dhi))));
+	return f32x2 { a, b };
+}
+
+export fn strip_aligned_k_ex(
+	weights: &storage [array; _]u32x4, weights2: &storage [array; _]u32x4,
+	x: &storage [array; _]f32x4,
+	rows: u32x4, weight_base: u32, weight_base2: u32, x_base: u32,
+	start: u32, limit: u32, step: u32,
+	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
+	const ROWS: u32, const SECOND_AT: u32,
+) -> f32x4 {
+	[[assume(step > 0)]];
+	[[assume((limit & 7) == 0)]];
+	let row_stride = (limit >> 3) * BLOCK_VECTORS;
+	let bases: [array; 4]u32;
+	const for let row: u32 = 0; row < ROWS; row += 1 {
+		const if row < SECOND_AT {
+			bases[row] = rows[row] * row_stride + weight_base;
+		} else {
+			bases[row] = rows[row] * row_stride + weight_base2;
+		}
+	}
+	let accum: [array; 4]f32;
+	const for let row: u32 = 0; row < 4; row += 1 {
+		accum[row] = 0.0;
+	}
+	for let unit: u32 = start; unit < limit; unit += step {
+		let sub = unit & 7;
+		let offset = (unit >> 3) * BLOCK_VECTORS;
+		let x_off = x_base + quant_decode::slice_xbase_q45(unit);
+		// Fire all row weight loads together to maximize GDDR5 memory-level parallelism.
+		let packed: [array; 4]u32x4;
+		let planes: [array; 4]u32x4;
+		let headers: [array; 4]u32x4;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			let base = bases[row] + offset;
+			const if row < SECOND_AT {
+				packed[row] = weights[base + (BLOCK_VECTORS - 8) + sub];
+				const if FMT == .Q5_K {
+					planes[row] = weights[base + 1 + (sub & 1)];
+				}
+				const if FMT == .Q4_K || ROWS <= 2 {
+					headers[row] = weights[base];
+				}
+			} else {
+				packed[row] = weights2[base + (BLOCK_VECTORS - 8) + sub];
+				const if FMT == .Q5_K {
+					planes[row] = weights2[base + 1 + (sub & 1)];
+				}
+				const if FMT == .Q4_K || ROWS <= 2 {
+					headers[row] = weights2[base];
+				}
+			}
+		}
+		let dlo: [array; 4]f32;
+		let dhi: [array; 4]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			dlo[row] = 0.0;
+			dhi[row] = 0.0;
+		}
+		let sum_x_lo: f32 = 0.0;
+		let sum_x_hi: f32 = 0.0;
+		let shift_lo = sub & 6;
+		let shift_hi = shift_lo + 1;
+		// Stream one activation pair (8 VGPRs) at a time instead of holding all 8 (32 VGPRs).
+		const for let word: u32 = 0; word < 4; word += 1 {
+			let xl = x[x_off + word];
+			let xh = x[x_off + 8 + word];
+			sum_x_lo += (xl.x + xl.y) + (xl.z + xl.w);
+			sum_x_hi += (xh.x + xh.y) + (xh.z + xh.w);
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				let pw = u32x4_at(packed[row], word);
+				let pair: f32x2;
+				const if FMT == .Q5_K {
+					pair = dot_q5_u32_pair(pw, u32x4_at(planes[row], word), shift_lo, shift_hi, xl, xh, dlo[row], dhi[row]);
+				} else {
+					pair = dot_q4_u32_pair(pw, xl, xh, dlo[row], dhi[row]);
+				}
+				dlo[row] = pair.x;
+				dhi[row] = pair.y;
+			}
+		}
+		// For Q5_K with >2 rows, delay header loads until packed/planes are dead to stay under 64 VGPRs.
+		const if FMT == .Q5_K && ROWS > 2 {
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				let base = bases[row] + offset;
+				const if row < SECOND_AT {
+					headers[row] = weights[base];
+				} else {
+					headers[row] = weights2[base];
+				}
+			}
+		}
+		let chunk = sub >> 1;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			let sc = quant_decode::decode_aligned_k_scales_scalar(headers[row], chunk);
+			accum[row] = std::fma(sc.sl, dlo[row], std::fma(sc.nl, sum_x_lo, std::fma(sc.sh, dhi[row], std::fma(sc.nh, sum_x_hi, accum[row]))));
+		}
+	}
+	return f32x4 { accum[0], accum[1], accum[2], accum[3] };
+}
+
 export fn strip_aligned_k(
 	weights: &storage [array; _]u32x4, x: &storage [array; _]f32x4,
 	rows: u32x4, weight_base: u32, x_base: u32, start: u32, limit: u32, step: u32,
 	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
+	const ROWS: u32,
 ) -> f32x4 {
-	[[assume(step > 0)]];
-	[[assume((limit & 7) == 0)]];
-	let bases = rows * ((limit >> 3) * BLOCK_VECTORS) + weight_base;
-	const if FMT == .Q5_K {
-		let accum: [array; 4]f32x4;
-		const for let row: u32 = 0; row < 4; row += 1 {
-			accum[row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-		}
-		for let unit: u32 = start; unit < limit; unit += step {
-			let input = activation_strip(x, x_base, unit, FMT);
-			let sub = unit & 7;
-			let offset = (unit >> 3) * BLOCK_VECTORS;
-			const for let row: u32 = 0; row < 4; row += 1 {
-				let base = bases[row] + offset;
-				let slice = KSlice {
-					.packed = weights[base + (BLOCK_VECTORS - 8) + sub],
-					.planes = weights[base + 1 + (sub & 1)],
-					.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1),
-				};
-				const for let word: u32 = 0; word < 4; word += 1 {
-					let decoded = decode_k_word(slice, word, sub & 6, FMT);
-					accum[row] = quant_decode::accumulate_k_word_vec4(decoded, input[word], input[word + 4], accum[row]);
-				}
-			}
-		}
-		let result: f32x4;
-		const for let row: u32 = 0; row < 4; row += 1 {
-			let sum = accum[row];
-			result[row] = sum.x + sum.y + sum.z + sum.w;
-		}
-		return result;
-	} else {
-		let accum: [array; 4]f32;
-		const for let row: u32 = 0; row < 4; row += 1 {
-			accum[row] = 0.0;
-		}
-		for let unit: u32 = start; unit < limit; unit += step {
-			let input = activation_strip(x, x_base, unit, FMT);
-			let sub = unit & 7;
-			let offset = (unit >> 3) * BLOCK_VECTORS;
-			const for let row: u32 = 0; row < 4; row += 1 {
-				let base = bases[row] + offset;
-				let slice = KSlice {
-					.packed = weights[base + (BLOCK_VECTORS - 8) + sub],
-					.planes = u32x4 { 0, 0, 0, 0 },
-					.scales = quant_decode::decode_aligned_k_scales(weights[base], sub >> 1),
-				};
-				const for let word: u32 = 0; word < 4; word += 1 {
-					let decoded = decode_k_word(slice, word, sub & 6, FMT);
-					accum[row] = quant_decode::accumulate_k_word_scalar(decoded, input[word], input[word + 4], accum[row]);
-				}
-			}
-		}
-		return f32x4 { accum[0], accum[1], accum[2], accum[3] };
-	}
+	return strip_aligned_k_ex(weights, weights, x, rows, weight_base, weight_base, x_base, start, limit, step, FMT, BLOCK_VECTORS, ROWS, ROWS);
 }
 
 fn fold_k_rows(
@@ -553,6 +653,44 @@ fn fold_q4_pair_columns(
 	return MultiCols { .c0 = c0, .c1 = c1, .c2 = c2, .c3 = c3, .c4 = c4 };
 }
 
+fn fold_q4_col(
+	p0: u32x4, p1: u32x4, p2: u32x4, p3: u32x4,
+	s0: quant_decode::KScalesScalar, s1: quant_decode::KScalesScalar,
+	s2: quant_decode::KScalesScalar, s3: quant_decode::KScalesScalar,
+	x: &storage [array; _]f32x4, base: u32, acc: f32x4, const ROWS: u32,
+) -> f32x4 {
+	let dlo0: f32 = 0.0; let dhi0: f32 = 0.0;
+	let dlo1: f32 = 0.0; let dhi1: f32 = 0.0;
+	let dlo2: f32 = 0.0; let dhi2: f32 = 0.0;
+	let dlo3: f32 = 0.0; let dhi3: f32 = 0.0;
+	let sum_x_lo: f32 = 0.0;
+	let sum_x_hi: f32 = 0.0;
+	const for let word: u32 = 0; word < 4; word += 1 {
+		let xl = x[base + word];
+		let xh = x[base + 8 + word];
+		sum_x_lo += (xl.x + xl.y) + (xl.z + xl.w);
+		sum_x_hi += (xh.x + xh.y) + (xh.z + xh.w);
+		let r0 = dot_q4_u32_pair(u32x4_at(p0, word), xl, xh, dlo0, dhi0);
+		dlo0 = r0.x; dhi0 = r0.y;
+		let r1 = dot_q4_u32_pair(u32x4_at(p1, word), xl, xh, dlo1, dhi1);
+		dlo1 = r1.x; dhi1 = r1.y;
+		let r2 = dot_q4_u32_pair(u32x4_at(p2, word), xl, xh, dlo2, dhi2);
+		dlo2 = r2.x; dhi2 = r2.y;
+		const if ROWS > 3 {
+			let r3 = dot_q4_u32_pair(u32x4_at(p3, word), xl, xh, dlo3, dhi3);
+			dlo3 = r3.x; dhi3 = r3.y;
+		}
+	}
+	let a0 = std::fma(s0.sl, dlo0, std::fma(s0.nl, sum_x_lo, std::fma(s0.sh, dhi0, std::fma(s0.nh, sum_x_hi, acc.x))));
+	let a1 = std::fma(s1.sl, dlo1, std::fma(s1.nl, sum_x_lo, std::fma(s1.sh, dhi1, std::fma(s1.nh, sum_x_hi, acc.y))));
+	let a2 = std::fma(s2.sl, dlo2, std::fma(s2.nl, sum_x_lo, std::fma(s2.sh, dhi2, std::fma(s2.nh, sum_x_hi, acc.z))));
+	let a3 = acc.w;
+	const if ROWS > 3 {
+		a3 = std::fma(s3.sl, dlo3, std::fma(s3.nl, sum_x_lo, std::fma(s3.sh, dhi3, std::fma(s3.nh, sum_x_hi, acc.w))));
+	}
+	return f32x4 { a0, a1, a2, a3 };
+}
+
 export fn strip_multi_k(
 	weights: &storage [array; _]u32, weights2: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
@@ -565,27 +703,54 @@ export fn strip_multi_k(
 	const if FMT == .Q4_K {
 		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let acc = MultiCols { .c0 = zero, .c1 = zero, .c2 = zero, .c3 = zero, .c4 = zero };
+		let block_words = BLOCK_BYTES >> 2;
 		for let unit: u32 = first; unit < limit; unit += step {
-			let offset = (unit >> 3) * BLOCK_BYTES;
+			let offset_w = (unit >> 3) * block_words;
 			let sub = unit & 7;
+			let chunk = sub >> 1;
 			let input_base = x_base + quant_decode::slice_xbase_q45(unit);
-			let s0 = load_k_slice(weights, rows.x + offset, sub, .Q4_K);
-			let s1 = load_k_slice(weights, rows.y + offset, sub, .Q4_K);
-			let s2: KSlice;
-			let s3: KSlice;
+			let b0 = (rows.x >> 2) + offset_w;
+			let b1 = (rows.y >> 2) + offset_w;
+			let b2 = (rows.z >> 2) + offset_w;
+			let b3 = (rows.w >> 2) + offset_w;
+			let p_off = (1 + sub) * 4;
+			let p0 = quant_decode::load_u32x4(weights, b0 + p_off);
+			let h0 = quant_decode::load_u32x4(weights, b0);
+			let p1 = quant_decode::load_u32x4(weights, b1 + p_off);
+			let h1 = quant_decode::load_u32x4(weights, b1);
+			let p2: u32x4;
+			let h2: u32x4;
+			let p3 = p1;
+			let h3 = h1;
 			const if SECOND_BUFFER {
-				s2 = load_k_slice(weights2, rows.z + offset, sub, .Q4_K);
-				s3 = load_k_slice(weights2, rows.w + offset, sub, .Q4_K);
+				p2 = quant_decode::load_u32x4(weights2, b2 + p_off);
+				h2 = quant_decode::load_u32x4(weights2, b2);
+				p3 = quant_decode::load_u32x4(weights2, b3 + p_off);
+				h3 = quant_decode::load_u32x4(weights2, b3);
 			} else {
-				s2 = load_k_slice(weights, rows.z + offset, sub, .Q4_K);
+				p2 = quant_decode::load_u32x4(weights, b2 + p_off);
+				h2 = quant_decode::load_u32x4(weights, b2);
 				const if ROWS > 3 {
-					s3 = load_k_slice(weights, rows.w + offset, sub, .Q4_K);
-				} else {
-					s3 = s2;
+					p3 = quant_decode::load_u32x4(weights, b3 + p_off);
+					h3 = quant_decode::load_u32x4(weights, b3);
 				}
 			}
-			acc = fold_q4_pair_columns(s0, s1, s2, s3, x, input_base, x_stride, columns, 0, acc, ROWS);
-			acc = fold_q4_pair_columns(s0, s1, s2, s3, x, input_base, x_stride, columns, 2, acc, ROWS);
+			let s0 = quant_decode::decode_aligned_k_scales_scalar(h0, chunk);
+			let s1 = quant_decode::decode_aligned_k_scales_scalar(h1, chunk);
+			let s2 = quant_decode::decode_aligned_k_scales_scalar(h2, chunk);
+			let s3 = quant_decode::decode_aligned_k_scales_scalar(h3, chunk);
+			acc.c0 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base, acc.c0, ROWS);
+			const if COLS == 0 {
+				workgroup if columns > 1 { acc.c1 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + x_stride, acc.c1, ROWS); }
+				workgroup if columns > 2 { acc.c2 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 2 * x_stride, acc.c2, ROWS); }
+				workgroup if columns > 3 { acc.c3 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 3 * x_stride, acc.c3, ROWS); }
+				workgroup if columns > 4 { acc.c4 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 4 * x_stride, acc.c4, ROWS); }
+			} else {
+				const if COLS > 1 { acc.c1 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + x_stride, acc.c1, ROWS); }
+				const if COLS > 2 { acc.c2 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 2 * x_stride, acc.c2, ROWS); }
+				const if COLS > 3 { acc.c3 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 3 * x_stride, acc.c3, ROWS); }
+				const if COLS > 4 { acc.c4 = fold_q4_col(p0, p1, p2, p3, s0, s1, s2, s3, x, input_base + 4 * x_stride, acc.c4, ROWS); }
+			}
 		}
 		return acc;
 	}
@@ -951,9 +1116,9 @@ export fn strip_fixed_q8_0(
 			inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .Q8_0);
 		}
 		const for let row: u32 = 0; row < 4; row += 1 {
-			let decoded = load_q8_strip(weights, rows[row], unit);
+			let decoded = load_q8_raw_strip(weights, rows[row], unit);
 			const for let column: u32 = 0; column < COLS; column += 1 {
-				sums[column][row] = dot_q8_strip(decoded, inputs[column], sums[column][row]);
+				sums[column][row] = dot_q8_raw_strip(decoded, inputs[column], sums[column][row]);
 			}
 		}
 	}
@@ -1044,7 +1209,7 @@ fn eval_iq4_xs_row(
 	let s2: f32 = 0.0;
 	let s3: f32 = 0.0;
 	let s4: f32 = 0.0;
-	for let c: u32 = 0; c < 4; c += 1 {
+	const for let c: u32 = 0; c < 4; c += 1 {
 		let p = quant_decode::unpack_iq4_word_grid(weights[q_base + c], grid);
 		let xb = xb_base + c;
 		s0 += std::dot(p.v0, x[xb]) + std::dot(p.v1, x[xb + 4]);

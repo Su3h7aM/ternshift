@@ -78,8 +78,6 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let wave_acc: workgroup [array; 512]f32;
 	let qk_rows: workgroup [array; 384]f32;
 	let red: workgroup [array; 256]f32;
-	let key_store: workgroup [array; 256]f32;
-	let value_store: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
 	let lwave = tid >> 6;
@@ -178,6 +176,8 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					cs.v_cache[(cache_base + 2 * tid) >> 1] = std::pack_half2x16(f32x2 { cs.v[cache_head + 2 * tid], cs.v[cache_head + 2 * tid + 1] });
 				}
 			} else {
+				let key_store: workgroup [array; 256]f32;
+				let value_store: workgroup [array; 256]f32;
 				// The first 64 lanes store the head; the others only pass the
 				// barriers of the shared-memory store path.
 				thread if tid < hd {
@@ -200,17 +200,20 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let pair_next_value: workgroup [array; 256]f32x4;
 			let part = tid >> 5;
 			let row_lane = tid & 31;
-			let dim = 2 * row_lane;
+			let dim = 4 * row_lane;
 			let keys_per_part = (key_count + 7) / 8;
 			let begin = first_key + std::min(part * keys_per_part, key_count);
 			let end = first_key + std::min((part + 1) * keys_per_part, key_count);
-			let dims = u32x4 { dim, dim + 1, dim + 64, dim + 65 };
+			let dims = u32x4 { dim, dim + 1, dim + 2, dim + 3 };
 			let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let neg_inf = std::uint_bits_to_float(0xff800000);
+			let query_scale = cs.pc.scale * attn_core::LOG2E;
+			let ring_mask = cs.pc.kv_ring_mask;
 			let query = zero;
 			let next_query = zero;
 			const for let d: u32 = 0; d < 4; d += 1 {
-				query[d] = fused ? qk_rows[dims[d]] : cs.q[query_base + dims[d]];
-				next_query[d] = fused ? qk_rows[128 + dims[d]] : cs.q[query_base + 128 + dims[d]];
+				query[d] = (fused ? qk_rows[dims[d]] : cs.q[query_base + dims[d]]) * query_scale;
+				next_query[d] = (fused ? qk_rows[128 + dims[d]] : cs.q[query_base + 128 + dims[d]]) * query_scale;
 			}
 			let max_score = f32x2 { attn_core::NEG_INF, attn_core::NEG_INF };
 			let sum = f32x2 { 0.0, 0.0 };
@@ -223,7 +226,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					key[d] = attn_core::round_kv(qk_rows[256 + dims[d]], round_f16);
 					value[d] = attn_core::round_kv(cs.v[cache_head + dims[d]], round_f16);
 				}
-				let score = reduce32_pair(f32x2 { std::dot(query, key), std::dot(next_query, key) }) * cs.pc.scale;
+				let score = std::simdgroup_add(f32x2 { std::dot(query, key), std::dot(next_query, key) }, .Reduce, 32);
 				thread if part == 0 {
 					max_score = score;
 					sum = f32x2 { 1.0, 1.0 };
@@ -231,25 +234,35 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					next_acc = value;
 				}
 			}
-			workgroup for let offset: u32 = 0; offset < keys_per_part; offset += 1 {
-				let pos_key = begin + offset;
-				let key = zero;
-				let value = zero;
-				thread if pos_key < end {
-					let row = attn_core::kv_row(pos_key, cs.pc.kv_ring_mask);
-					key = load_kv_dims(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, row), dim, k_layout.kind);
-					value = load_kv_dims(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, row), dim, v_layout.kind);
+			workgroup for let offset: u32 = 0; offset < keys_per_part; offset += 2 {
+				let pos0 = begin + offset;
+				let pos1 = pos0 + 1;
+				let k0 = zero;
+				let v0 = zero;
+				let k1 = zero;
+				let v1 = zero;
+				let p0 = pos0 < end ? 0.0 : neg_inf;
+				let p1 = pos1 < end ? 0.0 : neg_inf;
+				thread if pos0 < end {
+					let row0 = attn_core::kv_row(pos0, ring_mask);
+					k0 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, row0), dim, k_layout.kind);
+					v0 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, row0), dim, v_layout.kind);
 				}
-				let score = reduce32_pair(f32x2 { std::dot(query, key), std::dot(next_query, key) }) * cs.pc.scale;
-				thread if pos_key < end {
-					let new_max = std::max(max_score, score);
-					let correction = std::exp(max_score - new_max);
-					let weight = std::exp(score - new_max);
-					sum = std::fma(sum, correction, weight);
-					acc = std::fma(weight.xxxx, value, acc * correction.x);
-					next_acc = std::fma(weight.yyyy, value, next_acc * correction.y);
-					max_score = new_max;
+				thread if pos1 < end {
+					let row1 = attn_core::kv_row(pos1, ring_mask);
+					k1 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, row1), dim, k_layout.kind);
+					v1 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, row1), dim, v_layout.kind);
 				}
+				let score0 = std::simdgroup_add(f32x2 { std::dot(query, k0), std::dot(next_query, k0) }, .Reduce, 32) + f32x2 { p0, p0 };
+				let score1 = std::simdgroup_add(f32x2 { std::dot(query, k1), std::dot(next_query, k1) }, .Reduce, 32) + f32x2 { p1, p1 };
+				let new_max = std::max(max_score, std::max(score0, score1));
+				let correction = std::exp2(max_score - new_max);
+				let w0 = std::exp2(score0 - new_max);
+				let w1 = std::exp2(score1 - new_max);
+				sum = std::fma(sum, correction, w0 + w1);
+				acc = std::fma(w1.xxxx, v1, std::fma(w0.xxxx, v0, acc * correction.x));
+				next_acc = std::fma(w1.yyyy, v1, std::fma(w0.yyyy, v0, next_acc * correction.y));
+				max_score = new_max;
 			}
 			thread if row_lane == 0 {
 				pair_max[part] = max_score;
@@ -267,7 +280,7 @@ fn decode(cs: DecodeBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let merged = zero;
 				let merged_next = zero;
 				for let slice_id: u32 = 0; slice_id < 8; slice_id += 1 {
-					let weight = std::exp(pair_max[slice_id] - merged_max);
+					let weight = std::exp2(pair_max[slice_id] - merged_max);
 					merged_sum = std::fma(pair_sum[slice_id], weight, merged_sum);
 					let slot = slice_id * 32 + row_lane;
 					merged = std::fma(pair_value[slot], weight.xxxx, merged);

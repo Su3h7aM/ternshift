@@ -201,7 +201,7 @@ fn run_multi_k_dense(
 		}
 	} else {
 		let sums = matvec_core::strip_multi_k(weights, weights, input_data, rows, pc.arg5, x_stride, pc.arg4,
-			lane_unit, limit, lanes, false, FMT, BLOCK_BYTES, 0, 4);
+			lane_unit, limit, lanes, false, FMT, BLOCK_BYTES, COLS, 4);
 		store_dense_cols(output_data, &scratch, sums, n, pc.arg2, row_base, 4, lane, lane_unit, lanes, COLS, COLS);
 	}
 }
@@ -590,7 +590,7 @@ fn run_m1(
 		}
 
 		let bases: [array; 4]u32;
-		for let offset: u32 = 0; offset < 4; offset += 1 {
+		const for let offset: u32 = 0; offset < 4; offset += 1 {
 			let row = std::min(row_base + offset, n - 1);
 			const if GemvSpec.Op == .Indexed {
 				row = aux[row];
@@ -623,7 +623,7 @@ fn run_m1(
 		}
 
 		thread if lane_unit == 0 {
-			for let offset: u32 = 0; offset < 4; offset += 1 {
+			const for let offset: u32 = 0; offset < 4; offset += 1 {
 				let row = row_base + offset;
 				thread if row < n {
 					const if GemvSpec.Op == .Dense {
@@ -812,6 +812,42 @@ struct AlignedBindings {
 	[[storage(3), requires(GemvSpec.Op == .ExpertDown || GemvSpec.Op == .ExpertRows || GemvSpec.Op == .ExpertGateUp)]] aux: [array; _]u32,
 }
 
+struct GateUpAlignedBindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32x4,
+	[[storage(1)]] input_data: [array; _]f32x4,
+	[[storage(2)]] output_data: [array; _]f32,
+	[[storage(3)]] up_weights: [array; _]u32x4,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn aligned_k_gate_up(cs: GateUpAlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let pc = cs.pc;
+	workgroup if pc.n == 0 { return; }
+	let log2 = pc.arg3 & 31;
+	let lane = wg.thread.id.x;
+	let lanes: u32 = 1 << log2;
+	let lane_unit = lane & (lanes - 1);
+	let row = (wg.id.x * (64 >> log2) + (lane >> log2)) * 2;
+	let r0 = std::min(row, pc.n - 1);
+	let r1 = std::min(row + 1, pc.n - 1);
+	let rows = u32x4 { r0, r1, r0, r1 };
+	let scratch: workgroup [array; 64]f32x4;
+	let sums: f32x4;
+	const if FORMAT == .Q5_K {
+		sums = matvec_core::strip_aligned_k_ex(&cs.weights, &cs.up_weights, &cs.input_data, rows, 0, 0, 0,
+			lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, 4, 2);
+	} else {
+		sums = matvec_core::strip_aligned_k_ex(&cs.weights, &cs.up_weights, &cs.input_data, rows, 0, 0, 0,
+			lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, 4, 2);
+	}
+	let total = reduce_vec4(sums, lane, lanes, &scratch);
+	thread if lane_unit == 0 {
+		thread if row < pc.n { cs.output_data[pc.arg2 + row] = matvec_core::silu(total.x) * total.z; }
+		thread if row + 1 < pc.n { cs.output_data[pc.arg2 + row + 1] = matvec_core::silu(total.y) * total.w; }
+	}
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let pc = cs.pc;
@@ -846,29 +882,29 @@ fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup
 	let lane = wg.thread.id.x;
 	let lanes: u32 = 1 << log2;
 	let lane_unit = lane & (lanes - 1);
+	let scratch: workgroup [array; 64]f32x4;
 	let row_base = (wg.id.x * (64 >> log2) + (lane >> log2)) * 4;
 	let rows: u32x4;
 	const for let index: u32 = 0; index < 4; index += 1 {
 		rows[index] = std::min(row_base + index, pc.n - 1);
 	}
-	let scratch: workgroup [array; 64]f32x4;
 	const if GemvSpec.Op == .ExpertGateUp {
 		let gate_sums: f32x4;
 		const if FORMAT == .Q5_K {
 			gate_sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, 4);
 		} else {
 			gate_sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, 4);
 		}
 		let gate = reduce_vec4(gate_sums, lane, lanes, &scratch);
 		let up_sums: f32x4;
 		const if FORMAT == .Q5_K {
 			up_sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, up_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, 4);
 		} else {
 			up_sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, up_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, 4);
 		}
 		let up = reduce_vec4(up_sums, lane, lanes, &scratch);
 		thread if lane_unit == 0 && row_base < pc.n {
@@ -886,10 +922,10 @@ fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup
 		let sums: f32x4;
 		const if FORMAT == .Q5_K {
 			sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, 4);
 		} else {
 			sums = matvec_core::strip_aligned_k(&cs.weights, &cs.input_data, rows, weight_base, input_base,
-				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS);
+				lane_unit, pc.k >> 5, lanes, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, 4);
 		}
 		store_dense_col(&cs.output_data, &scratch, sums, pc.n, output_base, row_base, 4, lane, lane_unit, lanes, 0);
 	}

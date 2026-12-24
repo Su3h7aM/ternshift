@@ -6,6 +6,8 @@ link_gemv() {
   local entry=main
   if [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op =~ ^(Dense|ExpertDown|ExpertRows|ExpertGateUp)$ ]]; then
     entry=aligned_k
+  elif [[ $columns == M1 && $format =~ ^Q[45]_K$ && $op == GateUp ]]; then
+    entry=aligned_k_gate_up
   fi
   link_spv_variants "$name" --entry="$entry" \
     --feature="GemvSpec.Op=$op" --feature="GemvSpec.Columns=$columns" \

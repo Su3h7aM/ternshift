@@ -30,25 +30,83 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let next_scratch: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
-	let n4 = cs.pc.n >> 2;
+	let n = cs.pc.n;
+	let n4 = n >> 2;
+	let has_post = cs.pc.has_post != 0;
+	let has_next = cs.pc.has_next != 0;
+	let eps = cs.pc.eps;
 	let base = wg.id.x * n4;
 
 	const if !NormSpec.FusedResidual {
+		workgroup if n4 <= 1024 {
+			let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let c0 = zero;
+			let c1 = zero;
+			let c2 = zero;
+			let c3 = zero;
+			let sum_sq: f32 = 0.0;
+			let i0 = tid;
+			thread if i0 < n4 {
+				let v = cs.sub[base + i0];
+				if has_post { v += cs.x_in[base + i0]; }
+				c0 = v;
+				sum_sq += std::dot(v, v);
+			}
+			let i1 = tid + 256;
+			thread if i1 < n4 {
+				let v = cs.sub[base + i1];
+				if has_post { v += cs.x_in[base + i1]; }
+				c1 = v;
+				sum_sq += std::dot(v, v);
+			}
+			let i2 = tid + 512;
+			thread if i2 < n4 {
+				let v = cs.sub[base + i2];
+				if has_post { v += cs.x_in[base + i2]; }
+				c2 = v;
+				sum_sq += std::dot(v, v);
+			}
+			let i3 = tid + 768;
+			thread if i3 < n4 {
+				let v = cs.sub[base + i3];
+				if has_post { v += cs.x_in[base + i3]; }
+				c3 = v;
+				sum_sq += std::dot(v, v);
+			}
+			let scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), n, eps);
+			thread if i0 < n4 {
+				if has_next { cs.sub[base + i0] = c0; }
+				cs.next_w[base + i0] = c0 * scale * cs.post_w[i0];
+			}
+			thread if i1 < n4 {
+				if has_next { cs.sub[base + i1] = c1; }
+				cs.next_w[base + i1] = c1 * scale * cs.post_w[i1];
+			}
+			thread if i2 < n4 {
+				if has_next { cs.sub[base + i2] = c2; }
+				cs.next_w[base + i2] = c2 * scale * cs.post_w[i2];
+			}
+			thread if i3 < n4 {
+				if has_next { cs.sub[base + i3] = c3; }
+				cs.next_w[base + i3] = c3 * scale * cs.post_w[i3];
+			}
+			return;
+		}
 		let sum_sq: f32 = 0.0;
 		for let i: u32 = tid; i < n4; i += 256 {
 			let value = cs.sub[base + i];
-			if cs.pc.has_post != 0 {
+			if has_post {
 				value += cs.x_in[base + i];
 			}
 			sum_sq += std::dot(value, value);
 		}
-		let scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), cs.pc.n, cs.pc.eps);
+		let scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), n, eps);
 		for let i: u32 = tid; i < n4; i += 256 {
 			let value = cs.sub[base + i];
-			if cs.pc.has_post != 0 {
+			if has_post {
 				value += cs.x_in[base + i];
 			}
-			if cs.pc.has_next != 0 {
+			if has_next {
 				cs.sub[base + i] = value;
 			}
 			cs.next_w[base + i] = value * scale * cs.post_w[i];
@@ -56,14 +114,80 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 
+	workgroup if n4 <= 1024 {
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let c0 = zero;
+		let c1 = zero;
+		let c2 = zero;
+		let c3 = zero;
+		let i0 = tid;
+		let i1 = tid + 256;
+		let i2 = tid + 512;
+		let i3 = tid + 768;
+		let post_scale: f32 = 1.0;
+		workgroup if has_post {
+			let sq: f32 = 0.0;
+			thread if i0 < n4 { let v = cs.sub[base + i0]; c0 = v; sq += std::dot(v, v); }
+			thread if i1 < n4 { let v = cs.sub[base + i1]; c1 = v; sq += std::dot(v, v); }
+			thread if i2 < n4 { let v = cs.sub[base + i2]; c2 = v; sq += std::dot(v, v); }
+			thread if i3 < n4 { let v = cs.sub[base + i3]; c3 = v; sq += std::dot(v, v); }
+			post_scale = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), n, eps);
+		}
+
+		let sum_sq: f32 = 0.0;
+		thread if i0 < n4 {
+			let scaled = has_post ? c0 : cs.sub[base + i0];
+			if has_post { scaled = scaled * (cs.post_w[i0] * post_scale); cs.sub[base + i0] = scaled; }
+			let total = scaled + cs.x_in[base + i0];
+			cs.sum_out[base + i0] = total;
+			c0 = total;
+			sum_sq += std::dot(total, total);
+		}
+		thread if i1 < n4 {
+			let scaled = has_post ? c1 : cs.sub[base + i1];
+			if has_post { scaled = scaled * (cs.post_w[i1] * post_scale); cs.sub[base + i1] = scaled; }
+			let total = scaled + cs.x_in[base + i1];
+			cs.sum_out[base + i1] = total;
+			c1 = total;
+			sum_sq += std::dot(total, total);
+		}
+		thread if i2 < n4 {
+			let scaled = has_post ? c2 : cs.sub[base + i2];
+			if has_post { scaled = scaled * (cs.post_w[i2] * post_scale); cs.sub[base + i2] = scaled; }
+			let total = scaled + cs.x_in[base + i2];
+			cs.sum_out[base + i2] = total;
+			c2 = total;
+			sum_sq += std::dot(total, total);
+		}
+		thread if i3 < n4 {
+			let scaled = has_post ? c3 : cs.sub[base + i3];
+			if has_post { scaled = scaled * (cs.post_w[i3] * post_scale); cs.sub[base + i3] = scaled; }
+			let total = scaled + cs.x_in[base + i3];
+			cs.sum_out[base + i3] = total;
+			c3 = total;
+			sum_sq += std::dot(total, total);
+		}
+
+		workgroup if !has_next {
+			return;
+		}
+
+		let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), n, eps);
+		thread if i0 < n4 { cs.next_out[base + i0] = c0 * (cs.next_w[i0] * next_scale); }
+		thread if i1 < n4 { cs.next_out[base + i1] = c1 * (cs.next_w[i1] * next_scale); }
+		thread if i2 < n4 { cs.next_out[base + i2] = c2 * (cs.next_w[i2] * next_scale); }
+		thread if i3 < n4 { cs.next_out[base + i3] = c3 * (cs.next_w[i3] * next_scale); }
+		return;
+	}
+
 	let post_scale: f32 = 1.0;
-	workgroup if cs.pc.has_post != 0 {
+	workgroup if has_post {
 		let sq: f32 = 0.0;
 		for let i: u32 = tid; i < n4; i += 256 {
 			let v = cs.sub[base + i];
 			sq += std::dot(v, v);
 		}
-		post_scale = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), cs.pc.n, cs.pc.eps);
+		post_scale = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), n, eps);
 	}
 
 	let sum_sq: f32 = 0.0;
@@ -71,7 +195,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		// Without a post norm `post_w` is only a placeholder binding: the mixer
 		// output enters the residual unscaled.
 		let scaled = cs.sub[base + i];
-		if cs.pc.has_post != 0 {
+		if has_post {
 			scaled = scaled * (cs.post_w[i] * post_scale);
 			cs.sub[base + i] = scaled;
 		}
@@ -80,11 +204,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		sum_sq += std::dot(total, total);
 	}
 
-	workgroup if cs.pc.has_next == 0 {
+	workgroup if !has_next {
 		return;
 	}
 
-	let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), cs.pc.n, cs.pc.eps);
+	let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), n, eps);
 	for let i: u32 = tid; i < n4; i += 256 {
 		let total = cs.sub[base + i] + cs.x_in[base + i];
 		cs.next_out[base + i] = total * (cs.next_w[i] * next_scale);

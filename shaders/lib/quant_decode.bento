@@ -344,7 +344,14 @@ export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
 	return expand_k_scales(dm, sc_low, sc_high, mn_low, mn_high);
 }
 
-export fn decode_aligned_k_scales(header: u32x4, chunk: u32) -> KScales {
+export struct KScalesScalar {
+	sl: f32,
+	sh: f32,
+	nl: f32,
+	nh: f32,
+}
+
+export fn decode_aligned_k_scales_scalar(header: u32x4, chunk: u32) -> KScalesScalar {
 	let dm = std::unpack_half2x16(header.x);
 	let shift = (chunk & 1) * 16;
 	let scales = header.y >> shift;
@@ -352,11 +359,22 @@ export fn decode_aligned_k_scales(header: u32x4, chunk: u32) -> KScales {
 	let extra = header.w >> shift;
 	let scale_pair = chunk < 2 ? scales : (extra & 0x0f0f) | ((scales >> 2) & 0x3030);
 	let min_pair = chunk < 2 ? mins : ((extra >> 4) & 0x0f0f) | ((mins >> 2) & 0x3030);
-	let sc_low = scale_pair & 0x3f;
-	let sc_high = (scale_pair >> 8) & 0x3f;
-	let mn_low = min_pair & 0x3f;
-	let mn_high = (min_pair >> 8) & 0x3f;
-	return expand_k_scales(dm, sc_low, sc_high, mn_low, mn_high);
+	return KScalesScalar {
+		.sl = dm.x * ((scale_pair & 0x3f) as f32),
+		.sh = dm.x * (((scale_pair >> 8) & 0x3f) as f32),
+		.nl = -(dm.y * ((min_pair & 0x3f) as f32)),
+		.nh = -(dm.y * (((min_pair >> 8) & 0x3f) as f32)),
+	};
+}
+
+export fn decode_aligned_k_scales(header: u32x4, chunk: u32) -> KScales {
+	let s = decode_aligned_k_scales_scalar(header, chunk);
+	return KScales {
+		.scale_low  = f32x4 { s.sl, s.sl, s.sl, s.sl },
+		.scale_high = f32x4 { s.sh, s.sh, s.sh, s.sh },
+		.nbias_low  = f32x4 { s.nl, s.nl, s.nl, s.nl },
+		.nbias_high = f32x4 { s.nh, s.nh, s.nh, s.nh },
+	};
 }
 
 fn expand_k_scales(dm: f32x2, sc_low: u32, sc_high: u32, mn_low: u32, mn_high: u32) -> KScales {
@@ -577,6 +595,74 @@ export fn decode_q6_scales(
 	let d_word = weights[(block_byte + 208) >> 2];
 	let sc_w = (block_byte + 192 + half_idx * 8) >> 2;
 	return decode_q6_scales_words(weights[sc_w], weights[sc_w + 1], weights[sc_w + 2], d_word, shift, quarter);
+}
+
+export fn dot_q6_k_32_factored(
+	weights: &storage [array; _]u32,
+	block_byte: u32,
+	vec_in_block: u32,
+	x_lo: [array; 4]f32x4,
+	x_hi: [array; 4]f32x4,
+	acc: f32,
+) -> f32 {
+	let half_idx = vec_in_block >> 2;
+	let t = vec_in_block & 3;
+	let shift_lo = (t >> 1) * 2;
+	let shift_hi = shift_lo + 4;
+	let shift = (block_byte & 3) * 8;
+	let d_word = weights[(block_byte + 208) >> 2];
+	let sc_w = (block_byte + 192 + half_idx * 8) >> 2;
+	let s0 = weights[sc_w];
+	let s1 = weights[sc_w + 1];
+	let s2 = weights[sc_w + 2];
+	let ql_w = (block_byte + vec_in_block * 16) >> 2;
+	let qh_w = (block_byte + 128 + half_idx * 32 + (t & 1) * 16) >> 2;
+	// Issue all payload loads together before unpacking to maximize memory-level parallelism.
+	let ql0 = weights[ql_w];
+	let ql1 = weights[ql_w + 1];
+	let ql2 = weights[ql_w + 2];
+	let ql3 = weights[ql_w + 3];
+	let ql4 = weights[ql_w + 4];
+	let qh0 = weights[qh_w];
+	let qh1 = weights[qh_w + 1];
+	let qh2 = weights[qh_w + 2];
+	let qh3 = weights[qh_w + 3];
+	let qh4 = weights[qh_w + 4];
+	let d = std::unpack_half2x16((d_word >> shift) & 0xffff).x;
+	let sc_lo_b = (funnel_u32(s0, s1, shift) >> (t * 8)) & 0xff;
+	let sc_hi_b = (funnel_u32(s1, s2, shift) >> (t * 8)) & 0xff;
+	let sl = d * (((sc_lo_b ^ 0x80) as f32) - 128.0);
+	let sh = d * (((sc_hi_b ^ 0x80) as f32) - 128.0);
+	let dlo: f32 = 0.0;
+	let dhi: f32 = 0.0;
+	const for let idx: u32 = 0; idx < 4; idx += 1 {
+		let ql: u32;
+		let qh: u32;
+		const if idx == 0 {
+			ql = funnel_u32(ql0, ql1, shift);
+			qh = funnel_u32(qh0, qh1, shift);
+		} else const if idx == 1 {
+			ql = funnel_u32(ql1, ql2, shift);
+			qh = funnel_u32(qh1, qh2, shift);
+		} else const if idx == 2 {
+			ql = funnel_u32(ql2, ql3, shift);
+			qh = funnel_u32(qh2, qh3, shift);
+		} else {
+			ql = funnel_u32(ql3, ql4, shift);
+			qh = funnel_u32(qh3, qh4, shift);
+		}
+		// Map each 6-bit unsigned code [0..63] to exact signed i8 [-32..31] without carry:
+		// (q + 96) ^ 128 maps 0->-32, 31->-1, 32->0, 63->+31 (max intermediate byte 159 < 255).
+		let lo_u = (ql & 0x0f0f0f0f) | (((qh >> shift_lo) & 0x03030303) << 4);
+		let hi_u = ((ql >> 4) & 0x0f0f0f0f) | (((qh >> shift_hi) & 0x03030303) << 4);
+		let lo_q = unpack_i8x4((lo_u + 0x60606060) ^ 0x80808080);
+		let hi_q = unpack_i8x4((hi_u + 0x60606060) ^ 0x80808080);
+		let xl = x_lo[idx];
+		let xh = x_hi[idx];
+		dlo = std::fma(lo_q.w, xl.w, std::fma(lo_q.z, xl.z, std::fma(lo_q.y, xl.y, std::fma(lo_q.x, xl.x, dlo))));
+		dhi = std::fma(hi_q.w, xh.w, std::fma(hi_q.z, xh.z, std::fma(hi_q.y, xh.y, std::fma(hi_q.x, xh.x, dhi))));
+	}
+	return std::fma(sh, dhi, std::fma(sl, dlo, acc));
 }
 
 export fn dot_q6_k_32_vec4(
@@ -914,11 +1000,23 @@ export fn dot_q8_0_32(
 	acc: f32,
 ) -> f32 {
 	let hdr = load_q8_0_header(weights, block_byte);
-	let bdot: f32 = 0.0;
-	const for let c: u32 = 0; c < 8; c += 1 {
-		let packed = weights[hdr.word_base + c + 1];
-		bdot += std::dot(unpack_i8x4(packed), x[c]);
-	}
+	let wb = hdr.word_base + 1;
+	let q0 = weights[wb];
+	let q1 = weights[wb + 1];
+	let q2 = weights[wb + 2];
+	let q3 = weights[wb + 3];
+	let q4 = weights[wb + 4];
+	let q5 = weights[wb + 5];
+	let q6 = weights[wb + 6];
+	let q7 = weights[wb + 7];
+	let bdot: f32 = std::dot(unpack_i8x4(q0), x[0]);
+	bdot += std::dot(unpack_i8x4(q1), x[1]);
+	bdot += std::dot(unpack_i8x4(q2), x[2]);
+	bdot += std::dot(unpack_i8x4(q3), x[3]);
+	bdot += std::dot(unpack_i8x4(q4), x[4]);
+	bdot += std::dot(unpack_i8x4(q5), x[5]);
+	bdot += std::dot(unpack_i8x4(q6), x[6]);
+	bdot += std::dot(unpack_i8x4(q7), x[7]);
 	return std::fma(hdr.d, bdot, acc);
 }
 
@@ -2347,12 +2445,20 @@ export fn dot_iq4_xs_32(
 ) -> f32 {
 	let scale = decode_iq4_xs_scale(weights, block_word, sub);
 	let q_base = block_word + 2 + sub * 4;
-	let a = acc;
-	for let w: u32 = 0; w < 4; w += 1 {
-		let p = unpack_iq4_word(weights[q_base + w], kvalues);
-		a = std::fma(scale, std::dot(p.v0, x[w]) + std::dot(p.v1, x[w + 4]), a);
+	let q0 = weights[q_base];
+	let q1 = weights[q_base + 1];
+	let q2 = weights[q_base + 2];
+	let q3 = weights[q_base + 3];
+	let s: f32 = 0.0;
+	const for let w: u32 = 0; w < 4; w += 1 {
+		let q = q0;
+		const if w == 1 { q = q1; }
+		else const if w == 2 { q = q2; }
+		else const if w == 3 { q = q3; }
+		let p = unpack_iq4_word(q, kvalues);
+		s += std::dot(p.v0, x[w]) + std::dot(p.v1, x[w + 4]);
 	}
-	return a;
+	return std::fma(scale, s, acc);
 }
 
 export fn dot_iq4_xs_32_grid(
@@ -2365,12 +2471,20 @@ export fn dot_iq4_xs_32_grid(
 ) -> f32 {
 	let scale = decode_iq4_xs_scale(weights, block_word, sub);
 	let q_base = block_word + 2 + sub * 4;
-	let a = acc;
-	for let w: u32 = 0; w < 4; w += 1 {
-		let p = unpack_iq4_word_grid(weights[q_base + w], grid);
-		a = std::fma(scale, std::dot(p.v0, x[w]) + std::dot(p.v1, x[w + 4]), a);
+	let q0 = weights[q_base];
+	let q1 = weights[q_base + 1];
+	let q2 = weights[q_base + 2];
+	let q3 = weights[q_base + 3];
+	let s: f32 = 0.0;
+	const for let w: u32 = 0; w < 4; w += 1 {
+		let q = q0;
+		const if w == 1 { q = q1; }
+		else const if w == 2 { q = q2; }
+		else const if w == 3 { q = q3; }
+		let p = unpack_iq4_word_grid(q, grid);
+		s += std::dot(p.v0, x[w]) + std::dot(p.v1, x[w + 4]);
 	}
-	return a;
+	return std::fma(scale, s, acc);
 }
 
 export fn stage_iq4_xs_32(

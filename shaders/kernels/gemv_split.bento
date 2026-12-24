@@ -30,11 +30,11 @@ struct Bindings {
 fn store_split_rows(
 	pc: Params, output_data: &storage [array; _]f32,
 	sum: [array; 6]f32, row_base: u32, rows: u32,
-	tid: u32, wave: u32, lane: u32, waves: u32, portable: b32,
+	tid: u32, wave: u32, lane: u32, waves: u32,
+	const PORTABLE: b32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let partials: workgroup [array; 8][array; 6]f32;
-	let scratch: workgroup [array; 256]f32;
-	workgroup if portable {
+	const if PORTABLE {
+		let scratch: workgroup [array; 256]f32;
 		workgroup for let row: u32 = 0; row < rows; row += 1 {
 			scratch[tid] = sum[row];
 			subgroups::wg_barrier();
@@ -50,10 +50,23 @@ fn store_split_rows(
 			subgroups::wg_barrier();
 		}
 	} else {
-		workgroup for let row: u32 = 0; row < rows; row += 1 {
-			let sum_wave = std::simdgroup_add(sum[row], .Reduce);
-			thread if lane == 0 {
-				partials[wave][row] = sum_wave;
+		let partials: workgroup [array; 8][array; 6]f32;
+		const for let row: u32 = 0; row < 6; row += 1 {
+			let live = true;
+			const if SplitGemvSpec.Rows == .R1 {
+				live = row < 1;
+			} else const if SplitGemvSpec.Rows == .R2 {
+				live = row < 2;
+			}
+			const if SplitGemvSpec.Rows != .R1 || row < 1 {
+				const if SplitGemvSpec.Rows != .R2 || row < 2 {
+					workgroup if live && row < rows {
+						let sum_wave = std::simdgroup_add(sum[row], .Reduce);
+						thread if lane == 0 {
+							partials[wave][row] = sum_wave;
+						}
+					}
+				}
 			}
 		}
 		subgroups::wg_barrier();
@@ -72,7 +85,7 @@ fn run(
 	output_data: &storage [array; _]f32,
 	grid: &workgroup [array; const GRID_LEN]u32,
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const VECTOR_K: b32,
-	portable: b32,
+	const PORTABLE: b32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	matvec_core::init_grid(grid, wg.thread.id.x, 256, FMT);
 	let tid = wg.thread.id.x;
@@ -80,7 +93,7 @@ fn run(
 	let lane = tid & 63;
 	let waves: u32 = 4;
 	let step: u32 = 64;
-	workgroup if !portable {
+	const if !PORTABLE {
 		wave = simd.id;
 		lane = simd.lane;
 		waves = simd.count;
@@ -98,7 +111,7 @@ fn run(
 	let last = std::min(first + chunk, limit);
 	let row_base = wg.id.x * rows;
 	let bases: [array; 6]u32;
-	for let row: u32 = 0; row < 6; row += 1 {
+	const for let row: u32 = 0; row < 6; row += 1 {
 		bases[row] = std::min(row_base + row, pc.n - 1) * stride;
 	}
 	let sum: [array; 6]f32;
@@ -125,7 +138,7 @@ fn run(
 			first + lane, last, step, grid, FMT, BLOCK_BYTES, VECTOR_K, 6);
 	}
 
-	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, portable);
+	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, PORTABLE);
 }
 
 struct AlignedBindings {
@@ -139,7 +152,7 @@ fn run_aligned_k(
 	pc: Params, weights: &storage [array; _]u32x4, input_data: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32,
 	const FMT: quant_decode::Format, const BLOCK_VECTORS: u32,
-	portable: b32,
+	const PORTABLE: b32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	workgroup if pc.n == 0 { return; }
 	let tid = wg.thread.id.x;
@@ -147,7 +160,7 @@ fn run_aligned_k(
 	let lane = tid & 63;
 	let waves: u32 = 4;
 	let step: u32 = 64;
-	workgroup if !portable {
+	const if !PORTABLE {
 		wave = simd.id;
 		lane = simd.lane;
 		waves = simd.count;
@@ -171,7 +184,7 @@ fn run_aligned_k(
 	let sum: [array; 6]f32;
 	const if SplitGemvSpec.Rows == .R1 {
 		let first4 = matvec_core::strip_aligned_k(weights, input_data,
-			u32x4 { r0, r0, r0, r0 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+			u32x4 { r0, r0, r0, r0 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS, 1);
 		sum[0] = first4.x;
 		sum[1] = 0.0;
 		sum[2] = 0.0;
@@ -180,7 +193,7 @@ fn run_aligned_k(
 		sum[5] = 0.0;
 	} else const if SplitGemvSpec.Rows == .R2 {
 		let first4 = matvec_core::strip_aligned_k(weights, input_data,
-			u32x4 { r0, r1, r1, r1 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+			u32x4 { r0, r1, r1, r1 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS, 2);
 		sum[0] = first4.x;
 		sum[1] = first4.y;
 		sum[2] = 0.0;
@@ -189,11 +202,11 @@ fn run_aligned_k(
 		sum[5] = 0.0;
 	} else {
 		let first4 = matvec_core::strip_aligned_k(weights, input_data,
-			u32x4 { r0, r1, r2, r3 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+			u32x4 { r0, r1, r2, r3 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS, 4);
 		let next4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		workgroup if rows > 4 {
 			next4 = matvec_core::strip_aligned_k(weights, input_data,
-				u32x4 { r4, r5, r5, r5 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS);
+				u32x4 { r4, r5, r5, r5 }, 0, 0, start, limit, stride, FMT, BLOCK_VECTORS, 2);
 		}
 		sum[0] = first4.x;
 		sum[1] = first4.y;
@@ -203,48 +216,85 @@ fn run_aligned_k(
 		sum[5] = next4.y;
 	}
 
-	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, portable);
+	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, PORTABLE);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let portable = subgroups::SubgroupSpec.Mode == .Portable;
-	const if SplitGemvSpec.Format == .Q5_K {
-		run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, portable);
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		const if SplitGemvSpec.Format == .Q5_K {
+			run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, true);
+		} else {
+			run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, true);
+		}
 	} else {
-		run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, portable);
+		const if SplitGemvSpec.Format == .Q5_K {
+			run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_VECTORS, false);
+		} else {
+			run_aligned_k(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_VECTORS, false);
+		}
 	}
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let portable = subgroups::SubgroupSpec.Mode == .Portable;
-	const if SplitGemvSpec.Format == .Q4_K {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, true, portable);
-	} else const if SplitGemvSpec.Format == .Q5_K {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, true, portable);
-	} else const if SplitGemvSpec.Format == .Q8_0 {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES, true, portable);
-	} else const if SplitGemvSpec.Format == .Q6_K {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, true, portable);
-	} else const if SplitGemvSpec.Format == .BF16 {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .BF16, quant_decode::BF16_SLICE_BYTES, false, portable);
-	} else const if SplitGemvSpec.Format == .IQ4_XS {
-		let grid: workgroup [array; 16]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES, false, portable);
-	} else const if SplitGemvSpec.Format == .IQ3_XXS {
-		let grid: workgroup [array; 256]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES, false, portable);
-	} else const if SplitGemvSpec.Format == .IQ2_S {
-		let grid: workgroup [array; 593]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES, false, portable);
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		const if SplitGemvSpec.Format == .Q4_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, true, true);
+		} else const if SplitGemvSpec.Format == .Q5_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, true, true);
+		} else const if SplitGemvSpec.Format == .Q8_0 {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES, true, true);
+		} else const if SplitGemvSpec.Format == .Q6_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, true, true);
+		} else const if SplitGemvSpec.Format == .BF16 {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .BF16, quant_decode::BF16_SLICE_BYTES, false, true);
+		} else const if SplitGemvSpec.Format == .IQ4_XS {
+			let grid: workgroup [array; 16]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES, false, true);
+		} else const if SplitGemvSpec.Format == .IQ3_XXS {
+			let grid: workgroup [array; 256]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES, false, true);
+		} else const if SplitGemvSpec.Format == .IQ2_S {
+			let grid: workgroup [array; 593]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES, false, true);
+		} else {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .F32, quant_decode::F32_SLICE_BYTES, false, true);
+		}
 	} else {
-		let grid: workgroup [array; 1]u32;
-		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .F32, quant_decode::F32_SLICE_BYTES, false, portable);
+		const if SplitGemvSpec.Format == .Q4_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, true, false);
+		} else const if SplitGemvSpec.Format == .Q5_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, true, false);
+		} else const if SplitGemvSpec.Format == .Q8_0 {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES, true, false);
+		} else const if SplitGemvSpec.Format == .Q6_K {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, true, false);
+		} else const if SplitGemvSpec.Format == .BF16 {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .BF16, quant_decode::BF16_SLICE_BYTES, false, false);
+		} else const if SplitGemvSpec.Format == .IQ4_XS {
+			let grid: workgroup [array; 16]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES, false, false);
+		} else const if SplitGemvSpec.Format == .IQ3_XXS {
+			let grid: workgroup [array; 256]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES, false, false);
+		} else const if SplitGemvSpec.Format == .IQ2_S {
+			let grid: workgroup [array; 593]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES, false, false);
+		} else {
+			let grid: workgroup [array; 1]u32;
+			run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .F32, quant_decode::F32_SLICE_BYTES, false, false);
+		}
 	}
 }
