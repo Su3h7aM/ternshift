@@ -545,6 +545,8 @@ qwen4_vk_spec_gate_record_round :: proc(
 	}
 	if !gate.probe {
 		gate.backoff = 1
+	} else if accepted > 0 {
+		gate.backoff = max(gate.backoff/2, 1)
 	}
 	gate.probe = false
 }

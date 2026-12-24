@@ -1025,13 +1025,13 @@ qwen4_mtp_vk_run_step :: proc(
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(hidden),
 				token_embd.dtype == .IQ4_NL,
-				leading_barrier = i > 0,
+				leading_barrier = false,
 			)
 		}
 	}
 	pos := state.pos + catchup_count
 	if gpu_moe {
-		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding, leading_barrier = catchup_count > 0)
+		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding, leading_barrier = false)
 	} else {
 		x := mtp_host_f32(b.x_in, streams*2*width)
 		cpu.rms_norm(x[:width], next_embedding, state.enorm_host, dims.eps)
@@ -1150,7 +1150,8 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
 	mtp_barrier(&cmd)
 	mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
-	if hybrid {
+	split_hybrid := hybrid && cpu_experts > 0
+	if split_hybrid {
 		// Queue the resident hits and the shared expert now, without waiting:
 		// the CPU misses run while the GPU computes them, and the rest of the
 		// draft goes into the second slot, ordered behind this one on the queue.
@@ -1169,7 +1170,7 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 	}
 	mtp_barrier(&cmd)
-	has_cpu_partial := !gpu_moe || (hybrid && cpu_experts > 0)
+	has_cpu_partial := !gpu_moe || split_hybrid
 	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu_count), has_cpu_partial = u32(has_cpu_partial)}
 	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
 	if gpu_moe {
@@ -1234,7 +1235,7 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 	}
 	vk.cmd_barrier_host_read(&cmd)
-	if hybrid {
+	if split_hybrid {
 		if submit_err := mtp_submit_hybrid_post(state, &cmd, pool, cpu_experts); submit_err != .None {
 			return {}, submit_err
 		}
@@ -2683,7 +2684,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 				mtp_whole(h_buf^), u32((h_row_base+offset+i)*dims.hidden),
 				mtp_whole(gpu.raw_input), u32(i*embed_stride),
 				token_embd.dtype == .IQ4_NL,
-				leading_barrier = i > 0,
+				leading_barrier = false,
 			)
 		}
 		if state.err != .None {
@@ -2721,23 +2722,37 @@ qwen4_mtp_vk_append_kv_host :: proc(
 		return .Invalid_Argument
 	}
 	gpu := &state.gpu
+	batched := state.kv_batch.ready && !state.kv_batch_disabled && len(next_tokens) >= 2
+	max_rows := batched ? min(state.kv_batch.rows, QWEN4_MTP_KV_BATCH_MAX) : QWEN4_MTP_KV_BATCH_MAX
 	slot_stride := dims.hidden + dims.width
 	row_work := u64(dims.hidden) * u64(dims.width)
+	prefill_tokens := min(len(next_tokens), max_rows)*dims.streams if batched else dims.streams
 	if !qwen4_mtp_vk_lora_cache_begin(state) ||
-	   !qwen4_mtp_vk_lora_eh_preflight(state, dims.streams) {
+	   !qwen4_mtp_vk_lora_eh_preflight(state, prefill_tokens) {
 		return .Invalid_Argument
 	}
 	state.err = .None
 	state.submit.timing = &state.kv_prefill_timing
 	defer state.submit.timing = nil
 	for offset := 0; offset < len(next_tokens); {
-		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work)
+		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work, max_rows)
+		use_batch := batched && chunk >= 2
 		raw := mtp_host_f32(gpu.raw_input, chunk*slot_stride)
-		for i in 0 ..< chunk {
-			base := i*slot_stride
-			copy(raw[base:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
-			if !mtp_stage_embedding(raw[base+dims.hidden:][:dims.width], token_embd, next_tokens[offset+i]) {
-				return .Invalid_Argument
+		if use_batch {
+			embed_base := chunk*dims.hidden
+			for i in 0 ..< chunk {
+				copy(raw[i*dims.hidden:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
+				if !mtp_stage_embedding(raw[embed_base+i*dims.width:][:dims.width], token_embd, next_tokens[offset+i]) {
+					return .Invalid_Argument
+				}
+			}
+		} else {
+			for i in 0 ..< chunk {
+				base := i*slot_stride
+				copy(raw[base:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
+				if !mtp_stage_embedding(raw[base+dims.hidden:][:dims.width], token_embd, next_tokens[offset+i]) {
+					return .Invalid_Argument
+				}
 			}
 		}
 		cmd, cmd_err := vk.cmd_begin_reuse(&state.ctx, &state.submit)
@@ -2745,15 +2760,24 @@ qwen4_mtp_vk_append_kv_host :: proc(
 			return qwen4_mtp_vk_fail(state, cmd_err)
 		}
 		state.kv_prefill_timing.duration = {}
-		for i in 0 ..< chunk {
-			base := u32(i*slot_stride)
-			qwen4_mtp_vk_record_kv_one(
-				state, &cmd, start_pos+offset+i,
-				mtp_whole(gpu.raw_input), base,
-				mtp_whole(gpu.raw_input), base+u32(dims.hidden),
+		if use_batch {
+			qwen4_mtp_vk_record_kv_batch(
+				state, &cmd, start_pos+offset, chunk,
+				mtp_whole(gpu.raw_input), 0,
+				mtp_whole(gpu.raw_input), u32(chunk*dims.hidden),
 				token_embd.dtype == .IQ4_NL,
-				leading_barrier = i > 0,
 			)
+		} else {
+			for i in 0 ..< chunk {
+				base := u32(i*slot_stride)
+				qwen4_mtp_vk_record_kv_one(
+					state, &cmd, start_pos+offset+i,
+					mtp_whole(gpu.raw_input), base,
+					mtp_whole(gpu.raw_input), base+u32(dims.hidden),
+					token_embd.dtype == .IQ4_NL,
+					leading_barrier = false,
+				)
+			}
 		}
 		if state.err != .None {
 			vk.cmd_abandon_reuse(&cmd)

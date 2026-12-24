@@ -426,6 +426,30 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&off, .Mtp, 4), 4)
 }
 
+@(test)
+test_qwen4_vk_spec_gate_accepted_probe_halves_backoff :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&gate, 30.15e6)
+	costs := []f64{30.15e6, 45.45e6, 66.30e6, 85.0e6}
+
+	// Early unlucky reject pauses 1 step and sets backoff to 2.
+	testing.expect_value(t, qwen4_vk_spec_test_gate_round(&gate, 3, 0, costs), 1)
+	testing.expect_value(t, qwen4_vk_spec_test_gate_round(&gate, 3, 0, costs), 0)
+	testing.expect(t, gate.probe)
+	testing.expect_value(t, gate.backoff, 2)
+
+	// Probe accepts: backoff halves back to 1 instead of doubling to 4..16.
+	testing.expect_value(t, qwen4_vk_spec_test_gate_round(&gate, 3, 1, costs), 1)
+	testing.expect_value(t, gate.backoff, 1)
+
+	// Even from max backoff, an accepted probe cuts the pause length in half.
+	gate.backoff = QWEN4_VK_SPEC_GATE_MAX_BACKOFF
+	gate.probe = true
+	qwen4_vk_spec_gate_record_round(&gate, .Mtp, 1, 1, costs[1])
+	testing.expect_value(t, gate.backoff, QWEN4_VK_SPEC_GATE_MAX_BACKOFF/2)
+	testing.expect(t, !gate.probe)
+}
+
 // The draft length follows the measured costs: an expensive extra column
 // keeps k=1, a cheap one lets a high-acceptance drafter go long.
 @(test)

@@ -1,12 +1,202 @@
 package model
 
 import "core:fmt"
+import "core:time"
 import gguf "../gguf"
 import vk "../vk"
 
 // DFLASH2_DEFAULT_TREE_NODES is the default number of draft tree nodes
 // (excluding the anchor at row 0) verified per LFM3-DFlash2 round.
 DFLASH2_DEFAULT_TREE_NODES :: 15
+
+// Candidate tree sizes considered by `LFM3_DFlash2_Governor`. Sizes <= 4 keep
+// target verify on the fast LDS multi-column GEMV-M / fused Gate-Up path (M<=5).
+@(private)
+DFLASH2_GOV_SIZES := [5]int{2, 3, 4, 7, 15}
+@(private)
+DFLASH2_GOV_EMA_ALPHA :: 0.2
+@(private)
+DFLASH2_GOV_WARM_SAMPLES :: 2
+@(private)
+DFLASH2_GOV_MAX_BACKOFF :: 16
+@(private)
+DFLASH2_GOV_PLAIN_CHECK_TOK :: 1.8
+@(private)
+DFLASH2_GOV_EXPLORE_SMALL_ACC :: 2.2
+@(private)
+DFLASH2_GOV_EXPLORE_MID_ACC :: 2.8
+@(private)
+DFLASH2_GOV_WIDEN_7_ACC :: 2.6
+@(private)
+DFLASH2_GOV_WIDEN_15_ACC :: 4.0
+
+@(private)
+LFM3_DFlash2_Gov_Slot :: struct {
+	samples: int,
+	ema_ns:  f64,
+	ema_tok: f64,
+	ema_acc: f64,
+}
+
+// LFM3_DFlash2_Governor dynamically selects the active draft tree size in
+// `[0, max_nodes]` from measured round throughput (`tokens / ns`), starting at
+// 4 nodes (`M=5`, the top of the fast LDS GEMV-M verify path) and only probing
+// larger trees when acceptance genuinely warrants it. Returning 0 selects the
+// plain single-token target step with tap capture+inject.
+LFM3_DFlash2_Governor :: struct {
+	slots:         [len(DFLASH2_GOV_SIZES)]LFM3_DFlash2_Gov_Slot,
+	plain_samples: int,
+	plain_ema_ns:  f64,
+	backoff:       int,
+	pause_left:    int,
+	probe:         bool,
+}
+
+@(private)
+lfm3_dflash2_gov_reset :: proc(g: ^LFM3_DFlash2_Governor) {
+	g^ = {backoff = 1}
+}
+
+@(private)
+lfm3_dflash2_gov_slot :: proc(nodes: int) -> int {
+	for sz, i in DFLASH2_GOV_SIZES {
+		if nodes == sz {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private)
+lfm3_dflash2_gov_choose :: proc(g: ^LFM3_DFlash2_Governor, max_nodes: int) -> int {
+	if max_nodes <= 0 {
+		return 0
+	}
+	if max_nodes < DFLASH2_GOV_SIZES[0] {
+		return max_nodes
+	}
+	if g.pause_left > 0 {
+		g.pause_left -= 1
+		if g.pause_left == 0 {
+			g.probe = true
+		}
+		return 0
+	}
+	if g.probe {
+		g.probe = false
+		return min(DFLASH2_GOV_SIZES[0], max_nodes)
+	}
+
+	// Start at 4 nodes (M=5) when allowed so target verify stays on LDS GEMV-M.
+	base_slot := 2
+	if max_nodes < DFLASH2_GOV_SIZES[base_slot] {
+		base_slot = 1 if max_nodes >= DFLASH2_GOV_SIZES[1] else 0
+	}
+	if g.slots[base_slot].samples < DFLASH2_GOV_WARM_SAMPLES {
+		return DFLASH2_GOV_SIZES[base_slot]
+	}
+
+	// Measure one candidate step down when acceptance is modest.
+	if base_slot == 2 {
+		if g.slots[2].ema_acc < DFLASH2_GOV_EXPLORE_SMALL_ACC && g.slots[0].samples == 0 {
+			return DFLASH2_GOV_SIZES[0]
+		}
+		if g.slots[2].ema_acc < DFLASH2_GOV_EXPLORE_MID_ACC && g.slots[1].samples == 0 {
+			return DFLASH2_GOV_SIZES[1]
+		}
+	} else if base_slot == 1 && g.slots[1].ema_acc < DFLASH2_GOV_EXPLORE_SMALL_ACC && g.slots[0].samples == 0 {
+		return DFLASH2_GOV_SIZES[0]
+	}
+
+	// Pick the best measured tree size so far (prefer smaller unless >1% faster).
+	best_slot := -1
+	best_rate := f64(0)
+	for i in 0 ..< len(DFLASH2_GOV_SIZES) {
+		sz := DFLASH2_GOV_SIZES[i]
+		if sz > max_nodes || g.slots[i].samples == 0 || g.slots[i].ema_ns <= 0 {
+			continue
+		}
+		rate := g.slots[i].ema_tok / g.slots[i].ema_ns
+		if best_slot < 0 || rate > best_rate * 1.01 {
+			best_slot = i
+			best_rate = rate
+		}
+	}
+	if best_slot < 0 {
+		return min(DFLASH2_GOV_SIZES[base_slot], max_nodes)
+	}
+
+	// Only probe larger GEMM-backed trees when smaller trees are saturating acceptance.
+	if max_nodes >= DFLASH2_GOV_SIZES[3] && g.slots[3].samples == 0 &&
+	   g.slots[2].samples >= DFLASH2_GOV_WARM_SAMPLES && g.slots[2].ema_acc >= DFLASH2_GOV_WIDEN_7_ACC {
+		return DFLASH2_GOV_SIZES[3]
+	}
+	if max_nodes >= DFLASH2_GOV_SIZES[4] && g.slots[4].samples == 0 &&
+	   g.slots[3].samples > 0 && g.slots[3].ema_ns > 0 && g.slots[2].ema_ns > 0 &&
+	   (g.slots[3].ema_tok / g.slots[3].ema_ns) > (g.slots[2].ema_tok / g.slots[2].ema_ns) &&
+	   g.slots[3].ema_acc >= DFLASH2_GOV_WIDEN_15_ACC {
+		return DFLASH2_GOV_SIZES[4]
+	}
+
+	// Check plain decode baseline when even the best tree yields low tokens/round.
+	if g.plain_samples < DFLASH2_GOV_WARM_SAMPLES && g.slots[best_slot].samples >= DFLASH2_GOV_WARM_SAMPLES + 1 &&
+	   g.slots[best_slot].ema_tok < DFLASH2_GOV_PLAIN_CHECK_TOK {
+		return 0
+	}
+	if g.plain_samples >= DFLASH2_GOV_WARM_SAMPLES && g.plain_ema_ns > 0 {
+		plain_rate := 1.0 / g.plain_ema_ns
+		if best_rate < plain_rate * 0.99 {
+			pause := min(max(g.backoff, 1), DFLASH2_GOV_MAX_BACKOFF)
+			g.pause_left = max(pause - 1, 0)
+			g.probe = g.pause_left == 0
+			g.backoff = min(pause * 2, DFLASH2_GOV_MAX_BACKOFF)
+			return 0
+		}
+	}
+	return DFLASH2_GOV_SIZES[best_slot]
+}
+
+@(private)
+lfm3_dflash2_gov_record_plain :: proc(g: ^LFM3_DFlash2_Governor, ns: f64) {
+	if ns <= 0 {
+		return
+	}
+	if g.plain_samples < DFLASH2_GOV_WARM_SAMPLES {
+		g.plain_ema_ns = ns if g.plain_samples == 0 else min(g.plain_ema_ns, ns)
+		g.plain_samples += 1
+	} else {
+		g.plain_ema_ns += DFLASH2_GOV_EMA_ALPHA * (ns - g.plain_ema_ns)
+	}
+}
+
+@(private)
+lfm3_dflash2_gov_record_tree :: proc(g: ^LFM3_DFlash2_Governor, nodes, accepted, written: int, ns: f64) {
+	if ns <= 0 || written <= 0 {
+		return
+	}
+	slot := lfm3_dflash2_gov_slot(nodes)
+	if slot < 0 {
+		return
+	}
+	st := &g.slots[slot]
+	if st.samples == 0 {
+		st.ema_ns = ns
+		st.ema_tok = f64(written)
+		st.ema_acc = f64(accepted)
+	} else {
+		st.ema_ns += DFLASH2_GOV_EMA_ALPHA * (ns - st.ema_ns)
+		st.ema_tok += DFLASH2_GOV_EMA_ALPHA * (f64(written) - st.ema_tok)
+		st.ema_acc += DFLASH2_GOV_EMA_ALPHA * (f64(accepted) - st.ema_acc)
+	}
+	st.samples += 1
+	if g.plain_samples >= DFLASH2_GOV_WARM_SAMPLES && g.plain_ema_ns > 0 {
+		if (st.ema_tok / st.ema_ns) >= (1.0 / g.plain_ema_ns) * 0.99 {
+			g.backoff = 1
+		}
+	} else {
+		g.backoff = 1
+	}
+}
 
 // LFM3_Vk_DFlash2_State owns the DFlash2 draft engine, target tree-verify
 // state, prefill tap capture buffer, and round statistics for one LFM3 Vulkan
@@ -21,6 +211,7 @@ LFM3_Vk_DFlash2_State :: struct {
 	prefill_taps_cap: int,
 	tree_nodes:       int,
 	stats:            Spec_Stats,
+	governor:         LFM3_DFlash2_Governor,
 	tree:             DFlash2_Tree,
 }
 
@@ -72,6 +263,7 @@ lfm3_vk_dflash2_init :: proc(
 
 	state.draft_file = draft_file
 	state.tree_nodes = tree_nodes
+	lfm3_dflash2_gov_reset(&state.governor)
 	defer if failure != "" {
 		lfm3_vk_dflash2_destroy(state)
 	}
@@ -147,6 +339,7 @@ lfm3_vk_dflash2_prefill :: proc(
 		return .Pipeline_Failed
 	}
 	s.stats = {}
+	lfm3_dflash2_gov_reset(&s.governor)
 
 	chunk_cap := min(len(prompt), ex.max_batch)
 	if chunk_cap <= 0 {
@@ -219,7 +412,9 @@ lfm3_vk_dflash2_round :: proc(
 	if len(out_tokens) < DFLASH2_MAX_BLOCK {
 		max_nodes = min(max_nodes, len(out_tokens) - 1)
 	}
-	if max_nodes <= 0 {
+	round_start := time.tick_now()
+	active_nodes := lfm3_dflash2_gov_choose(&s.governor, max_nodes) if max_nodes > 0 else 0
+	if active_nodes <= 0 {
 		capture := pos < s.drafter.max_seq &&
 			len(s.weights.cfg.target_layer_ids) > 0 &&
 			s.tree_state.accepted_taps_buf.handle != 0
@@ -233,19 +428,26 @@ lfm3_vk_dflash2_round :: proc(
 		if f_err != .None {
 			return 0, false, f_err
 		}
-		if capture && !dflash2_vk_inject(&s.drafter, s.tree_state.accepted_taps_buf, pos, 1) {
+		if capture && !dflash2_vk_inject(&s.drafter, s.tree_state.accepted_taps_buf, pos, 1, wait = false) {
 			return 0, false, .Pipeline_Failed
 		}
 		next := lfm3_vk_dflash2_pick_token(logits, sampler, history)
+		if capture && dflash2_vk_wait_all(&s.drafter) != .None {
+			return 0, false, .Pipeline_Failed
+		}
 		if next < 0 {
 			return 0, false, .Invalid_Argument
 		}
 		out_tokens[0] = next
+		hit_stop = lfm3_vk_is_stop_token(next, stop_ids)
+		if !hit_stop && max_nodes > 0 {
+			lfm3_dflash2_gov_record_plain(&s.governor, f64(time.tick_since(round_start)))
+		}
 		spec_stats_record(&s.stats, 0, {committed_len = 1})
-		return 1, lfm3_vk_is_stop_token(next, stop_ids), .None
+		return 1, hit_stop, .None
 	}
 
-	if !dflash2_vk_draft(&s.drafter, anchor_token, pos, max_nodes, &s.tree) {
+	if !dflash2_vk_draft(&s.drafter, anchor_token, pos, active_nodes, &s.tree) {
 		return 0, false, .Pipeline_Failed
 	}
 
@@ -270,6 +472,7 @@ lfm3_vk_dflash2_round :: proc(
 	if !hit_stop {
 		out_tokens[res.accepted_count] = res.bonus_token
 		hit_stop = lfm3_vk_is_stop_token(res.bonus_token, stop_ids)
+		lfm3_dflash2_gov_record_tree(&s.governor, active_nodes, accepted, written, f64(time.tick_since(round_start)))
 	}
 
 	spec_stats_record(&s.stats, max(s.tree.count - 1, 0), {

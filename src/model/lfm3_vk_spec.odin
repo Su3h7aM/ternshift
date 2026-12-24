@@ -1216,7 +1216,6 @@ lfm3_vk_spec_restore_conv :: proc(
 	if command_err != .None {
 		return command_err
 	}
-	lfm3_vk_spec_barrier_to_transfer(&command)
 	for layer, index in ex.layers {
 		if layer.kind != .ShortConv {
 			continue

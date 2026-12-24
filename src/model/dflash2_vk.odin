@@ -69,6 +69,7 @@ DFlash2_Vk_Engine :: struct {
 	gemm8_gate_up:    [tensor.DType]string,
 	gemm16_gate_up:   [tensor.DType]string,
 	gemv_m:           [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
+	gemv_m_lds:       [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 
 	caches:     []DFlash2_Vk_Cache,
 	conv_bases: []DFlash2_Vk_Conv_Base,
@@ -907,6 +908,13 @@ dflash2_vk_kernels :: proc(eng: ^DFlash2_Vk_Engine, dtype: tensor.DType) -> vk.V
 			eng.gemv_m[dtype][index + 2] = dflash2_vk_pipeline(eng, shader, 3, 6) or_return
 		}
 	}
+	for shader, index in VK_GEMV_M_LDS[dtype] {
+		if shader != "" {
+			if key, lds_err := dflash2_vk_pipeline(eng, shader, 3, 6); lds_err == .None {
+				eng.gemv_m_lds[dtype][index + 2] = key
+			}
+		}
+	}
 	return .None
 }
 
@@ -1223,6 +1231,10 @@ dflash2_vk_project_raw_cmd :: proc(
 	plan, groups := lfm3_vk_dense_plan({dtype = dtype, rows = rows, cols = cols})
 	if tokens > 1 {
 		params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, u32(tokens), 0}
+		if cols % 256 == 0 && rows >= 1024 && eng.gemv_m_lds[dtype][tokens] != "" {
+			lds_groups := u32((rows + VK_GEMV_M_LDS_ROWS - 1) / VK_GEMV_M_LDS_ROWS)
+			return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m_lds[dtype][tokens]], ranges[:], params[:], int(lds_groups), barrier = barrier)
+		}
 		return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m[dtype][tokens]], ranges[:], params[:], int(groups), barrier = barrier)
 	}
 	params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, plan.reserved[0], 0}

@@ -19,6 +19,79 @@ test_dflash2_vk_draft_slice_layers_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, dflash2_vk_draft_slice_layers(16), vk.MAX_LAYERS_PER_SUBMIT)
 }
 
+@(test)
+test_lfm3_dflash2_governor_starts_small_and_adapts :: proc(t: ^testing.T) {
+	g: LFM3_DFlash2_Governor
+	lfm3_dflash2_gov_reset(&g)
+
+	// Starts at 4 nodes (M=5, LDS GEMV-M) even when max_nodes=15.
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 4)
+	lfm3_dflash2_gov_record_tree(&g, 4, 2, 3, 15.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 4)
+	lfm3_dflash2_gov_record_tree(&g, 4, 2, 3, 15.0e6)
+
+	// Modest acceptance (~2.0) probes 2 and 3, never widens to 7 or 15.
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 2)
+	lfm3_dflash2_gov_record_tree(&g, 2, 1, 2, 12.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 3)
+	lfm3_dflash2_gov_record_tree(&g, 3, 1, 2, 13.5e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 4)
+
+	// High acceptance saturating 4 unlocks 7, and saturating 7 faster unlocks 15.
+	lfm3_dflash2_gov_reset(&g)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 4)
+	lfm3_dflash2_gov_record_tree(&g, 4, 3, 4, 16.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 4)
+	lfm3_dflash2_gov_record_tree(&g, 4, 3, 4, 16.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 7)
+	lfm3_dflash2_gov_record_tree(&g, 7, 5, 6, 21.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 15)
+	lfm3_dflash2_gov_record_tree(&g, 15, 5, 6, 31.5e6)
+	// 15 loses in tok/s, so governor stays on 7.
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 7)
+
+	// Respects small max_nodes caps.
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 1), 1)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 0), 0)
+}
+
+@(test)
+test_lfm3_dflash2_governor_backs_off_when_losing :: proc(t: ^testing.T) {
+	g: LFM3_DFlash2_Governor
+	lfm3_dflash2_gov_reset(&g)
+
+	for _ in 0 ..< DFLASH2_GOV_WARM_SAMPLES {
+		n := lfm3_dflash2_gov_choose(&g, 15)
+		testing.expect_value(t, n, 4)
+		lfm3_dflash2_gov_record_tree(&g, n, 0, 1, 16.0e6)
+	}
+	// Probes 2 and 3.
+	n := lfm3_dflash2_gov_choose(&g, 15)
+	testing.expect_value(t, n, 2)
+	lfm3_dflash2_gov_record_tree(&g, n, 0, 1, 12.0e6)
+	n = lfm3_dflash2_gov_choose(&g, 15)
+	testing.expect_value(t, n, 3)
+	lfm3_dflash2_gov_record_tree(&g, n, 0, 1, 14.0e6)
+
+	// Picks cheapest (2) until enough samples trigger plain baseline measurement.
+	for _ in 0 ..< 2 {
+		n = lfm3_dflash2_gov_choose(&g, 15)
+		testing.expect_value(t, n, 2)
+		lfm3_dflash2_gov_record_tree(&g, n, 0, 1, 12.0e6)
+	}
+	for _ in 0 ..< DFLASH2_GOV_WARM_SAMPLES {
+		testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 0)
+		lfm3_dflash2_gov_record_plain(&g, 6.8e6)
+	}
+	// Pause 1, probe 2, pause 2, probe 2.
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 0)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 2)
+	lfm3_dflash2_gov_record_tree(&g, 2, 0, 1, 12.0e6)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 0)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 0)
+	testing.expect_value(t, lfm3_dflash2_gov_choose(&g, 15), 2)
+}
+
 @(private)
 dflash2_find_draft_model :: proc() -> string {
 	if !modeldir.ENABLED {
