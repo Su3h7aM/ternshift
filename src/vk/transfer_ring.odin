@@ -117,7 +117,7 @@ transfer_ring_submit :: proc(
 	metrics_cmd_begin(ctx, command^, ring.queue != ctx.queue, .Promotion)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(slot*ring.slot_bytes),
-		dstOffset = vulkan.DeviceSize(offset),
+		dstOffset = vulkan.DeviceSize(dst.base+offset),
 		size = vulkan.DeviceSize(bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
@@ -377,7 +377,7 @@ transfer_stream_submit :: proc(
 	metrics_cmd_begin(ctx, command^, stream.queue != ctx.queue, phase)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(u64(slot)*stream.slot_bytes),
-		dstOffset = vulkan.DeviceSize(dst_offset),
+		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size = vulkan.DeviceSize(copy_bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)

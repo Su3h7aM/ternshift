@@ -813,6 +813,10 @@ residency_shrink_to_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 		return 0
 	}
 	manager.vram_budget_bytes = new_vram_budget
+	return residency_set_slab_limit(manager, residency_total_for_budget(manager, new_vram_budget))
+}
+
+residency_total_for_budget :: proc(manager: ^Residency_Manager, new_vram_budget: u64) -> int {
 	reserved := saturating_add(manager.dense_bytes, manager.kv_ssm_bytes)
 	reserved = saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
 	available := u64(0)
@@ -833,7 +837,11 @@ residency_shrink_to_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 		fitting := available / manager.slab_bytes
 		total = int(min(u64(manager.layer_count * manager.expert_count), fitting))
 	}
-	total = min(total, len(manager.slabs))
+	return min(total, len(manager.slabs))
+}
+
+residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int) -> (freed: int) {
+	total := clamp(limit, 0, len(manager.slabs))
 	for slab, index in manager.slabs[:manager.used_slabs] {
 		if index >= total && residency_slab_upload_pending(manager, slab) {
 			total = index+1

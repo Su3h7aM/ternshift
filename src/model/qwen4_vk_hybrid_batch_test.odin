@@ -50,15 +50,75 @@ test_qwen4_batch_device_budget :: proc(t: ^testing.T) {
 		testing.expect_value(t, slots, QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS)
 		batch: Qwen4_Vk_Hybrid_Batch
 		actual := u64(slots)*executor.slab_stride
-		for spec in qwen4_vk_hybrid_batch_specs(&executor, &batch, executor.kv_initial_rows, true) {
+		for spec in qwen4_vk_hybrid_batch_specs(&executor, &batch, executor.kv_initial_rows, true, tokens) {
 			if spec.kind == .Device_Local || spec.kind == .Device_Mapped {
 				actual += u64(spec.elems)*size_of(f32)
 			}
 		}
-		reserve := qwen4_vk_hybrid_batch_device_bytes(&executor)
+		reserve := qwen4_vk_hybrid_batch_device_bytes_at(&executor, tokens)
+		testing.expect(t, qwen4_vk_hybrid_batch_device_bytes_at(&executor, tokens/2) < reserve)
 		testing.expect_value(t, reserve, actual + (8 << 20))
 		testing.expect(t, reserve < qwen4_vk_hybrid_batch_reserve_bytes(tokens))
 	}
+}
+
+@(test)
+test_qwen4_borrow_carve :: proc(t: ^testing.T) {
+	chunks := [?]vk.Buffer{{handle = 1, size = 1024}, {handle = 2, size = 768}}
+	slabs := [?]Qwen4_Vk_Hybrid_Slab{
+		{chunk = 0}, {chunk = 0, offset = 512}, {chunk = 1}, {chunk = 1, offset = 384},
+	}
+	sizes: [36]u64
+	sizes[0], sizes[2], sizes[35] = 200, 512, 500
+	windows, head, ok := qwen4_borrow_carve(chunks[:], slabs[:], sizes)
+	testing.expect(t, ok && head == 1)
+	for window, index in windows.buffers {
+		testing.expect_value(t, window.size, sizes[index])
+		if window.size == 0 {
+			continue
+		}
+		testing.expect(t, window.base%256 == 0 && window.vram_bytes == 0 && window.memory == 0)
+		testing.expect(t, window.base+window.size <= chunks[int(window.handle)-1].size)
+		testing.expect(t, window.handle != 1 || window.base >= 512)
+		for other in windows.buffers[:index] {
+			testing.expect(t, window.handle != other.handle || window.base >= other.base+other.size || other.base >= window.base+window.size)
+		}
+	}
+	sizes = {}
+	sizes[0] = 256
+	windows, head, ok = qwen4_borrow_carve(chunks[:], slabs[:], sizes, 384, 768)
+	testing.expect(t, ok && head == 2 && windows.buffers[0].base == 0)
+	windows, head, ok = qwen4_borrow_carve(chunks[:], slabs[:], sizes, 256, 768)
+	testing.expect(t, ok && head == 3 && windows.buffers[0].base == 512)
+	sizes[0] = 1025
+	_, _, ok = qwen4_borrow_carve(chunks[:], slabs[:], sizes)
+	testing.expect(t, !ok)
+}
+
+@(test)
+test_qwen4_borrow_slab_limit :: proc(t: ^testing.T) {
+	layout := Residency_Layout{expert_slab_bytes = 1024, total_experts = 4, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+4096}
+	manager: Residency_Manager
+	if !testing.expect(t, residency_manager_init(&manager, layout, 1, 4) == .None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	manager.promote_min_hits = 1
+	manager.promote_cooldown_steps = 0
+	for expert in 0 ..< 4 {
+		testing.expect_value(t, residency_record_access(&manager, 0, expert, u64(expert)), Residency_Access.Promoted)
+	}
+	testing.expect_value(t, residency_set_slab_limit(&manager, 2), 2)
+	testing.expect(t, manager.used_slabs == 2 && manager.total_slabs == 2)
+	testing.expect_value(t, manager.vram_budget_bytes, layout.vram_budget_bytes)
+	residency_set_slab_limit(&manager, residency_total_for_budget(&manager, manager.vram_budget_bytes))
+	testing.expect(t, manager.total_slabs == 4 && manager.used_slabs == 2)
+	executor := Qwen4_Vk_Hybrid_Executor{borrow_active = true, borrow_saved_slabs = 4, borrow_head_slabs = 2}
+	executor.residency = manager
+	executor.residency.vram_budget_bytes -= 1024
+	residency_set_slab_limit(&executor.residency, 2)
+	qwen4_vk_hybrid_borrow_restore(&executor)
+	testing.expect(t, !executor.borrow_active && executor.residency.total_slabs == 3)
 }
 
 @(test)

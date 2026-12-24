@@ -1597,6 +1597,7 @@ qwen4_vk_decode_graph_run :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
 	pos: int, compute_logits, argmax: bool,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
 	qwen4_vk_decode_graph_wait(executor) or_return
 	qwen4_vk_decode_graph_init(executor) or_return
 	qwen4_vk_hybrid_poll_promotions(executor) or_return

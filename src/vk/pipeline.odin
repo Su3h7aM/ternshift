@@ -480,7 +480,7 @@ resolve_buffer_range :: proc(range: Buffer_Range, caps: Device_Caps) -> (size: u
 		return 0, .Buffer_Too_Small
 	}
 	alignment := caps.min_storage_buffer_offset_alignment
-	if alignment != 0 && range.offset % alignment != 0 {
+	if alignment != 0 && (range.buffer.base+range.offset) % alignment != 0 {
 		return 0, .Misaligned_Buffer_Offset
 	}
 	size = range.size
@@ -544,7 +544,7 @@ prepare_descriptor_infos :: proc(
 		}
 		infos[index] = vulkan.DescriptorBufferInfo {
 			buffer = range.buffer.handle,
-			offset = vulkan.DeviceSize(range.offset),
+			offset = vulkan.DeviceSize(range.buffer.base+range.offset),
 			range  = vulkan.DeviceSize(size),
 		}
 	}

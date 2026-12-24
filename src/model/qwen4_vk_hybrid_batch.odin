@@ -3,6 +3,7 @@ package model
 import "core:math"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:slice"
 import "core:sync"
 import "core:thread"
@@ -81,6 +82,14 @@ qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool, budget: u64 = 0) 
 // qwen4_vk_hybrid_prefill_chunk is the largest batch a caller should hand to
 // `qwen4_vk_hybrid_forward_batch` on this executor.
 qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
+	if !executor.ctx.low_priority && qwen4_vk_hybrid_tight_vram(executor.plan_budget_bytes) &&
+	   len(executor.slabs) > 0 && os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) != "0" {
+		return QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	}
+	return qwen4_vk_hybrid_resident_chunk(executor)
+}
+
+qwen4_vk_hybrid_resident_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
 	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority, executor.plan_budget_bytes)
 }
 QWEN4_BALANCED_PREFILL_ROWS :: 128
@@ -372,6 +381,7 @@ QWEN4_VK_HYBRID_BATCH_DENSE_SLOTS :: 4
 
 @(private)
 Qwen4_Vk_Hybrid_Batch :: struct {
+	borrowed: bool,
 	allocator:   mem.Allocator,
 	state:       ^Qwen4_State,
 	max_seq:     int,
@@ -610,7 +620,7 @@ qwen4_vk_hybrid_batch_range :: proc(buffer: ^vk.Buffer, offset: u64, size: u64) 
 
 @(private)
 qwen4_vk_hybrid_batch_whole :: proc(buffer: ^vk.Buffer) -> vk.Buffer_Range {
-	return vk.Buffer_Range{buffer = buffer}
+	return vk.Buffer_Range{buffer = buffer, size = buffer.size}
 }
 
 // qwen4_vk_hybrid_batch_res_read_plan returns the source byte offset, byte
@@ -805,13 +815,15 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 			&batch.moe_sw_b, &batch.ones_b, &batch.score_b, &batch.offload_scratch,
 			&batch.offload_staging,
 			&batch.router_logits_b, &batch.router_ids_b, &batch.router_weights_b,
+			&batch.list_b, &batch.combine_routes_b, &batch.combine_shared_b, &batch.row_ids_b, &batch.grouped_tiles,
 		}
 		for &buffer in buffers {
+			if buffer.handle == 0 || (batch.borrowed && buffer.kind == .Device_Local) {
+				continue
+			}
+			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, buffer.size)
 			vk.destroy_buffer(&executor.ctx, buffer)
 		}
-		vk.destroy_buffer(&executor.ctx, &batch.list_b)
-		vk.destroy_buffer(&executor.ctx, &batch.combine_routes_b)
-		vk.destroy_buffer(&executor.ctx, &batch.combine_shared_b)
 		for &pipeline in batch.gemv_m_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -848,8 +860,6 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.indexed_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
-		vk.destroy_buffer(&executor.ctx, &batch.grouped_tiles)
-		vk.destroy_buffer(&executor.ctx, &batch.row_ids_b)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
@@ -904,6 +914,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.output_gemv_b, allocator, loc)
 	free(batch, allocator, loc)
 	executor.batch = nil
+	qwen4_vk_hybrid_borrow_restore(executor)
 }
 
 // Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params mirrors the push constants of
@@ -1225,9 +1236,9 @@ qwen4_vk_hybrid_batch_specs :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	capacity: int,
 	gpu_router: bool,
+	max_tok: int,
 ) -> [35]Qwen4_Vk_Hybrid_Buffer_Spec {
 	cfg := &executor.weights.cfg
-	max_tok := qwen4_vk_hybrid_prefill_chunk(executor)
 	width := cfg.embedding_length
 	streams := cfg.hc_count
 	hidden := streams*width
@@ -1308,16 +1319,145 @@ qwen4_vk_hybrid_batch_specs :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_batch_device_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
+qwen4_vk_hybrid_batch_device_bytes_at :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> u64 {
 	batch: Qwen4_Vk_Hybrid_Batch
 	total := u64(8 << 20)
-	for spec in qwen4_vk_hybrid_batch_specs(executor, &batch, executor.kv_initial_rows, true) {
+	for spec in qwen4_vk_hybrid_batch_specs(executor, &batch, executor.kv_initial_rows, true, tokens) {
 		if spec.kind == .Device_Local || spec.kind == .Device_Mapped {
 			total = saturating_add(total, u64(spec.elems)*size_of(f32))
 		}
 	}
 	slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes)
 	return saturating_add(total, u64(slots)*executor.slab_stride)
+}
+
+Qwen4_Borrow_Windows :: struct {
+	tokens: int,
+	buffers: [36]vk.Buffer,
+}
+
+qwen4_borrow_carve :: proc(
+	chunks: []vk.Buffer, slabs: []Qwen4_Vk_Hybrid_Slab, sizes: [36]u64,
+	residual_row_bytes: u64 = 0, residual_limit: u64 = 0,
+) -> (windows: Qwen4_Borrow_Windows, head: int, ok: bool) {
+	remaining := sizes
+	head = len(slabs)
+	for {
+		largest := 0
+		for size, index in remaining {
+			if size > remaining[largest] {
+				largest = index
+			}
+		}
+		size := remaining[largest]
+		if size == 0 {
+			return windows, head, true
+		}
+		remaining[largest] = 0
+		for chunk := len(chunks)-1; chunk >= 0; chunk -= 1 {
+			owner := chunks[chunk]
+			end := owner.size
+			for window in windows.buffers {
+				if window.size > 0 && window.handle == owner.handle {
+					end = min(end, window.base)
+				}
+			}
+			if largest == 0 && residual_limit != 0 {
+				end = min(end, residual_limit)
+			}
+			if size > end {
+				continue
+			}
+			base := (end-size) &~ u64(255)
+			if largest == 0 && residual_row_bytes != 0 {
+				base -= base%residual_row_bytes
+				for base%256 != 0 {
+					base -= residual_row_bytes
+				}
+			}
+			windows.buffers[largest] = vk.Buffer{handle = owner.handle, kind = .Device_Local, base = base, size = size}
+			for head > 0 {
+				slab := slabs[head-1]
+				if slab.chunk < chunk || (slab.chunk == chunk && head < len(slabs) &&
+				   slabs[head].chunk == chunk && slabs[head].offset <= base) {
+					break
+				}
+				head -= 1
+			}
+			break
+		}
+		if windows.buffers[largest].size == 0 {
+			return {}, 0, false
+		}
+	}
+}
+
+qwen4_vk_hybrid_borrow_restore :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	if !executor.borrow_active {
+		return
+	}
+	manager := &executor.residency
+	residency_set_slab_limit(manager, min(executor.borrow_saved_slabs, residency_total_for_budget(manager, manager.vram_budget_bytes)))
+	executor.borrow_active = false
+	executor.borrow_saved_slabs = 0
+	executor.borrow_head_slabs = 0
+	executor.borrow_windows = {}
+}
+
+qwen4_vk_hybrid_slab_borrow_release :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	if executor == nil || !executor.borrow_active {
+		return .None
+	}
+	qwen4_vk_hybrid_batch_wait_pending(executor) or_return
+	qwen4_vk_hybrid_drain_promotions(executor) or_return
+	qwen4_vk_hybrid_batch_destroy(executor)
+	return .None
+}
+
+qwen4_vk_hybrid_slab_borrow_acquire :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, chunk_tokens: int,
+) -> (acquired: bool, err: Qwen4_Vk_Hybrid_Error) {
+	if executor.borrow_active {
+		return true, .None
+	}
+	bind := &executor.trunk_bind
+	probe: Qwen4_Vk_Hybrid_Batch
+	specs := qwen4_vk_hybrid_batch_specs(executor, &probe, bind.max_seq, qwen4_router_on_gpu(executor.router_mode), chunk_tokens)
+	sizes: [36]u64
+	for spec, index in specs {
+		if spec.buffer != nil && spec.kind == .Device_Local {
+			sizes[index] = u64(spec.elems)*size_of(f32)
+		}
+	}
+	sizes[len(specs)] = u64(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes))*executor.slab_stride
+	row_bytes := sizes[0]/u64(chunk_tokens)
+	windows, head, fits := qwen4_borrow_carve(
+		executor.slab_pool, executor.slabs, sizes, row_bytes, u64(executor.ctx.caps.max_storage_buffer_range),
+	)
+	if !fits {
+		return false, .None
+	}
+	qwen4_vk_hybrid_wait_pending(executor) or_return
+	qwen4_vk_hybrid_drain_promotions(executor) or_return
+	manager := &executor.residency
+	saved := manager.total_slabs
+	head = min(saved, head)
+	residency_set_slab_limit(manager, head)
+	if manager.total_slabs > head {
+		residency_set_slab_limit(manager, saved)
+		return false, .None
+	}
+	qwen4_vk_hybrid_batch_destroy(executor)
+	executor.borrow_active = true
+	executor.borrow_saved_slabs = saved
+	executor.borrow_head_slabs = head
+	executor.borrow_windows = windows
+	executor.borrow_windows.tokens = chunk_tokens
+	if build_err := qwen4_vk_hybrid_batch_ensure(executor, bind.state, borrowed = true); build_err != .None {
+		qwen4_vk_hybrid_borrow_restore(executor)
+		return false, build_err
+	}
+	return true, .None
 }
 
 @(private)
@@ -1327,22 +1467,24 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	state: ^Qwen4_State,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
-	max_tok := qwen4_vk_hybrid_prefill_chunk(executor)
+	max_tok := executor.borrow_windows.tokens if batch.borrowed else qwen4_vk_hybrid_resident_chunk(executor)
 	batch.max_tokens = max_tok
 	batch.has_ple = len(cfg.ple.layers) > 0
 	width := cfg.embedding_length
 	hidden := cfg.hc_count*width
 	q_dim := cfg.head_count*cfg.key_length
 	dev := vk.Buffer_Kind.Device_Local
-	specs := qwen4_vk_hybrid_batch_specs(executor, batch, executor.trunk_bind.max_seq, qwen4_router_on_gpu(executor.router_mode))
-	for spec in specs {
+	specs := qwen4_vk_hybrid_batch_specs(executor, batch, executor.trunk_bind.max_seq, qwen4_router_on_gpu(executor.router_mode), max_tok)
+	for spec, index in specs {
 		if spec.buffer == nil {
 			continue
 		}
 		if spec.elems <= 0 {
 			return .Invalid_Argument
 		}
-		if err := qwen4_vk_hybrid_create_buffer(executor, spec.buffer, u64(spec.elems)*size_of(f32), spec.kind); err != .None {
+		if batch.borrowed && spec.kind == .Device_Local {
+			spec.buffer^ = executor.borrow_windows.buffers[index]
+		} else if err := qwen4_vk_hybrid_create_buffer(executor, spec.buffer, u64(spec.elems)*size_of(f32), spec.kind); err != .None {
 			return err
 		}
 	}
@@ -1392,7 +1534,9 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		slots := int(QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES/executor.slab_stride)
 		slots = clamp(slots, 1, QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS)
 		scratch_slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes)
-		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, u64(scratch_slots)*executor.slab_stride, dev); err != .None {
+		if batch.borrowed {
+			batch.offload_scratch = executor.borrow_windows.buffers[len(specs)]
+		} else if err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, u64(scratch_slots)*executor.slab_stride, dev); err != .None {
 			scratch_slots = 1
 			if fallback_err := qwen4_vk_hybrid_create_buffer(executor, &batch.offload_scratch, executor.slab_stride, dev); fallback_err != .None {
 				return fallback_err
@@ -2141,9 +2285,13 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
 	loc := #caller_location,
+	borrowed := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if executor == nil || state == nil {
 		return .Invalid_Argument
+	}
+	if !borrowed {
+		qwen4_vk_hybrid_slab_borrow_release(executor) or_return
 	}
 	bind := &executor.trunk_bind
 	// The workspace is sized for the physical KV capacity, not the logical
@@ -2154,12 +2302,16 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	   executor.batch.bind_conv == bind.conv.handle && executor.batch.bind_k == bind.k_cache.handle {
 		return .None
 	}
+	if borrowed && executor.batch != nil {
+		qwen4_vk_hybrid_slab_borrow_release(executor) or_return
+	}
 	qwen4_vk_hybrid_batch_destroy(executor, loc)
 	batch := new(Qwen4_Vk_Hybrid_Batch, executor.allocator, loc)
 	if batch == nil {
 		return .Out_Of_Memory
 	}
 	batch.allocator = executor.allocator
+	batch.borrowed = executor.borrow_active
 	batch.state = state
 	batch.max_seq = bind.max_seq
 	executor.batch = batch
@@ -3943,7 +4095,11 @@ qwen4_vk_hybrid_batch_gather_bucket_rows :: proc(
 	for start := 0; start < len(entries); start += len(regions) {
 		part := entries[start:min(start+len(regions), len(entries))]
 		for entry, index in part {
-			regions[index] = {vulkan.DeviceSize(entry.token_idx)*row_bytes, vulkan.DeviceSize(start+index)*row_bytes, row_bytes}
+			regions[index] = {
+				vulkan.DeviceSize(src_buf.base)+vulkan.DeviceSize(entry.token_idx)*row_bytes,
+				vulkan.DeviceSize(batch.moe_in_b.base)+vulkan.DeviceSize(start+index)*row_bytes,
+				row_bytes,
+			}
 		}
 		vulkan.CmdCopyBuffer(command.buffer, src_buf.handle, batch.moe_in_b.handle, u32(len(part)), &regions[0])
 	}
@@ -5728,6 +5884,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	route_count := tokens*cfg.expert_used_count
 	moe.batched_resident = executor.batched_experts && len(batch.batched_sets) > 0 &&
+		(!batch.borrowed || tokens <= qwen4_vk_hybrid_resident_chunk(executor)) &&
 		!qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
 		route_count <= len(batch.batched_slabs) &&
 		((mode == .Verify && layer_data.routed_batch != .None) || layer_data.routed_batch == .IQ)
@@ -6629,7 +6786,17 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, start_pos+len(tokens), start_pos); grow_err != .None {
 		return nil, grow_err
 	}
-	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state); ensure_err != .None {
+	borrowed := false
+	if len(tokens) > 512 && all_logits == nil && max_chunk_tokens > 512 &&
+	   qwen4_vk_hybrid_prefill_chunk(executor) > qwen4_vk_hybrid_resident_chunk(executor) {
+		for candidate in ([?]int{2048, 1024}) {
+			borrowed = qwen4_vk_hybrid_slab_borrow_acquire(executor, candidate) or_return
+			if borrowed {
+				break
+			}
+		}
+	}
+	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state, borrowed = borrowed); ensure_err != .None {
 		return nil, ensure_err
 	}
 	work_scratch := scratch
@@ -6700,8 +6867,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		if use_mtp {
 			pair_count := min(count, len(tokens)-offset-1)
 			if pair_count > 0 {
+				residual := batch.res_b
+				row_bytes := u64(weights.cfg.hc_count*weights.cfg.embedding_length)*size_of(f32)
+				first_row := int(residual.base/row_bytes)
+				residual.size += residual.base
+				residual.base = 0
 				if err := qwen4_mtp_vk_prefill_kv_gpu(
-					executor.mtp_prefill, &batch.res_b, 0,
+					executor.mtp_prefill, &residual, first_row,
 					tokens[offset+1:offset+1+pair_count], weights.token_embd, start_pos+offset,
 				); err != .None {
 					executor.mtp_prefill.err = err

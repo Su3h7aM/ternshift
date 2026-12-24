@@ -96,6 +96,7 @@ Buffer_Kind :: enum u8 {
 // A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
 // memory is persistently mapped, which is true for every kind except Device_Local.
 Buffer :: struct {
+	base:   u64,
 	handle: vulkan.Buffer,
 	memory: vulkan.DeviceMemory,
 	size:   u64,
@@ -206,7 +207,7 @@ create_buffer :: proc(
 
 // Unmaps, frees and destroys a buffer. Consuming a zeroed buffer is a no-op.
 destroy_buffer :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
-	if buffer == nil || buffer.handle == 0 || submission_wait_failed(ctx) {
+	if buffer == nil || buffer.base != 0 || buffer.handle == 0 || submission_wait_failed(ctx) {
 		return
 	}
 	if buffer.mapped != nil {
@@ -335,8 +336,8 @@ copy_buffer_range :: proc(
 	vulkan.CmdPipelineBarrier(command, {.ALL_COMMANDS}, {.TRANSFER}, {}, 1, &before, 0, nil, 0, nil)
 
 	region := vulkan.BufferCopy {
-		srcOffset = vulkan.DeviceSize(src_offset),
-		dstOffset = vulkan.DeviceSize(dst_offset),
+		srcOffset = vulkan.DeviceSize(src.base+src_offset),
+		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
 	vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)

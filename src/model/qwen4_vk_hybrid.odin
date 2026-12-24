@@ -912,6 +912,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	layers:            []Qwen4_Vk_Hybrid_Layer,
 	slabs:             []Qwen4_Vk_Hybrid_Slab,
 	slab_pool:         []vk.Buffer,
+	borrow_active:     bool,
+	borrow_saved_slabs: int,
+	borrow_head_slabs: int,
+	borrow_windows:    Qwen4_Borrow_Windows,
 	using scratch_layout: Qwen4_Slab_Layout,
 	transfer_staging:  vk.Buffer,
 	transfer_capacity: int,
@@ -3463,6 +3467,7 @@ qwen4_vk_hybrid_forward_token :: proc(
 	pos: int,
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
+	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
 	if executor != nil && executor.trunk_enabled {
 		return qwen4_vk_hybrid_forward_token_gpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
 	}
@@ -3997,6 +4002,7 @@ qwen4_vk_hybrid_kv_row_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64
 // released chunk must be dropped by the caller. The GPU must be idle.
 @(private)
 qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, budget: u64) -> (freed_chunks: int, err: Qwen4_Vk_Hybrid_Error) {
+	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
 	manager := &executor.residency
 	// The manager also records the smaller budget so later promotions never
 	// re-grow past it; it evicts occupants above the new bound.
@@ -4167,10 +4173,10 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(executor.max_seq, options.kv_initial_rows, plan_budget)
 		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment)
 		state_bytes = initial_bytes
-		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes(executor))
+		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes_at(executor, qwen4_vk_hybrid_resident_chunk(executor)))
 		snapshot := sizes[.Recurrent].bytes + 2*sizes[.Conv].bytes + sizes[.Ple_Conv].bytes
 		reserved = saturating_add(reserved, snapshot)
-		slots := u64(weights.cfg.expert_used_count*qwen4_vk_hybrid_prefill_chunk(executor))
+		slots := u64(weights.cfg.expert_used_count*qwen4_vk_hybrid_resident_chunk(executor))
 		reserved = saturating_add(reserved, slots*u64(qwen4_vk_hybrid_slot_stride(&weights.cfg))*size_of(f32))
 	}
 	router_env, router_env_found := os.lookup_env("TERNSHIFT_QWEN4_GPU_ROUTER", context.temp_allocator)
@@ -4870,7 +4876,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	verify_slots := cfg.expert_used_count*QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
 	batched_slots := verify_slots
 	if executor.trunk_enabled && qwen4_vk_hybrid_iq_batch_supported(executor) {
-		batched_slots = cfg.expert_used_count*qwen4_vk_hybrid_prefill_chunk(executor)
+		batched_slots = cfg.expert_used_count*qwen4_vk_hybrid_resident_chunk(executor)
 	}
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
@@ -7096,7 +7102,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// pool also absorbs that; the dense trunk and the initial caches already
 	// fit, so this never fails the growth itself.
 	if delta > 0 && !executor.slab_limit_pinned {
-		tokens := qwen4_vk_hybrid_prefill_chunk(executor)
+		tokens := qwen4_vk_hybrid_resident_chunk(executor)
 		initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
 		scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
 		extra_words := max(scores+list-initial_scores-initial_list, 0)
@@ -7457,8 +7463,8 @@ qwen4_vk_hybrid_cmd_copy_raw :: proc(
 	size: u64,
 ) {
 	region := vulkan.BufferCopy{
-		srcOffset = vulkan.DeviceSize(src_offset),
-		dstOffset = vulkan.DeviceSize(dst_offset),
+		srcOffset = vulkan.DeviceSize(src.base+src_offset),
+		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
 	vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
@@ -8027,7 +8033,7 @@ qwen4_vk_upload_rope :: proc(command: ^vk.Command, state: ^Qwen4_State, projecti
 		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), u32(row[3])}
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
-	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)
+	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(projection.base)+vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 }
 

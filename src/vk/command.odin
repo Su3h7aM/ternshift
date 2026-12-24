@@ -206,7 +206,7 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 	if slot != nil {
 		metrics_dispatch_start(command, slot, 0)
 	}
-	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(offset))
+	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
 	if slot != nil {
 		metrics_dispatch_end(command, slot)
 	}
@@ -250,7 +250,7 @@ cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64
 	info := vulkan.ConditionalRenderingBeginInfoEXT {
 		sType  = .CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 		buffer = predicate.handle,
-		offset = vulkan.DeviceSize(offset),
+		offset = vulkan.DeviceSize(predicate.base+offset),
 	}
 	vulkan.CmdBeginConditionalRenderingEXT(command.buffer, &info)
 }
@@ -367,11 +367,11 @@ cmd_fill_buffer :: proc(
 	if offset == buffer.size {
 		return .None
 	}
-	fill_size := vulkan.DeviceSize(vulkan.WHOLE_SIZE)
+	fill_size := vulkan.DeviceSize(buffer.size-offset)
 	if size != 0 {
 		fill_size = vulkan.DeviceSize(size)
 	}
-	vulkan.CmdFillBuffer(command.buffer, buffer.handle, vulkan.DeviceSize(offset), fill_size, value)
+	vulkan.CmdFillBuffer(command.buffer, buffer.handle, vulkan.DeviceSize(buffer.base+offset), fill_size, value)
 	return .None
 }
 
