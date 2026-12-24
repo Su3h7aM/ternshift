@@ -39,7 +39,7 @@ tensor_view_row_bytes :: proc(view: Tensor_View) -> int {
 // f32-aligned; only F32 views whose byte length is a whole number of words are
 // accepted, and the result borrows `view.data`.
 tensor_view_f32 :: proc(view: Tensor_View) -> ([]f32, bool) {
-	if view.dtype != .F32 || len(view.data) % size_of(f32) != 0 {
+	if view.dtype != .F32 || len(view.data) == 0 || len(view.data) % size_of(f32) != 0 {
 		return nil, false
 	}
 	count := len(view.data) / size_of(f32)
@@ -137,12 +137,26 @@ Tensor_View_Error :: enum {
 // overflowing extent, a row that is not a whole number of quantized blocks, an
 // unmapped payload, or a byte size that disagrees with the dtype's block layout.
 @(private)
-tensor_view_build :: proc(file: ^gguf.File, info: ^gguf.Tensor, max_dims: int) -> (Tensor_View, Tensor_View_Error) {
+tensor_view_build :: proc(file: ^gguf.File, info: ^gguf.Tensor, max_dims: int) -> (result: Tensor_View, failure: Tensor_View_Error) {
 	ensure(file != nil, "file must not be nil")
+	view := tensor_view_layout(info, max_dims) or_return
+	data, mapped := gguf.tensor_bytes(file, info)
+	if !mapped {
+		return {}, .Unmapped
+	}
+	view.data = data
+	return view, .None
+}
+
+@(private)
+tensor_view_layout :: proc(info: ^gguf.Tensor, max_dims: int) -> (Tensor_View, Tensor_View_Error) {
 	ensure(info != nil, "tensor info must not be nil")
 	dtype, supported := dtype_from_ggml(info.type)
 	if !supported {
 		return {}, .Invalid_Type
+	}
+	if int(info.n_dims) > len(info.dims) {
+		return {}, .Invalid_Shape
 	}
 	dims := gguf.tensor_dims(info)
 	if len(dims) == 0 || len(dims) > max_dims {
@@ -162,12 +176,56 @@ tensor_view_build :: proc(file: ^gguf.File, info: ^gguf.Tensor, max_dims: int) -
 	if cols % tensor.dtype_block_elements(dtype) != 0 || rows > max(int) / cols {
 		return {}, .Invalid_Shape
 	}
-	data, mapped := gguf.tensor_bytes(file, info)
-	if !mapped {
-		return {}, .Unmapped
-	}
-	if len(data) != tensor.dtype_byte_size(dtype, rows * cols) {
+	blocks := rows * cols / tensor.dtype_block_elements(dtype)
+	block_bytes := tensor.dtype_block_bytes(dtype)
+	if blocks > max(int) / block_bytes || info.nbytes != u64(blocks * block_bytes) {
 		return {}, .Invalid_Shape
 	}
-	return Tensor_View{info = info, data = data, dtype = dtype, rows = rows, cols = cols}, .None
+	return Tensor_View{info = info, dtype = dtype, rows = rows, cols = cols}, .None
+}
+
+@(private)
+tensor_view_selective :: proc(file: ^gguf.File, info: ^gguf.Tensor, mapping: ^[]u8) -> (result: Tensor_View, failure: Tensor_View_Error) {
+	view := tensor_view_layout(info, 3) or_return
+	if data, mapped := gguf.tensor_bytes(file, info); mapped {
+		view.data = data
+		return view, .None
+	}
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+		if int(info.shard) >= len(file.shards) {
+			return {}, .Unmapped
+		}
+		shard := &file.shards[info.shard]
+		if shard.file == nil || shard.data_offset > shard.size || info.offset > shard.size - shard.data_offset {
+			return {}, .Unmapped
+		}
+		start := shard.data_offset + info.offset
+		prefix := start % 65536
+		data, err := gguf.map_shard_range(shard, start - prefix, prefix + info.nbytes)
+		if err == .None {
+			mapping^ = data
+			view.data = data[prefix:]
+			return view, .None
+		}
+	}
+	return {}, .Unmapped
+}
+
+@(private)
+tensor_view_cold_expert :: proc(file: ^gguf.File, info: ^gguf.Tensor, ref: ^Cold_Expert_Ref) -> (result: Tensor_View, failure: Tensor_View_Error) {
+	view := tensor_view_layout(info, 3) or_return
+	if info.n_dims != 3 || int(info.shard) >= len(file.shards) {
+		return {}, .Invalid_Shape
+	}
+	shard := &file.shards[info.shard]
+	if shard.data_offset > shard.size || info.offset > shard.size - shard.data_offset ||
+	   info.nbytes > shard.size - shard.data_offset - info.offset {
+		return {}, .Invalid_Shape
+	}
+	ref^ = {
+		file = file, shard = info.shard, tensor_offset = shard.data_offset + info.offset,
+		expert_count = int(info.dims[2]), expert_bytes = info.nbytes / info.dims[2],
+		dtype = view.dtype, rows = int(info.dims[1]), cols = view.cols,
+	}
+	return view, .None
 }

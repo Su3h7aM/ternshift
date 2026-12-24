@@ -100,6 +100,13 @@ Qwen4_Mtp_Mode :: enum {
 // Qwen4_Load_Options tunes what the loader retains.
 Qwen4_Load_Options :: struct {
 	mtp: Qwen4_Mtp_Mode,
+	cold_experts: bool,
+}
+
+@(private)
+Qwen4_Load_State :: struct {
+	count: int,
+	mappings: [][]u8,
 }
 
 // Qwen4_Ple_Config is the per-layer embedding geometry. Every slice is owned by
@@ -309,6 +316,7 @@ Qwen4_Block_Weights :: struct {
 	ffn_gate_exps:      Tensor_View,
 	ffn_up_exps:        Tensor_View,
 	ffn_down_exps:      Tensor_View,
+	cold_experts:       [3]Cold_Expert_Ref,
 	ffn_gate_shexp:     Tensor_View,
 	ffn_up_shexp:       Tensor_View,
 	ffn_down_shexp:     Tensor_View,
@@ -373,6 +381,7 @@ Qwen4_Block_Weights :: struct {
 // `blocks`, `cfg` slices and the MTP views are the only state owned here;
 // `qwen4_weights_destroy` releases them and never touches the file.
 Qwen4_Weights :: struct {
+	dense_mappings: [][]u8,
 	allocator:      mem.Allocator,
 	cfg:            Qwen4_Config,
 	file:           ^gguf.File,
@@ -1008,7 +1017,18 @@ qwen4_weights_load :: proc(
 	}
 	built.cfg = cfg
 
-	loaded := 0
+	loaded: Qwen4_Load_State
+	if options.cold_experts {
+		for &shard in file.shards {
+			gguf.enable_direct_io(&shard)
+		}
+		mappings, alloc_err := make([][]u8, gguf.tensor_count(file), allocator, loc)
+		if alloc_err != nil {
+			return {}, .Out_Of_Memory
+		}
+		built.dense_mappings = mappings
+		loaded.mappings = mappings
+	}
 	emb := cfg.embedding_length
 
 	built.token_embd = qwen4_top_tensor(file, &loaded, "token_embd.weight", 0, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
@@ -1026,14 +1046,14 @@ qwen4_weights_load :: proc(
 	}
 	built.blocks = blocks
 	for layer in 0 ..< cfg.trunk_block_count {
-		if block_err := qwen4_load_block(file, &built.cfg, &loaded, layer, &built.blocks[layer]); block_err != .None {
+		if block_err := qwen4_load_block_state(file, &built.cfg, &loaded, layer, &built.blocks[layer]); block_err != .None {
 			return {}, block_err
 		}
 	}
 
 	has_mtp := cfg.nextn_predict_layers > 0
 	if has_mtp {
-		if err = qwen4_load_block(file, &built.cfg, &loaded, cfg.trunk_block_count, &built.mtp); err != .None {
+		if err = qwen4_load_block_state(file, &built.cfg, &loaded, cfg.trunk_block_count, &built.mtp); err != .None {
 			return {}, err
 		}
 		if options.mtp == .Validate {
@@ -1048,7 +1068,7 @@ qwen4_weights_load :: proc(
 		QWEN4_PLE_TABLE_NAME,
 		cfg.ple.embedding_length,
 		0,
-		&loaded,
+		&loaded.count,
 	)
 	if ple_err != .None {
 		return {}, ple_err
@@ -1061,7 +1081,7 @@ qwen4_weights_load :: proc(
 
 	total := gguf.tensor_count(file)
 	expected_count := QWEN4_TENSOR_COUNT if has_mtp else QWEN4_TENSOR_COUNT_NO_MTP
-	if loaded != total || total != expected_count {
+	if loaded.count != total || total != expected_count {
 		return {}, .Unexpected_Tensor_Count
 	}
 	built.tensor_count = total
@@ -1075,6 +1095,12 @@ qwen4_weights_destroy :: proc(weights: ^Qwen4_Weights, loc := #caller_location) 
 		return
 	}
 	allocator := weights.allocator
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+		for mapping in weights.dense_mappings {
+			gguf.unmap_read_only(mapping)
+		}
+	}
+	delete(weights.dense_mappings, allocator, loc)
 	qwen4_config_destroy(&weights.cfg, allocator, loc)
 	delete(weights.blocks, allocator, loc)
 	weights^ = {}
@@ -1086,6 +1112,19 @@ qwen4_load_block :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
 	loaded: ^int,
+	layer: int,
+	out: ^Qwen4_Block_Weights,
+) -> Qwen4_Error {
+	state := Qwen4_Load_State{count = loaded^}
+	defer loaded^ = state.count
+	return qwen4_load_block_state(file, cfg, &state, layer, out)
+}
+
+@(private)
+qwen4_load_block_state :: proc(
+	file: ^gguf.File,
+	cfg: ^Qwen4_Config,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1116,7 +1155,7 @@ qwen4_load_block :: proc(
 qwen4_load_common_block :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1128,9 +1167,16 @@ qwen4_load_common_block :: proc(
 
 	out.ffn_gate_inp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_inp.weight", exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_gate_inp_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_inp_shexp.weight", 1, emb, QWEN4_F32_DTYPES[:]) or_return
-	out.ffn_gate_exps = qwen4_block_tensor(file, layer, loaded, "ffn_gate_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
-	out.ffn_up_exps = qwen4_block_tensor(file, layer, loaded, "ffn_up_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
-	out.ffn_down_exps = qwen4_block_tensor(file, layer, loaded, "ffn_down_exps.weight", emb * exp, ff, QWEN4_PROJECTION_DTYPES[:]) or_return
+	out.ffn_gate_exps = qwen4_block_tensor(file, layer, loaded, "ffn_gate_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:], &out.cold_experts[0]) or_return
+	out.ffn_up_exps = qwen4_block_tensor(file, layer, loaded, "ffn_up_exps.weight", ff * exp, emb, QWEN4_PROJECTION_DTYPES[:], &out.cold_experts[1]) or_return
+	out.ffn_down_exps = qwen4_block_tensor(file, layer, loaded, "ffn_down_exps.weight", emb * exp, ff, QWEN4_PROJECTION_DTYPES[:], &out.cold_experts[2]) or_return
+	if loaded.mappings != nil {
+		for ref in out.cold_experts {
+			if ref.expert_count != exp {
+				return .Invalid_Tensor_Shape
+			}
+		}
+	}
 	out.ffn_gate_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_gate_shexp.weight", cfg.shared_ff_len, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_up_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_up_shexp.weight", cfg.shared_ff_len, emb, QWEN4_PROJECTION_DTYPES[:]) or_return
 	out.ffn_down_shexp = qwen4_block_tensor(file, layer, loaded, "ffn_down_shexp.weight", emb, cfg.shared_ff_len, QWEN4_PROJECTION_DTYPES[:]) or_return
@@ -1150,7 +1196,7 @@ qwen4_load_common_block :: proc(
 qwen4_load_recurrent_block :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1177,7 +1223,7 @@ qwen4_load_recurrent_block :: proc(
 qwen4_load_full_block :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1208,7 +1254,7 @@ qwen4_load_full_block :: proc(
 qwen4_load_ple_block :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1229,7 +1275,7 @@ qwen4_load_ple_block :: proc(
 qwen4_load_mtp_head :: proc(
 	file: ^gguf.File,
 	cfg: ^Qwen4_Config,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	layer: int,
 	out: ^Qwen4_Block_Weights,
 ) -> (err: Qwen4_Error) {
@@ -1251,12 +1297,12 @@ qwen4_load_mtp_head :: proc(
 @(private)
 qwen4_top_tensor :: proc(
 	file: ^gguf.File,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	name: string,
 	rows, cols: int,
 	dtypes: []tensor.DType,
 ) -> (Tensor_View, Qwen4_Error) {
-	view, view_err := qwen4_require_view(file, name)
+	view, view_err := qwen4_require_view(file, name, loaded)
 	if view_err != .None {
 		return {}, view_err
 	}
@@ -1269,7 +1315,7 @@ qwen4_top_tensor :: proc(
 	if shape_err := qwen4_expect_dtype(view, dtypes); shape_err != .None {
 		return view, shape_err
 	}
-	loaded^ += 1
+	loaded.count += 1
 	return view, .None
 }
 
@@ -1279,14 +1325,15 @@ qwen4_top_tensor :: proc(
 qwen4_block_tensor :: proc(
 	file: ^gguf.File,
 	layer: int,
-	loaded: ^int,
+	loaded: ^Qwen4_Load_State,
 	suffix: string,
 	rows, cols: int,
 	dtypes: []tensor.DType,
+	cold: ^Cold_Expert_Ref = nil,
 ) -> (Tensor_View, Qwen4_Error) {
 	buf: [QWEN4_TENSOR_NAME_BYTES]u8
 	name := fmt.bprintf(buf[:], "blk.%d.%s", layer, suffix)
-	view, view_err := qwen4_require_view(file, name)
+	view, view_err := qwen4_require_view(file, name, loaded, cold)
 	if view_err != .None {
 		return {}, view_err
 	}
@@ -1296,19 +1343,32 @@ qwen4_block_tensor :: proc(
 	if dtype_err := qwen4_expect_dtype(view, dtypes); dtype_err != .None {
 		return view, dtype_err
 	}
-	loaded^ += 1
+	loaded.count += 1
 	return view, .None
 }
 
 // qwen4_require_view maps a tensor by name through the shared checked builder
 // (rank `1..=QWEN4_MAX_TENSOR_DIMS`).
 @(private)
-qwen4_require_view :: proc(file: ^gguf.File, name: string) -> (Tensor_View, Qwen4_Error) {
+qwen4_require_view :: proc(file: ^gguf.File, name: string, loaded: ^Qwen4_Load_State = nil, cold: ^Cold_Expert_Ref = nil) -> (Tensor_View, Qwen4_Error) {
 	info, found := gguf.find_tensor(file, name)
 	if !found {
 		return {}, .Missing_Tensor
 	}
-	view, view_err := tensor_view_build(file, info, QWEN4_MAX_TENSOR_DIMS)
+	view: Tensor_View
+	view_err: Tensor_View_Error
+	if loaded != nil && loaded.mappings != nil {
+		if cold != nil {
+			view, view_err = tensor_view_cold_expert(file, info, cold)
+		} else {
+			if loaded.count >= len(loaded.mappings) {
+				return {}, .Unexpected_Tensor_Count
+			}
+			view, view_err = tensor_view_selective(file, info, &loaded.mappings[loaded.count])
+		}
+	} else {
+		view, view_err = tensor_view_build(file, info, QWEN4_MAX_TENSOR_DIMS)
+	}
 	switch view_err {
 	case .None:
 		return view, .None
