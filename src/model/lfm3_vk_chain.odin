@@ -219,7 +219,11 @@ lfm3_vk_chain_copy_conv :: proc(
 		}
 		offset += state.bytes
 	}
-	lfm3_vk_spec_barrier_from_transfer(command)
+	if restore {
+		lfm3_vk_spec_barrier_from_transfer(command)
+	} else {
+		lfm3_vk_spec_barrier_from_transfer_and_compute(command)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -430,10 +434,11 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		for step in 1 ..< chunk {
 			if checkpoint_conv {
 				lfm3_vk_chain_copy_conv(ex, chain, &command, step - 1, false)
+			} else {
+				// Publishes the previous step's argmax writes before the next
+				// step's indirect embed reads the candidate buffer.
+				vk.cmd_barrier_compute(&command)
 			}
-			// Publishes the previous step's argmax writes before the next
-			// step's indirect embed reads the candidate buffer.
-			vk.cmd_barrier_compute(&command)
 			if record_err := lfm3_vk_chain_record_step(
 				ex, chain, &command, start_pos + chunk_start + step, true, step,
 			); record_err != .None {

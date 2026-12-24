@@ -662,6 +662,29 @@ lfm3_vk_spec_barrier_from_transfer :: proc(command: ^vk.Command) {
 	)
 }
 
+// lfm3_vk_spec_barrier_from_transfer_and_compute publishes both preceding
+// transfer writes and compute writes before the next compute dispatch.
+@(private)
+lfm3_vk_spec_barrier_from_transfer_and_compute :: proc(command: ^vk.Command) {
+	barrier := vulkan.MemoryBarrier {
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer,
+		{.COMPUTE_SHADER, .TRANSFER},
+		{.COMPUTE_SHADER},
+		{},
+		1,
+		&barrier,
+		0,
+		nil,
+		0,
+		nil,
+	)
+}
+
 // lfm3_vk_spec_copy records one buffer-to-buffer region copy.
 @(private)
 lfm3_vk_spec_copy :: proc(
@@ -808,8 +831,7 @@ lfm3_vk_spec_record_verify :: proc(
 							layer.conv_state.offset,
 						)
 					}
-					lfm3_vk_spec_barrier_from_transfer(command)
-					vk.cmd_barrier_compute(command)
+					lfm3_vk_spec_barrier_from_transfer_and_compute(command)
 				}
 				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, m)
 			}
@@ -860,7 +882,8 @@ lfm3_vk_spec_record_verify :: proc(
 
 			lfm3_vk_dispatch_qk_norm(ex, command, layer, m, pos)
 			vk.cmd_barrier_compute(command)
-			if pos + 1 >= LFM3_VK_ATTN_SPLIT_MIN_KEYS &&
+			split_min := LFM3_VK_ATTN_SWA_MIN_KEYS if layer.kind == .SWA_Attn else LFM3_VK_ATTN_SPLIT_MIN_KEYS
+			if pos + 1 >= split_min &&
 			   u32(m) <= ex.ctx.caps.max_compute_workgroup_count[2] &&
 			   lfm3_vk_attn_split_layer(ex, layer) {
 				lfm3_vk_dispatch_attn_split(ex, command, layer, pos, m)
@@ -1212,8 +1235,7 @@ lfm3_vk_spec_restore_conv :: proc(
 			spec.conv_offsets[index],
 		)
 	}
-	lfm3_vk_spec_barrier_from_transfer(&command)
-	vk.cmd_barrier_compute(&command)
+	lfm3_vk_spec_barrier_from_transfer_and_compute(&command)
 	for layer_index in 0 ..< len(ex.layers) {
 		layer := &ex.layers[layer_index]
 		if layer.kind != .ShortConv {

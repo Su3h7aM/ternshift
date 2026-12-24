@@ -2462,6 +2462,7 @@ test_lfm3_vk_attn_split_count :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	ex.ctx.caps.max_compute_workgroup_count = {65535, 65535, 65535}
 	// One split per LFM3_VK_ATTN_SPLIT_TARGET_KEYS keys while every partition stays resident.
+	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 512, 4), 8)
 	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 1024, 4), 16)
 	testing.expect_value(t, lfm3_vk_attn_split_count(&ex, 8192, 4), 128)
 	// Longer contexts lengthen the splits instead of exceeding LFM3_VK_ATTN_SPLIT_GROUPS.

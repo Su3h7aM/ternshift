@@ -904,7 +904,7 @@ Lfm3_Vk_Attn_Params :: struct #packed {
 }
 
 @(private)
-LFM3_VK_ATTN_SPLIT_MIN_KEYS :: 1024
+LFM3_VK_ATTN_SPLIT_MIN_KEYS :: 512
 @(private)
 LFM3_VK_ATTN_SPLIT_TARGET_KEYS :: 64
 @(private)

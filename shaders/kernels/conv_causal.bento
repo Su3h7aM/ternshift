@@ -19,6 +19,14 @@ import std;
 // Layouts (f32): weight [channels][L], history [1 + D][L-1][channels] (slot 0
 // the live history), taps [token][channels / tap_dim][L] from `taps_offset`
 // by `taps_stride`.
+//
+// Prefill tiling:
+// - When `dynamic` and every active channel in a 64-channel workgroup shares
+//   one tap group, the workgroup cooperatively stages `TILE_TOKENS` tokens of
+//   taps into shared memory once per tile instead of repeating global reads.
+// - Non-snapshot prefill tokens are processed in 4-token batches so 4 value
+//   loads are in flight per thread, with a register-only fast path for
+//   `length == 4` and unrolled `const for` loops for general `length <= 8`.
 
 const OUT_VALUES: u32 = 0;
 const OUT_DST: u32 = 1;
@@ -26,20 +34,22 @@ const OUT_DST_ADD: u32 = 2;
 
 // Longest supported kernel (the host checks length <= MAX_LENGTH).
 const MAX_LENGTH: u32 = 8;
+const TILE_TOKENS: u32 = 16;
+const GROUP_SIZE: u32 = 64;
 
 [[layout(.Std430)]]
 struct Params {
-	channels:      u32,
-	tokens:        u32,
-	length:        u32,
-	tap_dim:       u32,
-	out_mode:      u32,
-	value_offset:  u32,
-	value_stride:  u32,
-	taps_offset:   u32,
-	taps_stride:   u32,
-	dst_offset:    u32,
-	dst_stride:    u32,
+	channels:       u32,
+	tokens:         u32,
+	length:         u32,
+	tap_dim:        u32,
+	out_mode:       u32,
+	value_offset:   u32,
+	value_stride:   u32,
+	taps_offset:    u32,
+	taps_stride:    u32,
+	dst_offset:     u32,
+	dst_stride:     u32,
 	position:       u32,
 	rollback_depth: u32,
 }
@@ -53,69 +63,353 @@ struct Bindings {
 	[[storage(4)]]   dst:     [array; _]f32,
 }
 
+fn store_out(
+	pc: Params,
+	values: &storage [array; _]f32,
+	dst: &storage [array; _]f32,
+	token: u32,
+	channel: u32,
+	result: f32,
+) {
+	if pc.out_mode == OUT_VALUES {
+		values[pc.value_offset + token * pc.value_stride + channel] = result;
+	} else {
+		let out = pc.dst_offset + token * pc.dst_stride + channel;
+		let final_val = result;
+		if pc.out_mode == OUT_DST_ADD {
+			final_val += dst[out];
+		}
+		dst[out] = final_val;
+	}
+}
+
+fn step_len4(
+	value: f32,
+	k0: f32, k1: f32, k2: f32, k3: f32,
+	w0: &thread f32, w1: &thread f32, w2: &thread f32,
+	t0: f32, t1: f32, t2: f32, t3: f32,
+	dynamic: b32,
+	factor: f32,
+) -> f32 {
+	let sum = value * k3;
+	sum = std::fma(*w0, k0, sum);
+	sum = std::fma(*w1, k1, sum);
+	sum = std::fma(*w2, k2, sum);
+	if dynamic {
+		sum = std::fma(value, t0, sum);
+		sum = std::fma(*w2, t1, sum);
+		sum = std::fma(*w1, t2, sum);
+		sum = std::fma(*w0, t3, sum);
+	}
+	*w0 = *w1;
+	*w1 = *w2;
+	*w2 = value;
+	return (value + sum) * factor;
+}
+
+fn step_generic(
+	value: f32,
+	kernel: &thread [array; MAX_LENGTH]f32,
+	window: &thread [array; MAX_LENGTH]f32,
+	taps_buf: &thread [array; MAX_LENGTH]f32,
+	length: u32,
+	past: u32,
+	dynamic: b32,
+	factor: f32,
+) -> f32 {
+	let sum = value * (*kernel)[past];
+	const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
+		if j < past {
+			sum = std::fma((*window)[j], (*kernel)[j], sum);
+		}
+	}
+	if dynamic {
+		sum = std::fma(value, (*taps_buf)[0], sum);
+		const for let lag: u32 = 1; lag < MAX_LENGTH; lag += 1 {
+			if lag < length {
+				sum = std::fma((*window)[past - lag], (*taps_buf)[lag], sum);
+			}
+		}
+	}
+	const for let j: u32 = 0; j + 2 < MAX_LENGTH; j += 1 {
+		if j + 1 < past {
+			(*window)[j] = (*window)[j + 1];
+		}
+	}
+	if past > 0 {
+		(*window)[past - 1] = value;
+	}
+	return (value + sum) * factor;
+}
+
+fn load_taps_local(
+	taps: &storage [array; _]f32,
+	tile_taps: &workgroup [array; TILE_TOKENS * MAX_LENGTH]f32,
+	taps_offset: u32,
+	taps_stride: u32,
+	tap_head: u32,
+	token: u32,
+	local_t: u32,
+	length: u32,
+	use_tile_taps: b32,
+	out_taps: &thread [array; MAX_LENGTH]f32,
+) {
+	if use_tile_taps {
+		let base = local_t * length;
+		const for let lag: u32 = 0; lag < MAX_LENGTH; lag += 1 {
+			if lag < length {
+				(*out_taps)[lag] = (*tile_taps)[base + lag];
+			}
+		}
+	} else {
+		let base = taps_offset + token * taps_stride + tap_head;
+		const for let lag: u32 = 0; lag < MAX_LENGTH; lag += 1 {
+			if lag < length {
+				(*out_taps)[lag] = taps[base + lag];
+			}
+		}
+	}
+}
+
 [[stage(.Compute), workgroup_size(64)]]
-fn main(cs: Bindings) with (d: std::Dispatch) {
-	let channel = d.thread.id.x;
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let channels = cs.pc.channels;
-	thread if channel >= channels {
+	let tokens = cs.pc.tokens;
+	let length = cs.pc.length;
+	workgroup if channels == 0 || tokens == 0 || length == 0 {
 		return;
 	}
-	let length = cs.pc.length;
+
+	let tid = wg.thread.id.x;
+	let wg_first = wg.id.x * GROUP_SIZE;
+	let channel = wg_first + tid;
+	let active = channel < channels;
 	let past = length - 1;
 	let dynamic = cs.pc.tap_dim != 0;
 	let factor = std::inverse_sqrt(1.0 + ((length * (dynamic ? 2 : 1)) as f32));
+	let depth = cs.pc.rollback_depth;
+	let first_snapshot = tokens > depth ? tokens - depth : 0;
+
+	let wg_last = std::min(wg_first + GROUP_SIZE - 1, channels - 1);
+	let shared_taps = false;
+	workgroup if dynamic {
+		shared_taps = (wg_first / cs.pc.tap_dim) == (wg_last / cs.pc.tap_dim);
+	}
+	let use_tile_taps = dynamic && tokens > 1 && shared_taps;
+	let tile_taps: workgroup [array; TILE_TOKENS * MAX_LENGTH]f32;
+
+	let tap_head: u32 = 0;
+	let wg_tap_head: u32 = 0;
+	if dynamic {
+		wg_tap_head = (wg_first / cs.pc.tap_dim) * length;
+		if active {
+			tap_head = (channel / cs.pc.tap_dim) * length;
+		}
+	}
+
 	let kernel: [array; MAX_LENGTH]f32;
 	let window: [array; MAX_LENGTH]f32;
-	for let j: u32 = 0; j < length; j += 1 {
-		kernel[j] = cs.weight[channel * length + j];
+	const for let j: u32 = 0; j < MAX_LENGTH; j += 1 {
+		kernel[j] = 0.0;
+		window[j] = 0.0;
 	}
-	for let j: u32 = 0; j < past; j += 1 {
-		window[j] = cs.history[j * channels + channel];
-	}
-	let tap_head: u32 = 0;
-	if dynamic {
-		tap_head = (channel / cs.pc.tap_dim) * length;
-	}
-	let depth = cs.pc.rollback_depth;
-	let first_snapshot = cs.pc.tokens > depth ? cs.pc.tokens - depth : 0;
-	for let token: u32 = 0; token < cs.pc.tokens; token += 1 {
-		if depth != 0 && token >= first_snapshot {
-			let snapshot = (1 + (cs.pc.position + token) % depth) * past * channels + channel;
-			for let j: u32 = 0; j < past; j += 1 {
-				cs.history[snapshot + j * channels] = window[j];
-			}
-		}
-		let at = cs.pc.value_offset + token * cs.pc.value_stride + channel;
-		let value = cs.values[at];
-		let sum = value * kernel[past];
-		for let j: u32 = 0; j < past; j += 1 {
-			sum = std::fma(window[j], kernel[j], sum);
-		}
-		if dynamic {
-			let taps = cs.pc.taps_offset + token * cs.pc.taps_stride + tap_head;
-			sum = std::fma(value, cs.taps[taps], sum);
-			for let lag: u32 = 1; lag < length; lag += 1 {
-				sum = std::fma(window[past - lag], cs.taps[taps + lag], sum);
-			}
-		}
-		for let j: u32 = 0; j + 1 < past; j += 1 {
-			window[j] = window[j + 1];
-		}
-		if past > 0 {
-			window[past - 1] = value;
-		}
-		let result = (value + sum) * factor;
-		if cs.pc.out_mode == OUT_VALUES {
-			cs.values[at] = result;
+
+	let k0: f32 = 0.0;
+	let k1: f32 = 0.0;
+	let k2: f32 = 0.0;
+	let k3: f32 = 0.0;
+	let w0: f32 = 0.0;
+	let w1: f32 = 0.0;
+	let w2: f32 = 0.0;
+
+	let len4 = length == 4;
+	if active {
+		if len4 {
+			let kb = channel * 4;
+			k0 = cs.weight[kb];
+			k1 = cs.weight[kb + 1];
+			k2 = cs.weight[kb + 2];
+			k3 = cs.weight[kb + 3];
+			w0 = cs.history[channel];
+			w1 = cs.history[channels + channel];
+			w2 = cs.history[2 * channels + channel];
 		} else {
-			let out = cs.pc.dst_offset + token * cs.pc.dst_stride + channel;
-			if cs.pc.out_mode == OUT_DST_ADD {
-				result += cs.dst[out];
+			let kb = channel * length;
+			const for let j: u32 = 0; j < MAX_LENGTH; j += 1 {
+				if j < length {
+					kernel[j] = cs.weight[kb + j];
+				}
 			}
-			cs.dst[out] = result;
+			const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
+				if j < past {
+					window[j] = cs.history[j * channels + channel];
+				}
+			}
 		}
 	}
-	for let j: u32 = 0; j < past; j += 1 {
-		cs.history[j * channels + channel] = window[j];
+
+	let v_base = cs.pc.value_offset + channel;
+	let v_stride = cs.pc.value_stride;
+	let t_off = cs.pc.taps_offset;
+	let t_stride = cs.pc.taps_stride;
+
+	workgroup for let tile_base: u32 = 0; tile_base < tokens; tile_base += TILE_TOKENS {
+		let tile_end = std::min(tile_base + TILE_TOKENS, tokens);
+		let tile_count = tile_end - tile_base;
+
+		workgroup if use_tile_taps {
+			let total = tile_count * length;
+			for let idx: u32 = tid; idx < total; idx += GROUP_SIZE {
+				let lt = idx / length;
+				let lag = idx - lt * length;
+				tile_taps[idx] = cs.taps[t_off + (tile_base + lt) * t_stride + wg_tap_head + lag];
+			}
+			std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		}
+
+		if active {
+			let token = tile_base;
+			let batch_end = std::min(tile_end, first_snapshot);
+
+			workgroup if len4 {
+				// 4-token register-pipelined prefill batch (no snapshots).
+				for ; token + 4 <= batch_end; token += 4 {
+					let local_t = token - tile_base;
+					let a0 = v_base + token * v_stride;
+					let v0 = cs.values[a0];
+					let v1 = cs.values[a0 + v_stride];
+					let v2 = cs.values[a0 + 2 * v_stride];
+					let v3 = cs.values[a0 + 3 * v_stride];
+
+					let t0: [array; 4]f32;
+					let t1: [array; 4]f32;
+					let t2: [array; 4]f32;
+					let t3: [array; 4]f32;
+					if dynamic {
+						if use_tile_taps {
+							let tb = local_t * 4;
+							const for let u: u32 = 0; u < 4; u += 1 {
+								t0[u] = tile_taps[tb + u];
+								t1[u] = tile_taps[tb + 4 + u];
+								t2[u] = tile_taps[tb + 8 + u];
+								t3[u] = tile_taps[tb + 12 + u];
+							}
+						} else {
+							let tb = t_off + token * t_stride + tap_head;
+							const for let u: u32 = 0; u < 4; u += 1 {
+								t0[u] = cs.taps[tb + u];
+								t1[u] = cs.taps[tb + t_stride + u];
+								t2[u] = cs.taps[tb + 2 * t_stride + u];
+								t3[u] = cs.taps[tb + 3 * t_stride + u];
+							}
+						}
+					}
+
+					let r0 = step_len4(v0, k0, k1, k2, k3, &w0, &w1, &w2, t0[0], t0[1], t0[2], t0[3], dynamic, factor);
+					let r1 = step_len4(v1, k0, k1, k2, k3, &w0, &w1, &w2, t1[0], t1[1], t1[2], t1[3], dynamic, factor);
+					let r2 = step_len4(v2, k0, k1, k2, k3, &w0, &w1, &w2, t2[0], t2[1], t2[2], t2[3], dynamic, factor);
+					let r3 = step_len4(v3, k0, k1, k2, k3, &w0, &w1, &w2, t3[0], t3[1], t3[2], t3[3], dynamic, factor);
+
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, r0);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, r1);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, r2);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, r3);
+				}
+
+				for ; token < tile_end; token += 1 {
+					if depth != 0 && token >= first_snapshot {
+						let snapshot = (1 + (cs.pc.position + token) % depth) * 3 * channels + channel;
+						cs.history[snapshot] = w0;
+						cs.history[snapshot + channels] = w1;
+						cs.history[snapshot + 2 * channels] = w2;
+					}
+					let val = cs.values[v_base + token * v_stride];
+					let t: [array; 4]f32;
+					if dynamic {
+						if use_tile_taps {
+							let tb = (token - tile_base) * 4;
+							t[0] = tile_taps[tb];
+							t[1] = tile_taps[tb + 1];
+							t[2] = tile_taps[tb + 2];
+							t[3] = tile_taps[tb + 3];
+						} else {
+							let tb = t_off + token * t_stride + tap_head;
+							t[0] = cs.taps[tb];
+							t[1] = cs.taps[tb + 1];
+							t[2] = cs.taps[tb + 2];
+							t[3] = cs.taps[tb + 3];
+						}
+					}
+					let res = step_len4(val, k0, k1, k2, k3, &w0, &w1, &w2, t[0], t[1], t[2], t[3], dynamic, factor);
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, res);
+				}
+			} else {
+				let tb0: [array; MAX_LENGTH]f32;
+				let tb1: [array; MAX_LENGTH]f32;
+				let tb2: [array; MAX_LENGTH]f32;
+				let tb3: [array; MAX_LENGTH]f32;
+
+				for ; token + 4 <= batch_end; token += 4 {
+					let local_t = token - tile_base;
+					let a0 = v_base + token * v_stride;
+					let v0 = cs.values[a0];
+					let v1 = cs.values[a0 + v_stride];
+					let v2 = cs.values[a0 + 2 * v_stride];
+					let v3 = cs.values[a0 + 3 * v_stride];
+
+					if dynamic {
+						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, local_t, length, use_tile_taps, &tb0);
+						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 1, local_t + 1, length, use_tile_taps, &tb1);
+						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 2, local_t + 2, length, use_tile_taps, &tb2);
+						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token + 3, local_t + 3, length, use_tile_taps, &tb3);
+					}
+
+					let r0 = step_generic(v0, &kernel, &window, &tb0, length, past, dynamic, factor);
+					let r1 = step_generic(v1, &kernel, &window, &tb1, length, past, dynamic, factor);
+					let r2 = step_generic(v2, &kernel, &window, &tb2, length, past, dynamic, factor);
+					let r3 = step_generic(v3, &kernel, &window, &tb3, length, past, dynamic, factor);
+
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, r0);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 1, channel, r1);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 2, channel, r2);
+					store_out(cs.pc, &cs.values, &cs.dst, token + 3, channel, r3);
+				}
+
+				for ; token < tile_end; token += 1 {
+					if depth != 0 && token >= first_snapshot {
+						let snapshot = (1 + (cs.pc.position + token) % depth) * past * channels + channel;
+						const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
+							if j < past {
+								cs.history[snapshot + j * channels] = window[j];
+							}
+						}
+					}
+					let val = cs.values[v_base + token * v_stride];
+					if dynamic {
+						load_taps_local(&cs.taps, &tile_taps, t_off, t_stride, tap_head, token, token - tile_base, length, use_tile_taps, &tb0);
+					}
+					let res = step_generic(val, &kernel, &window, &tb0, length, past, dynamic, factor);
+					store_out(cs.pc, &cs.values, &cs.dst, token, channel, res);
+				}
+			}
+		}
+
+		workgroup if use_tile_taps && tile_end < tokens {
+			std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		}
+	}
+
+	if active {
+		if len4 {
+			cs.history[channel] = w0;
+			cs.history[channels + channel] = w1;
+			cs.history[2 * channels + channel] = w2;
+		} else {
+			const for let j: u32 = 0; j + 1 < MAX_LENGTH; j += 1 {
+				if j < past {
+					cs.history[j * channels + channel] = window[j];
+				}
+			}
+		}
 	}
 }

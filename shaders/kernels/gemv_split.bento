@@ -218,21 +218,33 @@ fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let grid: workgroup [array; 16]u32;
 	let portable = subgroups::SubgroupSpec.Mode == .Portable;
 	const if SplitGemvSpec.Format == .Q4_K {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, true, portable);
 	} else const if SplitGemvSpec.Format == .Q5_K {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, true, portable);
 	} else const if SplitGemvSpec.Format == .Q8_0 {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q8_0, quant_decode::Q8_0_BLOCK_BYTES, true, portable);
 	} else const if SplitGemvSpec.Format == .Q6_K {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, true, portable);
 	} else const if SplitGemvSpec.Format == .BF16 {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .BF16, quant_decode::BF16_SLICE_BYTES, false, portable);
 	} else const if SplitGemvSpec.Format == .IQ4_XS {
+		let grid: workgroup [array; 16]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ4_XS, quant_decode::IQ4_XS_BLOCK_BYTES, false, portable);
+	} else const if SplitGemvSpec.Format == .IQ3_XXS {
+		let grid: workgroup [array; 256]u32;
+		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ3_XXS, quant_decode::IQ3_XXS_BLOCK_BYTES, false, portable);
+	} else const if SplitGemvSpec.Format == .IQ2_S {
+		let grid: workgroup [array; 593]u32;
+		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .IQ2_S, quant_decode::IQ2_S_BLOCK_BYTES, false, portable);
 	} else {
+		let grid: workgroup [array; 1]u32;
 		run(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &grid, .F32, quant_decode::F32_SLICE_BYTES, false, portable);
 	}
 }

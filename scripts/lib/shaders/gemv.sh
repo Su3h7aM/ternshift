@@ -24,7 +24,7 @@ for format in "${QUANT_FORMATS[@]}"; do
   [[ "$format" != F32 ]] || link_gemv qwen4_gemv_f32 "$format" Dense
 done
 
-for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS; do
+for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ2_S; do
   split_entry=main
   [[ $format =~ ^Q[45]_K$ ]] && split_entry=aligned_k
   link_spv_variants "gemv_split_${format,,}" --entry="$split_entry" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R6" \
