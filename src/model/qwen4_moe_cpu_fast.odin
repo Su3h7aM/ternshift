@@ -14,12 +14,12 @@ import tensor "../tensor"
 //
 // The runners here restructure that work around the streaming cost instead:
 //
-//   - `qwen4_moe_cpu_run_decode` handles one token. The missed experts are one
-//     dispatch: six or more misses assign one expert per worker, fewer misses
-//     tile the fused gate+up rows and then the down rows across every worker so
-//     no core idles. Each worker accumulates into its own cache-line aligned
-//     partial for the whole-expert path. The tiled path writes disjoint output
-//     rows during the down projection.
+//   - `qwen4_moe_cpu_run_decode` handles one token. When multiple workers are
+//     available and `expert_swiglu` can stage the missed experts, gate+up rows
+//     are flattened in 4-row tile units and then down rows are split across
+//     every worker so no core idles on odd miss counts and all workers stream
+//     each expert cooperatively. Single-threaded runs (or misses beyond the
+//     staging capacity) run one whole expert per worker in a single dispatch.
 //   - `qwen4_moe_cpu_run_buckets` handles a prefill or MTP verification batch.
 //     Each CPU bucket gathers its tokens and streams the expert's weights once
 //     for the whole bucket, then scatters the weighted result per token.
@@ -36,9 +36,9 @@ import tensor "../tensor"
 // per-worker accumulation buffers. Two workers must never write one line.
 QWEN4_MOE_CPU_CACHE_LINE :: 64
 
-// QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN is the missed-expert count at which the
-// decode path gives one whole expert to each worker in a single dispatch.
-// Below it the experts are tiled so every worker still streams rows.
+// QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN is kept for callers inspecting the legacy
+// threshold; `qwen4_moe_cpu_decode` now uses balanced row-tiled dispatch on
+// multi-threaded pools whenever `expert_swiglu` covers the missed experts.
 QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN :: 6
 
 // QWEN4_MOE_CPU_BUCKET_TILE caps the per-worker token tile used when
@@ -164,7 +164,10 @@ qwen4_moe_cpu_scratch_init :: proc(
 	if warm_experts > max(int)/8 || warm_layers > max(int)/warm_experts {
 		return false
 	}
-	tiled_experts := min(max_experts, QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN-1)
+	// Always size expert_swiglu for max_experts so multi-threaded decode can
+	// use balanced row-tiled dispatch even at 6-8 misses without leaving cores
+	// idle (for Qwen4 ff=512, 8 experts is only 16 KiB).
+	tiled_experts := max_experts
 	if ff > max(int)/tiled_experts {
 		return false
 	}
@@ -394,6 +397,19 @@ qwen4_moe_cpu_run_decode :: proc(
 }
 
 @(private)
+qwen4_moe_cpu_use_single_dispatch :: proc(n_refs, threads, tiled_cap: int) -> bool {
+	if threads <= 1 {
+		return true
+	}
+	// Balanced row-tiled dispatch keeps every worker busy on all miss counts
+	// and streams each expert cooperatively across cores (measured faster than
+	// single dispatch on Zen 3 for both 4 and 8 threads, including exact
+	// multiples like m=4 and m=8). Fall back to single dispatch only when
+	// `expert_swiglu` cannot hold all missed experts.
+	return n_refs > tiled_cap
+}
+
+@(private)
 qwen4_moe_cpu_decode :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
 	block: ^Qwen4_Block_Weights,
@@ -460,7 +476,8 @@ qwen4_moe_cpu_decode :: proc(
 	if encode_err != .None {
 		return false
 	}
-	if len(refs) >= QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN {
+	tiled_cap := len(ws.expert_swiglu)/ws.ff if ws.ff > 0 else 0
+	if qwen4_moe_cpu_use_single_dispatch(len(refs), ws.threads, tiled_cap) {
 		workers_used := qwen4_moe_cpu_run_decode_single(ws, block, x_row, refs, pool, had_down, down_block_size, down_signs, down_signs_after)
 		qwen4_moe_cpu_combine(ws, out, workers_used)
 	} else {
@@ -930,10 +947,13 @@ qwen4_moe_cpu_run_decode_single :: proc(
 }
 
 // qwen4_moe_cpu_run_decode_tiled spreads the fused gate+up rows and then the
-// down rows of up to five missed experts across every worker, in two
-// dispatches. Vulkan decode can encode each finished SwiGLU row into a
-// separate worker's scratch between dispatches. The down dispatch then reads
-// those encodings while writing only its own projection and accumulation rows.
+// down rows of tiled missed experts across every worker, in two dispatches.
+// Gate+up rows are flattened across experts in 4-row tile units so odd miss
+// counts (e.g. 3, 5, 6 or 7 misses on 4 threads) balance evenly across workers
+// instead of leaving threads idle. Vulkan decode can encode finished SwiGLU
+// rows into separate workers' scratches between dispatches; the down dispatch
+// reads those encodings while writing only its own projection and accumulation
+// rows.
 @(private)
 qwen4_moe_cpu_run_decode_tiled :: proc(
 	ws: ^Qwen4_Moe_Cpu_Scratch,
@@ -948,24 +968,22 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 	down_signs: []f32 = nil,
 	down_signs_after := false,
 ) {
-	// Enough row parts that every worker has one, but never more parts than
-	// the expert has hidden rows.
-	split := 1
-	if len(refs) > 0 {
-		split = (ws.threads+len(refs)-1)/len(refs)
-	}
-	split = clamp(split, 1, ws.ff)
-
-	units := len(refs)*split
-	slots := min(units, ws.threads)
+	// Split total gate+up rows in 4-row tile units so every worker receives a
+	// balanced slice of full AVX2 row tiles across experts (e.g. 5 misses on
+	// 4 cores gives 1.25 experts/core instead of 2 vs 1).
+	tile_rows := 4 if ws.ff%4 == 0 else 1
+	groups_per_expert := ws.ff/tile_rows
+	total_groups := len(refs)*groups_per_expert
+	slots := min(total_groups, ws.threads)
 	gate_job := Qwen4_Moe_Cpu_Gate_Job {
-		ws    = ws,
-		block = block,
-		x     = x,
-		refs  = refs,
-		units = units,
-		slots = slots,
-		split = split,
+		ws                = ws,
+		block             = block,
+		x                 = x,
+		refs              = refs,
+		tile_rows         = tile_rows,
+		groups_per_expert = groups_per_expert,
+		total_groups      = total_groups,
+		slots             = slots,
 	}
 	tensor.parallel_for(pool, slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
 
@@ -978,22 +996,25 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 
 	down_dtype := block.ffn_down_exps.dtype
 	down_kind, _ := cpu.activation_kind(down_dtype)
-	prepared := share_down_encoding && len(refs) <= ws.threads &&
-		ws.threads > 1 && down_kind != .None
-	if prepared {
-		for expert_slot in 0..<len(refs) {
+	// Only share down encodings when every expert has its own worker scratch;
+	// otherwise fallback mat_vec calls for un-prepared experts would overwrite
+	// a worker scratch that sibling threads are still reading concurrently.
+	prepared_count := 0
+	if share_down_encoding && len(refs) <= ws.threads && ws.threads > 1 && down_kind != .None {
+		prepared_count = len(refs)
+		for expert_slot in 0..<prepared_count {
 			source := ws.expert_swiglu[expert_slot*ws.ff:][:ws.ff]
 			cpu.mat_vec_prepare_pair(source, down_dtype, down_dtype, &ws.workers[expert_slot].scratch)
 		}
 	}
 
 	down_job := Qwen4_Moe_Cpu_Down_Job {
-		ws       = ws,
-		block    = block,
-		refs     = refs,
-		out      = out,
-		units    = ws.threads,
-		prepared = prepared,
+		ws             = ws,
+		block          = block,
+		refs           = refs,
+		out            = out,
+		units          = ws.threads,
+		prepared_count = prepared_count,
 	}
 	tensor.parallel_for(pool, ws.threads, rawptr(&down_job), qwen4_moe_cpu_down_body)
 }
@@ -1023,7 +1044,7 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 	ff := ws.ff
 	for slot in start..<end {
 		worker := &ws.workers[slot]
-		qwen4_moe_cpu_clear(worker.partial)
+		has_partial := false
 		for index := slot; index < len(job.refs); index += job.units {
 			ref := job.refs[index]
 			gate := qwen4_moe_cpu_expert_weight(job.block.ffn_gate_exps, ref.expert_id, 0, ff)
@@ -1038,49 +1059,61 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 			}
 			cpu.mat_vec(worker.down, down, worker.swiglu, &worker.scratch)
 			weight := ref.weight
-			for value, channel in worker.down {
-				worker.partial[channel] += weight*value
+			if !has_partial {
+				for value, channel in worker.down {
+					worker.partial[channel] = weight*value
+				}
+				has_partial = true
+			} else {
+				for value, channel in worker.down {
+					worker.partial[channel] += weight*value
+				}
 			}
+		}
+		if !has_partial {
+			qwen4_moe_cpu_clear(worker.partial)
 		}
 	}
 }
 
-// Qwen4_Moe_Cpu_Gate_Job is the first tiled dispatch: each unit owns one
-// `ff/split` row range of one expert's gate and up projections.
+// Qwen4_Moe_Cpu_Gate_Job is the first tiled dispatch: each slot owns a
+// contiguous range of 4-row gate+up tile groups across the flattened expert
+// rows.
 @(private)
 Qwen4_Moe_Cpu_Gate_Job :: struct {
-	ws:    ^Qwen4_Moe_Cpu_Scratch,
-	block: ^Qwen4_Block_Weights,
-	x:     []f32,
-	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
-	units: int,
-	slots: int,
-	split: int,
+	ws:                ^Qwen4_Moe_Cpu_Scratch,
+	block:             ^Qwen4_Block_Weights,
+	x:                 []f32,
+	refs:              []Qwen4_Moe_Cpu_Expert_Ref,
+	tile_rows:         int,
+	groups_per_expert: int,
+	total_groups:      int,
+	slots:             int,
 }
 
-// qwen4_moe_cpu_gate_body streams the gate and up rows of one expert range and
-// writes their SwiGLU product, so the second dispatch only has to stream down.
-// Slot `slot` of `slots` owns the contiguous unit range that splits `units`.
+// qwen4_moe_cpu_gate_body streams the gate and up rows of each slot's
+// flattened tile-group range and writes their SwiGLU product, so the second
+// dispatch only has to stream down.
 @(private)
 qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Moe_Cpu_Gate_Job)(user_data)
 	ws := job.ws
 	ff := ws.ff
+	gpe := job.groups_per_expert
+	tile_rows := job.tile_rows
 	for slot in start..<end {
-		unit_start, unit_count := qwen4_moe_cpu_row_split(job.units, slot, job.slots)
-		for unit in unit_start..<unit_start+unit_count {
-			if job.split <= 0 {
-				continue
-			}
-			expert_slot := unit/job.split
+		g_start, g_count := qwen4_moe_cpu_row_split(job.total_groups, slot, job.slots)
+		g_end := g_start + g_count
+		for g := g_start; g < g_end; {
+			expert_slot := g/gpe
 			if expert_slot >= len(job.refs) {
-				continue
+				break
 			}
-			part := unit%job.split
-			row_start, row_count := qwen4_moe_cpu_row_split(ff, part, job.split)
-			if row_count <= 0 {
-				continue
-			}
+			in_expert := g%gpe
+			take := min(g_end-g, gpe-in_expert)
+			row_start := in_expert*tile_rows
+			row_count := take*tile_rows
+			g += take
 			ref := job.refs[expert_slot]
 			gate := qwen4_moe_cpu_expert_weight(job.block.ffn_gate_exps, ref.expert_id, row_start, row_count)
 			up := qwen4_moe_cpu_expert_weight(job.block.ffn_up_exps, ref.expert_id, row_start, row_count)
@@ -1098,12 +1131,12 @@ qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 // contiguous `dim/units` range of output rows.
 @(private)
 Qwen4_Moe_Cpu_Down_Job :: struct {
-	ws:       ^Qwen4_Moe_Cpu_Scratch,
-	block:    ^Qwen4_Block_Weights,
-	refs:     []Qwen4_Moe_Cpu_Expert_Ref,
-	out:      []f32,
-	units:    int,
-	prepared: bool,
+	ws:             ^Qwen4_Moe_Cpu_Scratch,
+	block:          ^Qwen4_Block_Weights,
+	refs:           []Qwen4_Moe_Cpu_Expert_Ref,
+	out:            []f32,
+	units:          int,
+	prepared_count: int,
 }
 
 // qwen4_moe_cpu_down_body streams the down rows of every missed expert against
@@ -1122,26 +1155,35 @@ qwen4_moe_cpu_down_body :: proc(start, end, _: int, user_data: rawptr) {
 		worker := &ws.workers[unit]
 		buf := worker.down[:row_count]
 		partial := worker.partial[:row_count]
-		qwen4_moe_cpu_clear(partial)
+		has_partial := false
 		for &ref, expert_slot in job.refs {
 			down := qwen4_moe_cpu_expert_weight(job.block.ffn_down_exps, ref.expert_id, row_start, row_count)
 			if down.data == nil {
 				continue
 			}
 			source := ws.expert_swiglu[expert_slot*ff:][:ff]
-			if job.prepared {
+			if expert_slot < job.prepared_count {
 				cpu.mat_mul_prepared(buf, down, source, 1, &ws.workers[expert_slot].scratch)
 			} else {
 				cpu.mat_vec(buf, down, source, &worker.scratch)
 			}
 			weight := ref.weight
-			for value, channel in buf {
-				partial[channel] += weight*value
+			if !has_partial {
+				for value, channel in buf {
+					partial[channel] = weight*value
+				}
+				has_partial = true
+			} else {
+				for value, channel in buf {
+					partial[channel] += weight*value
+				}
 			}
 		}
-		out := job.out[row_start:][:row_count]
-		for value, channel in partial {
-			out[channel] += value
+		if has_partial {
+			out := job.out[row_start:][:row_count]
+			for value, channel in partial {
+				out[channel] += value
+			}
 		}
 	}
 }

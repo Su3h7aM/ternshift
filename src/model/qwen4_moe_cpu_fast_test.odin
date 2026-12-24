@@ -432,10 +432,26 @@ qwen4_moe_cpu_tiled_decode_uses_active_expert_slots :: proc(t: ^testing.T) {
 qwen4_moe_cpu_shared_down_encoding_matches_decode :: proc(t: ^testing.T) {
 	ids := []int{7, 5, 3, 0, 1}
 	weights := []f32{0.2, 0.3, 0.1, 0.15, 0.25}
-	for dtype in ([]tensor.DType{.Q4_K, .IQ3_XXS}) {
-		for threads in ([]int{2, 8}) {
+	for dtype in ([]tensor.DType{.Q4_K, .IQ3_XXS, .IQ4_XS}) {
+		for threads in ([]int{1, 2, 4, 8}) {
 			qwen4_moe_cpu_check_decode(t, dtype, 512, 512, 8, ids, weights, share_down_encoding = true, threads = threads)
 		}
+	}
+}
+
+@(test)
+qwen4_moe_cpu_dispatch_policy :: proc(t: ^testing.T) {
+	// Single-threaded runs never benefit from splitting into two dispatches.
+	for misses in 1..=8 {
+		testing.expect(t, qwen4_moe_cpu_use_single_dispatch(misses, 1, 8))
+	}
+	// Multi-threaded runs use balanced row-tiled dispatch whenever staging fits.
+	for threads in ([]int{2, 4, 8}) {
+		for misses in 1..=8 {
+			testing.expect(t, !qwen4_moe_cpu_use_single_dispatch(misses, threads, 8))
+		}
+		testing.expect(t, qwen4_moe_cpu_use_single_dispatch(6, threads, 5))
+		testing.expect(t, !qwen4_moe_cpu_use_single_dispatch(5, threads, 5))
 	}
 }
 
@@ -462,7 +478,7 @@ qwen4_moe_cpu_check_decode :: proc(
 		return
 	}
 	defer qwen4_moe_cpu_scratch_destroy(&workspace)
-	testing.expect_value(t, len(workspace.expert_swiglu), min(len(ids), QWEN4_MOE_CPU_SINGLE_DISPATCH_MIN-1)*ff)
+	testing.expect_value(t, len(workspace.expert_swiglu), len(ids)*ff)
 
 	pool: tensor.Thread_Pool
 	testing.expect_value(t, tensor.thread_pool_init(&pool, threads), tensor.Pool_Error.None)
