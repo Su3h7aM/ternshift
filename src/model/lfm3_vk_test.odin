@@ -2124,9 +2124,10 @@ test_lfm3_vk_in_proj_conv_plan :: proc(t: ^testing.T) {
 // test_lfm3_vk_in_proj_conv_parity pins the fused ShortConv in_proj + conv
 // decode kernel against the separate in_proj GEMV and conv dispatches it
 // replaces. Keep the RX 580 bitwise regression check. Across drivers the
-// fused and separate shaders can contract multiply-adds differently. Check
-// every greedy token and allow two FP32 rounding steps per layer and decode
-// step at the reference logits' scale.
+// fused and separate shaders (including factored aligned_k Q4_K scale/min
+// accumulation vs the fused ShortConv Q4_K kernel) can contract multiply-adds
+// differently. Check every greedy token and allow four FP32 rounding steps per
+// layer and decode step at the reference logits' scale.
 @(test)
 test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
@@ -2193,7 +2194,7 @@ test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 	for logit in runs[1] {
 		scale = max(scale, math.abs(logit))
 	}
-	tolerance := 2 * f32(STEPS*ex.cfg.block_count) * math.F32_EPSILON * scale
+	tolerance := 4 * f32(STEPS*ex.cfg.block_count) * math.F32_EPSILON * scale
 	testing.expectf(t, diff <= tolerance, "fused in_proj + conv diverged by %v (limit %v)", diff, tolerance)
 }
 
