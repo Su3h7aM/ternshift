@@ -1722,3 +1722,135 @@ qwen4_mtp_vk_batched_kv_prefill_matches_per_token :: proc(t: ^testing.T) {
 		testing.expectf(t, cosine >= 0.99999, "%s cosine %.8f", name, cosine)
 	}
 }
+
+@(test)
+test_qwen4_mtp_tight_vram_sizing_and_fallback :: proc(t: ^testing.T) {
+	dims := Qwen4_Mtp_Vk_Dims{
+		width         = 2048,
+		streams       = 4,
+		hidden        = 8192,
+		low_rank      = 64,
+		n_heads       = 16,
+		n_kv          = 2,
+		head_dim      = 256,
+		kv_dim        = 512,
+		rope_dim      = 64,
+		idx_heads     = 4,
+		idx_dim       = 128,
+		top_k         = 128,
+		kpool         = 4,
+		vocab         = 248320,
+		experts       = 256,
+		top_k_experts = 8,
+		ff            = 512,
+		shared_ff     = 512,
+	}
+	dtypes := [3]tensor.DType{.Q4_K, .Q4_K, .Q4_K}
+	single := qwen4_mtp_gpu_bank_layout(dims, dtypes, 1, 0)
+	testing.expect_value(t, single.count, 1)
+
+	// Fit bank clamps cleanly to available VRAM and falls back to 0 when < 1 expert fits.
+	testing.expect_value(t, qwen4_mtp_gpu_fit_bank(dims, dtypes, 0, 0, 100 << 20).count, 0)
+	testing.expect_value(t, qwen4_mtp_gpu_fit_bank(dims, dtypes, 64, 0, 0).count, 64)
+	testing.expect_value(t, qwen4_mtp_gpu_fit_bank(dims, dtypes, 64, 0, single.stride - 1).count, 0)
+	testing.expect_value(t, qwen4_mtp_gpu_fit_bank(dims, dtypes, 64, 0, single.stride * 12 + 1024).count, 12)
+	testing.expect_value(t, qwen4_mtp_gpu_fit_bank(dims, dtypes, 10, 0, single.stride * 64).count, 10)
+
+	// Tight budget (< 5 GiB) shrinks initial KV and batched KV prefill rows.
+	tight_budget := u64(3328) << 20
+	normal_budget := u64(8192) << 20
+	testing.expect_value(t, qwen4_mtp_kv_prefill_rows(0), QWEN4_MTP_KV_PREFILL_ROWS)
+	testing.expect_value(t, qwen4_mtp_kv_prefill_rows(normal_budget), QWEN4_MTP_KV_PREFILL_ROWS)
+	testing.expect_value(t, qwen4_mtp_kv_prefill_rows(tight_budget), QWEN4_MTP_KV_PREFILL_ROWS_TIGHT)
+	testing.expect_value(t, qwen4_mtp_vk_initial_capacity(32768, 0, normal_budget), QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
+	testing.expect_value(t, qwen4_mtp_vk_initial_capacity(32768, 0, tight_budget), 1024)
+	testing.expect_value(t, qwen4_mtp_vk_initial_capacity(256, 0, tight_budget), 256)
+
+	// Batched KV prefill scratch shrinks 4x under tight VRAM and stays below the old unaliased layout.
+	kv_full := qwen4_mtp_vk_kv_batch_bytes(dims, QWEN4_MTP_KV_PREFILL_ROWS)
+	kv_tight := qwen4_mtp_vk_kv_batch_bytes(dims, QWEN4_MTP_KV_PREFILL_ROWS_TIGHT)
+	testing.expect_value(t, qwen4_mtp_vk_kv_batch_bytes(dims, 0), u64(0))
+	testing.expect_value(t, kv_full, kv_tight * 4)
+	testing.expect(t, kv_tight < 4 << 20)
+
+	// Fixed-bytes accounting reflects KV rows, kv_batch rows, and GPU MoE overhead.
+	block: Qwen4_Block_Weights
+	block.ffn_gate_inp.dtype = .F32
+	fixed_cpu := qwen4_mtp_vk_fixed_device_bytes(dims, &block, 1024, false, 0, false)
+	fixed_gpu_no_kv := qwen4_mtp_vk_fixed_device_bytes(dims, &block, 1024, true, 0, true)
+	fixed_gpu_tight := qwen4_mtp_vk_fixed_device_bytes(dims, &block, 1024, true, QWEN4_MTP_KV_PREFILL_ROWS_TIGHT, true)
+	fixed_gpu_full := qwen4_mtp_vk_fixed_device_bytes(dims, &block, 4096, true, QWEN4_MTP_KV_PREFILL_ROWS, true)
+	testing.expect(t, fixed_cpu < fixed_gpu_no_kv)
+	testing.expect(t, fixed_gpu_no_kv < fixed_gpu_tight)
+	testing.expect(t, fixed_gpu_tight < fixed_gpu_full)
+	testing.expect(t, fixed_gpu_full - fixed_gpu_tight > 20 << 20)
+}
+
+@(test)
+test_qwen4_mtp_shared_reserve_tight_budget :: proc(t: ^testing.T) {
+	// Minimal valid synthetic block for reserve calculation (no Vulkan needed).
+	weights: Qwen4_Mtp_Weights
+	weights.cfg = Qwen4_Config{
+		embedding_length   = 256,
+		hc_count           = 4,
+		hc_low_rank        = 32,
+		head_count         = 4,
+		head_count_kv      = 2,
+		key_length         = 256,
+		rope_dim           = 64,
+		indexer_head_count = 2,
+		indexer_key_length = 64,
+		indexer_top_k      = 16,
+		vocab_size         = 1024,
+		expert_count       = 64,
+		expert_used_count  = 4,
+		expert_ff_len      = 256,
+		shared_ff_len      = 256,
+		trunk_block_count  = 1,
+		rope_freq_base     = 10000,
+		rms_epsilon        = 1e-6,
+		compress_ratios    = []i32{4},
+	}
+	dummy_bytes := make([]u8, 64 * 256 * 256 * size_of(f32))
+	defer delete(dummy_bytes)
+	view :: proc(buf: []u8, dtype: tensor.DType, rows, cols: int) -> Tensor_View {
+		n := rows * tensor.dtype_byte_size(dtype, cols)
+		return {dtype = dtype, rows = rows, cols = cols, data = buf[:n]}
+	}
+	b := &weights.block
+	b.nextn_eh_proj = view(dummy_bytes, .Q4_K, 256, 512)
+	b.attn_q = view(dummy_bytes, .Q4_K, 2*4*256, 256)
+	b.attn_k = view(dummy_bytes, .Q4_K, 2*256, 256)
+	b.attn_v = view(dummy_bytes, .Q4_K, 2*256, 256)
+	b.attn_output = view(dummy_bytes, .Q4_K, 256, 4*256)
+	b.indexer_q_proj = view(dummy_bytes, .Q4_K, 2*64, 256)
+	b.indexer_k_proj = view(dummy_bytes, .Q4_K, 64, 256)
+	b.hc_attn_down_inject = view(dummy_bytes, .Q4_K, 36, 1024)
+	b.hc_attn_up = view(dummy_bytes, .F32, 1024, 32)
+	b.hc_ffn_down_inject = view(dummy_bytes, .Q4_K, 36, 1024)
+	b.hc_ffn_up = view(dummy_bytes, .F32, 1024, 32)
+	b.nextn_hc_head_down = view(dummy_bytes, .Q4_K, 32, 1024)
+	b.nextn_hc_head_up = view(dummy_bytes, .F32, 1024, 32)
+	b.ffn_gate_shexp = view(dummy_bytes, .Q4_K, 256, 256)
+	b.ffn_up_shexp = view(dummy_bytes, .Q4_K, 256, 256)
+	b.ffn_down_shexp = view(dummy_bytes, .Q4_K, 256, 256)
+	b.ffn_gate_inp = view(dummy_bytes, .F32, 64, 256)
+	b.ffn_gate_inp_shexp = view(dummy_bytes, .F32, 1, 256)
+	exp_info := gguf.Tensor{n_dims = 3, dims = {256, 256, 64, 0}}
+	b.ffn_gate_exps = view(dummy_bytes, .Q4_K, 256*64, 256)
+	b.ffn_up_exps = view(dummy_bytes, .Q4_K, 256*64, 256)
+	b.ffn_down_exps = view(dummy_bytes, .Q4_K, 256*64, 256)
+	b.ffn_gate_exps.info = &exp_info
+	b.ffn_up_exps.info = &exp_info
+	b.ffn_down_exps.info = &exp_info
+
+	full_reserve, full_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(8192) << 20)
+	tight_reserve, tight_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(3328) << 20)
+	testing.expect_value(t, full_err, Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, tight_err, Qwen4_Mtp_Vk_Error.None)
+	testing.expect(t, tight_reserve < full_reserve)
+	dims, dims_err := qwen4_mtp_vk_dims(&weights.cfg)
+	testing.expect_value(t, dims_err, Qwen4_Mtp_Vk_Error.None)
+	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(b), 64, 0)
+	testing.expect(t, full_reserve - tight_reserve > bank.bytes)
+}

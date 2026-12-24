@@ -751,9 +751,11 @@ qwen4_vk_spec_init :: proc(
 
 	if built.enable_mtp {
 		mtp_options := Qwen4_Mtp_Vk_Options {
-			ctx         = &executor.ctx,
-			router_mode = executor.router_mode,
-			gpu         = options.mtp_gpu,
+			ctx              = &executor.ctx,
+			initial_capacity = executor.kv_initial_rows,
+			vram_budget      = executor.plan_budget_bytes,
+			router_mode      = executor.router_mode,
+			gpu              = options.mtp_gpu,
 		}
 		if env_shortlist := strings.trim_space(os.get_env(QWEN4_VK_SPEC_SHORTLIST_ENV, context.temp_allocator)); len(env_shortlist) > 0 {
 			mtp_options.shortlist_capacity = qwen4_vk_spec_parse_shortlist(env_shortlist, built.vocab)
@@ -1227,6 +1229,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 			&spec.mtp, pool, h_in, spec.embed_buf, shortlist_ids, logits_out, h_out,
 			gpu_chain && step > 0, packed_embedding, catchup_h, catchup_tokens, weights.token_embd,
 			skip_argmax = sampling,
+			reuse_shortlist = gpu_chain && step > 0 && len(shortlist_ids) > 0,
 		)
 		if step_err != .None {
 			spec.last_mtp_err = step_err
@@ -1390,9 +1393,10 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Invalid_Argument
 	}
 	executor := spec.executor
-	// Grow the drafter's physical caches to the trunk's current capacity
+	// Grow the drafter's physical caches to fit the configured draft depth
 	// before any draft touches them; the copy needs an idle device.
-	if spec.mtp_ready && spec.mtp.capacity < pos+QWEN4_VK_SPEC_MAX_DRAFT {
+	need_mtp_cap := pos + max(spec.max_draft_mtp, 1)
+	if spec.mtp_ready && spec.mtp.capacity < need_mtp_cap {
 		if drain_err := qwen4_vk_hybrid_wait_pending(executor); drain_err != .None {
 			spec.last_hybrid_err = drain_err
 			return 0, .Hybrid
@@ -1401,7 +1405,7 @@ qwen4_vk_spec_round :: proc(
 			spec.last_hybrid_err = drain_err
 			return 0, .Hybrid
 		}
-		if grow_err := qwen4_mtp_vk_ensure_capacity(&spec.mtp, pos+QWEN4_VK_SPEC_MAX_DRAFT); grow_err != .None {
+		if grow_err := qwen4_mtp_vk_ensure_capacity(&spec.mtp, need_mtp_cap); grow_err != .None {
 			spec.last_mtp_err = grow_err
 			return 0, .Mtp
 		}

@@ -118,6 +118,28 @@ qwen4_mtp_gpu_bank_layout :: proc(dims: Qwen4_Mtp_Vk_Dims, dtypes: [3]tensor.DTy
 }
 
 @(private)
+qwen4_mtp_gpu_fit_bank :: proc(
+	dims: Qwen4_Mtp_Vk_Dims,
+	dtypes: [3]tensor.DType,
+	requested: int,
+	max_range: u64,
+	available_bytes: u64,
+) -> Qwen4_Mtp_Gpu_Bank {
+	if requested <= 0 {
+		return {}
+	}
+	if available_bytes == 0 {
+		return qwen4_mtp_gpu_bank_layout(dims, dtypes, requested, max_range)
+	}
+	single := qwen4_mtp_gpu_bank_layout(dims, dtypes, 1, max_range)
+	if single.count == 0 || single.stride == 0 || available_bytes < single.stride {
+		return {}
+	}
+	fit := min(requested, int(available_bytes / single.stride))
+	return qwen4_mtp_gpu_bank_layout(dims, dtypes, fit, max_range)
+}
+
+@(private)
 qwen4_mtp_expert_dtypes :: proc(block: ^Qwen4_Block_Weights) -> [3]tensor.DType {
 	return {block.ffn_gate_exps.dtype, block.ffn_up_exps.dtype, block.ffn_down_exps.dtype}
 }
@@ -363,7 +385,8 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	active := min(dims.top_k_experts, gpu.bank.count)
 	// Large enough for a catch-up batch and for one batched KV prefill
 	// chunk's embeddings.
-	raw_floats := max(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width), QWEN4_MTP_KV_PREFILL_ROWS*dims.width)
+	kv_rows := state.kv_batch.rows > 0 ? state.kv_batch.rows : QWEN4_MTP_KV_PREFILL_ROWS
+	raw_floats := max(QWEN4_MTP_KV_BATCH_MAX*(dims.hidden+dims.width), kv_rows*dims.width)
 	mtp_alloc(state, &gpu.raw_input, u64(raw_floats)*size_of(f32), .Staging)
 	mtp_alloc(state, &state.bufs.router_logits, u64(dims.experts+1)*size_of(f32), .Device_Local)
 	hybrid := qwen4_mtp_hybrid(state)
@@ -384,6 +407,7 @@ qwen4_mtp_gpu_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 qwen4_mtp_gpu_record_input :: proc(
 	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command,
 	hidden, embedding: []f32, reuse_hidden: bool, packed_embedding: []u8,
+	leading_barrier := true,
 ) {
 	gpu := &state.gpu
 	dims := state.dims
@@ -408,7 +432,9 @@ qwen4_mtp_gpu_record_input :: proc(
 		embed_offset = u32(dims.hidden),
 	}
 	binds := [5]Qwen4_Mtp_Vk_Bind{hidden_bind, embedding_bind, mtp_whole(gpu.hidden_norm), mtp_whole(gpu.embed_norm), mtp_whole(state.bufs.x_in)}
-	mtp_barrier(cmd)
+	if leading_barrier {
+		mtp_barrier(cmd)
+	}
 	mtp_dispatch(state, cmd, &gpu.input_pipe, binds[:], &params, size_of(params), 1, 1)
 	mtp_barrier(cmd)
 }

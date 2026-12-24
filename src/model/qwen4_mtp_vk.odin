@@ -88,15 +88,126 @@ QWEN4_MTP_VK_WEIGHT_TAIL_BYTES :: 16
 @(private)
 QWEN4_MTP_VK_STAGING_CHUNK_BYTES :: u64(64 << 20)
 
+// QWEN4_MTP_KV_PREFILL_ROWS_TIGHT caps the batched MTP KV prefill scratch
+// below 5 GiB VRAM, cutting its device-local footprint by ~4x.
+QWEN4_MTP_KV_PREFILL_ROWS_TIGHT :: 16
+
+// QWEN4_MTP_VK_ALIGN_PAD_BYTES covers per-buffer vk.DeviceMemory rounding
+// across the drafter's separate device-local allocations (~65 buffers).
+@(private)
+QWEN4_MTP_VK_ALIGN_PAD_BYTES :: u64(4 << 20)
+
+// qwen4_mtp_kv_prefill_rows picks the batched KV prefill row capacity for a
+// VRAM budget (0 selects the full default).
+@(private)
+qwen4_mtp_kv_prefill_rows :: proc(budget: u64 = 0) -> int {
+	return QWEN4_MTP_KV_PREFILL_ROWS_TIGHT if qwen4_vk_hybrid_tight_vram(budget) else QWEN4_MTP_KV_PREFILL_ROWS
+}
+
+// qwen4_mtp_vk_initial_capacity picks the drafter's initial physical cache
+// size, matching the trunk's tight-VRAM window below 5 GiB.
+@(private)
+qwen4_mtp_vk_initial_capacity :: proc(max_seq: int, requested: int, budget: u64 = 0) -> int {
+	return qwen4_vk_hybrid_kv_initial_rows(max_seq, requested, budget)
+}
+
+// qwen4_mtp_vk_kv_batch_bytes returns the device-local byte footprint of the
+// batched KV prefill scratch for `rows` tokens (with `gate` aliasing `normed_down`).
+@(private)
+qwen4_mtp_vk_kv_batch_bytes :: proc(dims: Qwen4_Mtp_Vk_Dims, rows: int) -> u64 {
+	if rows <= 0 {
+		return 0
+	}
+	elems := u64(rows) * u64(
+		dims.streams*2*dims.width + // x_in
+		dims.hidden +               // res
+		dims.hidden +               // normed
+		dims.hidden +               // normed_down (aliased by gate)
+		2*dims.low_rank +           // raw, proj
+		dims.width +                // mixed
+		2*dims.n_heads*dims.head_dim + // query
+		2*dims.kv_dim +             // key, value
+		dims.idx_heads*dims.idx_dim,   // index_query
+	)
+	return elems * size_of(f32)
+}
+
+// qwen4_mtp_vk_fixed_device_bytes sums the drafter's fixed device-local
+// buffers (dense weights, norms, initial caches, activations, optional router
+// and batched KV prefill scratch) plus driver alignment slack, excluding the
+// routed-expert bank and any shared `output.weight`.
+@(private)
+qwen4_mtp_vk_fixed_device_bytes :: proc(
+	dims: Qwen4_Mtp_Vk_Dims,
+	block: ^Qwen4_Block_Weights,
+	initial_capacity: int,
+	gpu_moe: bool,
+	kv_batch_rows: int,
+	include_router: bool,
+	alignment_pad: u64 = QWEN4_MTP_VK_ALIGN_PAD_BYTES,
+) -> u64 {
+	dense_bytes: u64
+	for view in qwen4_mtp_projections(block) {
+		dense_bytes += mtp_gpu_view_bytes(view) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+	}
+	norms := [7]Tensor_View{
+		block.hc_attn_norm, block.hc_ffn_norm, block.nextn_hc_head_norm,
+		block.attn_q_norm, block.attn_k_norm, block.indexer_q_norm, block.indexer_k_norm,
+	}
+	for view in norms {
+		dense_bytes += u64(len(view.data)) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+	}
+	initial := max(initial_capacity, 1)
+	cache_words := u64(initial)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
+		u64(max(1, initial/dims.kpool))*(u64(dims.idx_dim) + 1) +
+		u64(qwen4_vk_qsa_list_words(initial, dims.kpool))
+	act_elems := u64(
+		4*dims.hidden +             // normed_{attn,ffn,head,down}
+		2*(dims.low_rank+dims.streams) + dims.low_rank + // raw_*
+		3*dims.low_rank +           // proj_*
+		3*dims.hidden +             // gate_*
+		2*dims.width +              // mixed_attn, head_vec
+		2*dims.n_heads*dims.head_dim + // query
+		2*dims.kv_dim +             // key, value
+		dims.idx_heads*dims.idx_dim + // index_query
+		dims.n_heads*dims.head_dim + // attn_context
+		2*dims.width +              // attn_layer, ffn_layer
+		3*dims.shared_ff + dims.width, // sh_*
+	)
+	total := dense_bytes + (cache_words + act_elems)*size_of(f32) + alignment_pad
+	if gpu_moe {
+		total += u64(dims.streams*2*dims.width + dims.width + 4)*size_of(f32) // x_in, mixed_ffn, gate_scalar
+		total += u64(dims.experts+1)*size_of(f32) // router_logits
+		total += u64(len(block.nextn_hnorm.data) + len(block.nextn_enorm.data)) + 2*QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+		total += u64(dims.experts)*size_of(u32) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES // resident
+		active := min(dims.top_k_experts, dims.experts)
+		total += u64(active*(3*dims.ff + dims.width))*size_of(f32) // gate, up, act, outputs
+		total += u64(qwen4_mtp_vk_argmax_groups(dims.vocab)*2)*size_of(u32)
+		total += qwen4_mtp_vk_kv_batch_bytes(dims, kv_batch_rows)
+	}
+	if include_router {
+		if block.ffn_gate_inp.dtype != .F32 {
+			total += mtp_gpu_view_bytes(block.ffn_gate_inp) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+			total += mtp_gpu_view_bytes(block.ffn_gate_inp_shexp) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+		} else {
+			total += u64(dims.experts+1)*u64(dims.width)*size_of(f32) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
+		}
+	}
+	return total
+}
+
 // qwen4_mtp_vk_shared_reserve_bytes reserves space for the Qwen4-35B
 // drafter alongside an executor that already holds the output head.
-// The fixed allowance covers activation scratch, norms and alignment padding.
+// When `budget` is tight (< 5 GiB), the reserve shrinks to the minimum
+// dense/KV/scratch footprint without mandating a resident expert bank, so the
+// trunk can initialize and `qwen4_mtp_vk_init` fits as many GPU experts as
+// remain (falling back cleanly to CPU experts if needed).
 qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	weights: ^Qwen4_Mtp_Weights,
 	max_seq: int,
 	resident_experts := 0,
+	budget: u64 = 0,
 ) -> (bytes: u64, err: Qwen4_Mtp_Vk_Error) {
-	SCRATCH_BYTES :: u64(12 << 20)
 	if weights == nil || max_seq <= 0 || resident_experts < 0 {
 		return 0, .Invalid_Argument
 	}
@@ -105,20 +216,14 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	if !qwen4_mtp_vk_block_supported(block, dims) {
 		return 0, .Unsupported_Weights
 	}
-	// The drafter's physical caches start at the trunk's initial window
-	// and grow on demand, so the plan reserves only the first window; a
-	// full-ceiling reservation would reject every large context at init.
-	initial := min(max_seq, QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
-	cache_words := u64(initial)*(2*u64(dims.kv_dim) + u64(dims.idx_dim)) +
-		u64(max(1, initial/dims.kpool))*(u64(dims.idx_dim) + 1) +
-		u64(qwen4_vk_qsa_list_words(initial, dims.kpool))
-	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), resident_experts, 0)
-	dense_bytes: u64
-	for view in qwen4_mtp_projections(block) {
-		dense_bytes += mtp_gpu_view_bytes(view) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
-	}
-	router_bytes := u64(dims.experts+1)*u64(dims.width)*size_of(f32)
-	return SCRATCH_BYTES + dense_bytes + router_bytes + cache_words*size_of(f32) + bank.bytes, .None
+	tight := qwen4_vk_hybrid_tight_vram(budget)
+	initial := qwen4_mtp_vk_initial_capacity(max_seq, 0, budget)
+	kv_rows := qwen4_mtp_kv_prefill_rows(budget)
+	reserve_experts := 0 if tight else resident_experts
+	gpu_moe := reserve_experts > 0
+	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(block), reserve_experts, 0)
+	fixed := qwen4_mtp_vk_fixed_device_bytes(dims, block, initial, gpu_moe, kv_rows, gpu_moe)
+	return fixed + bank.bytes, .None
 }
 
 @(private)
@@ -164,6 +269,9 @@ Qwen4_Mtp_Vk_Options :: struct {
 	// initial_capacity bounds the first physical cache size; zero selects
 	// the trunk's initial window. The drafter grows to `max_seq` on demand.
 	initial_capacity:   int,
+	// vram_budget optionally supplies the executor's VRAM budget (bytes) so
+	// tight budgets (< 5 GiB) use compact KV and batched KV prefill scratch.
+	vram_budget:        u64,
 	shortlist_capacity: int,
 	router_mode:        Qwen4_Router_Mode,
 	gpu:                Qwen4_Mtp_Gpu_Options,
@@ -240,6 +348,7 @@ QWEN4_MTP_KV_PREFILL_ROWS :: 64
 @(private)
 Qwen4_Mtp_Kv_Batch :: struct {
 	ready:         bool,
+	rows:          int,
 	gemm:          [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	hc_norm:       vk.Compute_Pipeline,
 	x_in:          vk.Buffer,
@@ -554,10 +663,10 @@ qwen4_mtp_vk_init :: proc(
 	built.max_seq = max_seq
 	// Physical capacity starts at the trunk's initial window; the drafter
 	// grows on demand (`qwen4_mtp_vk_ensure_capacity`) up to the ceiling.
-	built.capacity = min(max_seq, options.initial_capacity > 0 ? options.initial_capacity : QWEN4_VK_HYBRID_KV_INITIAL_ROWS)
-	if built.capacity <= 0 {
-		built.capacity = 1
-	}
+	usage := vk.vram_usage()
+	effective_budget := options.vram_budget > 0 ? options.vram_budget : usage.vram_hard_limit_bytes
+	built.capacity = qwen4_mtp_vk_initial_capacity(max_seq, options.initial_capacity, effective_budget)
+	built.kv_batch.rows = qwen4_mtp_kv_prefill_rows(effective_budget)
 	if weights.block.ffn_gate_inp.dtype == .F32 && weights.block.nextn_eh_proj.dtype == .Q5_K &&
 	   (options.router_mode == .Q8_0_GPU || options.router_mode == .Q8_0_Host) {
 		built.router_mode = options.router_mode
@@ -589,6 +698,35 @@ qwen4_mtp_vk_init :: proc(
 	}
 	if gpu_err := qwen4_mtp_gpu_configure(&built, options.gpu); gpu_err != .None {
 		return gpu_err
+	}
+	if usage.vram_hard_limit_bytes > 0 && built.gpu.active > 0 {
+		remaining := vk.vram_remaining(usage)
+		fixed_with_kv := qwen4_mtp_vk_fixed_device_bytes(dims, &built.block, built.capacity, true, built.kv_batch.rows, true)
+		if remaining < fixed_with_kv {
+			built.kv_batch.rows = 0
+		}
+		fixed := qwen4_mtp_vk_fixed_device_bytes(dims, &built.block, built.capacity, true, built.kv_batch.rows, true)
+		if remaining <= fixed {
+			built.gpu = {}
+			built.kv_batch.rows = 0
+		} else {
+			fitted := qwen4_mtp_gpu_fit_bank(
+				dims,
+				built.gpu.project_dtypes,
+				built.gpu.bank.count,
+				u64(built.ctx.caps.max_storage_buffer_range),
+				remaining - fixed,
+			)
+			if fitted.count == 0 {
+				built.gpu = {}
+				built.kv_batch.rows = 0
+			} else {
+				built.gpu.bank = fitted
+				if built.gpu.active < dims.top_k_experts {
+					built.gpu.active = min(built.gpu.active, fitted.count)
+				}
+			}
+		}
 	}
 	built.owned = make([dynamic]vk.Buffer, 0, 96, allocator, loc)
 	built.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS, allocator, loc)
@@ -798,6 +936,7 @@ qwen4_mtp_vk_run_step :: proc(
 	catchup_tokens: []i32 = nil,
 	token_embd: Tensor_View = {},
 	skip_argmax := false,
+	reuse_shortlist := false,
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
 	if state == nil || !state.ready || (skip_argmax && logits_out == nil) {
 		return {}, .Invalid_Argument
@@ -876,12 +1015,13 @@ qwen4_mtp_vk_run_step :: proc(
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(hidden),
 				token_embd.dtype == .IQ4_NL,
+				leading_barrier = i > 0,
 			)
 		}
 	}
 	pos := state.pos + catchup_count
 	if gpu_moe {
-		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding)
+		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding, leading_barrier = catchup_count > 0)
 	} else {
 		x := mtp_host_f32(b.x_in, streams*2*width)
 		cpu.rms_norm(x[:width], next_embedding, state.enorm_host, dims.eps)
@@ -1050,7 +1190,9 @@ qwen4_mtp_vk_run_step :: proc(
 	if shortlist_len == 0 {
 		mtp_gemv(state, &cmd, state.output_dtype, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
 	} else {
-		copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
+		if !reuse_shortlist {
+			copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
+		}
 		params := Qwen4_Mtp_Vk_Shortlist_Params{shortlist_len = u32(shortlist_len), cols = u32(width)}
 		shortlist_binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), mtp_whole(b.shortlist_ids)}
 		mtp_dispatch(
@@ -2350,6 +2492,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	embed_bind: Qwen4_Mtp_Vk_Bind,
 	embed_offset: u32,
 	packed_embedding: bool,
+	leading_barrier := true,
 ) {
 	gpu := &state.gpu
 	b := &state.bufs
@@ -2372,7 +2515,9 @@ qwen4_mtp_vk_record_kv_one :: proc(
 		mtp_whole(gpu.embed_norm),
 		mtp_whole(b.x_in),
 	}
-	mtp_barrier(cmd)
+	if leading_barrier {
+		mtp_barrier(cmd)
+	}
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, 1)
 	mtp_barrier(cmd)
 	block := &state.block
@@ -2489,7 +2634,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	// rows are selected by the GEMM push constant, not by a binding offset, so
 	// no storage-buffer offset alignment is required.
 	batched := state.kv_batch.ready && !state.kv_batch_disabled
-	max_rows := batched ? QWEN4_MTP_KV_PREFILL_ROWS : QWEN4_MTP_KV_BATCH_MAX
+	max_rows := batched ? state.kv_batch.rows : QWEN4_MTP_KV_BATCH_MAX
 	prefill_tokens := dims.streams
 	if batched {
 		prefill_tokens = min(len(next_tokens), max_rows)*dims.streams
@@ -2528,6 +2673,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 				mtp_whole(h_buf^), u32((h_row_base+offset+i)*dims.hidden),
 				mtp_whole(gpu.raw_input), u32(i*embed_stride),
 				token_embd.dtype == .IQ4_NL,
+				leading_barrier = i > 0,
 			)
 		}
 		if state.err != .None {
@@ -2596,6 +2742,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(dims.hidden),
 				token_embd.dtype == .IQ4_NL,
+				leading_barrier = i > 0,
 			)
 		}
 		if state.err != .None {
@@ -2777,17 +2924,28 @@ mtp_kv_batch_capable :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
 	return true
 }
 
-// mtp_kv_batch_allocate sizes the token-major scratch for
-// QWEN4_MTP_KV_PREFILL_ROWS tokens (about 15 MiB for Qwen4-35B).
+// mtp_kv_batch_allocate sizes the token-major scratch for `state.kv_batch.rows`
+// tokens (about 13 MiB at 64 rows, ~3.3 MiB at 16 rows under tight VRAM).
+// Any allocation failure cleanly unwinds and falls back to the per-token path.
 @(private)
 mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	kb := &state.kv_batch
+	rows := kb.rows
+	if rows <= 0 {
+		return
+	}
 	mtp_kv_batch_load(state)
 	if !mtp_kv_batch_capable(state) {
 		return
 	}
-	kb := &state.kv_batch
 	d := state.dims
-	rows :: QWEN4_MTP_KV_PREFILL_ROWS
+	owned_before := len(state.owned)
+	device_before := state.vram_device_bytes
+	host_before := state.vram_host_bytes
+	prev_err := state.err
+	prev_vk := state.vk_error
+	// `kb.gate` is written only after `hc_attn_down` finishes reading `kb.normed_down`,
+	// so they safely share one buffer (saves `rows * hidden * 4` bytes).
 	buffers := [?]struct{dst: ^vk.Buffer, count: int}{
 		{&kb.x_in, rows*d.streams*2*d.width},
 		{&kb.res, rows*d.hidden},
@@ -2795,7 +2953,6 @@ mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 		{&kb.normed_down, rows*d.hidden},
 		{&kb.raw, rows*d.low_rank},
 		{&kb.proj, rows*d.low_rank},
-		{&kb.gate, rows*d.hidden},
 		{&kb.mixed, rows*d.width},
 		{&kb.query, rows*2*d.n_heads*d.head_dim},
 		{&kb.key, rows*d.kv_dim},
@@ -2807,8 +2964,22 @@ mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	}
 	mtp_alloc(state, &kb.ones, u64(rows*d.low_rank*size_of(f32)), .Staging)
 	if state.err != .None {
+		for index := len(state.owned) - 1; index >= owned_before; index -= 1 {
+			vk.destroy_buffer(&state.ctx, &state.owned[index])
+			pop(&state.owned)
+		}
+		state.vram_device_bytes = device_before
+		state.vram_host_bytes = host_before
+		state.err = prev_err
+		state.vk_error = prev_vk
+		kb.x_in, kb.res, kb.normed, kb.normed_down = {}, {}, {}, {}
+		kb.raw, kb.proj, kb.gate, kb.mixed = {}, {}, {}, {}
+		kb.query, kb.key, kb.value, kb.index_query, kb.ones = {}, {}, {}, {}, {}
+		kb.rows = 0
+		kb.ready = false
 		return
 	}
+	kb.gate = kb.normed_down
 	for &value in mtp_host_f32(kb.ones, rows*d.low_rank) {
 		value = 1
 	}
@@ -2877,7 +3048,6 @@ qwen4_mtp_vk_record_kv_batch :: proc(
 		embed_stride     = u32(d.width),
 	}
 	in_binds := [5]Qwen4_Mtp_Vk_Bind{hidden_bind, embed_bind, mtp_whole(gpu.hidden_norm), mtp_whole(gpu.embed_norm), mtp_whole(kb.x_in)}
-	mtp_barrier(cmd)
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, u32(count))
 	mtp_barrier(cmd)
 	mtp_gemm(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(kb.x_in), mtp_whole(kb.res), d.width, 2*d.width, count*d.streams)

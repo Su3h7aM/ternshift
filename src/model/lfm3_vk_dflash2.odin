@@ -177,11 +177,11 @@ lfm3_vk_dflash2_prefill :: proc(
 		if err != .None {
 			return err
 		}
+		if !dflash2_vk_inject(&s.drafter, s.prefill_taps, start, count, wait = !is_last) {
+			return .Pipeline_Failed
+		}
 		if want_logits && is_last {
 			copy(logits_out[:ex.cfg.vocab_size], logits)
-		}
-		if !dflash2_vk_inject(&s.drafter, s.prefill_taps, start, count) {
-			return .Pipeline_Failed
 		}
 	}
 	return .None

@@ -7,6 +7,17 @@ import "core:testing"
 import gguf "../gguf"
 import modeldir "../modeldir"
 import tokenizer "../tokenizer"
+import vk "../vk"
+
+@(test)
+test_dflash2_vk_draft_slice_layers_bounds :: proc(t: ^testing.T) {
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(0), 1)
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(1), vk.MAX_LAYERS_PER_SUBMIT)
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(4), vk.MAX_LAYERS_PER_SUBMIT)
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(5), vk.MAX_LAYERS_PER_SUBMIT)
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(8), vk.MAX_LAYERS_PER_SUBMIT)
+	testing.expect_value(t, dflash2_vk_draft_slice_layers(16), vk.MAX_LAYERS_PER_SUBMIT)
+}
 
 @(private)
 dflash2_find_draft_model :: proc() -> string {

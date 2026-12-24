@@ -688,7 +688,7 @@ open_session :: proc(
 				return nil, false
 			}
 			resident := qwen4_mtp_resident > 0 ? qwen4_mtp_resident : model.QWEN4_MTP_GPU_DEFAULT_RESIDENT
-			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident)
+			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident, qwen4_vk_vram_budget_for(resources))
 			if reserve_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
 				return nil, false

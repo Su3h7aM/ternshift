@@ -770,8 +770,8 @@ lfm3_vk_spec_record_verify :: proc(
 
 	if first_layer == 0 {
 		lfm3_vk_dispatch_embed(ex, command, m)
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 
 	for layer_index in first_layer ..< end_layer {
 		layer := &ex.layers[layer_index]
@@ -998,7 +998,6 @@ lfm3_vk_spec_record_head :: proc(
 	m: int,
 	readback_logits := false,
 ) -> LFM3_Vk_Error {
-	vk.cmd_barrier_compute(command)
 	lfm3_vk_dispatch_norm(ex, command, spec.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
 
@@ -1236,6 +1235,12 @@ lfm3_vk_spec_restore_conv :: proc(
 		)
 	}
 	lfm3_vk_spec_barrier_from_transfer_and_compute(&command)
+	last_conv_layer := -1
+	for layer_index in 0 ..< len(ex.layers) {
+		if ex.layers[layer_index].kind == .ShortConv {
+			last_conv_layer = layer_index
+		}
+	}
 	for layer_index in 0 ..< len(ex.layers) {
 		layer := &ex.layers[layer_index]
 		if layer.kind != .ShortConv {
@@ -1247,7 +1252,9 @@ lfm3_vk_spec_restore_conv :: proc(
 		// is `accepted + 1`, at most `steps`.
 		sets := &spec.layer_sets[layer_index]
 		lfm3_vk_dispatch_conv(ex, &command, sets.ds_conv_restore, written)
-		vk.cmd_barrier_compute(&command)
+		if layer_index < last_conv_layer {
+			vk.cmd_barrier_compute(&command)
+		}
 	}
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
@@ -1256,6 +1263,8 @@ lfm3_vk_spec_restore_conv :: proc(
 		return wait_err
 	}
 	ex.recorded_slot = -1
+	ex.recorded_spec_owner = nil
+	ex.recorded_verify_width = 0
 	ex.active_slot = slot ~ 1
 	return .None
 }

@@ -2,6 +2,7 @@ package model
 
 import "core:math"
 import "core:slice"
+import "vendor:vulkan"
 import "../cpu"
 import "../quant"
 import "../tensor"
@@ -50,9 +51,10 @@ DFlash2_Vk_Engine :: struct {
 	target_output_size:   u64,
 	target_output_dtype:  tensor.DType,
 
-	command:   vk.Command,
-	resources: vk.Command_Resources,
-	arena:     vk.Descriptor_Arena,
+	command:     vk.Command,
+	resources:   [2]vk.Command_Resources,
+	active_slot: int,
+	arena:       vk.Descriptor_Arena,
 
 	buffers:       [dynamic]^vk.Buffer,
 	uploaded:      map[rawptr]^vk.Buffer,
@@ -275,11 +277,11 @@ dflash2_vk_destroy :: proc(eng: ^DFlash2_Vk_Engine) {
 		return
 	}
 	if eng.ctx != nil && eng.ctx.device != nil {
-		if eng.resources.in_flight {
-			_ = ink_vk_wait_labeled(eng.ctx, &eng.resources, "dflash2")
-		}
+		_ = dflash2_vk_wait_all(eng)
 		vk.cmd_abandon_reuse(&eng.command)
-		vk.destroy_command_resources(eng.ctx, &eng.resources)
+		for &res in eng.resources {
+			vk.destroy_command_resources(eng.ctx, &res)
+		}
 		vk.descriptor_arena_destroy(eng.ctx, &eng.arena)
 		vk.destroy_compute_pipeline(eng.ctx, &eng.dyn_conv_pipe)
 		vk.destroy_compute_pipeline(eng.ctx, &eng.top16_lse_pipe)
@@ -291,6 +293,8 @@ dflash2_vk_destroy :: proc(eng: ^DFlash2_Vk_Engine) {
 }
 
 // dflash2_vk_reset zeroes all draft layer KV cache buffers on the GPU.
+// Uses a scoped transfer barrier and submits asynchronously on the shared queue
+// (FIFO order guarantees visibility to subsequent inject/draft dispatches).
 dflash2_vk_reset :: proc(eng: ^DFlash2_Vk_Engine) -> bool {
 	if eng == nil || eng.ctx == nil || eng.ctx.device == nil {
 		return false
@@ -307,8 +311,8 @@ dflash2_vk_reset :: proc(eng: ^DFlash2_Vk_Engine) -> bool {
 			return false
 		}
 	}
-	ink_vk_cmd_barrier(&eng.command)
-	return dflash2_vk_submit(eng) == .None
+	dflash2_vk_barrier_transfer_to_compute(&eng.command, {.SHADER_READ, .SHADER_WRITE})
+	return dflash2_vk_submit(eng, host_read = false, wait = false) == .None
 }
 
 // dflash2_vk_record_inject records one inject chunk (`tokens <= DFLASH2_VK_INJECT_CHUNK`)
@@ -344,10 +348,8 @@ dflash2_vk_record_inject :: proc(
 	}
 
 	if reset_arena {
-		if eng.resources.in_flight {
-			if ink_vk_wait_labeled(eng.ctx, &eng.resources, "dflash2") != .None {
-				return false
-			}
+		if dflash2_vk_wait_all(eng) != .None {
+			return false
 		}
 		if vk.descriptor_arena_reset(eng.ctx, &eng.arena) != .None {
 			return false
@@ -372,7 +374,7 @@ dflash2_vk_record_inject :: proc(
 			return false
 		}
 		ink_vk_cmd_copy(cmd, eng.taps_chunk, &taps_local, chunk_floats, 0, src_offset * taps_stride_floats)
-		ink_vk_cmd_barrier(cmd)
+		dflash2_vk_barrier_transfer_to_compute(cmd, {.SHADER_READ})
 		taps_range = vk.Buffer_Range {
 			buffer = eng.taps_chunk,
 			offset = 0,
@@ -396,7 +398,7 @@ dflash2_vk_record_inject :: proc(
 		if dflash2_vk_project_cmd(eng, cmd, eng.value, layer.attn_v, eng.mixed_norm, tokens, barrier = true) != .None {
 			return false
 		}
-		if dflash2_vk_store_kv_cmd(eng, cmd, layer_idx, pos, tokens, 0, {}, layer.attn_k_norm) != .None {
+		if dflash2_vk_store_kv_cmd(eng, cmd, layer_idx, pos, tokens, 0, {}, layer.attn_k_norm, barrier = layer_idx + 1 < len(eng.weights.layers)) != .None {
 			return false
 		}
 	}
@@ -409,7 +411,8 @@ dflash2_vk_record_inject :: proc(
 // `taps_buf` is a `.Device_Local` f32 buffer laid out token-major as
 // `[tokens][num_taps * emb]`, with the target layer taps concatenated per
 // token. Inputs wider than `DFLASH2_VK_INJECT_CHUNK` are processed in chunks.
-dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int, tokens: int) -> bool {
+// Passing `wait = false` leaves the final chunk in flight on the shared queue.
+dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int, tokens: int, wait := true) -> bool {
 	if eng == nil || eng.ctx == nil || eng.weights == nil || taps_buf.handle == 0 {
 		return false
 	}
@@ -426,6 +429,7 @@ dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int
 
 	for offset := 0; offset < tokens; offset += DFLASH2_VK_INJECT_CHUNK {
 		chunk := min(DFLASH2_VK_INJECT_CHUNK, tokens - offset)
+		has_more := offset + chunk < tokens
 		if dflash2_vk_begin(eng) != .None {
 			return false
 		}
@@ -434,11 +438,21 @@ dflash2_vk_inject :: proc(eng: ^DFlash2_Vk_Engine, taps_buf: vk.Buffer, pos: int
 		if !dflash2_vk_record_inject(eng, &eng.command, taps_buf, pos + offset, chunk, offset, reset_arena = false) {
 			return false
 		}
-		if dflash2_vk_submit(eng) != .None {
+		if dflash2_vk_submit(eng, host_read = false, wait = has_more || wait) != .None {
 			return false
 		}
 	}
 	return true
+}
+
+// dflash2_vk_draft_slice_layers bounds layers per draft submission to
+// `vk.MAX_LAYERS_PER_SUBMIT` so GPU submissions stay short.
+@(private)
+dflash2_vk_draft_slice_layers :: proc(total_layers: int) -> int {
+	if total_layers <= 0 {
+		return 1
+	}
+	return vk.cmd_slice_layers(total_layers, vk.MAX_LAYERS_PER_SUBMIT, total_layers)
 }
 
 // dflash2_vk_draft runs one DFlash2 block pass over `[anchor_token, mask x 15]`
@@ -488,12 +502,18 @@ dflash2_vk_draft :: proc(
 	if dflash2_vk_begin(eng) != .None {
 		return false
 	}
-	defer vk.cmd_abandon_reuse(&eng.command)
+	defer {
+		vk.cmd_abandon_reuse(&eng.command)
+		_ = dflash2_vk_wait_all(eng)
+	}
 
 	ink_vk_cmd_copy(&eng.command, eng.hidden, eng.stage, block_size * emb)
-	ink_vk_cmd_barrier(&eng.command)
+	dflash2_vk_barrier_transfer_to_compute(&eng.command, {.SHADER_READ})
 
 	// 2. Run all DFlash2 draft layers over the full block (bidirectional attention inside the block).
+	// Slice layers by `vk.MAX_LAYERS_PER_SUBMIT` with double-buffered async submits so
+	// submissions stay short without stalling the host between slices.
+	slice_layers := dflash2_vk_draft_slice_layers(len(eng.weights.layers))
 	f16 := u32(quant.KV_Cache_Type.F16)
 	attn_groups := cfg.head_count * ((block_size + 31) / 32)
 	if eng.attn_block_dim128 {
@@ -514,6 +534,12 @@ dflash2_vk_draft :: proc(
 	}
 	swiglu_count := block_size * ff
 	for &layer, layer_idx in eng.weights.layers {
+		if layer_idx > 0 && layer_idx % slice_layers == 0 {
+			if dflash2_vk_advance_slice(eng) != .None {
+				return false
+			}
+		}
+		vk.cmd_record_layer(&eng.command, slice_layers, "dflash2_draft")
 		conv_base := eng.conv_bases[layer_idx]
 		cache := &eng.caches[layer_idx]
 
@@ -690,7 +716,7 @@ dflash2_vk_draft :: proc(
 	}
 
 	// 6. Copy hp to readback and reduce logits to per-chunk top-K + (max, sum_exp) on GPU.
-	ink_vk_cmd_barrier(&eng.command)
+	dflash2_vk_barrier_compute_to_read_and_transfer(&eng.command)
 	k_eff := clamp(cfg.selector_top_k, 1, min(DFLASH2_MAX_TOP_K, cfg.vocab_size))
 	top16_groups := clamp((cfg.vocab_size + 255) / 256, 1, DFLASH2_TOP16_GROUPS)
 	ink_vk_cmd_copy(&eng.command, eng.hp_readback, eng.hp, pred_rows * cfg.selector_rank)
@@ -710,7 +736,7 @@ dflash2_vk_draft :: proc(
 	) != .None {
 		return false
 	}
-	if dflash2_vk_submit(eng) != .None {
+	if dflash2_vk_submit(eng, host_read = true, wait = true) != .None {
 		return false
 	}
 
@@ -1051,20 +1077,71 @@ dflash2_vk_alloc_state :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 }
 
 @(private)
-dflash2_vk_begin :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
-	if eng.resources.in_flight {
-		ink_vk_wait_labeled(eng.ctx, &eng.resources, "dflash2") or_return
+dflash2_vk_wait_all :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
+	first_err: vk.Vk_Error
+	for &res in eng.resources {
+		if res.in_flight {
+			if err := ink_vk_wait_labeled(eng.ctx, &res, "dflash2"); err != .None && first_err == .None {
+				first_err = err
+			}
+		}
 	}
+	return first_err
+}
+
+@(private)
+dflash2_vk_barrier_transfer_to_compute :: proc(cmd: ^vk.Command, dst_access: vulkan.AccessFlags) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstAccessMask = dst_access,
+	}
+	vulkan.CmdPipelineBarrier(cmd.buffer, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &barrier, 0, nil, 0, nil)
+}
+
+@(private)
+dflash2_vk_barrier_compute_to_read_and_transfer :: proc(cmd: ^vk.Command) {
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE},
+		dstAccessMask = {.SHADER_READ, .TRANSFER_READ},
+	}
+	vulkan.CmdPipelineBarrier(cmd.buffer, {.COMPUTE_SHADER}, {.COMPUTE_SHADER, .TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+}
+
+@(private)
+dflash2_vk_begin :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
+	dflash2_vk_wait_all(eng) or_return
 	vk.descriptor_arena_reset(eng.ctx, &eng.arena) or_return
-	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources) or_return
+	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources[eng.active_slot]) or_return
 	return .None
 }
 
 @(private)
-dflash2_vk_submit :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
-	vk.cmd_barrier_host_read(&eng.command)
-	vk.cmd_end_and_submit_reuse(eng.ctx, &eng.command, &eng.resources) or_return
-	return ink_vk_wait_labeled(eng.ctx, &eng.resources, "dflash2")
+dflash2_vk_advance_slice :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
+	slot := eng.active_slot
+	vk.cmd_end_and_submit_reuse(eng.ctx, &eng.command, &eng.resources[slot]) or_return
+	next_slot := slot ~ 1
+	eng.active_slot = next_slot
+	if eng.resources[next_slot].in_flight {
+		ink_vk_wait_labeled(eng.ctx, &eng.resources[next_slot], "dflash2") or_return
+	}
+	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources[next_slot]) or_return
+	return .None
+}
+
+@(private)
+dflash2_vk_submit :: proc(eng: ^DFlash2_Vk_Engine, host_read := true, wait := true) -> vk.Vk_Error {
+	if host_read {
+		vk.cmd_barrier_host_read(&eng.command)
+	}
+	slot := eng.active_slot
+	vk.cmd_end_and_submit_reuse(eng.ctx, &eng.command, &eng.resources[slot]) or_return
+	eng.active_slot = slot ~ 1
+	if wait {
+		return dflash2_vk_wait_all(eng)
+	}
+	return .None
 }
 
 @(private)
@@ -1331,6 +1408,7 @@ dflash2_vk_store_kv_cmd :: proc(
 	cmd: ^vk.Command,
 	layer_idx, pos, tokens, heads: int,
 	q_norm, k_norm: Tensor_View,
+	barrier := true,
 ) -> vk.Vk_Error {
 	cfg := &eng.weights.cfg
 	cache := &eng.caches[layer_idx]
@@ -1367,6 +1445,7 @@ dflash2_vk_store_kv_cmd :: proc(
 			transmute(u32)cfg.rms_epsilon,
 		},
 		tokens * (heads + cfg.head_count_kv),
+		barrier = barrier,
 	)
 }
 
