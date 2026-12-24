@@ -700,6 +700,32 @@ qwen4_mtp_vk_shortlist_shader_per_format :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_vk_spec_align_mtp_prefill :: proc(t: ^testing.T) {
+	spec: Qwen4_Vk_Spec_State
+	state: Qwen4_State
+	// An inactive drafter needs no alignment.
+	testing.expect(t, qwen4_vk_spec_align_mtp_prefill(&spec, 5))
+	spec.state = &state
+	spec.mtp_ready = true
+	spec.mtp.ready = true
+	spec.mtp.gpu.active = 1
+	spec.mtp.capacity = 16
+	spec.mtp.pos = 10
+
+	// Restoring an earlier prompt only moves the cursor backwards, preserving
+	// the prefix rows written by that prompt's prefill.
+	testing.expect(t, qwen4_vk_spec_align_mtp_prefill(&spec, 5))
+	testing.expect_value(t, spec.mtp.pos, 5)
+	testing.expect(t, !qwen4_vk_spec_align_mtp_prefill(&spec, 6))
+	testing.expect_value(t, spec.mtp.pos, 5)
+
+	// A skipped MTP cache is already excluded from prefill.
+	spec.mtp.prefill_skipped = true
+	testing.expect(t, qwen4_vk_spec_align_mtp_prefill(&spec, 1))
+	testing.expect_value(t, spec.mtp.pos, 5)
+}
+
+@(test)
 qwen4_mtp_vk_init_rejects_nil_arguments :: proc(t: ^testing.T) {
 	state: Qwen4_Mtp_Vk_State
 	testing.expect_value(t, qwen4_mtp_vk_init(&state, nil, 4, nil), Qwen4_Mtp_Vk_Error.Invalid_Argument)

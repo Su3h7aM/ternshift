@@ -579,6 +579,10 @@ Residency_Manager :: struct {
 	sketch_window:           u64,
 	sketch_total:            u64,
 	slabs:                   []Expert_Slab,
+	// slab_cap is the highest slab index the executor has backing device
+	// storage for. Physical shrinking can lower it below len(slabs); no later
+	// budget increase may raise total_slabs past it until chunks are recreated.
+	slab_cap:                int,
 	borrow_refill:           []Borrow_Refill_Entry,
 	borrow_refill_len:       int,
 	borrow_refill_cursor:    int,
@@ -681,6 +685,7 @@ residency_manager_init :: proc(
 			return .Out_Of_Memory
 		}
 		built.slabs = slabs
+		built.slab_cap = built.total_slabs
 		refill, refill_err := make([]Borrow_Refill_Entry, built.total_slabs, allocator, loc)
 		if refill_err != nil {
 			return .Out_Of_Memory
@@ -833,6 +838,15 @@ residency_shrink_to_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 	return residency_set_slab_limit(manager, residency_total_for_budget(manager, new_vram_budget))
 }
 
+@(private)
+residency_slab_cap :: proc(manager: ^Residency_Manager) -> int {
+	cap := len(manager.slabs)
+	if manager.slab_cap < cap {
+		cap = manager.slab_cap
+	}
+	return cap
+}
+
 residency_total_for_budget :: proc(manager: ^Residency_Manager, new_vram_budget: u64) -> int {
 	reserved := saturating_add(manager.dense_bytes, manager.kv_ssm_bytes)
 	reserved = saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
@@ -854,14 +868,15 @@ residency_total_for_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 		fitting := available / manager.slab_bytes
 		total = int(min(u64(manager.layer_count * manager.expert_count), fitting))
 	}
-	return min(total, len(manager.slabs))
+	return min(total, residency_slab_cap(manager))
 }
 
 residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int, for_borrow := false) -> (freed: int) {
-	total := clamp(limit, 0, len(manager.slabs))
+	cap := residency_slab_cap(manager)
+	total := clamp(limit, 0, cap)
 	for slab, index in manager.slabs[:manager.used_slabs] {
 		if index >= total && residency_slab_upload_pending(manager, slab) {
-			total = index+1
+			total = min(index+1, cap)
 		}
 	}
 	if total >= manager.total_slabs {

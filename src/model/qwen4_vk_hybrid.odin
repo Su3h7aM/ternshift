@@ -4008,6 +4008,12 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	// re-grow past it; it evicts occupants above the new bound.
 	residency_shrink_to_budget(manager, budget)
 	keep_slabs := manager.total_slabs
+	// The slab metadata and physical chunks were sized once. Lowering the cap
+	// keeps a later budget increase from promoting into slabs whose chunks are
+	// already gone.
+	if manager.slab_cap <= 0 || keep_slabs < manager.slab_cap {
+		manager.slab_cap = keep_slabs
+	}
 	// Whole chunks only: a chunk is released when its last slab is above the
 	// bound, so surviving slabs keep their chunk and offset untouched. Slabs
 	// are laid out in chunk order, so the surviving chunks are those holding
@@ -4027,7 +4033,6 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	if freed_chunks > 0 {
 		executor.slab_pool = executor.slab_pool[:keep_chunks]
 		executor.batched_sets = executor.batched_sets[:keep_chunks]
-		executor.slabs = executor.slabs[:keep_slabs]
 		// The decode graph caches group/chunk geometry in pre-recorded
 		// commands and descriptor sets over the released chunks; destroy it
 		// so the next decode rebuilds against the smaller pool.
@@ -4035,6 +4040,9 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 		if executor.batch != nil {
 			qwen4_vk_hybrid_batch_destroy(executor)
 		}
+	}
+	if keep_slabs < len(executor.slabs) {
+		executor.slabs = executor.slabs[:keep_slabs]
 	}
 	return freed_chunks, .None
 }
@@ -7256,25 +7264,31 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 			executor.batch.qsa_slice_work = 0
 		}
 	}
-	if bind.bound && bind.state == state && bind.max_seq == state.max_seq {
-		if force_sync {
+	if bind.bound && bind.state == state {
+		// A position-zero restart re-uploads the host state into the existing
+		// physical caches. Resetting them to the initial capacity here would
+		// throw away a grown KV cache and hand the freed VRAM back to the slab
+		// pool, whose chunks were already physically released.
+		if force_sync && bind.max_seq <= state.max_seq {
 			sync_err := qwen4_vk_hybrid_sync_trunk_state(executor)
 			bind.poisoned = sync_err != .None
 			return sync_err
 		}
-		return .None
-	}
-	if bind.bound && bind.state == state && state.max_seq > bind.max_seq && !force_sync {
-		// Same state, larger logical ceiling (a caller that rebuilt the state
-		// for a bigger context): keep the device prefix and grow the caches
-		// to the physical capacity the initial-bind rule would choose. The
-		// host caches were rebuilt empty beside the live device prefix, so
-		// only the device copy is authoritative from here on.
-		if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, qwen4_vk_hybrid_kv_initial_rows(state.max_seq, executor.kv_initial_rows), state.pos); grow_err != .None {
-			bind.poisoned = true
-			return grow_err
+		if bind.max_seq == state.max_seq {
+			return .None
 		}
-		return .None
+		if state.max_seq > bind.max_seq && !force_sync {
+			// Same state, larger logical ceiling (a caller that rebuilt the state
+			// for a bigger context): keep the device prefix and grow the caches
+			// to the physical capacity the initial-bind rule would choose. The
+			// host caches were rebuilt empty beside the live device prefix, so
+			// only the device copy is authoritative from here on.
+			if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, qwen4_vk_hybrid_kv_initial_rows(state.max_seq, executor.kv_initial_rows), state.pos); grow_err != .None {
+				bind.poisoned = true
+				return grow_err
+			}
+			return .None
+		}
 	}
 	// Validate the host caches before dropping any currently bound state.
 	kv_dim := cfg.head_count_kv*cfg.key_length

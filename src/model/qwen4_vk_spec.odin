@@ -868,6 +868,22 @@ qwen4_vk_spec_destroy :: proc(spec: ^Qwen4_Vk_Spec_State, loc := #caller_locatio
 	spec^ = {}
 }
 
+// qwen4_vk_spec_align_mtp_prefill rewinds the MTP cache cursor after the
+// trunk restores an earlier prompt snapshot. MTP KV rows `0 ..< pos` are
+// written by prefill only and decode always writes at or after the checkpoint
+// end, so a rewind keeps the prefix cache valid and lets the next prefill pair
+// its first token with the restored trunk hidden state. When MTP is inactive
+// or already excluded from prefill this is a no-op.
+qwen4_vk_spec_align_mtp_prefill :: proc(spec: ^Qwen4_Vk_Spec_State, position: int) -> bool {
+	if spec == nil || !spec.mtp_ready || spec.mtp.gpu.active == 0 {
+		return true
+	}
+	if !qwen4_vk_hybrid_mtp_aligned(&spec.mtp, spec.state) {
+		return true
+	}
+	return qwen4_mtp_vk_rewind(&spec.mtp, position)
+}
+
 // qwen4_vk_spec_reset forgets the drafter history, the MTP cursor and KV
 // positions, the trunk seed and the statistics, so the spec state can serve
 // a new prompt on the same bound state. Allocations are kept.

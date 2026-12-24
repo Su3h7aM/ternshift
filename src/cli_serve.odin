@@ -2598,5 +2598,10 @@ serve_checkpoint_restore :: proc(checkpoint: ^Serve_Checkpoint, session: ^Sessio
 		checkpoint.valid = false
 		return false
 	}
+	if session.spec != nil &&
+	   !model.qwen4_vk_spec_align_mtp_prefill(session.spec, max(checkpoint.snap.pos-1, 0)) {
+		checkpoint.valid = false
+		return false
+	}
 	return true
 }

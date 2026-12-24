@@ -122,6 +122,78 @@ test_qwen4_borrow_slab_limit :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_shrunk_slab_pool_cannot_regrow_past_released_chunks :: proc(t: ^testing.T) {
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	manager := &executor.residency
+	if !testing.expect(t, manager.total_slabs > 0) {
+		return
+	}
+	// A budget that leaves room for zero slabs releases every physical chunk.
+	discard_budget := manager.dense_bytes + manager.kv_ssm_bytes + RESIDENCY_HEADROOM_BYTES
+	_, shrink_err := qwen4_vk_hybrid_shrink_slab_pool(&executor, discard_budget)
+	testing.expect_value(t, shrink_err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, manager.total_slabs, 0)
+	testing.expect_value(t, manager.slab_cap, 0)
+	testing.expect_value(t, len(executor.slabs), 0)
+	testing.expect_value(t, len(executor.slab_pool), 0)
+
+	// If the budget later grows, the manager must not raise total_slabs past
+	// the storage that was left allocated.
+	residency_shrink_to_budget(manager, discard_budget+u64(4)*executor.slab_stride)
+	testing.expect_value(t, manager.total_slabs, 0)
+}
+
+@(test)
+test_qwen4_bind_trunk_force_sync_keeps_grown_capacity :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.seq = 8192
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {max_seq = shape.seq, vram_total_bytes = 1 << 30, slab_limit = all_experts}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	initial := executor.trunk_bind.max_seq
+	if !testing.expect(t, initial < shape.seq) {
+		return
+	}
+	needed := min(shape.seq, initial+1)
+	if !testing.expect_value(t, qwen4_vk_hybrid_ensure_capacity(&executor, needed, 0), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	grown := executor.trunk_bind.max_seq
+	handle := executor.trunk_bind.k_cache.handle
+	if !testing.expect(t, grown > initial && handle != 0) {
+		return
+	}
+	// A position-zero restart re-uploads the host state but keeps the grown
+	// caches instead of resetting them to the initial window.
+	qwen4_state_reset(&fx.state)
+	if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	testing.expect_value(t, executor.trunk_bind.max_seq, grown)
+	testing.expect_value(t, executor.trunk_bind.k_cache.handle, handle)
+}
+
+@(test)
 test_qwen4_borrow_refill_backpressure :: proc(t: ^testing.T) {
 	executor: Qwen4_Vk_Hybrid_Executor
 	manager := &executor.residency
