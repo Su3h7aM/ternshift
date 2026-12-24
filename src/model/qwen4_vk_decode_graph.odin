@@ -1669,6 +1669,7 @@ qwen4_vk_decode_graph_run :: proc(
 		}
 		qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
 	}
+	_ = qwen4_vk_hybrid_drain_borrow_refill(executor) or_return
 	qwen4_vk_hybrid_elapsed(executor, total_start, &executor.profile.total_ns)
 	return .None
 }

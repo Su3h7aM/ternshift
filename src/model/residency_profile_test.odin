@@ -276,6 +276,50 @@ residency_profile_top_experts_orders_descending_with_stable_ties :: proc(t: ^tes
 }
 
 @(test)
+residency_borrow_refill_heat_and_cooldown :: proc(t: ^testing.T) {
+	manager: Residency_Manager
+	layout := Residency_Layout {
+		expert_slab_bytes = 1 << 20,
+		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + (4 << 20),
+	}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 2, 4), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	scores := [?]f32{2, 9, 0, 0, 4, 1, 0, 0}
+	testing.expect_value(t, residency_preload_into_manager(&manager, scores[:]), 4)
+	manager.borrow_profile = scores[:]
+	manager.decode_layers[0].cpu_ns_per_miss = 1
+	manager.decode_layers[1].cpu_ns_per_miss = 2
+	manager.access[1].hits = 0
+	manager.access[5].hits = 3
+	manager.step = 7
+	manager.record_shrink = true
+	testing.expect_value(t, residency_set_slab_limit(&manager, 0, for_borrow = true), 4)
+	manager.record_shrink = false
+	for stat in manager.access {
+		testing.expect(t, !stat.demoted && stat.demote_step == 0)
+	}
+	residency_set_slab_limit(&manager, 4)
+	residency_borrow_refill_prepare(&manager)
+	testing.expect_value(t, manager.borrow_refill_len, 4)
+	for expected, index in ([?]int{1, 4, 5, 0}) {
+		layer, expert, ok := residency_borrow_refill_next(&manager)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(layer)*4+int(expert), expected)
+		if index > 0 {
+			testing.expect(t, manager.borrow_refill[index-1].score > manager.borrow_refill[index].score)
+		}
+	}
+	residency_borrow_refill_prepare(&manager)
+	residency_place_expert(&manager, 0, 0, 1)
+	residency_place_expert(&manager, 1, 1, 0)
+	residency_reserve_upload(&manager, 1)
+	layer, expert, ok := residency_borrow_refill_next(&manager)
+	testing.expect(t, ok && layer == 1 && expert == 1)
+}
+
+@(test)
 residency_profile_seed_blends_with_live_hits :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {

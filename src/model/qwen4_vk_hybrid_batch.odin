@@ -83,8 +83,11 @@ qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool, budget: u64 = 0) 
 // `qwen4_vk_hybrid_forward_batch` on this executor.
 qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
 	if !executor.ctx.low_priority && qwen4_vk_hybrid_tight_vram(executor.plan_budget_bytes) &&
-	   len(executor.slabs) > 0 && os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) == "1" {
-		return QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+	   len(executor.slabs) > 0 {
+		switch os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) {
+		case "1":    return 1024
+		case "2048": return 2048
+		}
 	}
 	return qwen4_vk_hybrid_resident_chunk(executor)
 }
@@ -1392,12 +1395,42 @@ qwen4_borrow_carve :: proc(
 	}
 }
 
+qwen4_vk_hybrid_drain_borrow_refill :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, max_refills := 12,
+) -> (count: int, err: Qwen4_Vk_Hybrid_Error) {
+	manager := &executor.residency
+	ring := &executor.promotion_ring
+	if executor.borrow_active || ring.timeline == 0 {
+		return 0, .None
+	}
+	for count < max_refills && manager.used_slabs < manager.total_slabs && vk.transfer_ring_available(ring) > 0 {
+		layer, expert, ok := residency_borrow_refill_next(manager)
+		if !ok {
+			break
+		}
+		slab := residency_next_slab(manager, int(layer))
+		if slab >= manager.total_slabs {
+			continue
+		}
+		entry := manager.borrow_refill[manager.borrow_refill_cursor-1]
+		residency_place_expert(manager, slab, int(layer), int(expert), entry.prefill_hits)
+		residency_reserve_upload(manager, slab)
+		qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
+		if !manager.slabs[slab].occupant {
+			break
+		}
+		count += 1
+	}
+	return count, .None
+}
+
 qwen4_vk_hybrid_borrow_restore :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	if !executor.borrow_active {
 		return
 	}
 	manager := &executor.residency
 	residency_set_slab_limit(manager, min(executor.borrow_saved_slabs, residency_total_for_budget(manager, manager.vram_budget_bytes)))
+	residency_borrow_refill_prepare(manager)
 	executor.borrow_active = false
 	executor.borrow_saved_slabs = 0
 	executor.borrow_head_slabs = 0
@@ -1442,9 +1475,17 @@ qwen4_vk_hybrid_slab_borrow_acquire :: proc(
 	manager := &executor.residency
 	saved := manager.total_slabs
 	head = min(saved, head)
-	residency_set_slab_limit(manager, head)
+	manager.borrow_refill_len = 0
+	manager.record_shrink = true
+	if executor.residency_profile != nil {
+		manager.borrow_profile = executor.residency_profile.scores
+	}
+	residency_set_slab_limit(manager, head, for_borrow = true)
+	manager.borrow_profile = nil
+	manager.record_shrink = false
 	if manager.total_slabs > head {
 		residency_set_slab_limit(manager, saved)
+		residency_borrow_refill_prepare(manager)
 		return false, .None
 	}
 	qwen4_vk_hybrid_batch_destroy(executor)
@@ -6787,13 +6828,14 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		return nil, grow_err
 	}
 	borrowed := false
-	if len(tokens) > 512 && all_logits == nil && max_chunk_tokens > 512 &&
-	   qwen4_vk_hybrid_prefill_chunk(executor) > qwen4_vk_hybrid_resident_chunk(executor) {
-		for candidate in ([?]int{2048, 1024}) {
+	if len(tokens) > 512 && all_logits == nil && max_chunk_tokens > 512 {
+		candidate := qwen4_vk_hybrid_prefill_chunk(executor)
+		for candidate > qwen4_vk_hybrid_resident_chunk(executor) {
 			borrowed = qwen4_vk_hybrid_slab_borrow_acquire(executor, candidate) or_return
 			if borrowed {
 				break
 			}
+			candidate /= 2
 		}
 	}
 	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state, borrowed = borrowed); ensure_err != .None {

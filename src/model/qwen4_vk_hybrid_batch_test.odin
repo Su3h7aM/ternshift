@@ -122,6 +122,25 @@ test_qwen4_borrow_slab_limit :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_borrow_refill_backpressure :: proc(t: ^testing.T) {
+	executor: Qwen4_Vk_Hybrid_Executor
+	manager := &executor.residency
+	layout := Residency_Layout{expert_slab_bytes = 1024, total_experts = 2, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+2048}
+	if !testing.expect(t, residency_manager_init(manager, layout, 1, 2) == .None) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	manager.borrow_refill[0] = {layer = 0, expert = 1}
+	manager.borrow_refill_len = 1
+	executor.promotion_ring.timeline = 1
+	executor.promotion_ring.submitted = vk.TRANSFER_RING_SLOTS
+	count, err := qwen4_vk_hybrid_drain_borrow_refill(&executor)
+	testing.expect(t, err == .None && count == 0)
+	testing.expect(t, manager.borrow_refill_cursor == 0 && manager.used_slabs == 0)
+	testing.expect_value(t, manager.promotions_this_step, 0)
+}
+
+@(test)
 test_qwen4_offload_wave_wrap_and_limits :: proc(t: ^testing.T) {
 	buckets: [12]Qwen4_Route_Bucket
 	for &bucket, index in buckets {

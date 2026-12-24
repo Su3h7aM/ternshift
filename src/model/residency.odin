@@ -546,6 +546,12 @@ Residency_Event :: struct {
 	kind: enum { Admission, Eviction },
 }
 
+Borrow_Refill_Entry :: struct {
+	layer, expert: u32,
+	score:         f64,
+	prefill_hits:  u32,
+}
+
 // Residency_Manager is the three-tier placement state: a global dynamic slab
 // cache over every routed expert of the model, plus the promotion policy that
 // decides which experts deserve L1.
@@ -573,6 +579,11 @@ Residency_Manager :: struct {
 	sketch_window:           u64,
 	sketch_total:            u64,
 	slabs:                   []Expert_Slab,
+	borrow_refill:           []Borrow_Refill_Entry,
+	borrow_refill_len:       int,
+	borrow_refill_cursor:    int,
+	borrow_profile:          []f32,
+	record_shrink:           bool,
 	decode_layers:           []Residency_Decode_Layer,
 	warm_start:              bool,
 	promote_min_hits:        u32,
@@ -670,6 +681,11 @@ residency_manager_init :: proc(
 			return .Out_Of_Memory
 		}
 		built.slabs = slabs
+		refill, refill_err := make([]Borrow_Refill_Entry, built.total_slabs, allocator, loc)
+		if refill_err != nil {
+			return .Out_Of_Memory
+		}
+		built.borrow_refill = refill
 	}
 	for &slot in built.slab_for_expert {
 		slot = -1
@@ -690,6 +706,7 @@ residency_manager_destroy :: proc(manager: ^Residency_Manager, loc := #caller_lo
 	delete(manager.access, allocator, loc)
 	delete(manager.sketch, allocator, loc)
 	delete(manager.slabs, allocator, loc)
+	delete(manager.borrow_refill, allocator, loc)
 	delete(manager.decode_layers, allocator, loc)
 	delete(manager.pools, loc)
 	delete(manager.layer_pools, allocator, loc)
@@ -840,7 +857,7 @@ residency_total_for_budget :: proc(manager: ^Residency_Manager, new_vram_budget:
 	return min(total, len(manager.slabs))
 }
 
-residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int) -> (freed: int) {
+residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int, for_borrow := false) -> (freed: int) {
 	total := clamp(limit, 0, len(manager.slabs))
 	for slab, index in manager.slabs[:manager.used_slabs] {
 		if index >= total && residency_slab_upload_pending(manager, slab) {
@@ -861,10 +878,44 @@ residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int) -> (fr
 		if !slab.occupant {
 			continue
 		}
-		residency_evict_slab(manager, manager.used_slabs, manager.step)
+		if manager.record_shrink {
+			layer := int(slab.layer)
+			index := layer*manager.expert_count + int(slab.expert)
+			hits := f64(residency_decode_hits(manager.access[index], manager.step))
+			if hits == 0 && index < len(manager.borrow_profile) {
+				hits = f64(manager.borrow_profile[index])
+			}
+			manager.borrow_refill[manager.borrow_refill_len] = {
+				u32(slab.layer), u32(slab.expert), residency_decode_benefit(manager, layer, hits), slab.prefill_hits,
+			}
+			manager.borrow_refill_len += 1
+		}
+		residency_evict_slab(manager, manager.used_slabs, manager.step, for_borrow)
 		freed += 1
 	}
 	return freed
+}
+
+residency_borrow_refill_prepare :: proc(manager: ^Residency_Manager) {
+	before :: proc(left, right: Borrow_Refill_Entry) -> bool {
+		if left.score != right.score {
+			return left.score > right.score
+		}
+		return left.layer < right.layer || (left.layer == right.layer && left.expert < right.expert)
+	}
+	slice.sort_by(manager.borrow_refill[:manager.borrow_refill_len], before)
+	manager.borrow_refill_cursor = 0
+}
+
+residency_borrow_refill_next :: proc(manager: ^Residency_Manager) -> (layer, expert: u32, ok: bool) {
+	for manager.borrow_refill_cursor < manager.borrow_refill_len {
+		entry := manager.borrow_refill[manager.borrow_refill_cursor]
+		manager.borrow_refill_cursor += 1
+		if manager.slab_for_expert[int(entry.layer)*manager.expert_count + int(entry.expert)] == -1 {
+			return entry.layer, entry.expert, true
+		}
+	}
+	return 0, 0, false
 }
 
 // residency_stats snapshots the tiers and the hit accounting.
@@ -1015,12 +1066,12 @@ residency_clear_slab :: proc(manager: ^Residency_Manager, slab_index: int) {
 }
 
 @(private)
-residency_evict_slab :: proc(manager: ^Residency_Manager, slab_index: int, step: u64) {
+residency_evict_slab :: proc(manager: ^Residency_Manager, slab_index: int, step: u64, for_borrow := false) {
 	slab := &manager.slabs[slab_index]
 	if !slab.occupant {
 		return
 	}
-	if slab.prefill_hits == 0 {
+	if !for_borrow && slab.prefill_hits == 0 {
 		stat := &manager.access[int(slab.layer)*manager.expert_count+int(slab.expert)]
 		stat.demoted = true
 		stat.demote_step = step
