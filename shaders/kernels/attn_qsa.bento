@@ -220,11 +220,12 @@ fn sort_pool_tile(
 	lane: u32,
 	first: u32,
 	pool_count: u32,
+	score_base: u32,
 	sorted_base: u32,
 ) {
 	for let idx: u32 = lane; idx < QSA_RANK_TILE; idx += 64 {
 		let pool = first + idx;
-		rank_tile[idx] = pool < pool_count ? pool_score_key(qsa_scratch[pool]) : 0;
+		rank_tile[idx] = pool < pool_count ? pool_score_key(qsa_scratch[score_base + pool]) : 0;
 	}
 	subgroups::wg_barrier();
 	workgroup for let width: u32 = 2; width <= QSA_RANK_TILE; width = width << 1 {
@@ -530,8 +531,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let q_stride = cs.pc.idx_heads * idx_dim;
 		let inv_sqrt_dim = std::inverse_sqrt(idx_dim as f32);
 
-		workgroup if tile_tokens * q_stride <= QSA_OP2_QUERY_FLOATS {
-			let total_q = tile_tokens * q_stride;
+		workgroup if q_stride > 0 && q_stride <= QSA_OP2_QUERY_FLOATS {
+			let cached_tokens = std::min(tile_tokens, QSA_OP2_QUERY_FLOATS / q_stride);
+			let total_q = cached_tokens * q_stride;
 			let q_global_base = t_start * q_stride;
 			for let i: u32 = lane; i < total_q; i += 64 {
 				cached_idx_q[i] = cs.index_query[q_global_base + i];
@@ -550,7 +552,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 						let w1 = cs.pool_keys[index_f16 != 0 ? ((key_base >> 1) + ((lane + 64) >> 1)) : (key_base + lane + 64)];
 						let k0 = load_index_key(w0, lane, index_f16);
 						let k1 = load_index_key(w1, lane + 64, index_f16);
-						workgroup for let lt: u32 = 0; lt < tile_tokens; lt += 1 {
+						workgroup for let lt: u32 = 0; lt < cached_tokens; lt += 1 {
 							let score: f32 = 0.0;
 							let q_tok_base = lt * q_stride;
 							workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
@@ -564,8 +566,22 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(score) : 0xff800000;
 							}
 						}
+						workgroup for let lt: u32 = cached_tokens; lt < tile_tokens; lt += 1 {
+							let score: f32 = 0.0;
+							let q_tok_base = q_global_base + lt * q_stride;
+							workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
+								let qhb = q_tok_base + head * 128;
+								let partial = std::fma(cs.index_query[qhb + lane], k0, cs.index_query[qhb + lane + 64] * k1);
+								score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
+							}
+							thread if lane == 0 {
+								let t = t_start + lt;
+								let pc_lt = (cs.pc.pos_offset + t + 1) / cs.pc.kpool;
+								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(score) : 0xff800000;
+							}
+						}
 					} else {
-						workgroup for let lt: u32 = 0; lt < tile_tokens; lt += 1 {
+						workgroup for let lt: u32 = 0; lt < cached_tokens; lt += 1 {
 							let t = t_start + lt;
 							let pc_lt = (cs.pc.pos_offset + t + 1) / cs.pc.kpool;
 							workgroup if pool >= pc_lt {
@@ -581,6 +597,30 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 									for let d: u32 = lane; d < idx_dim; d += 64 {
 										let elem = key_base + d;
 										partial = std::fma(cached_idx_q[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
+									}
+									score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
+								}
+								thread if lane == 0 {
+									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(score);
+								}
+							}
+						}
+						workgroup for let lt: u32 = cached_tokens; lt < tile_tokens; lt += 1 {
+							let t = t_start + lt;
+							let pc_lt = (cs.pc.pos_offset + t + 1) / cs.pc.kpool;
+							workgroup if pool >= pc_lt {
+								thread if lane == 0 {
+									cs.qsa_scratch[t * pool_count_total + pool] = 0xff800000;
+								}
+							} else {
+								let score: f32 = 0.0;
+								let q_tok_base = q_global_base + lt * q_stride;
+								workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
+									let qhb = q_tok_base + head * idx_dim;
+									let partial: f32 = 0.0;
+									for let d: u32 = lane; d < idx_dim; d += 64 {
+										let elem = key_base + d;
+										partial = std::fma(cs.index_query[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 									}
 									score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
 								}
@@ -645,19 +685,28 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	workgroup if op >= 7 && op <= 9 {
-		workgroup if visible <= cs.pc.top_k || token != 0 {
+		workgroup if visible <= cs.pc.top_k {
 			return;
 		}
 		let tiles = (pool_count_t + QSA_RANK_TILE - 1) / QSA_RANK_TILE;
-		let sorted_base = pool_count_total;
-		let state_base = sorted_base + tiles * QSA_RANK_TILE;
 		let tile = wg.id.x;
+		workgroup if tile >= tiles {
+			return;
+		}
+		let row_tiles = (pool_count_total + QSA_RANK_TILE - 1) / QSA_RANK_TILE;
+		let score_base = token * pool_count_total;
+		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
+		let sorted_base = cs.pc.token_count * pool_count_total + wg.id.y * (row_tiles * QSA_RANK_TILE + 2);
+		let state_base = sorted_base + row_tiles * QSA_RANK_TILE;
 		let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
 		workgroup if op == 7 {
-			sort_pool_tile(&cs.qsa_scratch, &rank_tile, lane, tile * QSA_RANK_TILE, pool_count_t, sorted_base);
+			sort_pool_tile(&cs.qsa_scratch, &rank_tile, lane, tile * QSA_RANK_TILE, pool_count_t, score_base, sorted_base);
 			return;
 		}
 		workgroup if op == 8 {
+			workgroup if tile != 0 {
+				return;
+			}
 			let cutoff = tiled_pool_cutoff(&cs.qsa_scratch, &group_counts, lane, sorted_base, tiles, select_count);
 			let above_cutoff: u32 = 0;
 			if cutoff != 0 {
@@ -686,7 +735,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let sr = pool_count_scan(prec, lane, &group_counts);
 		let taken_ties = std::min(sr.total.y, ties);
 		let first = tile * QSA_RANK_TILE;
-		emit_pool_tokens(&cs.qsa_scratch, &cs.token_list, &group_counts, lane, cutoff, ties - taken_ties, (sr.total.x + taken_ties) * cs.pc.kpool, first, std::min(first + QSA_RANK_TILE, pool_count_t), pool_count_t, visible, cs.pc.kpool, 0, 0);
+		emit_pool_tokens(&cs.qsa_scratch, &cs.token_list, &group_counts, lane, cutoff, ties - taken_ties, (sr.total.x + taken_ties) * cs.pc.kpool, first, std::min(first + QSA_RANK_TILE, pool_count_t), pool_count_t, visible, cs.pc.kpool, score_base, list_base);
 		return;
 	}
 

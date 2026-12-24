@@ -252,29 +252,43 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			s0 = s0 * decay; s1 = s1 * decay; s2 = s2 * decay; s3 = s3 * decay;
 			s4 = s4 * decay; s5 = s5 * decay; s6 = s6 * decay; s7 = s7 * decay;
 
-			let k0 = load_sh4(&k_sh, buf + row_base + 0);
-			let k1 = load_sh4(&k_sh, buf + row_base + 4);
-			let k2 = load_sh4(&k_sh, buf + row_base + 8);
-			let k3 = load_sh4(&k_sh, buf + row_base + 12);
-			let k4 = load_sh4(&k_sh, buf + row_base + 16);
-			let k5 = load_sh4(&k_sh, buf + row_base + 20);
-			let k6 = load_sh4(&k_sh, buf + row_base + 24);
-			let k7 = load_sh4(&k_sh, buf + row_base + 28);
-
-			let pred = std::dot(s0, k0) + std::dot(s1, k1) + std::dot(s2, k2) + std::dot(s3, k3)
-				+ std::dot(s4, k4) + std::dot(s5, k5) + std::dot(s6, k6) + std::dot(s7, k7);
-			pred_sh[row_quarter * 32 + col_in_tile] = pred;
+			let k_base = buf + row_base;
+			let pred = std::dot(s0, load_sh4(&k_sh, k_base + 0))
+				+ std::dot(s1, load_sh4(&k_sh, k_base + 4))
+				+ std::dot(s2, load_sh4(&k_sh, k_base + 8))
+				+ std::dot(s3, load_sh4(&k_sh, k_base + 12))
+				+ std::dot(s4, load_sh4(&k_sh, k_base + 16))
+				+ std::dot(s5, load_sh4(&k_sh, k_base + 20))
+				+ std::dot(s6, load_sh4(&k_sh, k_base + 24))
+				+ std::dot(s7, load_sh4(&k_sh, k_base + 28));
+			const if subgroups::SubgroupSpec.Mode == .Native {
+				let pred_pair = pred + std::simdgroup_shuffle_xor(pred, 32);
+				thread if lane < 32 {
+					pred_sh[lwave * 32 + col_in_tile] = pred_pair;
+				}
+			} else {
+				pred_sh[row_quarter * 32 + col_in_tile] = pred;
+			}
 			subgroups::wg_barrier();
 
-			let full_pred = pred_sh[0 * 32 + col_in_tile] + pred_sh[1 * 32 + col_in_tile]
-				+ pred_sh[2 * 32 + col_in_tile] + pred_sh[3 * 32 + col_in_tile];
+			let full_pred: f32 = 0.0;
+			const if subgroups::SubgroupSpec.Mode == .Native {
+				full_pred = pred_sh[0 * 32 + col_in_tile] + pred_sh[1 * 32 + col_in_tile];
+			} else {
+				full_pred = pred_sh[0 * 32 + col_in_tile] + pred_sh[1 * 32 + col_in_tile]
+					+ pred_sh[2 * 32 + col_in_tile] + pred_sh[3 * 32 + col_in_tile];
+			}
 			let delta = (v_val - full_pred) * beta;
 			let dv = f32x4 { delta, delta, delta, delta };
 
-			s0 = std::fma(k0, dv, s0); s1 = std::fma(k1, dv, s1);
-			s2 = std::fma(k2, dv, s2); s3 = std::fma(k3, dv, s3);
-			s4 = std::fma(k4, dv, s4); s5 = std::fma(k5, dv, s5);
-			s6 = std::fma(k6, dv, s6); s7 = std::fma(k7, dv, s7);
+			s0 = std::fma(load_sh4(&k_sh, k_base + 0), dv, s0);
+			s1 = std::fma(load_sh4(&k_sh, k_base + 4), dv, s1);
+			s2 = std::fma(load_sh4(&k_sh, k_base + 8), dv, s2);
+			s3 = std::fma(load_sh4(&k_sh, k_base + 12), dv, s3);
+			s4 = std::fma(load_sh4(&k_sh, k_base + 16), dv, s4);
+			s5 = std::fma(load_sh4(&k_sh, k_base + 20), dv, s5);
+			s6 = std::fma(load_sh4(&k_sh, k_base + 24), dv, s6);
+			s7 = std::fma(load_sh4(&k_sh, k_base + 28), dv, s7);
 
 			if t == 0 && cs.pc.snapshot_enabled == 2 {
 				store_state4(&cs.snapshot, head_base, row_base + 0, col, s0);
@@ -295,7 +309,14 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				+ std::dot(s5, load_sh4(&q_sh, buf + row_base + 20))
 				+ std::dot(s6, load_sh4(&q_sh, buf + row_base + 24))
 				+ std::dot(s7, load_sh4(&q_sh, buf + row_base + 28));
-			out_sh[row_quarter * 32 + col_in_tile] = out_v;
+			const if subgroups::SubgroupSpec.Mode == .Native {
+				let out_pair = out_v + std::simdgroup_shuffle_xor(out_v, 32);
+				thread if lane < 32 {
+					out_sh[lwave * 32 + col_in_tile] = out_pair;
+				}
+			} else {
+				out_sh[row_quarter * 32 + col_in_tile] = out_v;
+			}
 			if has_next {
 				q_sh[next_buf + d] = q_next;
 				k_sh[next_buf + d] = k_next;
@@ -303,8 +324,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			subgroups::wg_barrier();
 
 			thread if cs.pc.snapshot_enabled != 3 && row_quarter == 0 {
-				let total = out_sh[0 * 32 + col_in_tile] + out_sh[1 * 32 + col_in_tile]
-					+ out_sh[2 * 32 + col_in_tile] + out_sh[3 * 32 + col_in_tile];
+				let total: f32 = 0.0;
+				const if subgroups::SubgroupSpec.Mode == .Native {
+					total = out_sh[0 * 32 + col_in_tile] + out_sh[1 * 32 + col_in_tile];
+				} else {
+					total = out_sh[0 * 32 + col_in_tile] + out_sh[1 * 32 + col_in_tile]
+						+ out_sh[2 * 32 + col_in_tile] + out_sh[3 * 32 + col_in_tile];
+				}
 				cs.output_data[t * v_width + vh * HEAD_DIM + col] = total * out_scale;
 			}
 			v_val = v_next;

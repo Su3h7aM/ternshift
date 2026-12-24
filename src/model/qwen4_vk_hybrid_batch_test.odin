@@ -2915,7 +2915,11 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 		testing.expect(t, int(gy)*tokens_per_wg >= token_count, "grid must cover every token")
 		testing.expect(t, gx*gy >= min_total_wgs, "grid must expose enough workgroup parallelism")
 		if expect_tiled {
-			testing.expect(t, tokens_per_wg*idx_heads*idx_dim <= QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS, "tile queries must fit shared cache")
+			if idx_heads*idx_dim <= QWEN4_VK_HYBRID_QSA_OP2_WIDE_TILE_MAX_Q {
+				testing.expect(t, tokens_per_wg <= QWEN4_VK_HYBRID_QSA_OP2_TOKEN_TILE, "wide tile must stay within token tile limit")
+			} else {
+				testing.expect(t, tokens_per_wg*idx_heads*idx_dim <= QWEN4_VK_HYBRID_QSA_OP2_QUERY_FLOATS, "tile queries must fit shared cache")
+			}
 			testing.expect(t, pools_per_wg <= QWEN4_VK_HYBRID_QSA_OP2_POOLS_PER_WG, "pools per workgroup must stay bounded")
 		} else {
 			testing.expect_value(t, pools_per_wg, 1)
@@ -2930,6 +2934,14 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 	check_grid(t, &caps, 16384, 16, 4, 128, true, 256)
 	check_grid(t, &caps, 16384, 282, 4, 128, true, 256)
 
+	// idx_heads * idx_dim <= 1024 uses token tile 8 to halve pool_keys traffic.
+	_, gy_512 := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 64, 4, 128)
+	testing.expect_value(t, gy_512, u32(8))
+	_, gy_1024 := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 64, 8, 128)
+	testing.expect_value(t, gy_1024, u32(8))
+	_, gy_2048 := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 16384, 64, 16, 128)
+	testing.expect_value(t, gy_2048, u32(64))
+
 	low_shared := caps
 	low_shared.max_compute_shared_memory_size = 8 * 1024
 	check_grid(t, &low_shared, 16384, 282, 4, 128, false, 16384)
@@ -2940,6 +2952,24 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 	z_x, z_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&caps, 0, 16, 4, 128)
 	testing.expect_value(t, z_x, u32(0))
 	testing.expect_value(t, z_y, u32(0))
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_qsa_tiled_rank_rows :: proc(t: ^testing.T) {
+	// Small pool counts keep single-workgroup op=3.
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(4, 16, 1024, 1 << 20), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 0, 2048, 1 << 20), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 16, 0, 1 << 20), 0)
+
+	// 8 tiles -> row_stride = 8*256 + 2 = 2050 words.
+	row_stride := u64(8*QWEN4_VK_HYBRID_QSA_RANK_TILE + 2)
+	scores := u64(64 * 2048)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + row_stride - 1), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + row_stride), 1)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride), 10)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride, max_wg_x = 7), 0)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride, max_wg_x = 8, max_wg_y = 4), 4)
 }
 
 @(test)
