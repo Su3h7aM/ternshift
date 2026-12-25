@@ -559,3 +559,276 @@ test_verify_storage_load_uniformity :: proc(t: ^testing.T) {
 	defer delete(msg_rw)
 	testing.expect(t, !ok_rw && strings.contains(msg_rw, "less uniform than its declared scope"))
 }
+
+@(test)
+test_verify_local_slot_definite_init :: proc(t: ^testing.T) {
+	run_case :: proc(mode: enum { Uninit, Partial, Cond_Init, Both_Init }) -> (bool, string) {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		b32_ty := type_intern(&module.types, Scalar.B32)
+		arr_ty := type_intern(&module.types, Array{u32_ty, u64(2)})
+		slot_ty := u32_ty if mode != .Partial else arr_ty
+		slot_ref := type_intern(&module.types, Ref{slot_ty, .Thread, .Read_Write})
+		elem_ref := type_intern(&module.types, Ref{u32_ty, .Thread, .Read_Write})
+		void := type_intern(&module.types, Void{})
+		zero := const_intern(&module.constants, &module.types, u32_ty, Literal{{0}})
+		one := const_intern(&module.constants, &module.types, u32_ty, Literal{{1}})
+		sig := type_intern(&module.types, Signature{params = {b32_ty}, result = void})
+		entry_id := function_add(&module, name_intern(&module, "main"), sig, .Specialized)
+		b := builder_init(function_get(&module, entry_id))
+		builder_block(&b)
+		pcond := builder_param(&b, b32_ty, .Workgroup)
+		slot := inst_get(b.function, builder_emit(&b, .ALLOCA, slot_ref, {slot_ty})).result
+		if mode == .Partial {
+			elem_ptr := inst_get(b.function, builder_emit(&b, .ACCESS, elem_ref, {slot, zero})).result
+			builder_emit(&b, .STORE, 0, {elem_ptr, one})
+			load_ptr := inst_get(b.function, builder_emit(&b, .ACCESS, elem_ref, {slot, zero})).result
+			val := inst_get(b.function, builder_emit(&b, .LOAD, u32_ty, {load_ptr})).result
+			cond := inst_get(b.function, builder_emit(&b, .IEQ, b32_ty, {u32_ty, val, one})).result
+			tb := builder_block(&b)
+			mb := builder_block(&b)
+			builder_if(&b, cond, {target = tb}, {target = mb}, mb, .Workgroup)
+			builder_position(&b, tb)
+			builder_terminate(&b, .YIELD, edges = {{target = mb}})
+			builder_position(&b, mb)
+			builder_terminate(&b, .RETURN)
+		} else {
+			if mode == .Cond_Init || mode == .Both_Init {
+				it := builder_block(&b)
+				ie := builder_block(&b)
+				im := builder_block(&b)
+				builder_if(&b, pcond, {target = it}, {target = ie}, im, .Workgroup)
+				builder_position(&b, it)
+				builder_emit(&b, .STORE, 0, {slot, one})
+				builder_terminate(&b, .YIELD, edges = {{target = im}})
+				builder_position(&b, ie)
+				if mode == .Both_Init { builder_emit(&b, .STORE, 0, {slot, zero}) }
+				builder_terminate(&b, .YIELD, edges = {{target = im}})
+				builder_position(&b, im)
+			}
+			val := inst_get(b.function, builder_emit(&b, .LOAD, u32_ty, {slot})).result
+			cond := inst_get(b.function, builder_emit(&b, .IEQ, b32_ty, {u32_ty, val, one})).result
+			tb := builder_block(&b)
+			mb := builder_block(&b)
+			builder_if(&b, cond, {target = tb}, {target = mb}, mb, .Workgroup)
+			builder_position(&b, tb)
+			builder_terminate(&b, .YIELD, edges = {{target = mb}})
+			builder_position(&b, mb)
+			builder_terminate(&b, .RETURN)
+		}
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		return ok, diagnostics_format(&diagnostics)
+	}
+
+	ok_u, msg_u := run_case(.Uninit)
+	defer delete(msg_u)
+	testing.expect(t, !ok_u && strings.contains(msg_u, "less uniform than its declared scope"))
+
+	ok_p, msg_p := run_case(.Partial)
+	defer delete(msg_p)
+	testing.expect(t, !ok_p && strings.contains(msg_p, "less uniform than its declared scope"))
+
+	ok_c, msg_c := run_case(.Cond_Init)
+	defer delete(msg_c)
+	testing.expect(t, !ok_c && strings.contains(msg_c, "less uniform than its declared scope"))
+
+	ok_b, msg_b := run_case(.Both_Init)
+	defer delete(msg_b)
+	testing.expectf(t, ok_b, "definitely initialized local slot must satisfy workgroup if: %s", msg_b)
+}
+
+@(test)
+test_verify_unwritten_workgroup_requires_init :: proc(t: ^testing.T) {
+	run_case :: proc(zero_init: bool) -> (bool, string) {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		b32_ty := type_intern(&module.types, Scalar.B32)
+		wg_ref := type_intern(&module.types, Ref{u32_ty, .Workgroup, .Read_Write})
+		void := type_intern(&module.types, Void{})
+		zero := const_intern(&module.constants, &module.types, u32_ty, Literal{{0}})
+		g := global_add(&module, {name = name_intern(&module, "shared"), type = u32_ty, binding = Workgroup_Binding{}, access = .Read_Write, zero_init = zero_init})
+		sig := type_intern(&module.types, Signature{result = void})
+		entry_id := function_add(&module, name_intern(&module, "main"), sig, .Specialized)
+		b := builder_init(function_get(&module, entry_id))
+		builder_block(&b)
+		ptr := inst_get(b.function, builder_emit(&b, .GLOBAL, wg_ref, {g})).result
+		val := inst_get(b.function, builder_emit(&b, .LOAD, u32_ty, {ptr})).result
+		cond := inst_get(b.function, builder_emit(&b, .IEQ, b32_ty, {u32_ty, val, zero})).result
+		tb := builder_block(&b)
+		mb := builder_block(&b)
+		builder_if(&b, cond, {target = tb}, {target = mb}, mb, .Workgroup)
+		builder_position(&b, tb)
+		builder_terminate(&b, .YIELD, edges = {{target = mb}})
+		builder_position(&b, mb)
+		builder_terminate(&b, .RETURN)
+		append(&module.entry_points, Entry_Point{function = entry_id, export_name = name_intern(&module, "main"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		return ok, diagnostics_format(&diagnostics)
+	}
+	ok_uninit, msg_uninit := run_case(false)
+	defer delete(msg_uninit)
+	testing.expect(t, !ok_uninit && strings.contains(msg_uninit, "less uniform than its declared scope"))
+
+	ok_init, msg_init := run_case(true)
+	defer delete(msg_init)
+	testing.expectf(t, ok_init, "zero_init unwritten workgroup load should satisfy workgroup if: %s", msg_init)
+}
+
+@(test)
+test_verify_broadcast_and_region_scope_and_edge_cases :: proc(t: ^testing.T) {
+	// 1. SIMDBROADCAST requires lane index <= .Subgroup; QUADBROADCAST requires == .Const.
+	{
+		run_bcast :: proc(op: Op, lane_u: Uniformity) -> bool {
+			module: Module
+			module_init(&module)
+			defer module_destroy(&module)
+			diagnostics: Diagnostics
+			diagnostics_init(&diagnostics)
+			defer diagnostics_destroy(&diagnostics)
+			u32_ty := type_intern(&module.types, Scalar.U32)
+			void := type_intern(&module.types, Void{})
+			sig := type_intern(&module.types, Signature{params = {u32_ty, u32_ty}, result = void})
+			fn := function_get(&module, function_add(&module, name_intern(&module, "f"), sig, .Specialized))
+			b := builder_init(fn)
+			builder_block(&b)
+			val := builder_param(&b, u32_ty, .Thread)
+			lane := builder_param(&b, u32_ty, lane_u)
+			builder_emit(&b, op, u32_ty, {val, lane})
+			builder_terminate(&b, .RETURN)
+			return verify_module(&module, &diagnostics, .Specialized)
+		}
+		testing.expect(t, !run_bcast(.SIMDBROADCAST, .Thread))
+		testing.expect(t, run_bcast(.SIMDBROADCAST, .Subgroup))
+		testing.expect(t, !run_bcast(.QUADBROADCAST, .Workgroup))
+		testing.expect(t, run_bcast(.QUADBROADCAST, .Const))
+	}
+
+	// 2. Explicit workgroup region with constant condition inside thread-divergent branch is rejected.
+	{
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		b32_ty := type_intern(&module.types, Scalar.B32)
+		void := type_intern(&module.types, Void{})
+		true_c := const_intern(&module.constants, &module.types, b32_ty, Literal{{1}})
+		sig := type_intern(&module.types, Signature{params = {b32_ty}, result = void})
+		fn := function_get(&module, function_add(&module, name_intern(&module, "f"), sig, .Specialized))
+		b := builder_init(fn)
+		builder_block(&b)
+		cond := builder_param(&b, b32_ty, .Thread)
+		outer_t := builder_block(&b)
+		outer_m := builder_block(&b)
+		inner_t := builder_block(&b)
+		inner_m := builder_block(&b)
+		builder_if(&b, cond, {target = outer_t}, {target = outer_m}, outer_m, .Thread)
+		builder_position(&b, outer_t)
+		builder_if(&b, true_c, {target = inner_t}, {target = inner_m}, inner_m, .Workgroup)
+		builder_position(&b, inner_t)
+		builder_terminate(&b, .YIELD, edges = {{target = inner_m}})
+		builder_position(&b, inner_m)
+		builder_terminate(&b, .YIELD, edges = {{target = outer_m}})
+		builder_position(&b, outer_m)
+		builder_terminate(&b, .RETURN)
+		testing.expect(t, !verify_module(&module, &diagnostics, .Specialized))
+	}
+
+	// 3. Duplicate conditional successors targeting a parameterized block are rejected.
+	{
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		b32_ty := type_intern(&module.types, Scalar.B32)
+		void := type_intern(&module.types, Void{})
+		one := const_intern(&module.constants, &module.types, u32_ty, Literal{{1}})
+		two := const_intern(&module.constants, &module.types, u32_ty, Literal{{2}})
+		sig := type_intern(&module.types, Signature{params = {b32_ty}, result = void})
+		fn := function_get(&module, function_add(&module, name_intern(&module, "f"), sig, .Specialized))
+		b := builder_init(fn)
+		builder_block(&b)
+		cond := builder_param(&b, b32_ty, .Workgroup)
+		merge := builder_block(&b)
+		builder_if(&b, cond, {merge, {one}}, {merge, {two}}, merge, .Workgroup)
+		builder_position(&b, merge)
+		builder_param(&b, u32_ty, .Thread)
+		builder_terminate(&b, .RETURN)
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		msg := diagnostics_format(&diagnostics)
+		defer delete(msg)
+		testing.expect(t, !ok && strings.contains(msg, "identical conditional successors"))
+	}
+
+	// 4. Explicit workgroup_limit = u32(0) is distinguished from absent (nil).
+	{
+		run_limit :: proc(limit: Maybe(u32), with_wg: bool) -> bool {
+			module: Module
+			module_init(&module)
+			defer module_destroy(&module)
+			diagnostics: Diagnostics
+			diagnostics_init(&diagnostics)
+			defer diagnostics_destroy(&diagnostics)
+			u32_ty := type_intern(&module.types, Scalar.U32)
+			wg_ref := type_intern(&module.types, Ref{u32_ty, .Workgroup, .Read_Write})
+			void := type_intern(&module.types, Void{})
+			g := global_add(&module, {name = name_intern(&module, "s"), type = u32_ty, binding = Workgroup_Binding{}, access = .Read_Write})
+			sig := type_intern(&module.types, Signature{result = void})
+			eid := function_add(&module, name_intern(&module, "main"), sig, .Specialized)
+			b := builder_init(function_get(&module, eid))
+			builder_block(&b)
+			if with_wg { builder_emit(&b, .GLOBAL, wg_ref, {g}) }
+			builder_terminate(&b, .RETURN)
+			append(&module.entry_points, Entry_Point{
+				function = eid,
+				export_name = name_intern(&module, "main"),
+				stage = .Compute,
+				workgroup_size = {u32(1), u32(1), u32(1)},
+				workgroup_limit = limit,
+			})
+			return verify_module(&module, &diagnostics, .Specialized)
+		}
+		testing.expect(t, run_limit(u32(0), false))
+		testing.expect(t, !run_limit(u32(0), true))
+		testing.expect(t, run_limit(nil, true))
+	}
+
+	// 5. Malformed cyclic .ACCESS chain returns an error without hanging.
+	{
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		ref_ty := type_intern(&module.types, Ref{u32_ty, .Thread, .Read_Write})
+		void := type_intern(&module.types, Void{})
+		zero := const_intern(&module.constants, &module.types, u32_ty, Literal{{0}})
+		sig := type_intern(&module.types, Signature{result = void})
+		fn := function_get(&module, function_add(&module, name_intern(&module, "f"), sig, .Specialized))
+		b := builder_init(fn)
+		entry := builder_block(&b)
+		append(&fn.values, Value_Def{type = ref_ty, block = entry, inst = 1, param = 0})
+		v1 := Value_Id(len(fn.values))
+		append(&fn.operands, v1, zero)
+		append(&fn.instructions, Inst{op = .ACCESS, type = ref_ty, result = v1, operands = {0, 2}})
+		append(&block_get(fn, entry).instructions, Inst_Id(1))
+		builder_terminate(&b, .RETURN)
+		testing.expect(t, !verify_module(&module, &diagnostics, .Specialized))
+	}
+}

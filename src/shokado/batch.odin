@@ -1,12 +1,12 @@
 package shokado
 
 import "base:runtime"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 import "ir"
-import "sbc"
 
 // Batch_Link_Job is one link_spirv call in a batch. module_indices select
 // entries of the shared module table that link_spirv_batch receives, so a
@@ -72,7 +72,8 @@ run_parallel :: proc(count: int, workers: int, data: rawptr, work: proc(data: ra
 Decode_Batch :: struct {
 	bytes: [][]u8,
 	modules: []ir.Module,
-	errors: []sbc.Error,
+	ok: []bool,
+	diagnostics: []string,
 	allocator: runtime.Allocator,
 }
 
@@ -94,18 +95,30 @@ link_spirv_batch :: proc(
 	decode := Decode_Batch{
 		bytes = module_bytes,
 		modules = make([]ir.Module, len(module_bytes), allocator),
-		errors = make([]sbc.Error, len(module_bytes), allocator),
+		ok = make([]bool, len(module_bytes), allocator),
+		diagnostics = make([]string, len(module_bytes), allocator),
 		allocator = allocator,
 	}
-	defer delete(decode.errors, allocator)
-	defer delete(decode.modules, allocator)
+	defer {
+		for index in 0 ..< len(decode.modules) {
+			if decode.ok[index] { ir.module_destroy(&decode.modules[index]) }
+			delete(decode.diagnostics[index], allocator)
+		}
+		delete(decode.diagnostics, allocator)
+		delete(decode.ok, allocator)
+		delete(decode.modules, allocator)
+	}
 	run_parallel(len(module_bytes), workers, &decode, proc(data: rawptr, index: int) {
 		state := (^Decode_Batch)(data)
-		state.modules[index], state.errors[index] = sbc.decode(state.bytes[index], state.allocator)
+		diags: ir.Diagnostics
+		ir.diagnostics_init(&diags, state.allocator)
+		defer ir.diagnostics_destroy(&diags)
+		label := fmt.tprintf("module %d", index)
+		state.ok[index] = decode_verified(state.bytes[index], &state.modules[index], &diags, state.allocator, label)
+		if !state.ok[index] {
+			state.diagnostics[index] = format_diagnostics(&diags, state.allocator)
+		}
 	}, allocator)
-	defer for index in 0 ..< len(decode.modules) {
-		if decode.errors[index] == .None { destroy_decoded(&decode.modules[index], allocator) }
-	}
 
 	Link_Batch :: struct {
 		decode: ^Decode_Batch,
@@ -130,8 +143,9 @@ link_spirv_batch :: proc(
 				result.err = .Link_Failed
 				return
 			}
-			if state.decode.errors[module_index] != .None {
-				result.diagnostics = strings.clone("cannot decode module\n", state.allocator)
+			if !state.decode.ok[module_index] {
+				text := state.decode.diagnostics[module_index]
+				result.diagnostics = strings.clone(text if text != "" else "cannot decode module\n", state.allocator)
 				result.err = .Decode_Failed
 				return
 			}

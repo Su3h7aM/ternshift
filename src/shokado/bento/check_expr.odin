@@ -2,6 +2,7 @@ package bento
 
 import "../ir"
 import "core:fmt"
+import "core:strings"
 
 Expr_Ctx :: struct {
 	want: ir.Type_Id, // the type the context expects, which gives meaning to `.Name` and `{...}`
@@ -1163,6 +1164,7 @@ check_call :: proc(c: ^Checker, id: Node_Id, data: Call) -> Ty {
 		}
 		uniformity = max(uniformity, ty.uniformity)
 	}
+	check_ref_overlap(c, id, decl, args[:], cand.params, cand.const_params, name)
 	check_context_use(c, id, decl, name)
 	if decl.attrs.intrinsic != .None { return fold_intrinsic(c, id, decl.attrs.intrinsic, explicit_types, cand) }
 	if c.env == &c.r.env {
@@ -1208,6 +1210,853 @@ report_overload :: proc(c: ^Checker, node: Node_Id, name: string, args: []Arg, c
 			break
 		}
 	}
+}
+
+@(private = "file")
+Ref_Step_Kind :: enum u8 {
+	Field,
+	Const_Index,
+	Swizzle,
+	Dyn_Index,
+}
+
+@(private = "file")
+Ref_Step :: struct {
+	kind:  Ref_Step_Kind,
+	name:  string,
+	index: i128,
+	mask:  u8,
+}
+
+@(private = "file")
+Ref_Path :: struct {
+	root:     ^Local,
+	steps:    []Ref_Step,
+	arg_idx:  int,
+	arg_node: Node_Id,
+	writable: bool,
+}
+
+@(private = "file")
+Param_Usage :: struct {
+	used:    bool,
+	written: bool,
+}
+
+@(private = "file")
+Const_Guard :: struct {
+	ast:     ^AST,
+	cond:    Node_Id,
+	negated: bool,
+}
+
+@(private = "file")
+Const_Arg_Val :: struct {
+	kind:     enum u8 { None, Selector, Int, Bool },
+	selector: string,
+	int_val:  i128,
+	bool_val: bool,
+}
+
+@(private = "file")
+check_ref_overlap :: proc(
+	c: ^Checker,
+	call_id: Node_Id,
+	decl: ^Decl,
+	args: []Arg,
+	params: []ir.Type_Id,
+	const_params: []bool,
+	name: string,
+) {
+	if c.env != &c.r.env || len(args) < 2 { return }
+	paths := make([dynamic]Ref_Path, context.temp_allocator)
+	for arg, i in args {
+		if arg.open || i >= len(params) { continue }
+		ref, is_ref := ir.type_get(c.types, params[i]).(ir.Ref)
+		if !is_ref { continue }
+		steps := make([dynamic]Ref_Step, context.temp_allocator)
+		root, ok := build_ref_path(c, arg.node, &steps)
+		if !ok || root == nil { continue }
+		append(&paths, Ref_Path{root = root, steps = steps[:], arg_idx = i, arg_node = arg.node, writable = ref.access != .Read})
+	}
+	if len(paths) < 2 { return }
+
+	// Fast check: only run callee usage/writability analysis if at least one
+	// pair of reference paths actually overlaps.
+	has_overlap := false
+	for i in 0 ..< len(paths) {
+		for j in i + 1 ..< len(paths) {
+			if (paths[i].writable || paths[j].writable) && ref_paths_overlap(paths[i], paths[j]) {
+				has_overlap = true
+				break
+			}
+		}
+		if has_overlap { break }
+	}
+	if !has_overlap { return }
+
+	const_vals := make([]Const_Arg_Val, len(args), context.temp_allocator)
+	for arg, i in args {
+		if i < len(const_params) && const_params[i] && !arg.open {
+			const_vals[i] = extract_const_arg_val(c, arg)
+		}
+	}
+	guards := make([dynamic]Const_Guard, context.temp_allocator)
+	if c.fn != nil && c.fn.decl != nil && c.fn.decl.env.ast == c.ast {
+		find_const_guards(c.ast, c.fn.decl.node, call_id, &guards)
+	}
+	visited := make(map[^Decl]struct{}, context.temp_allocator)
+	ir_visited := make(map[^ir.Function]struct{}, context.temp_allocator)
+	usage := callee_param_usage(c, decl, len(args), const_vals, guards[:], &visited, &ir_visited)
+
+	for i in 0 ..< len(paths) {
+		ui := usage[paths[i].arg_idx] if paths[i].arg_idx < len(usage) else Param_Usage{true, paths[i].writable}
+		if !ui.used { continue }
+		wi := paths[i].writable && ui.written
+		for j in i + 1 ..< len(paths) {
+			uj := usage[paths[j].arg_idx] if paths[j].arg_idx < len(usage) else Param_Usage{true, paths[j].writable}
+			if !uj.used { continue }
+			wj := paths[j].writable && uj.written
+			if !wi && !wj { continue }
+			if ref_paths_overlap(paths[i], paths[j]) {
+				error_at(c, paths[j].arg_node, "overlapping reference arguments in call to '%s' (at least one is writable)", name)
+			}
+		}
+	}
+}
+
+@(private = "file")
+extract_const_arg_val :: proc(c: ^Checker, arg: Arg) -> Const_Arg_Val {
+	if arg.selector != "" { return {kind = .Selector, selector = arg.selector} }
+	if arg.node != NIL {
+		#partial switch d in c.ast.nodes[arg.node].data {
+		case Selector: return {kind = .Selector, selector = d.name}
+		case Literal:
+			if d.kind == .True { return {kind = .Bool, bool_val = true} }
+			if d.kind == .False { return {kind = .Bool, bool_val = false} }
+		}
+	}
+	if arg.ty.comptime {
+		if arg.ty.val.kind == .Int { return {kind = .Int, int_val = arg.ty.val.i} }
+		if arg.ty.val.kind == .Bool { return {kind = .Bool, bool_val = arg.ty.val.i != 0} }
+	}
+	return {}
+}
+
+@(private = "file")
+find_const_guards :: proc(ast: ^AST, cur, target: Node_Id, guards: ^[dynamic]Const_Guard) -> bool {
+	if cur == NIL { return false }
+	if cur == target { return true }
+	switch d in ast.nodes[cur].data {
+	case Fn:
+		return find_const_guards(ast, d.body, target, guards)
+	case Block:
+		for stmt in ast_list(ast, d.stmts) {
+			if find_const_guards(ast, stmt, target, guards) { return true }
+		}
+	case Const_If:
+		append(guards, Const_Guard{ast = ast, cond = d.cond, negated = false})
+		if find_const_guards(ast, d.then, target, guards) { return true }
+		guards[len(guards) - 1].negated = true
+		if find_const_guards(ast, d.else_, target, guards) { return true }
+		pop(guards)
+	case If:
+		return find_const_guards(ast, d.then, target, guards) || find_const_guards(ast, d.else_, target, guards)
+	case For:
+		return find_const_guards(ast, d.body, target, guards)
+	case For_In:
+		return find_const_guards(ast, d.body, target, guards)
+	case Const_For:
+		return find_const_guards(ast, d.body, target, guards)
+	case Let:
+		return find_const_guards(ast, d.value, target, guards)
+	case Return:
+		for v in ast_list(ast, d.values) {
+			if find_const_guards(ast, v, target, guards) { return true }
+		}
+	case Assign:
+		return find_const_guards(ast, d.target, target, guards) || find_const_guards(ast, d.value, target, guards)
+	case Expr_Stmt:
+		return find_const_guards(ast, d.expr, target, guards)
+	case Call:
+		if find_const_guards(ast, d.callee, target, guards) { return true }
+		for a in ast_list(ast, d.args) {
+			if find_const_guards(ast, a, target, guards) { return true }
+		}
+	case Unary: return find_const_guards(ast, d.operand, target, guards)
+	case Ref: return find_const_guards(ast, d.operand, target, guards)
+	case Deref: return find_const_guards(ast, d.operand, target, guards)
+	case Binary: return find_const_guards(ast, d.lhs, target, guards) || find_const_guards(ast, d.rhs, target, guards)
+	case Conditional:
+		return find_const_guards(ast, d.cond, target, guards) ||
+		       find_const_guards(ast, d.then, target, guards) ||
+		       find_const_guards(ast, d.else_, target, guards)
+	case Cast: return find_const_guards(ast, d.expr, target, guards)
+	case Index:
+		if find_const_guards(ast, d.base, target, guards) { return true }
+		for a in ast_list(ast, d.indices) {
+			if find_const_guards(ast, a, target, guards) { return true }
+		}
+	case Field_Expr: return find_const_guards(ast, d.base, target, guards)
+	case Compound:
+		for a in ast_list(ast, d.items) {
+			if find_const_guards(ast, a, target, guards) { return true }
+		}
+	case Key_Value: return find_const_guards(ast, d.value, target, guards)
+	case Spread: return find_const_guards(ast, d.operand, target, guards)
+	case Range: return find_const_guards(ast, d.lo, target, guards) || find_const_guards(ast, d.hi, target, guards)
+	case Poison, Root, Module, Import, Using, Param, With_Param, Generic, Struct, Field, Enum, Enumerator, Domain, Alias, Const,
+	     Attributed, Attr, Binding, Pattern, Bit_Field, Jump, Literal, Ident, Selector, Instance, Placeholder, Pack,
+	     Type_Name, Type_Bracket, Type_Tuple, Type_Ref, Type_Function, Type_Space:
+	}
+	return false
+}
+
+@(private = "file")
+callee_param_usage :: proc(
+	c: ^Checker,
+	decl: ^Decl,
+	arg_count: int,
+	const_vals: []Const_Arg_Val,
+	guards: []Const_Guard,
+	visited: ^map[^Decl]struct{},
+	ir_visited: ^map[^ir.Function]struct{},
+) -> []Param_Usage {
+	usage := make([]Param_Usage, arg_count, context.temp_allocator)
+	if op, has_op := decl.attrs.opcode.?; has_op {
+		info := ir.op_info(op)
+		#partial switch op {
+		case .STORE, .IMGSTORE, .ATOMICSTORE, .ATOMICXCHG, .ATOMICCMPXCHG,
+		     .ATOMICIADD, .ATOMICISUB, .ATOMICIMIN, .ATOMICUMIN, .ATOMICIMAX, .ATOMICUMAX,
+		     .ATOMICBAND, .ATOMICBOR, .ATOMICBXOR, .ATOMICFADD, .ATOMICFMIN, .ATOMICFMAX:
+			if arg_count > 0 { usage[0] = {true, true} }
+			for i in 1 ..< arg_count { usage[i] = {true, false} }
+		case .LOAD, .IMGLOAD, .ATOMICLOAD:
+			for i in 0 ..< arg_count { usage[i] = {true, false} }
+		case:
+			w := info.effects != {}
+			for i in 0 ..< arg_count { usage[i] = {true, w} }
+		}
+		return usage
+	}
+	if decl in visited {
+		for i in 0 ..< arg_count { usage[i] = {true, true} }
+		return usage
+	}
+	visited[decl] = {}
+	defer delete_key(visited, decl)
+
+	if decl.env.ast == nil {
+		// IR-only imported function: inspect its IR body directly.
+		if decl.env.module != nil && decl.func != 0 {
+			if fn := ir.function_get(decl.env.module, decl.func); fn != nil && fn.definition == .Body {
+				ir_param_usage(c, decl.env.module, fn, usage, ir_visited)
+				return usage
+			}
+		}
+		for i in 0 ..< arg_count { usage[i] = {true, true} }
+		return usage
+	}
+
+	ast := decl.env.ast
+	fn_data, is_fn := ast.nodes[decl.node].data.(Fn)
+	if !is_fn {
+		for i in 0 ..< arg_count { usage[i] = {true, true} }
+		return usage
+	}
+	param_nodes := ast_list(ast, fn_data.params)
+	param_names := make(map[string]int, len(param_nodes), context.temp_allocator)
+	const_map := make(map[string]Const_Arg_Val, context.temp_allocator)
+	for pnode, i in param_nodes {
+		if p, ok := ast.nodes[pnode].data.(Param); ok {
+			param_names[p.name] = i
+			if i < len(const_vals) && const_vals[i].kind != .None {
+				const_map[p.name] = const_vals[i]
+			}
+		}
+	}
+	scan_stmt_usage(c, decl.env, ast, fn_data.body, param_names, const_map, guards, usage, visited, ir_visited)
+	return usage
+}
+
+@(private = "file")
+ir_param_usage :: proc(c: ^Checker, mod: ^ir.Module, fn: ^ir.Function, usage: []Param_Usage, ir_visited: ^map[^ir.Function]struct{}) {
+	if fn in ir_visited {
+		for &u in usage { u = {true, true} }
+		return
+	}
+	ir_visited[fn] = {}
+	defer delete_key(ir_visited, fn)
+	entry := ir.block_get(fn, fn.entry)
+	if entry == nil { return }
+	param_of :: proc(fn: ^ir.Function, entry: ^ir.Block, operand: ir.Operand) -> int {
+		cur, is_val := operand.(ir.Value_Id)
+		for steps := 0; is_val && steps <= len(fn.values); steps += 1 {
+			def := ir.value_get(fn, cur)
+			if def.inst == 0 {
+				if def.block == fn.entry && def.param >= 0 && def.param < len(entry.params) {
+					return def.param
+				}
+				return -1
+			}
+			inst := ir.inst_get(fn, def.inst)
+			if inst == nil || inst.op != .ACCESS { return -1 }
+			args, ok := ir.inst_operands(fn, inst^)
+			if !ok || len(args) != 2 { return -1 }
+			cur, is_val = args[0].(ir.Value_Id)
+		}
+		return -1
+	}
+	for &block in fn.blocks {
+		for inst_id in block.instructions {
+			inst := ir.inst_get(fn, inst_id)
+			if inst == nil { continue }
+			args, ok := ir.inst_operands(fn, inst^)
+			if !ok { continue }
+			if inst.op == .CALL || inst.op == .CALL_CONST {
+				callee_id: ir.Func_Id
+				args_start := 0
+				if inst.op == .CALL && len(args) > 0 {
+					callee_id, _ = args[0].(ir.Func_Id)
+					args_start = 1
+				} else if tpl, has_tpl := inst.template.?; has_tpl {
+					callee_id = tpl.callee
+				}
+				if callee := ir.function_get(mod, callee_id); callee != nil {
+					call_args := args[args_start:]
+					if callee.definition == .Body {
+						c_entry := ir.block_get(callee, callee.entry)
+						if c_entry != nil {
+							sub_usage := make([]Param_Usage, len(c_entry.params), context.temp_allocator)
+							ir_param_usage(c, mod, callee, sub_usage, ir_visited)
+							for arg, ai in call_args {
+								if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) {
+									if ai < len(sub_usage) {
+										if sub_usage[ai].used { usage[pi].used = true }
+										if sub_usage[ai].written { usage[pi].written = true }
+									} else {
+										usage[pi] = {true, true}
+									}
+								}
+							}
+							continue
+						}
+					} else if callee.definition == .External {
+						raw_name := ir.name_get(mod, callee.name)
+						short := raw_name
+						if sep := strings.last_index(raw_name, "::"); sep >= 0 {
+							short = raw_name[sep + 2:]
+						}
+						sub_usage := make([]Param_Usage, len(call_args), context.temp_allocator)
+						found_any := false
+						for ext_mod in c.outside {
+							if ext_mod == mod { continue }
+							for exp in ext_mod.exports {
+								ext_id, is_fn := exp.target.(ir.Func_Id)
+								if !is_fn { continue }
+								ename := ir.name_get(ext_mod, exp.name)
+								if ename != raw_name && ename != short { continue }
+								ext_fn := ir.function_get(ext_mod, ext_id)
+								if ext_fn == nil || ext_fn.definition != .Body { continue }
+								ext_entry := ir.block_get(ext_fn, ext_fn.entry)
+								if ext_entry == nil || len(ext_entry.params) != len(call_args) { continue }
+								found_any = true
+								one := make([]Param_Usage, len(call_args), context.temp_allocator)
+								ir_param_usage(c, ext_mod, ext_fn, one, ir_visited)
+								for ai in 0 ..< len(call_args) {
+									sub_usage[ai].used ||= one[ai].used
+									sub_usage[ai].written ||= one[ai].written
+								}
+							}
+						}
+						if found_any {
+							for arg, ai in call_args {
+								if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) {
+									usage[pi].used ||= sub_usage[ai].used
+									usage[pi].written ||= sub_usage[ai].written
+								}
+							}
+							continue
+						}
+					} else if callee.definition == .Primitive {
+						if prim, has_p := callee.primitive.?; has_p {
+							#partial switch prim {
+							case .LOAD, .IMGLOAD, .ATOMICLOAD:
+								for arg in call_args {
+									if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) { usage[pi].used = true }
+								}
+								continue
+							case .STORE, .IMGSTORE, .ATOMICSTORE, .ATOMICXCHG, .ATOMICCMPXCHG,
+							     .ATOMICIADD, .ATOMICISUB, .ATOMICIMIN, .ATOMICUMIN, .ATOMICIMAX, .ATOMICUMAX,
+							     .ATOMICBAND, .ATOMICBOR, .ATOMICBXOR, .ATOMICFADD, .ATOMICFMIN, .ATOMICFMAX:
+								for arg, ai in call_args {
+									if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) {
+										usage[pi].used = true
+										if ai == 0 { usage[pi].written = true }
+									}
+								}
+								continue
+							}
+						}
+					}
+				}
+			}
+			is_read_only := inst.op == .LOAD || inst.op == .ACCESS || inst.op == .IMGLOAD || inst.op == .ATOMICLOAD
+			for arg in args {
+				if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) {
+					usage[pi].used = true
+					if !is_read_only { usage[pi].written = true }
+				}
+			}
+		}
+		for edge in block.edges {
+			for arg in edge.arguments {
+				if pi := param_of(fn, entry, arg); pi >= 0 && pi < len(usage) {
+					usage[pi] = {true, true}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+eval_guard_expr :: proc(ast: ^AST, node: Node_Id, const_map: map[string]Const_Arg_Val, guards: []Const_Guard) -> (val: bool, known: bool) {
+	if node == NIL { return false, false }
+	// Match against caller's enclosing const if guards.
+	for g in guards {
+		if mval, matched := match_const_exprs(ast, node, g.ast, g.cond, g.negated); matched {
+			return mval, true
+		}
+	}
+	#partial switch d in ast.nodes[node].data {
+	case Literal:
+		if d.kind == .True { return true, true }
+		if d.kind == .False { return false, true }
+	case Ident:
+		if cv, ok := const_map[d.name]; ok && cv.kind == .Bool {
+			return cv.bool_val, true
+		}
+	case Unary:
+		if d.op == .LNot {
+			if v, ok := eval_guard_expr(ast, d.operand, const_map, guards); ok { return !v, true }
+		}
+	case Binary:
+		#partial switch d.op {
+		case .LAnd:
+			lv, lok := eval_guard_expr(ast, d.lhs, const_map, guards)
+			rv, rok := eval_guard_expr(ast, d.rhs, const_map, guards)
+			if lok && !lv { return false, true }
+			if rok && !rv { return false, true }
+			if lok && rok { return lv && rv, true }
+		case .LOr:
+			lv, lok := eval_guard_expr(ast, d.lhs, const_map, guards)
+			rv, rok := eval_guard_expr(ast, d.rhs, const_map, guards)
+			if lok && lv { return true, true }
+			if rok && rv { return true, true }
+			if lok && rok { return lv || rv, true }
+		case .Eq, .Ne:
+			if ident, ok := ast.nodes[d.lhs].data.(Ident); ok {
+				if cv, has := const_map[ident.name]; has {
+					if sel, is_sel := ast.nodes[d.rhs].data.(Selector); is_sel && cv.kind == .Selector {
+						eq := cv.selector == sel.name
+						return (eq if d.op == .Eq else !eq), true
+					}
+					if lit, is_lit := ast.nodes[d.rhs].data.(Literal); is_lit && lit.kind == .Int && cv.kind == .Int {
+						if iv, iok := parse_int_literal(lit.text); iok {
+							eq := cv.int_val == iv
+							return (eq if d.op == .Eq else !eq), true
+						}
+					}
+				}
+			}
+		case .Lt, .Leq, .Gt, .Geq:
+			if ident, ok := ast.nodes[d.lhs].data.(Ident); ok {
+				if cv, has := const_map[ident.name]; has && cv.kind == .Int {
+					if lit, is_lit := ast.nodes[d.rhs].data.(Literal); is_lit && lit.kind == .Int {
+						if iv, iok := parse_int_literal(lit.text); iok {
+							#partial switch d.op {
+							case .Lt:  return cv.int_val < iv, true
+							case .Leq: return cv.int_val <= iv, true
+							case .Gt:  return cv.int_val > iv, true
+							case .Geq: return cv.int_val >= iv, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+@(private = "file")
+match_const_exprs :: proc(a: ^AST, an: Node_Id, b: ^AST, bn: Node_Id, b_negated: bool) -> (val: bool, matched: bool) {
+	if an == NIL || bn == NIL { return false, false }
+	if ast_expr_eq(a, an, b, bn) {
+		return !b_negated, true
+	}
+	// Handle caller guard `X == .A` implying `X == .B` is false and `X != .B` is true.
+	if !b_negated {
+		if bd, bok := b.nodes[bn].data.(Binary); bok && bd.op == .Eq {
+			if ad, aok := a.nodes[an].data.(Binary); aok && (ad.op == .Eq || ad.op == .Ne) {
+				if ast_expr_eq(a, ad.lhs, b, bd.lhs) {
+					asel, a_is_sel := a.nodes[ad.rhs].data.(Selector)
+					bsel, b_is_sel := b.nodes[bd.rhs].data.(Selector)
+					if a_is_sel && b_is_sel {
+						eq := asel.name == bsel.name
+						return (eq if ad.op == .Eq else !eq), true
+					}
+				}
+			}
+		}
+	}
+	// Handle caller guard `X && Y` (when positive, both X and Y hold).
+	if !b_negated {
+		if bd, bok := b.nodes[bn].data.(Binary); bok && bd.op == .LAnd {
+			if v, m := match_const_exprs(a, an, b, bd.lhs, false); m { return v, true }
+			if v, m := match_const_exprs(a, an, b, bd.rhs, false); m { return v, true }
+		}
+	}
+	return false, false
+}
+
+@(private = "file")
+ast_expr_eq :: proc(a: ^AST, an: Node_Id, b: ^AST, bn: Node_Id) -> bool {
+	if an == NIL || bn == NIL { return an == bn }
+	switch ad in a.nodes[an].data {
+	case Ident:
+		bd, ok := b.nodes[bn].data.(Ident)
+		return ok && ad.name == bd.name
+	case Selector:
+		bd, ok := b.nodes[bn].data.(Selector)
+		return ok && ad.name == bd.name
+	case Literal:
+		bd, ok := b.nodes[bn].data.(Literal)
+		return ok && ad.kind == bd.kind && ad.text == bd.text
+	case Field_Expr:
+		bd, ok := b.nodes[bn].data.(Field_Expr)
+		return ok && ad.name == bd.name && ast_expr_eq(a, ad.base, b, bd.base)
+	case Binary:
+		bd, ok := b.nodes[bn].data.(Binary)
+		return ok && ad.op == bd.op && ast_expr_eq(a, ad.lhs, b, bd.lhs) && ast_expr_eq(a, ad.rhs, b, bd.rhs)
+	case Unary:
+		bd, ok := b.nodes[bn].data.(Unary)
+		return ok && ad.op == bd.op && ast_expr_eq(a, ad.operand, b, bd.operand)
+	case Poison, Root, Module, Import, Using, Fn, Param, With_Param, Generic, Struct, Field, Enum, Enumerator, Domain, Alias, Const,
+	     Attributed, Attr, Binding, Pattern, Bit_Field, Let, Block, If, For, For_In, Const_If, Const_For, Return, Jump, Assign,
+	     Expr_Stmt, Ref, Deref, Range, Conditional, Cast, Spread, Key_Value, Call, Instance, Placeholder, Index, Compound, Pack,
+	     Type_Name, Type_Bracket, Type_Tuple, Type_Ref, Type_Function, Type_Space:
+	}
+	return false
+}
+
+@(private = "file")
+expr_root_param :: proc(ast: ^AST, node: Node_Id, param_names: map[string]int) -> int {
+	cur := node
+	for cur != NIL {
+		#partial switch d in ast.nodes[cur].data {
+		case Ident:
+			if idx, ok := param_names[d.name]; ok { return idx }
+			return -1
+		case Ref:        cur = d.operand
+		case Deref:      cur = d.operand
+		case Field_Expr: cur = d.base
+		case Index:      cur = d.base
+		case:            return -1
+		}
+	}
+	return -1
+}
+
+@(private = "file")
+scan_stmt_usage :: proc(
+	c: ^Checker,
+	env: ^Module_Env,
+	ast: ^AST,
+	node: Node_Id,
+	param_names: map[string]int,
+	const_map: map[string]Const_Arg_Val,
+	guards: []Const_Guard,
+	usage: []Param_Usage,
+	visited: ^map[^Decl]struct{},
+	ir_visited: ^map[^ir.Function]struct{},
+) {
+	if node == NIL { return }
+	#partial switch d in ast.nodes[node].data {
+	case Block:
+		for stmt in ast_list(ast, d.stmts) {
+			scan_stmt_usage(c, env, ast, stmt, param_names, const_map, guards, usage, visited, ir_visited)
+		}
+	case Const_If:
+		if v, known := eval_guard_expr(ast, d.cond, const_map, guards); known {
+			if v {
+				scan_stmt_usage(c, env, ast, d.then, param_names, const_map, guards, usage, visited, ir_visited)
+			} else {
+				scan_stmt_usage(c, env, ast, d.else_, param_names, const_map, guards, usage, visited, ir_visited)
+			}
+			return
+		}
+		scan_stmt_usage(c, env, ast, d.then, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.else_, param_names, const_map, guards, usage, visited, ir_visited)
+	case If:
+		scan_stmt_usage(c, env, ast, d.init, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.cond, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.then, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.else_, param_names, const_map, guards, usage, visited, ir_visited)
+	case For:
+		scan_stmt_usage(c, env, ast, d.init, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.cond, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.step, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.body, param_names, const_map, guards, usage, visited, ir_visited)
+	case For_In:
+		scan_stmt_usage(c, env, ast, d.iterable, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.body, param_names, const_map, guards, usage, visited, ir_visited)
+	case Const_For:
+		scan_stmt_usage(c, env, ast, d.init, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.cond, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.step, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.body, param_names, const_map, guards, usage, visited, ir_visited)
+	case Let:
+		scan_stmt_usage(c, env, ast, d.value, param_names, const_map, guards, usage, visited, ir_visited)
+	case Return:
+		for v in ast_list(ast, d.values) {
+			scan_stmt_usage(c, env, ast, v, param_names, const_map, guards, usage, visited, ir_visited)
+		}
+	case Assign:
+		if pi := expr_root_param(ast, d.target, param_names); pi >= 0 && pi < len(usage) {
+			usage[pi] = {true, true}
+		}
+		scan_target_subexprs(c, env, ast, d.target, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.value, param_names, const_map, guards, usage, visited, ir_visited)
+	case Expr_Stmt:
+		scan_stmt_usage(c, env, ast, d.expr, param_names, const_map, guards, usage, visited, ir_visited)
+	case Ident:
+		if pi, ok := param_names[d.name]; ok && pi < len(usage) {
+			usage[pi].used = true
+		}
+	case Call:
+		arg_nodes := ast_list(ast, d.args)
+		saved := enter_env(c, env)
+		callee_decls: [dynamic]^Decl
+		if ident, is_ident := ast.nodes[d.callee].data.(Ident); is_ident {
+			entity := lookup(c, ident.name)
+			if entity.kind == .Decls {
+				callee_decls = entity.decls
+			}
+		}
+		leave_env(c, saved)
+		if len(callee_decls) > 0 {
+			sub_const := make([]Const_Arg_Val, len(arg_nodes), context.temp_allocator)
+			for an, ai in arg_nodes {
+				#partial switch ad in ast.nodes[an].data {
+				case Selector: sub_const[ai] = {kind = .Selector, selector = ad.name}
+				case Ident:
+					if cv, ok := const_map[ad.name]; ok { sub_const[ai] = cv }
+				case Literal:
+					if ad.kind == .True { sub_const[ai] = {kind = .Bool, bool_val = true} }
+					else if ad.kind == .False { sub_const[ai] = {kind = .Bool, bool_val = false} }
+					else if ad.kind == .Int {
+						if iv, iok := parse_int_literal(ad.text); iok { sub_const[ai] = {kind = .Int, int_val = iv} }
+					}
+				}
+			}
+			merged := make([]Param_Usage, len(arg_nodes), context.temp_allocator)
+			matched_any := false
+			for cd in callee_decls {
+				if cd.kind != .Fn { continue }
+				matched_any = true
+				sub_usage := callee_param_usage(c, cd, len(arg_nodes), sub_const, guards, visited, ir_visited)
+				for ai in 0 ..< len(arg_nodes) {
+					if ai < len(sub_usage) {
+						merged[ai].used ||= sub_usage[ai].used
+						merged[ai].written ||= sub_usage[ai].written
+					} else {
+						merged[ai] = {true, true}
+					}
+				}
+			}
+			if matched_any {
+				for an, ai in arg_nodes {
+					if pi := expr_root_param(ast, an, param_names); pi >= 0 && pi < len(usage) {
+						usage[pi].used ||= merged[ai].used
+						usage[pi].written ||= merged[ai].written
+					}
+					scan_target_subexprs(c, env, ast, an, param_names, const_map, guards, usage, visited, ir_visited)
+				}
+				return
+			}
+		}
+		// Unknown callee: conservatively mark any passed param used & written.
+		for an in arg_nodes {
+			if pi := expr_root_param(ast, an, param_names); pi >= 0 && pi < len(usage) {
+				usage[pi] = {true, true}
+			}
+			scan_target_subexprs(c, env, ast, an, param_names, const_map, guards, usage, visited, ir_visited)
+		}
+	case Unary:  scan_stmt_usage(c, env, ast, d.operand, param_names, const_map, guards, usage, visited, ir_visited)
+	case Ref:    scan_stmt_usage(c, env, ast, d.operand, param_names, const_map, guards, usage, visited, ir_visited)
+	case Deref:  scan_stmt_usage(c, env, ast, d.operand, param_names, const_map, guards, usage, visited, ir_visited)
+	case Binary:
+		scan_stmt_usage(c, env, ast, d.lhs, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.rhs, param_names, const_map, guards, usage, visited, ir_visited)
+	case Conditional:
+		scan_stmt_usage(c, env, ast, d.cond, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.then, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.else_, param_names, const_map, guards, usage, visited, ir_visited)
+	case Cast: scan_stmt_usage(c, env, ast, d.expr, param_names, const_map, guards, usage, visited, ir_visited)
+	case Index:
+		scan_stmt_usage(c, env, ast, d.base, param_names, const_map, guards, usage, visited, ir_visited)
+		for a in ast_list(ast, d.indices) {
+			scan_stmt_usage(c, env, ast, a, param_names, const_map, guards, usage, visited, ir_visited)
+		}
+	case Field_Expr: scan_stmt_usage(c, env, ast, d.base, param_names, const_map, guards, usage, visited, ir_visited)
+	case Compound:
+		for a in ast_list(ast, d.items) {
+			scan_stmt_usage(c, env, ast, a, param_names, const_map, guards, usage, visited, ir_visited)
+		}
+	case Key_Value: scan_stmt_usage(c, env, ast, d.value, param_names, const_map, guards, usage, visited, ir_visited)
+	case Spread:    scan_stmt_usage(c, env, ast, d.operand, param_names, const_map, guards, usage, visited, ir_visited)
+	case Range:
+		scan_stmt_usage(c, env, ast, d.lo, param_names, const_map, guards, usage, visited, ir_visited)
+		scan_stmt_usage(c, env, ast, d.hi, param_names, const_map, guards, usage, visited, ir_visited)
+	}
+}
+
+@(private = "file")
+scan_target_subexprs :: proc(
+	c: ^Checker,
+	env: ^Module_Env,
+	ast: ^AST,
+	node: Node_Id,
+	param_names: map[string]int,
+	const_map: map[string]Const_Arg_Val,
+	guards: []Const_Guard,
+	usage: []Param_Usage,
+	visited: ^map[^Decl]struct{},
+	ir_visited: ^map[^ir.Function]struct{},
+) {
+	cur := node
+	for cur != NIL {
+		#partial switch d in ast.nodes[cur].data {
+		case Ref:        cur = d.operand
+		case Deref:      cur = d.operand
+		case Field_Expr: cur = d.base
+		case Index:
+			for a in ast_list(ast, d.indices) {
+				scan_stmt_usage(c, env, ast, a, param_names, const_map, guards, usage, visited, ir_visited)
+			}
+			cur = d.base
+		case: return
+		}
+	}
+}
+
+@(private = "file")
+build_ref_path :: proc(c: ^Checker, node: Node_Id, steps: ^[dynamic]Ref_Step) -> (^Local, bool) {
+	if node == NIL { return nil, false }
+	#partial switch data in c.ast.nodes[node].data {
+	case Ref:
+		return build_ref_path(c, data.operand, steps)
+	case Deref:
+		return build_ref_path(c, data.operand, steps)
+	case Ident:
+		entity := lookup(c, data.name)
+		if entity.kind == .Local && entity.local != nil {
+			return entity.local, true
+		}
+		return nil, false
+	case Field_Expr:
+		root, ok := build_ref_path(c, data.base, steps)
+		if !ok { return nil, false }
+		base_type := c.r.types[data.base] if int(data.base) < len(c.r.types) else 0
+		if ref, is_ref := ir.type_get(c.types, base_type).(ir.Ref); is_ref {
+			base_type = ref.target
+		}
+		if _, is_vec := ir.type_get(c.types, base_type).(ir.Vector); is_vec {
+			if indices, count, swz_ok := swizzle_indices(data.name); swz_ok {
+				mask: u8
+				for k in 0 ..< count { mask |= u8(1) << indices[k] }
+				append(steps, Ref_Step{kind = .Swizzle, mask = mask})
+				return root, true
+			}
+		}
+		append(steps, Ref_Step{kind = .Field, name = data.name})
+		return root, true
+	case Index:
+		root, ok := build_ref_path(c, data.base, steps)
+		if !ok { return nil, false }
+		indices := ast_list(c.ast, data.indices)
+		if len(indices) == 1 {
+			if idx, has_const := ref_const_index(c, indices[0]); has_const {
+				append(steps, Ref_Step{kind = .Const_Index, index = idx})
+				return root, true
+			}
+		}
+		append(steps, Ref_Step{kind = .Dyn_Index})
+		return root, true
+	}
+	return nil, false
+}
+
+@(private = "file")
+ref_const_index :: proc(c: ^Checker, node: Node_Id) -> (i128, bool) {
+	if node == NIL { return 0, false }
+	#partial switch data in c.ast.nodes[node].data {
+	case Literal:
+		if data.kind == .Int {
+			v, ok := parse_int_literal(data.text)
+			return v, ok
+		}
+		return 0, false
+	case Unary:
+		if data.op == .Sub {
+			if v, ok := ref_const_index(c, data.operand); ok {
+				return -v, true
+			}
+		}
+		return 0, false
+	case Ident:
+		entity := lookup(c, data.name)
+		switch entity.kind {
+		case .Local:
+			local := entity.local
+			if local != nil && (local.comptime || local.kind == .Const_Param) && local.known && local.val.kind == .Int {
+				return local.val.i, true
+			}
+		case .Decls:
+			if len(entity.decls) > 0 && entity.decls[0].kind == .Const && entity.decls[0].comptime && entity.decls[0].val.kind == .Int {
+				return entity.decls[0].val.i, true
+			}
+		case .Module, .None:
+		}
+	}
+	if cid, has := c.r.consts[node]; has {
+		val := const_from_ir(&c.module.constants, c.types, cid)
+		if val.kind == .Int { return val.i, true }
+	}
+	return 0, false
+}
+
+@(private = "file")
+ref_paths_overlap :: proc(a, b: Ref_Path) -> bool {
+	if a.root != b.root { return false }
+	n := min(len(a.steps), len(b.steps))
+	for k in 0 ..< n {
+		sa := a.steps[k]
+		sb := b.steps[k]
+		if sa.kind == .Field && sb.kind == .Field {
+			if sa.name != sb.name { return false }
+		} else if sa.kind == .Const_Index && sb.kind == .Const_Index {
+			if sa.index != sb.index { return false }
+		} else if sa.kind == .Swizzle && sb.kind == .Swizzle {
+			if (sa.mask & sb.mask) == 0 { return false }
+		} else if sa.kind == .Const_Index && sb.kind == .Swizzle {
+			if sa.index >= 0 && sa.index < 4 && (sb.mask & (u8(1) << u8(sa.index))) == 0 { return false }
+		} else if sa.kind == .Swizzle && sb.kind == .Const_Index {
+			if sb.index >= 0 && sb.index < 4 && (sa.mask & (u8(1) << u8(sb.index))) == 0 { return false }
+		}
+	}
+	return true
 }
 
 // check_context_use makes sure the caller can pass the contexts the callee

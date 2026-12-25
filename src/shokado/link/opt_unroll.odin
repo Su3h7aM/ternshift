@@ -219,6 +219,18 @@ opt_analyze_unroll :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG
 	if head_block.region.merge != work { return {}, false }
 	cond_true_continues := work_edge_idx == 0
 
+	// Unrolling drops the final exit-check evaluation of header and head, so
+	// every non-terminator instruction in those blocks must be pure.
+	for b in ([2]ir.Block_Id{header, head}) {
+		blk := ir.block_get(function, b)
+		for inst_id in blk.instructions {
+			if inst_id == blk.terminator { continue }
+			inst := ir.inst_get(function, inst_id)
+			if inst == nil { continue }
+			if ir.op_info(inst.op).effects != {} { return {}, false }
+		}
+	}
+
 	// Check body instruction count and disallowed operations/terminators.
 	body_insts := 0
 	for b in all_loop {

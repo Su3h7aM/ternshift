@@ -45,12 +45,28 @@ module_id :: proc(name: string) -> ir.Module_Id {
 	return ir.Module_Id(max(id, 1))
 }
 
-// Decoded modules own a heap shell that module_destroy does not free.
+// decode_verified decodes an SBC module directly into out (which must stay at
+// its final address because its arena allocator references out.arena) and
+// verifies it in .Mixed mode. On failure out is destroyed and diagnostics
+// contains the reason.
 @(private)
-destroy_decoded :: proc(module: ^ir.Module, allocator := context.allocator) {
-	shell := module.allocator.data
-	ir.module_destroy(module)
-	free(shell, allocator)
+decode_verified :: proc(
+	bytes: []u8,
+	out: ^ir.Module,
+	diagnostics: ^ir.Diagnostics,
+	allocator: mem.Allocator,
+	label: string,
+) -> bool {
+	decode_err := sbc.decode(bytes, out, allocator)
+	if decode_err != .None {
+		ir.diagnostic_addf(diagnostics, .Error, {}, "cannot decode '%s': %v", label, decode_err)
+		return false
+	}
+	if !ir.verify_module(out, diagnostics, .Mixed, allocator) {
+		ir.module_destroy(out)
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -76,35 +92,39 @@ load_import :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
 	}
 	allocator := state.allocator
 	for bytes in state.imports {
-		module, err := sbc.decode(bytes, allocator)
-		if err != .None { continue }
-		if module.id != module_id(name) {
-			destroy_decoded(&module, allocator)
+		stored := new(ir.Module, allocator)
+		err := sbc.decode(bytes, stored, allocator)
+		if err != .None {
+			free(stored, allocator)
 			continue
 		}
-		return remember_import(state, name, module), true
+		if stored.id != module_id(name) {
+			ir.module_destroy(stored)
+			free(stored, allocator)
+			continue
+		}
+		if !ir.verify_module(stored, state.diagnostics, .Mixed, allocator) {
+			ir.module_destroy(stored)
+			free(stored, allocator)
+			return nil, false
+		}
+		append(&state.loaded, Loaded_Import{strings.clone(name, allocator), stored})
+		return stored, true
 	}
 	for dir in state.dirs {
 		path := fmt.tprintf("%s/%s.sbc", dir, name)
 		bytes, read_err := os.read_entire_file(path, allocator)
 		if read_err != nil { continue }
 		defer delete(bytes, allocator)
-		module, err := sbc.decode(bytes, allocator)
-		if err != .None {
-			ir.diagnostic_addf(state.diagnostics, .Error, {}, "cannot decode '%s': %v", path, err)
+		stored := new(ir.Module, allocator)
+		if !decode_verified(bytes, stored, state.diagnostics, allocator, path) {
+			free(stored, allocator)
 			return nil, false
 		}
-		return remember_import(state, name, module), true
+		append(&state.loaded, Loaded_Import{strings.clone(name, allocator), stored})
+		return stored, true
 	}
 	return nil, false
-}
-
-@(private)
-remember_import :: proc(state: ^Import_State, name: string, module: ir.Module) -> ^ir.Module {
-	stored := new(ir.Module, state.allocator)
-	stored^ = module
-	append(&state.loaded, Loaded_Import{strings.clone(name, state.allocator), stored})
-	return stored
 }
 
 // compile_sbc compiles one Bento module to `.sbc` bytes. The name is a source
@@ -128,7 +148,7 @@ compile_sbc :: proc(
 	}
 	defer {
 		for item in state.loaded {
-			destroy_decoded(item.module, allocator)
+			ir.module_destroy(item.module)
 			free(item.module, allocator)
 			delete(item.name, allocator)
 		}
@@ -293,20 +313,14 @@ link_spirv :: proc(
 	decoded := make([]ir.Module, len(modules), allocator)
 	count := 0
 	defer {
-		for index in 0 ..< count { destroy_decoded(&decoded[index], allocator) }
+		for index in 0 ..< count { ir.module_destroy(&decoded[index]) }
 		delete(decoded, allocator)
 	}
 	for bytes, index in modules {
-		module, decode_err := sbc.decode(bytes, allocator)
-		if decode_err != .None {
-			ir.diagnostic_addf(&collected, .Error, {}, "cannot decode module %d: %v", index, decode_err)
+		label := fmt.tprintf("module %d", index)
+		if !decode_verified(bytes, &decoded[index], &collected, allocator, label) {
 			return fail(&collected, allocator, .Decode_Failed)
 		}
-		if !ir.verify_module(&module, &collected, .Mixed, allocator) {
-			destroy_decoded(&module, allocator)
-			return fail(&collected, allocator, .Decode_Failed)
-		}
-		decoded[count] = module
 		count += 1
 	}
 	inputs := make([]^ir.Module, len(decoded), allocator)

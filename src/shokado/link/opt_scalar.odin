@@ -9,9 +9,9 @@ import "../ir"
 opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator,
                    simplify: proc(^ir.Module, ^ir.Function, ir.Inst, []ir.Operand) -> ir.Operand,
                    workgroup_size: []u64 = nil) {
-	replacements := make([]ir.Operand, len(function.values)+1, scratch)
+	replacements := make([dynamic]ir.Operand, len(function.values)+1, scratch)
 	is_algebra := simplify == opt_algebra
-	use_counts: []int
+	use_counts: [dynamic]int
 	if is_algebra {
 		use_counts = opt_count_uses(function, scratch)
 	}
@@ -22,7 +22,7 @@ opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratc
 			inst := ir.inst_get(function, id)
 			if inst == nil || inst.result == 0 || inst.secondary_result != 0 { continue }
 			args, _ := ir.inst_operands(function, inst^)
-			for &arg in args { arg = opt_resolve(replacements, arg) }
+			for &arg in args { arg = opt_resolve(replacements[:], arg) }
 			replacement: ir.Operand
 			if inst.op == .INPUT && workgroup_size != nil && args[0] == ir.Context_Kind.Workgroup_Size {
 				replacement = opt_constant(mod, inst.type, workgroup_size)
@@ -42,14 +42,11 @@ opt_scalar :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scratc
 				continue
 			}
 			if is_algebra {
-				opt_algebra_rewrite(mod, function, block, slot, id, use_counts, replacements)
+				opt_algebra_rewrite(mod, function, block, &slot, id, &use_counts, &replacements)
 			}
 		}
 	}
-	opt_rewrite(function, replacements)
-	if is_algebra {
-		opt_cse_readonly_loads(mod, function, cfg, scratch)
-	}
+	opt_rewrite(function, replacements[:])
 }
 
 @(private)
@@ -470,8 +467,8 @@ opt_pow2_shift :: proc(value: u64) -> (u64, bool) {
 }
 
 @(private)
-opt_count_uses :: proc(function: ^ir.Function, scratch: mem.Allocator) -> []int {
-	counts := make([]int, len(function.values)+1, scratch)
+opt_count_uses :: proc(function: ^ir.Function, scratch: mem.Allocator) -> [dynamic]int {
+	counts := make([dynamic]int, len(function.values)+1, scratch)
 	for block in function.blocks {
 		for id in block.instructions {
 			inst := ir.inst_get(function, id)
@@ -546,8 +543,39 @@ opt_splat_operand_ok :: proc(mod: ^ir.Module, function: ^ir.Function, operand: i
 }
 
 @(private)
-opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.Block, slot: int,
-                            id: ir.Inst_Id, use_counts: []int, replacements: []ir.Operand) {
+opt_insert_fneg :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.Block, slot: ^int,
+                        arg: ir.Operand, flags: ir.Math_Flags, span: ir.Span_Id,
+                        use_counts: ^[dynamic]int, replacements: ^[dynamic]ir.Operand) -> ir.Operand {
+	neg_type := operand_type(mod, function, arg)
+	orig_inst := ir.inst_get(function, block.instructions[slot^])
+	owner := ir.value_get(function, orig_inst.result).block
+	new_id := ir.Inst_Id(len(function.instructions) + 1)
+	new_val := ir.Value_Id(len(function.values) + 1)
+	append(&function.values, ir.Value_Def{type = neg_type, block = owner, inst = new_id, param = 0})
+	append(use_counts, 0)
+	append(replacements, nil)
+	new_inst := ir.Inst{
+		op = .FNEG,
+		type = neg_type,
+		result = new_val,
+		operands = {len(function.operands), 1},
+		math = flags,
+		math_policy = .Explicit_Flags,
+		span = span,
+	}
+	append(&function.operands, arg)
+	append(&function.instructions, new_inst)
+	if v, ok := arg.(ir.Value_Id); ok && int(v) < len(use_counts^) { use_counts[v] += 1 }
+	append(&block.instructions, ir.Inst_Id(0))
+	copy(block.instructions[slot^ + 1:], block.instructions[slot^:len(block.instructions) - 1])
+	block.instructions[slot^] = new_id
+	slot^ += 1
+	return new_val
+}
+
+@(private)
+opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.Block, slot: ^int,
+                            id: ir.Inst_Id, use_counts: ^[dynamic]int, replacements: ^[dynamic]ir.Operand) {
 	inst := ir.inst_get(function, id)
 	if inst == nil || inst.result == 0 || inst.secondary_result != 0 { return }
 	args, _ := ir.inst_operands(function, inst^)
@@ -555,10 +583,10 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 	if inst.op == .EXTRACT && len(args) == 2 {
 		_, base := opt_extract_forward(mod, function, inst^, args)
 		if base != nil {
-			resolved_base := opt_resolve(replacements, base)
+			resolved_base := opt_resolve(replacements[:], base)
 			if resolved_base != args[0] && operand_type(mod, function, resolved_base) == operand_type(mod, function, args[0]) {
 				new_args := [2]ir.Operand{resolved_base, args[1]}
-				opt_replace_inst(function, block, slot, id, .EXTRACT, new_args[:], inst.math, inst.math_policy, use_counts)
+				opt_replace_inst(function, block, slot^, id, .EXTRACT, new_args[:], inst.math, inst.math_policy, use_counts[:])
 			}
 		}
 		return
@@ -571,33 +599,46 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 	bit_width := u64(info.bits)
 	mask_all := lane_mask(info.bits)
 
-	// Automatic FMA contraction: FADD(FMUL(a, b), c) or FADD(c, FMUL(a, b)) -> FMA(a, b, c)
-	if inst.op == .FADD && info.class == .Float {
-		add_flags := ir.math_flags_resolve(inst.math_policy, inst.math, function.math)
-		if .Allow_Contract in add_flags {
+	// Automatic FMA contraction:
+	//   FADD(FMUL(a, b), c) or FADD(c, FMUL(a, b)) -> FMA(a, b, c)
+	//   FSUB(FMUL(a, b), c) -> FMA(a, b, FNEG(c))
+	//   FSUB(c, FMUL(a, b)) -> FMA(FNEG(a), b, c)
+	if (inst.op == .FADD || inst.op == .FSUB) && info.class == .Float {
+		outer_flags := ir.math_flags_resolve(inst.math_policy, inst.math, function.math)
+		if .Allow_Contract in outer_flags {
+			is_sub := inst.op == .FSUB
+			outer_type := inst.type
+			outer_span := inst.span
 			for side in 0..<2 {
 				mul_val, is_val := args[side].(ir.Value_Id)
 				if !is_val || use_counts[mul_val] != 1 { continue }
 				mul := ir.inst_get(function, ir.value_get(function, mul_val).inst)
 				if mul == nil || mul.op != .FMUL || mul.result == 0 || mul.secondary_result != 0 { continue }
-				if mul.type != inst.type { continue }
+				if mul.type != outer_type { continue }
 				mul_flags := ir.math_flags_resolve(mul.math_policy, mul.math, function.math)
 				if .Allow_Contract not_in mul_flags { continue }
 				mul_args, _ := ir.inst_operands(function, mul^)
 				if len(mul_args) != 2 { continue }
-				a := opt_resolve(replacements, mul_args[0])
-				b := opt_resolve(replacements, mul_args[1])
+				a := opt_resolve(replacements[:], mul_args[0])
+				b := opt_resolve(replacements[:], mul_args[1])
 				c := args[1 - side]
 				// GLSL.std.450 Fma requires matching vector operands; the SPIR-V emitter
 				// broadcasts scalar operands to inst.type via OpCompositeConstruct.
-				if !opt_splat_operand_ok(mod, function, a, inst.type) ||
-				   !opt_splat_operand_ok(mod, function, b, inst.type) ||
-				   !opt_splat_operand_ok(mod, function, c, inst.type) {
+				if !opt_splat_operand_ok(mod, function, a, outer_type) ||
+				   !opt_splat_operand_ok(mod, function, b, outer_type) ||
+				   !opt_splat_operand_ok(mod, function, c, outer_type) {
 					continue
 				}
+				fma_flags := outer_flags & mul_flags
+				if is_sub {
+					if side == 0 {
+						c = opt_insert_fneg(mod, function, block, slot, c, fma_flags, outer_span, use_counts, replacements)
+					} else {
+						a = opt_insert_fneg(mod, function, block, slot, a, fma_flags, outer_span, use_counts, replacements)
+					}
+				}
 				new_args := [3]ir.Operand{a, b, c}
-				fma_flags := add_flags & mul_flags
-				opt_replace_inst(function, block, slot, id, .FMA, new_args[:], fma_flags, .Explicit_Flags, use_counts)
+				opt_replace_inst(function, block, slot^, id, .FMA, new_args[:], fma_flags, .Explicit_Flags, use_counts[:])
 				return
 			}
 		}
@@ -621,16 +662,16 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 			if inner == nil || inner.op != .USHR || inner.type != inst.type { continue }
 			inner_args, _ := ir.inst_operands(function, inner^)
 			if len(inner_args) != 2 { continue }
-			x := opt_resolve(replacements, inner_args[0])
+			x := opt_resolve(replacements[:], inner_args[0])
 			if operand_type(mod, function, x) != inst.type { continue }
-			k, k_ok := opt_splat_value(mod, opt_resolve(replacements, inner_args[1]))
+			k, k_ok := opt_splat_value(mod, opt_resolve(replacements[:], inner_args[1]))
 			if !k_ok || k == 0 || k >= bit_width || w == 0 || k + w > bit_width { continue }
 			u32_type := ir.type_intern(&mod.types, ir.Scalar.U32)
 			offset_c := opt_constant(mod, u32_type, {k})
 			width_c := opt_constant(mod, u32_type, {w})
 			if offset_c == nil || width_c == nil { continue }
 			new_args := [3]ir.Operand{x, offset_c, width_c}
-			opt_replace_inst(function, block, slot, id, .UBFE, new_args[:], inst.math, inst.math_policy, use_counts)
+			opt_replace_inst(function, block, slot^, id, .UBFE, new_args[:], inst.math, inst.math_policy, use_counts[:])
 			return
 		}
 		return
@@ -645,8 +686,8 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 			if inner != nil && inner.op == .ISHL && inner.type == inst.type {
 				inner_args, _ := ir.inst_operands(function, inner^)
 				if len(inner_args) == 2 {
-					x := opt_resolve(replacements, inner_args[0])
-					l, l_ok := opt_splat_value(mod, opt_resolve(replacements, inner_args[1]))
+					x := opt_resolve(replacements[:], inner_args[0])
+					l, l_ok := opt_splat_value(mod, opt_resolve(replacements[:], inner_args[1]))
 					if operand_type(mod, function, x) == inst.type && l_ok && l > 0 && r >= l && r < bit_width {
 						offset := r - l
 						width := bit_width - r
@@ -656,7 +697,7 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 						if offset_c != nil && width_c != nil {
 							bfe_op: ir.Op = .UBFE if inst.op == .USHR else .IBFE
 							new_args := [3]ir.Operand{x, offset_c, width_c}
-							opt_replace_inst(function, block, slot, id, bfe_op, new_args[:], inst.math, inst.math_policy, use_counts)
+							opt_replace_inst(function, block, slot^, id, bfe_op, new_args[:], inst.math, inst.math_policy, use_counts[:])
 							return
 						}
 					}
@@ -681,12 +722,12 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 			shift_c := opt_splat_constant(mod, right_type, shift)
 			if shift_c == nil { return }
 			new_args := [2]ir.Operand{args[0], shift_c}
-			opt_replace_inst(function, block, slot, id, .USHR, new_args[:], inst.math, inst.math_policy, use_counts)
+			opt_replace_inst(function, block, slot^, id, .USHR, new_args[:], inst.math, inst.math_policy, use_counts[:])
 		} else {
 			mask_c := opt_splat_constant(mod, right_type, divisor - 1)
 			if mask_c == nil { return }
 			new_args := [2]ir.Operand{args[0], mask_c}
-			opt_replace_inst(function, block, slot, id, .BAND, new_args[:], inst.math, inst.math_policy, use_counts)
+			opt_replace_inst(function, block, slot^, id, .BAND, new_args[:], inst.math, inst.math_policy, use_counts[:])
 		}
 		return
 	}
@@ -704,7 +745,7 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 			shift_c := opt_splat_constant(mod, const_type, shift)
 			if shift_c == nil { continue }
 			new_args := [2]ir.Operand{x, shift_c}
-			opt_replace_inst(function, block, slot, id, .ISHL, new_args[:], inst.math, inst.math_policy, use_counts)
+			opt_replace_inst(function, block, slot^, id, .ISHL, new_args[:], inst.math, inst.math_policy, use_counts[:])
 			return
 		}
 	}
@@ -756,7 +797,7 @@ opt_algebra :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args
 		if opt_splat_is(mod, right, 1) { return opt_zero(mod, inst.type) }
 	case .FMUL:
 		if .No_NaN in flags {
-			if (zero_left || zero_right) && .No_Signed_Zero in flags { return opt_zero(mod, inst.type) }
+			if (zero_left || zero_right) && .No_Signed_Zero in flags && .No_Inf in flags { return opt_zero(mod, inst.type) }
 			scalar, _ := opt_shape(mod, inst.type)
 			one: u64
 			#partial switch scalar {
@@ -847,6 +888,31 @@ opt_cse_readonly_loads :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt
 }
 
 @(private)
+opt_operand_rank :: proc(op: ir.Operand) -> (kind: u8, val: u64) {
+	switch v in op {
+	case nil:                return 0, 0
+	case ir.Value_Id:        return 1, u64(v)
+	case ir.Const_Id:        return 2, u64(v)
+	case ir.Global_Id:       return 3, u64(v)
+	case ir.Func_Id:         return 4, u64(v)
+	case ir.Type_Id:         return 5, u64(v)
+	case ir.Context_Kind:    return 6, u64(v)
+	case ir.Execution_Scope: return 7, u64(v)
+	case ir.Memory_Order:    return 8, u64(v)
+	case ir.Literal_Operand: return 9, u64(v)
+	case ir.Op:              return 10, u64(v)
+	}
+	return 255, 0
+}
+
+@(private)
+opt_operand_key_less :: proc(a, b: ir.Operand) -> bool {
+	ak, av := opt_operand_rank(a)
+	bk, bv := opt_operand_rank(b)
+	return ak < bk || (ak == bk && av < bv)
+}
+
+@(private)
 opt_cse :: proc(function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator) {
 	Key :: struct {op: ir.Op, type, secondary: ir.Type_Id, math: ir.Math_Flags, count: int, prefix: [4]ir.Operand}
 	Candidate :: struct {id: ir.Inst_Id, block: ir.Block_Id, next: int}
@@ -865,16 +931,27 @@ opt_cse :: proc(function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator) {
 			}
 			args, _ := ir.inst_operands(function, inst^)
 			for &arg in args { arg = opt_resolve(replacements, arg) }
+			info := ir.op_info(inst.op)
+			lo := 1 if info.encoding == .TYPED else 0
+			hi := lo + 1
+			commutes := info.commutes && len(args) == hi + 1
 			math := ir.math_flags_resolve(inst.math_policy, inst.math, function.math)
 			key := Key{op = inst.op, type = inst.type, secondary = inst.secondary_type, math = math, count = len(args)}
 			copy(key.prefix[:], args)
+			if commutes && opt_operand_key_less(key.prefix[hi], key.prefix[lo]) {
+				key.prefix[lo], key.prefix[hi] = key.prefix[hi], key.prefix[lo]
+			}
 			head := seen[key]
 			for cursor := head; cursor != 0; cursor = nodes[cursor].next {
 				candidate := nodes[cursor]
 				if !opt_dominates(cfg, candidate.block, block) { continue }
 				first := ir.inst_get(function, candidate.id)
 				previous, _ := ir.inst_operands(function, first^)
-				if !slice.equal(previous, args) { continue }
+				equal := slice.equal(previous, args)
+				if !equal && commutes && len(previous) == len(args) {
+					equal = (lo == 0 || previous[0] == args[0]) && previous[lo] == args[hi] && previous[hi] == args[lo]
+				}
+				if !equal { continue }
 				replacements[inst.result] = first.result
 				if inst.secondary_result != 0 { replacements[inst.secondary_result] = first.secondary_result }
 				ir.inst_erase(function, id)
@@ -939,7 +1016,7 @@ opt_prune_params :: proc(mod: ^ir.Module, function: ^ir.Function, live: []bool, 
 @(private)
 opt_local_root :: proc(function: ^ir.Function, operand: ir.Operand) -> ir.Value_Id {
 	pointer := operand
-	for {
+	for steps := 0; steps <= len(function.values); steps += 1 {
 		value, ok := pointer.(ir.Value_Id)
 		if !ok { return 0 }
 		inst := ir.inst_get(function, ir.value_get(function, value).inst)
@@ -949,6 +1026,7 @@ opt_local_root :: proc(function: ^ir.Function, operand: ir.Operand) -> ir.Value_
 		args, _ := ir.inst_operands(function, inst^)
 		pointer = args[0]
 	}
+	return 0
 }
 
 @(private)

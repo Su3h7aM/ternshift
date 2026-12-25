@@ -31,6 +31,9 @@ opt_call_order :: proc(mod: ^ir.Module, scratch: mem.Allocator) -> ([]ir.Func_Id
 }
 
 @(private)
+OPT_MAX_FORCED_INLINE_EXPANSION :: 65536
+
+@(private)
 opt_inline :: proc(mod: ^ir.Module, order: []ir.Func_Id, callers: [][dynamic]ir.Func_Id) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
@@ -39,10 +42,11 @@ opt_inline :: proc(mod: ^ir.Module, order: []ir.Func_Id, callers: [][dynamic]ir.
 	ready_body := make([]bool, len(callers), scratch)
 	structured := make([]bool, len(callers), scratch)
 	structured_loops := make([]bool, len(callers), scratch)
+	forced_budget := OPT_MAX_FORCED_INLINE_EXPANSION
 	for caller in order {
 		function := ir.function_get(mod, caller)
 		if function.definition == .Body && function.mode == .Specialized {
-			opt_inline_body(mod, function, callers, ready_body, structured, structured_loops, scratch)
+			opt_inline_body(mod, function, callers, ready_body, structured, structured_loops, &forced_budget, scratch)
 			ready_body[caller] = true
 			structured[caller] = opt_inline_structured(function, scratch)
 			structured_loops[caller] = opt_inline_structured(function, scratch, true)
@@ -52,7 +56,7 @@ opt_inline :: proc(mod: ^ir.Module, order: []ir.Func_Id, callers: [][dynamic]ir.
 
 @(private)
 opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dynamic]ir.Func_Id, ready, structured, structured_loops: []bool,
-                        scratch: mem.Allocator) {
+                        forced_budget: ^int, scratch: mem.Allocator) {
 	budget := 4096
 	order := make([dynamic]ir.Inst_Id, scratch)
 	replacements := make([dynamic]ir.Operand, len(function.values)+1, scratch)
@@ -80,7 +84,11 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 				if cost > budget || !opt_inline_size(mod, callee, cost, len(callers[callee_id])) { continue }
 				if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
 				budget -= cost
-			} else if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
+			} else {
+				if cost > forced_budget^ { continue }
+				if ir.Block_Id(index+1) != function.entry && opt_has_alloca(callee, body.instructions[:]) { continue }
+				forced_budget^ -= cost
+			}
 			builder := ir.Builder{function = function, block = ir.Block_Id(index+1)}
 			terminator := block.terminator
 			block.terminator = 0
@@ -117,10 +125,13 @@ opt_inline_body :: proc(mod: ^ir.Module, function: ^ir.Function, callers: [][dyn
 				if forced {
 					if !structured_loops[callee_id] { continue }
 					callee := ir.function_get(mod, callee_id)
+					cost := len(callee.instructions)+2
+					if cost > forced_budget^ { continue }
 					if opt_has_alloca(function, block.instructions[slot+1:]) { continue }
 					callee_has_alloca := false
 					for inst in callee.instructions { if !inst.tombstone && inst.op == .ALLOCA { callee_has_alloca = true; break } }
 					if callee_has_alloca && ir.Block_Id(index+1) != function.entry { continue }
+					forced_budget^ -= cost
 					continuation = opt_inline_cfg(function, block_id, slot, callee, args[1:], scratch)
 					break
 				}

@@ -5,25 +5,13 @@ import "core:mem"
 Verify_Mode :: enum {Mixed, Specialized}
 
 @(private)
-Verify_Write_Site :: struct {
-	function: ^Function,
-	block: Block_Id,
-}
-
-@(private)
-Verify_Global_Writes :: struct {
-	sites: [][dynamic]Verify_Write_Site,
-	escaped: []bool,
-}
-
-@(private)
 Verify_State :: struct {
 	module: ^Module,
 	diagnostics: ^Diagnostics,
 	scratch: mem.Allocator,
 	specialized: bool,
 	concrete: []bool,
-	writes: Verify_Global_Writes,
+	writes: Global_Writes,
 	is_compute: []bool,
 }
 
@@ -222,11 +210,13 @@ verify_entries :: proc(state: ^Verify_State, checks: []Function_Check) {
 			}
 			if !valid { verify_error(state, entry.span, "invalid entry point local size") }
 		}
-		if entry.workgroup_limit != 0 && entry.stage == .Compute {
-			shared, overflow, concrete_all := reachable_workgroup_bytes(state, entry.function, checks)
+		if limit, has_limit := entry.workgroup_limit.?; has_limit && entry.stage == .Compute {
+			shared, overflow, concrete_all, layout_failed := reachable_workgroup_bytes(state, entry.function, checks)
 			if overflow {
 				verify_error(state, entry.span, "entry point workgroup memory size overflow")
-			} else if (state.specialized || concrete_all) && shared > u64(entry.workgroup_limit) {
+			} else if state.specialized && layout_failed {
+				verify_error(state, entry.span, "entry point workgroup memory layout failed")
+			} else if (state.specialized || concrete_all) && shared > u64(limit) {
 				verify_error(state, entry.span, "entry point workgroup memory exceeds its workgroup limit")
 			}
 		}
@@ -234,7 +224,7 @@ verify_entries :: proc(state: ^Verify_State, checks: []Function_Check) {
 }
 
 @(private)
-reachable_workgroup_bytes :: proc(state: ^Verify_State, entry: Func_Id, checks: []Function_Check) -> (shared: u64, overflow: bool, concrete_all: bool) {
+reachable_workgroup_bytes :: proc(state: ^Verify_State, entry: Func_Id, checks: []Function_Check) -> (shared: u64, overflow: bool, concrete_all: bool, layout_failed: bool) {
 	module := state.module
 	concrete_all = true
 	seen_funcs := make([]bool, len(module.functions) + 1, state.scratch)
@@ -269,19 +259,20 @@ reachable_workgroup_bytes :: proc(state: ^Verify_State, entry: Func_Id, checks: 
 					continue
 				}
 				layout, err := type_layout(&module.types, global.type, .None)
-				if err != .None || layout.runtime_sized {
+				if err != .None || layout.runtime_sized || layout.alignment == 0 {
 					concrete_all = false
+					layout_failed = true
 					continue
 				}
 				padding := -shared & (layout.alignment - 1)
 				if padding > max(u64) - shared || layout.size > max(u64) - shared - padding {
-					return 0, true, concrete_all
+					return 0, true, concrete_all, layout_failed
 				}
 				shared += padding + layout.size
 			}
 		}
 	}
-	return shared, false, concrete_all
+	return shared, false, concrete_all, layout_failed
 }
 
 @(private)
@@ -379,8 +370,10 @@ verify_function :: proc(state: ^Verify_State, function: ^Function, is_compute :=
 			}
 		}
 	}
-	verify_regions(state, cfg)
-	unif, control := analyze_uniformity(state, cfg, is_compute)
+	// Validate SSA definitions, operand ranges, dominance, and duplicate
+	// conditional successors targeting parameterized blocks before running
+	// region and uniformity analyses.
+	pre_ssa_errors := state.diagnostics.error_count
 	for &block, index in function.blocks {
 		id := Block_Id(index + 1)
 		for param, slot in block.params {
@@ -389,6 +382,66 @@ verify_function :: proc(state: ^Verify_State, function: ^Function, is_compute :=
 			   definition != (Value_Def{param.type, id, 0, slot}) {
 				verify_error(state, param.span, "invalid block parameter definition")
 			}
+		}
+		for inst_id in block.instructions {
+			inst := inst_get(function, inst_id)
+			if inst == nil { continue }
+			info := op_info(inst.op)
+			result_ids := [2]Value_Id{inst.result, inst.secondary_result}
+			result_types := [2]Type_Id{inst.type, inst.secondary_type}
+			for value, rindex in result_ids {
+				type := result_types[rindex]
+				if value != 0 {
+					if value_get(function, value) != (Value_Def{type, id, inst_id, 0}) || !type_is_data(&state.module.types, type) ||
+					   (specialized && !concrete_id(state, type)) || (rindex != 0 && value == inst.result) {
+						verify_error(state, inst.span, "invalid instruction result definition")
+					}
+				} else if type != 0 {
+					verify_error(state, inst.span, "result type has no value definition")
+				}
+			}
+			operands, ops_ok := inst_operands(function, inst^)
+			if !ops_ok || !valid_arity(inst.op, info, len(operands)) {
+				verify_error(state, inst.span, "wrong number or range of instruction operands")
+				continue
+			}
+			for operand in operands {
+				if !verify_use(state, cfg, operand, id, cfg.positions[inst_id].index, specialized) {
+					verify_error(state, inst.span, "invalid operand or definition does not dominate its use")
+					break
+				}
+			}
+		}
+		for edge, ei in block.edges {
+			target := block_get(function, edge.target)
+			if target == nil { continue }
+			if len(target.params) != len(edge.arguments) {
+				verify_error(state, block.span, "edge argument count does not match target block parameters")
+				continue
+			}
+			if len(target.params) > 0 {
+				for prev in block.edges[:ei] {
+					if prev.target == edge.target {
+						verify_error(state, block.span, "identical conditional successors cannot target a parameterized block")
+						break
+					}
+				}
+			}
+			for arg, slot in edge.arguments {
+				if !verify_use(state, cfg, arg, id, len(block.instructions), specialized) ||
+				   operand_type(state.module, function, arg) != target.params[slot].type {
+					verify_error(state, block.span, "invalid edge argument type or dominance")
+				}
+			}
+		}
+	}
+	if state.diagnostics.error_count != pre_ssa_errors { return check }
+
+	verify_regions(state, cfg)
+	unif, control := analyze_uniformity(state, cfg, is_compute)
+	for &block, index in function.blocks {
+		id := Block_Id(index + 1)
+		for param in block.params {
 			if id != function.entry && unif[param.value] > param.uniformity {
 				verify_error(state, param.span, "block parameter claims more uniformity than its incoming edges")
 			}
@@ -397,19 +450,6 @@ verify_function :: proc(state: ^Verify_State, function: ^Function, is_compute :=
 			inst := inst_get(function, inst_id)
 			if inst == nil { continue }
 			verify_inst(state, cfg, &check, id, inst_id, inst, signature, specialized, unif, control[id])
-		}
-		for edge in block.edges {
-			target := block_get(function, edge.target)
-			if len(target.params) != len(edge.arguments) {
-				verify_error(state, block.span, "edge argument count does not match target block parameters")
-				continue
-			}
-			for arg, slot in edge.arguments {
-				if !verify_use(state, cfg, arg, id, len(block.instructions), specialized) ||
-				   operand_type(state.module, function, arg) != target.params[slot].type {
-					verify_error(state, block.span, "invalid edge argument type or dominance")
-				}
-			}
 		}
 	}
 	return check
@@ -654,354 +694,28 @@ valid_region_exit :: proc(cfg: Verify_CFG, from, target: Block_Id, op: Op) -> bo
 }
 
 @(private)
+verify_uniformity_cfg :: proc(cfg: Verify_CFG) -> Uniformity_CFG {
+	return {order = cfg.order[:], index = cfg.index, idom = cfg.idom, preds = cfg.predecessors}
+}
+
+@(private)
 analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG, is_compute := false) -> ([]Uniformity, []Uniformity) {
-	function := cfg.function
-	values := make([]Uniformity, len(function.values) + 1, state.scratch)
-	dispatch_varying := make([]bool, len(function.values) + 1, state.scratch)
-	control := make([]Uniformity, len(cfg.idom), state.scratch)
-	entry_control := make([]Uniformity, len(cfg.idom), state.scratch)
-	reconverges := make([]Block_Id, len(cfg.idom), state.scratch)
-	postdominates := make([]bool, len(cfg.idom), state.scratch)
-	// In DFS preorder a block's dominated subtree is the contiguous range
-	// [index[id], subtree_end[id]); computing the ends once lets each
-	// region scan only its own subtree instead of every block.
-	subtree_end := make([]int, len(cfg.idom), state.scratch)
-	for block, position in cfg.order { subtree_end[block] = position + 1 }
-	for position := len(cfg.order) - 1; position > 0; position -= 1 {
-		block := cfg.order[position]
-		if parent := cfg.idom[block]; parent != 0 && subtree_end[block] > subtree_end[parent] {
-			subtree_end[parent] = subtree_end[block]
-		}
-	}
+	ucfg := verify_uniformity_cfg(cfg)
+	stage: Stage = .Compute if is_compute else .Fragment
+	u := uniformity_state_init(state.module, cfg.function, ucfg, state.writes, stage, is_compute, state.scratch)
+	uniformity_seed_entry_params(&u)
+	uniformity_solve(&u)
 	for id in cfg.order {
-		block := block_get(function, id)
-		if block.region.kind == .None || !valid_id(block.region.merge, len(cfg.idom)-1) ||
-		   !dominates(cfg, id, block.region.merge) || cfg.index[block.region.merge] == 0 { continue }
-		for position := cfg.index[id] - 1; position < subtree_end[id]; position += 1 {
-			postdominates[cfg.order[position]] = true
-		}
-		postdominates[block.region.merge] = true
-		for changed := true; changed; {
-			changed = false
-			for index := subtree_end[id] - 1; index >= cfg.index[id]-1; index -= 1 {
-				block_id := cfg.order[index]
-				if !postdominates[block_id] || block_id == block.region.merge { continue }
-				successors := block_get(function, block_id).edges
-				all_reach := len(successors) != 0
-				for edge in successors { all_reach = all_reach && postdominates[edge.target] }
-				if !all_reach { postdominates[block_id], changed = false, true }
-			}
-		}
-		if postdominates[id] { reconverges[block.region.merge] = id }
-		for position := cfg.index[id] - 1; position < subtree_end[id]; position += 1 {
-			postdominates[cfg.order[position]] = false
-		}
-	}
-	canon, invariant := canonical_params(state, cfg)
-	slots := make([]Uniformity, len(function.values) + 1, state.scratch)
-	entry_block := block_get(function, function.entry)
-	entry_sig, has_entry_sig := type_get(&state.module.types, function.signature).(Signature)
-	for param, index in entry_block.params {
-		u := param.uniformity
-		dv := u > .Workgroup
-		if has_entry_sig {
-			ctx_slot := index - len(entry_sig.params)
-			if ctx_slot >= 0 && ctx_slot < len(entry_sig.contexts) {
-				kind := entry_sig.contexts[ctx_slot].kind
-				if kind == .Simdgroup_Size && is_compute {
-					u = .Workgroup
-					dv = false
-				} else if kind == .Workgroup_Id {
-					dv = true
-				}
-			}
-		}
-		values[param.value] = u
-		dispatch_varying[param.value] = dv
-	}
-	for changed := true; changed; {
-		changed = false
-		for id in cfg.order {
-			block := block_get(function, id)
-			for inst_id in block.instructions {
-				inst := inst_get(function, inst_id)
-				if inst == nil { continue }
-				operands, _ := inst_operands(function, inst^)
-				changed = track_local_slots(function, inst^, operands, values, slots, control[id]) || changed
-				if inst.result == 0 { continue }
-				uniformity, dv := instruction_uniformity(state, cfg, id, inst.op, operands, values, dispatch_varying, is_compute)
-				if inst.op == .LOAD && len(operands) > 0 {
-					if slot, index, ok := local_slot(function, operands[0], values); ok {
-						uniformity = max(slots[slot], index)
-						dv = true
-					}
-				}
-				changed = raise_uniformity(&values[inst.result], uniformity) || changed
-				if dv && !dispatch_varying[inst.result] {
-					dispatch_varying[inst.result] = true
-					changed = true
-				}
-				if inst.secondary_result != 0 {
-					changed = raise_uniformity(&values[inst.secondary_result], uniformity) || changed
-					if dv && !dispatch_varying[inst.secondary_result] {
-						dispatch_varying[inst.secondary_result] = true
-						changed = true
-					}
-				}
-			}
-			term := inst_get(function, block.terminator)
-			outgoing := control[id]
-			if term.op == .IF || term.op == .IF_CONST || term.op == .LOOP_CONST {
-				operands, _ := inst_operands(function, term^)
-				condition: Uniformity
-				for arg in operands { condition = max(condition, operand_uniformity(arg, values)) }
-				outgoing = max(outgoing, condition)
-			}
-			for edge in block.edges {
-				target := block_get(function, edge.target)
-				flow := outgoing
-				if header := reconverges[edge.target]; header != 0 { flow = entry_control[header] }
-				changed = raise_uniformity(&control[edge.target], flow) || changed
-				if !dominates(cfg, edge.target, id) {
-					changed = raise_uniformity(&entry_control[edge.target], flow) || changed
-				}
-				for arg, index in edge.arguments[:min(len(target.params), len(edge.arguments))] {
-					param := target.params[index]
-					if slot, _, ok := local_slot(function, arg, values); ok { changed = raise_uniformity(&slots[slot], .Thread) || changed }
-					if invariant[param.value] {
-						// Copy-collapsed block parameter: take the exact uniformity
-						// of its unique canonical operand without branch control taint.
-						changed = raise_uniformity(&values[param.value], operand_uniformity(canon[param.value], values)) || changed
-						if verify_operand_dv(canon[param.value], dispatch_varying) && !dispatch_varying[param.value] {
-							dispatch_varying[param.value] = true
-							changed = true
-						}
-						continue
-					}
-					uniformity := operand_uniformity(arg, values)
-					if term.op != .LOOP_CONST || edge.target != block.edges[0].target || index != 0 {
-						uniformity = max(outgoing, uniformity)
-					}
-					changed = raise_uniformity(&values[param.value], uniformity) || changed
-					if (uniformity > .Workgroup || verify_operand_dv(arg, dispatch_varying)) && !dispatch_varying[param.value] {
-						dispatch_varying[param.value] = true
-						changed = true
-					}
-				}
-			}
-		}
-	}
-	for id in cfg.order {
-		block := block_get(function, id)
-		term := inst_get(function, block.terminator)
+		block := block_get(cfg.function, id)
+		term := inst_get(cfg.function, block.terminator)
 		if term == nil { continue }
-		scope := block.region.scope
-		if scope != .Workgroup && scope != .Subgroup { continue }
-		if term.op == .IF || term.op == .IF_CONST || term.op == .LOOP_CONST {
-			operands, _ := inst_operands(function, term^)
-			condition: Uniformity
-			for arg in operands { condition = max(condition, operand_uniformity(arg, values)) }
-			if condition > scope {
-				verify_error(state, term.span, "branch condition is less uniform than its declared scope")
-			}
+		operands, ok := inst_operands(cfg.function, term^)
+		if !ok { continue }
+		if _, _, bad := uniformity_check_region_scope(block, term, operands, u.values, u.control[id]); bad {
+			verify_error(state, term.span, "branch condition is less uniform than its declared scope")
 		}
 	}
-	return values, control
-}
-
-// canonical_params computes the trivial-phi equivalence class for block
-// parameters (Braun et al. 2013). When mem2reg threads unmodified locals
-// through nested merge and loop blocks, a parameter may form a copy or a
-// copy-cycle of a single operand `v` across all reachable incoming edges;
-// those parameters have the exact value of `v` regardless of branch direction
-// and must not be poisoned by control-flow divergence at merge edges.
-@(private)
-canonical_params :: proc(state: ^Verify_State, cfg: Verify_CFG) -> (canon: []Operand, invariant: []bool) {
-	function := cfg.function
-	val_cap := len(function.values) + 1
-	canon = make([]Operand, val_cap, state.scratch)
-	invariant = make([]bool, val_cap, state.scratch)
-	Param_Ref :: struct {
-		block: Block_Id,
-		index: int,
-		value: Value_Id,
-	}
-	params := make([dynamic]Param_Ref, state.scratch)
-	for target_id in cfg.order {
-		if target_id == function.entry { continue }
-		target := block_get(function, target_id)
-		for param, index in target.params {
-			append(&params, Param_Ref{target_id, index, param.value})
-		}
-	}
-	if len(params) == 0 { return }
-
-	resolve :: proc(canon: []Operand, op: Operand) -> Operand {
-		cur := op
-		for {
-			vid, is_val := cur.(Value_Id)
-			if !is_val || int(vid) <= 0 || int(vid) >= len(canon) || canon[vid] == nil {
-				return cur
-			}
-			cur = canon[vid]
-		}
-	}
-
-	for changed := true; changed; {
-		changed = false
-		for item in params {
-			if canon[item.value] != nil { continue }
-			seen := false
-			same := true
-			unique: Operand
-			for pred_id in cfg.predecessors[item.block] {
-				if cfg.index[pred_id] == 0 { continue }
-				pred := block_get(function, pred_id)
-				for edge in pred.edges {
-					if edge.target != item.block || item.index >= len(edge.arguments) { continue }
-					arg := resolve(canon, edge.arguments[item.index])
-					if vid, is_val := arg.(Value_Id); is_val && vid == item.value { continue }
-					if !seen {
-						seen = true
-						unique = arg
-					} else if arg != unique {
-						same = false
-						break
-					}
-				}
-				if !same { break }
-			}
-			if seen && same {
-				canon[item.value] = unique
-				invariant[item.value] = true
-				changed = true
-			}
-		}
-	}
-	for item in params {
-		if canon[item.value] != nil {
-			canon[item.value] = resolve(canon, item.value)
-		}
-	}
-	return
-}
-
-// Resolves a pointer operand to the ALLOCA that owns it, following ACCESS chains.
-// `index` is the uniformity of the indices applied on the way.
-@(private)
-local_slot :: proc(function: ^Function, operand: Operand, values: []Uniformity) -> (slot: Value_Id, index: Uniformity, ok: bool) {
-	current, is_value := operand.(Value_Id)
-	for is_value {
-		def := value_get(function, current)
-		if def.inst == 0 { return 0, .Const, false }
-		inst := inst_get(function, def.inst)
-		if inst == nil { return 0, .Const, false }
-		#partial switch inst.op {
-		case .ALLOCA: return current, index, true
-		case .ACCESS:
-			operands, _ := inst_operands(function, inst^)
-			if len(operands) != 2 { return 0, .Const, false }
-			index = max(index, operand_uniformity(operands[1], values))
-			current, is_value = operands[0].(Value_Id)
-		case: return 0, .Const, false
-		}
-	}
-	return 0, .Const, false
-}
-
-// Mutable locals live in ALLOCA slots. A slot is as divergent as the values stored into it and the control flow
-// storing them, so loads of it need not be assumed thread-varying. Any other use of the pointer
-// (call argument, stored pointer, atomic) makes the slot thread-varying.
-@(private)
-track_local_slots :: proc(function: ^Function, inst: Inst, operands: []Operand, values, slots: []Uniformity, control: Uniformity) -> bool {
-	changed := false
-	escaping := operands
-	#partial switch inst.op {
-	case .LOAD, .ACCESS, .ALLOCA: return false
-	case .STORE:
-		if len(operands) == 2 {
-			if slot, index, ok := local_slot(function, operands[0], values); ok {
-				changed = raise_uniformity(&slots[slot], max(index, control, operand_uniformity(operands[1], values)))
-			}
-			escaping = operands[1:]
-		}
-	}
-	for operand in escaping {
-		if slot, _, ok := local_slot(function, operand, values); ok { changed = raise_uniformity(&slots[slot], .Thread) || changed }
-	}
-	return changed
-}
-
-@(private)
-raise_uniformity :: proc(current: ^Uniformity, candidate: Uniformity) -> bool {
-	if candidate <= current^ { return false }
-	current^ = candidate
-	return true
-}
-
-@(private)
-operand_uniformity :: proc(operand: Operand, values: []Uniformity) -> Uniformity {
-	if id, ok := operand.(Value_Id); ok {
-		if valid_id(id, len(values)-1) { return values[id] }
-		return .Thread
-	}
-	return .Const
-}
-
-@(private)
-verify_operand_dv :: proc(operand: Operand, dispatch_varying: []bool) -> bool {
-	if id, ok := operand.(Value_Id); ok {
-		if valid_id(id, len(dispatch_varying) - 1) { return dispatch_varying[id] }
-		return true
-	}
-	return false
-}
-
-@(private)
-instruction_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG, block_id: Block_Id, op: Op, operands: []Operand,
-                                  values: []Uniformity, dispatch_varying: []bool, is_compute: bool) -> (Uniformity, bool) {
-	module, function := state.module, cfg.function
-	#partial switch op {
-	case .INPUT:
-		if len(operands) != 0 {
-			if kind, ok := operands[0].(Context_Kind); ok && kind <= max(Context_Kind) {
-				// In Vulkan compute pipelines, SubgroupSize is uniform across the workgroup.
-				if kind == .Simdgroup_Size && is_compute { return .Workgroup, false }
-				cu := context_info(kind).uniformity
-				return cu, kind == .Workgroup_Id || cu > .Workgroup
-			}
-		}
-		return .Thread, true
-	case .SIMDALL, .SIMDANY, .SIMDIALLEQUAL, .SIMDFALLEQUAL, .SIMDBALLEQUAL, .SIMDBALLOT, .SIMDBROADCASTFIRST:
-		return .Subgroup, true
-	case .GLOBAL: return .Workgroup, false
-	case .LOAD:
-		if len(operands) > 0 {
-			if ref, ok := type_get(&module.types, operand_type(module, function, operands[0])).(Ref); ok {
-				#partial switch ref.space {
-				case .Immediate, .Constant:
-					return max(.Workgroup, operand_uniformity(operands[0], values)), verify_operand_dv(operands[0], dispatch_varying)
-				case .Storage, .Workgroup:
-					if gid, idx_u, is_global := verify_global_root(function, operands[0], values); is_global {
-						if !verify_global_may_write(state, cfg, gid, block_id, dispatch_varying) {
-							return max(.Workgroup, idx_u), true
-						}
-					}
-				}
-			}
-		}
-		return .Thread, true
-	case .UNDEF, .ALLOCA, .IMGLOAD, .CALL, .CALL_CONST, .SIMDELECT, .ISHELPERLANE:
-		return .Thread, true
-	}
-	if .Convergent in op_info(op).effects || .Impure in op_info(op).effects { return .Thread, true }
-	result: Uniformity
-	dv := false
-	for arg in operands {
-		result = max(result, operand_uniformity(arg, values))
-		if verify_operand_dv(arg, dispatch_varying) { dv = true }
-	}
-	return result, dv || result > .Workgroup
+	return u.values, u.control
 }
 
 // compute_function_stages identifies functions that execute exclusively in
@@ -1119,264 +833,16 @@ compute_function_stages :: proc(state: ^Verify_State) -> []bool {
 }
 
 @(private)
-verify_global_id :: proc(function: ^Function, operand: Operand) -> Global_Id {
-	current, is_value := operand.(Value_Id)
-	for is_value {
-		def := value_get(function, current)
-		if def.inst == 0 { return 0 }
-		inst := inst_get(function, def.inst)
-		if inst == nil { return 0 }
-		#partial switch inst.op {
-		case .GLOBAL:
-			operands, ok := inst_operands(function, inst^)
-			if !ok || len(operands) != 1 { return 0 }
-			return operands[0].(Global_Id) or_else 0
-		case .ACCESS:
-			operands, ok := inst_operands(function, inst^)
-			if !ok || len(operands) != 2 { return 0 }
-			current, is_value = operands[0].(Value_Id)
-		case:
-			return 0
-		}
-	}
-	return 0
-}
-
-@(private)
-verify_global_root :: proc(function: ^Function, operand: Operand, values: []Uniformity) -> (Global_Id, Uniformity, bool) {
-	current, is_value := operand.(Value_Id)
-	index: Uniformity
-	for is_value {
-		def := value_get(function, current)
-		if def.inst == 0 { return 0, .Const, false }
-		inst := inst_get(function, def.inst)
-		if inst == nil { return 0, .Const, false }
-		#partial switch inst.op {
-		case .GLOBAL:
-			operands, valid := inst_operands(function, inst^)
-			if !valid || len(operands) != 1 { return 0, .Const, false }
-			g, is_global := operands[0].(Global_Id)
-			if !is_global { return 0, .Const, false }
-			return g, index, true
-		case .ACCESS:
-			operands, valid := inst_operands(function, inst^)
-			if !valid || len(operands) != 2 { return 0, .Const, false }
-			index = max(index, operand_uniformity(operands[1], values))
-			current, is_value = operands[0].(Value_Id)
-		case:
-			return 0, .Const, false
-		}
-	}
-	return 0, .Const, false
-}
-
-@(private)
-verify_collect_global_writes :: proc(state: ^Verify_State) -> Verify_Global_Writes {
+verify_collect_global_writes :: proc(state: ^Verify_State) -> Global_Writes {
 	module := state.module
-	cap_g := len(module.globals) + 1
-	writes := Verify_Global_Writes{
-		sites = make([][dynamic]Verify_Write_Site, cap_g, state.scratch),
-		escaped = make([]bool, cap_g, state.scratch),
-	}
-	for i in 0 ..< cap_g {
-		writes.sites[i].allocator = state.scratch
-	}
-	param_writes := verify_param_writes(state)
+	funcs := make([dynamic]Uniformity_Function, 0, len(module.functions), state.scratch)
 	for function in module.functions {
 		if function == nil || function.definition != .Body { continue }
-		for &block, bidx in function.blocks {
-			block_id := Block_Id(bidx + 1)
-			for inst_id in block.instructions {
-				inst := inst_get(function, inst_id)
-				if inst == nil { continue }
-				#partial switch inst.op {
-				case .LOAD, .ACCESS, .GLOBAL:
-					continue
-				}
-				operands, ok := inst_operands(function, inst^)
-				if !ok { continue }
-				if inst.op == .CALL || inst.op == .CALL_CONST {
-					callee_id: Func_Id
-					args_start := 0
-					if inst.op == .CALL && len(operands) > 0 {
-						callee_id, _ = operands[0].(Func_Id)
-						args_start = 1
-					} else if tpl, ok_tpl := inst.template.?; ok_tpl {
-						callee_id = tpl.callee
-					}
-					if callee := function_get(module, callee_id); callee != nil {
-						if callee.definition == .Body {
-							if pflags, has_flags := param_writes[callee]; has_flags {
-								for arg, arg_idx in operands[args_start:] {
-									if g := verify_global_id(function, arg); valid_id(g, len(module.globals)) {
-										if arg_idx >= len(pflags) || pflags[arg_idx] {
-											append(&writes.sites[g], Verify_Write_Site{function, block_id})
-										}
-									}
-								}
-								continue
-							}
-						} else if !state.specialized && callee.definition == .External {
-							// External callee body is unavailable until linking; .Specialized
-							// verification checks the linked body.
-							continue
-						}
-					}
-				}
-				for operand in operands {
-					if g := verify_global_id(function, operand); valid_id(g, len(module.globals)) {
-						append(&writes.sites[g], Verify_Write_Site{function, block_id})
-					}
-				}
-			}
-			for edge in block.edges {
-				for arg in edge.arguments {
-					if g := verify_global_id(function, arg); valid_id(g, len(module.globals)) {
-						writes.escaped[g] = true
-					}
-				}
-			}
-		}
+		blocks := make([]Block_Id, len(function.blocks), state.scratch)
+		for i in 0 ..< len(function.blocks) { blocks[i] = Block_Id(i + 1) }
+		append(&funcs, Uniformity_Function{function = function, blocks = blocks})
 	}
-	return writes
-}
-
-@(private)
-verify_param_writes :: proc(state: ^Verify_State) -> map[^Function][]bool {
-	module := state.module
-	result := make(map[^Function][]bool, len(module.functions), state.scratch)
-	for function in module.functions {
-		if function == nil || function.definition != .Body { continue }
-		entry := block_get(function, function.entry)
-		if entry == nil { continue }
-		result[function] = make([]bool, len(entry.params), state.scratch)
-	}
-	param_index :: proc(function: ^Function, operand: Operand) -> int {
-		entry := block_get(function, function.entry)
-		if entry == nil { return -1 }
-		cur, is_val := operand.(Value_Id)
-		for is_val {
-			def := value_get(function, cur)
-			if def.inst == 0 {
-				if def.block == function.entry && def.param >= 0 && def.param < len(entry.params) {
-					return def.param
-				}
-				return -1
-			}
-			inst := inst_get(function, def.inst)
-			if inst == nil || inst.op != .ACCESS { return -1 }
-			args, ok := inst_operands(function, inst^)
-			if !ok || len(args) != 2 { return -1 }
-			cur, is_val = args[0].(Value_Id)
-		}
-		return -1
-	}
-	for changed := true; changed; {
-		changed = false
-		for function in module.functions {
-			if function == nil || function.definition != .Body { continue }
-			flags, has := result[function]
-			if !has || len(flags) == 0 { continue }
-			for &block in function.blocks {
-				for inst_id in block.instructions {
-					inst := inst_get(function, inst_id)
-					if inst == nil { continue }
-					#partial switch inst.op {
-					case .LOAD, .ACCESS, .GLOBAL:
-						continue
-					}
-					operands, ok := inst_operands(function, inst^)
-					if !ok { continue }
-					if inst.op == .CALL && len(operands) > 0 {
-						if callee_id, is_func := operands[0].(Func_Id); is_func {
-							if callee := function_get(module, callee_id); callee != nil && callee.definition == .Body {
-								if cflags, ok_c := result[callee]; ok_c {
-									for arg, arg_idx in operands[1:] {
-										if pi := param_index(function, arg); pi >= 0 {
-											if (arg_idx >= len(cflags) || cflags[arg_idx]) && !flags[pi] {
-												flags[pi] = true
-												changed = true
-											}
-										}
-									}
-									continue
-								}
-							}
-						}
-					}
-					for operand in operands {
-						if pi := param_index(function, operand); pi >= 0 && !flags[pi] {
-							flags[pi] = true
-							changed = true
-						}
-					}
-				}
-				for edge in block.edges {
-					for arg in edge.arguments {
-						if pi := param_index(function, arg); pi >= 0 && !flags[pi] {
-							flags[pi] = true
-							changed = true
-						}
-					}
-				}
-			}
-		}
-	}
-	return result
-}
-
-@(private)
-verify_global_may_write :: proc(state: ^Verify_State, cfg: Verify_CFG, id: Global_Id, load_block: Block_Id, dispatch_varying: []bool) -> bool {
-	if !valid_id(id, len(state.writes.sites) - 1) { return true }
-	if state.writes.escaped[id] { return true }
-	for site in state.writes.sites[id] {
-		if site.function != cfg.function { return true }
-		if !verify_separated_by_dispatch_if(state, cfg, dispatch_varying, site.block, load_block) { return true }
-	}
-	return false
-}
-
-@(private)
-verify_separated_by_dispatch_if :: proc(state: ^Verify_State, cfg: Verify_CFG, dispatch_varying: []bool, a, b: Block_Id) -> bool {
-	if a == b || !valid_id(a, len(cfg.idom) - 1) || !valid_id(b, len(cfg.idom) - 1) { return false }
-	if cfg.index[a] == 0 || cfg.index[b] == 0 { return false }
-	left, right := a, b
-	for left != right {
-		if cfg.index[left] > cfg.index[right] { left = cfg.idom[left] } else { right = cfg.idom[right] }
-		if left == 0 || right == 0 { return false }
-	}
-	lca := left
-	if lca == a || lca == b { return false }
-	block := block_get(cfg.function, lca)
-	term := inst_get(cfg.function, block.terminator)
-	if term == nil || term.op != .IF || len(block.edges) != 2 { return false }
-	args, ok := inst_operands(cfg.function, term^)
-	if !ok || len(args) == 0 || verify_operand_dv(args[0], dispatch_varying) { return false }
-	e0 := block.edges[0].target
-	e1 := block.edges[1].target
-	in_arms := (dominates(cfg, e0, a) && dominates(cfg, e1, b)) || (dominates(cfg, e1, a) && dominates(cfg, e0, b))
-	if !in_arms { return false }
-	return !verify_can_reach(cfg, a, b, state.scratch) && !verify_can_reach(cfg, b, a, state.scratch)
-}
-
-@(private)
-verify_can_reach :: proc(cfg: Verify_CFG, from, target: Block_Id, scratch: mem.Allocator) -> bool {
-	visited := make([]bool, len(cfg.idom), scratch)
-	stack := make([dynamic]Block_Id, scratch)
-	append(&stack, from)
-	visited[from] = true
-	for len(stack) != 0 {
-		cur := pop(&stack)
-		if cur == target { return true }
-		for edge in block_get(cfg.function, cur).edges {
-			if edge.target == target { return true }
-			if valid_id(edge.target, len(visited) - 1) && !visited[edge.target] {
-				visited[edge.target] = true
-				append(&stack, edge.target)
-			}
-		}
-	}
-	return false
+	return uniformity_collect_global_writes(module, funcs[:], !state.specialized, state.scratch)
 }
 
 @(private)
@@ -1490,6 +956,9 @@ verify_inst :: proc(state: ^Verify_State, cfg: Verify_CFG, check: ^Function_Chec
 		}
 	}
 	if control > scope { verify_error(state, inst.span, "instruction requires more uniform control flow") }
+	if msg, bad := uniformity_check_broadcast(inst, operands, uniformity); bad {
+		verify_error(state, inst.span, msg)
+	}
 	check.scope = min(check.scope, scope)
 	#partial switch inst.op {
 	case .CALL, .CALL_CONST:
@@ -1510,7 +979,7 @@ verify_inst :: proc(state: ^Verify_State, cfg: Verify_CFG, check: ^Function_Chec
 	case .IF, .IF_CONST:
 		condition := operand_type(state.module, function, operands[0])
 		if !is_scalar_type(types, condition) || !matches_kinds(types, condition, .BOOL) ||
-		   (inst.op == .IF_CONST && operand_uniformity(operands[0], uniformity) != .Const) {
+		   (inst.op == .IF_CONST && uniformity_operand(operands[0], uniformity) != .Const) {
 			verify_error(state, inst.span, "invalid branch condition")
 		}
 		return
@@ -1518,7 +987,7 @@ verify_inst :: proc(state: ^Verify_State, cfg: Verify_CFG, check: ^Function_Chec
 		wanted := operand_type(state.module, function, operands[0])
 		for arg in operands {
 			if operand_type(state.module, function, arg) != wanted || !is_scalar_type(types, wanted) ||
-			   !matches_kinds(types, wanted, .INT) || operand_uniformity(arg, uniformity) != .Const {
+			   !matches_kinds(types, wanted, .INT) || uniformity_operand(arg, uniformity) != .Const {
 				verify_error(state, inst.span, "const loop requires matching compile-time scalar integer bounds and step")
 				break
 			}

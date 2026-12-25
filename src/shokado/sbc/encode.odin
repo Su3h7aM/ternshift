@@ -234,7 +234,13 @@ enc_exports :: proc(buf: ^[dynamic]u8, mod: ^ir.Module) {
 	}
 	put_u32(buf, u32(len(mod.entry_points)))
 	for ep in mod.entry_points {
-		put_u32(buf, u32(ep.function)); put_u32(buf, u32(ep.export_name)); put_u8(buf, u8(ep.stage)); put_u32(buf, ep.workgroup_limit); put_u32(buf, u32(ep.span))
+		put_u32(buf, u32(ep.function)); put_u32(buf, u32(ep.export_name)); put_u8(buf, u8(ep.stage))
+		if limit, has := ep.workgroup_limit.?; has {
+			put_u8(buf, 1); put_u32(buf, limit)
+		} else {
+			put_u8(buf, 0); put_u32(buf, 0)
+		}
+		put_u32(buf, u32(ep.span))
 		for dim in ep.workgroup_size {
 			switch d in dim {
 			case nil: put_u8(buf, 255)

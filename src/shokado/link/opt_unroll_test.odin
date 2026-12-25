@@ -279,3 +279,43 @@ test_opt_unroll_skips_unsafe_and_large_loops :: proc(t: ^testing.T) {
 		opt_test_verify(t, &mod)
 	}
 }
+
+@(test)
+test_opt_unroll_skips_effectful_head :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	wg_ref := ir.type_intern(&mod.types, ir.Ref{word, .Workgroup, .Read_Write})
+	g := ir.global_add(&mod, {name = ir.name_intern(&mod, "counter"), type = word, binding = ir.Workgroup_Binding{}, access = .Read_Write})
+
+	entry, b := opt_test_function(&mod, word, {})
+	zero := intern_lane(&mod, word, 0)
+	four := intern_lane(&mod, word, 4)
+	acc := build_canonical_loop(&mod, &b, word, boolean, zero, four, 1, zero)
+	ir.builder_terminate(&b, .RETURN, {acc})
+
+	// Insert a STORE into the loop head block (the exit-check block).
+	header := ir.block_get(b.function, b.function.entry).edges[0].target
+	head := ir.block_get(b.function, header).edges[0].target
+	head_blk := ir.block_get(b.function, head)
+	term := head_blk.terminator
+	head_blk.terminator = 0
+	hb := ir.Builder{function = b.function, block = head}
+	ptr := opt_test_emit(&hb, .GLOBAL, wg_ref, {g})
+	store_id := ir.builder_emit(&hb, .STORE, 0, {ptr, zero})
+	// Move the two new instructions before the terminator.
+	n := len(head_blk.instructions)
+	t_inst := head_blk.instructions[n - 3]
+	g_inst := head_blk.instructions[n - 2]
+	head_blk.instructions[n - 3] = g_inst
+	head_blk.instructions[n - 2] = store_id
+	head_blk.instructions[n - 1] = t_inst
+	head_blk.terminator = term
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Unroll}))
+	testing.expect_value(t, opt_test_loop_count(b.function), 1)
+	opt_test_verify(t, &mod)
+}

@@ -71,7 +71,10 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 			if .Fold in flags { opt_scalar(mod, function, cfg, scratch, opt_fold, sizes[id]) }
 			if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
 			if pass == 1 && .LICM in flags { opt_licm(mod, function, cfg, scratch) }
-			if .CSE in flags { opt_cse(function, cfg, scratch) }
+			if .CSE in flags {
+				opt_cse(function, cfg, scratch)
+				opt_cse_readonly_loads(mod, function, cfg, scratch)
+			}
 		}
 		if .Fold in flags {
 			opt_sccp(mod, function, cfg, scratch)
@@ -93,7 +96,10 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 					opt_scalar(mod, function, cfg, scratch, opt_fold, sizes[id])
 				}
 				if .Algebra in flags { opt_scalar(mod, function, cfg, scratch, opt_algebra) }
-				if .CSE in flags { opt_cse(function, cfg, scratch) }
+				if .CSE in flags {
+					opt_cse(function, cfg, scratch)
+					opt_cse_readonly_loads(mod, function, cfg, scratch)
+				}
 			}
 		}
 		if .DCE in flags {

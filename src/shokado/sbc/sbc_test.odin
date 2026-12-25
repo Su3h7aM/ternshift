@@ -4,12 +4,6 @@ import "core:slice"
 import "core:testing"
 import "../ir"
 
-destroy_decoded :: proc(module: ^ir.Module) {
-	shell := module.allocator.data
-	ir.module_destroy(module)
-	free(cast(^ir.Module)shell)
-}
-
 Built :: struct {
 	f32_type, b32_type, i32_type, void_type, vec3_type, array_type, expr_array_type, struct_type, param_type, generic_sig, sig_type, void_sig: ir.Type_Id,
 	neg_zero, pos_zero: ir.Const_Id,
@@ -105,9 +99,10 @@ test_round_trip :: proc(t: ^testing.T) {
 	if !testing.expect(t, err2 == .None) { return }
 	defer delete(again)
 	testing.expect(t, slice.equal(data, again))
-	decoded, derr := decode(data)
+	decoded: ir.Module
+	derr := decode(data, &decoded)
 	if !testing.expect(t, derr == .None) { return }
-	defer destroy_decoded(&decoded)
+	defer ir.module_destroy(&decoded)
 	testing.expect_value(t, decoded.id, ir.Module_Id(7))
 	testing.expect_value(t, len(decoded.names), len(module.names))
 	for name, index in module.names { testing.expect_value(t, decoded.names[index], name) }
@@ -167,7 +162,7 @@ test_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, ep.stage, ir.Stage.Compute)
 	testing.expect_value(t, ep.workgroup_size[0].(u32), u32(32))
 	testing.expect_value(t, ep.workgroup_size[1].(ir.Spec_Const_Id), ir.Spec_Const_Id(3))
-	testing.expect_value(t, ep.workgroup_limit, u32(256))
+	testing.expect_value(t, ep.workgroup_limit, Maybe(u32)(u32(256)))
 	testing.expect_value(t, len(decoded.exports), 3)
 	testing.expect_value(t, decoded.exports[0].target.(ir.Func_Id), built.concrete_id)
 	testing.expect_value(t, decoded.exports[1].target.(ir.Global_Id), built.global_id)
@@ -204,9 +199,10 @@ test_generic_shapes_round_trip :: proc(t: ^testing.T) {
 	data, err := encode(&module)
 	if !testing.expect(t, err == .None) { return }
 	defer delete(data)
-	decoded, derr := decode(data)
+	decoded: ir.Module
+	derr := decode(data, &decoded)
 	if !testing.expect(t, derr == .None) { return }
-	defer destroy_decoded(&decoded)
+	defer ir.module_destroy(&decoded)
 	testing.expect_value(t, len(decoded.types.items), len(module.types.items))
 	testing.expect_value(t, ir.type_get(&decoded.types, vector).(ir.Generic_Vector), ir.Generic_Vector{element, lanes})
 	testing.expect_value(t, ir.type_get(&decoded.types, mat).(ir.Generic_Matrix), ir.Generic_Matrix{element, lanes, u8(3)})
@@ -226,9 +222,10 @@ test_empty_module_round_trip :: proc(t: ^testing.T) {
 	data, err := encode(&module)
 	if !testing.expect(t, err == .None) { return }
 	defer delete(data)
-	decoded, derr := decode(data)
+	decoded: ir.Module
+	derr := decode(data, &decoded)
 	if !testing.expect(t, derr == .None) { return }
-	defer destroy_decoded(&decoded)
+	defer ir.module_destroy(&decoded)
 	testing.expect_value(t, len(decoded.types.items), 0)
 	testing.expect_value(t, len(decoded.functions), 0)
 }
@@ -241,26 +238,27 @@ test_negative_inputs :: proc(t: ^testing.T) {
 	data, err := encode(&module)
 	if !testing.expect(t, err == .None) { return }
 	defer delete(data)
-	if _, e := decode(data[:0]); e != .Truncated { testing.expectf(t, false, "empty: %v", e) }
-	if _, e := decode(data[:8]); e != .Truncated { testing.expectf(t, false, "short: %v", e) }
+	decoded: ir.Module
+	if e := decode(data[:0], &decoded); e != .Truncated { testing.expectf(t, false, "empty: %v", e) }
+	if e := decode(data[:8], &decoded); e != .Truncated { testing.expectf(t, false, "short: %v", e) }
 	bad_magic := slice.clone(data)
 	defer delete(bad_magic)
 	bad_magic[0] = 'X'
-	if _, e := decode(bad_magic); e != .Invalid_Magic { testing.expectf(t, false, "magic: %v", e) }
+	if e := decode(bad_magic, &decoded); e != .Invalid_Magic { testing.expectf(t, false, "magic: %v", e) }
 	bad_version := slice.clone(data)
 	defer delete(bad_version)
 	bad_version[4] = 99
-	if _, e := decode(bad_version); e != .Unsupported_Version { testing.expectf(t, false, "version: %v", e) }
+	if e := decode(bad_version, &decoded); e != .Unsupported_Version { testing.expectf(t, false, "version: %v", e) }
 	truncated := slice.clone(data[:len(data) - 1])
 	defer delete(truncated)
-	if _, e := decode(truncated); e == .None { testing.expect(t, false) }
+	if e := decode(truncated, &decoded); e == .None { ir.module_destroy(&decoded); testing.expect(t, false) }
 	corrupt_len := slice.clone(data)
 	defer delete(corrupt_len)
 	corrupt_len[HEADER_SIZE + 4] = 0xff
 	corrupt_len[HEADER_SIZE + 5] = 0xff
 	corrupt_len[HEADER_SIZE + 6] = 0xff
 	corrupt_len[HEADER_SIZE + 7] = 0x7f
-	if _, e := decode(corrupt_len); e != .Invalid_Section { testing.expectf(t, false, "corrupt len: %v", e) }
+	if e := decode(corrupt_len, &decoded); e != .Invalid_Section { testing.expectf(t, false, "corrupt len: %v", e) }
 	corrupt_count := slice.clone(data)
 	defer delete(corrupt_count)
 	names_off := int(data[HEADER_SIZE + SECTION_ENTRY_SIZE + 4]) + int(data[HEADER_SIZE + SECTION_ENTRY_SIZE + 5]) << 8
@@ -268,7 +266,7 @@ test_negative_inputs :: proc(t: ^testing.T) {
 	corrupt_count[names_off + 1] = 0xff
 	corrupt_count[names_off + 2] = 0xff
 	corrupt_count[names_off + 3] = 0x7f
-	if _, e := decode(corrupt_count); e == .None { testing.expect(t, false) }
+	if e := decode(corrupt_count, &decoded); e == .None { ir.module_destroy(&decoded); testing.expect(t, false) }
 	garbage := []u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
-	if _, e := decode(garbage); e != .Invalid_Magic { testing.expectf(t, false, "garbage: %v", e) }
+	if e := decode(garbage, &decoded); e != .Invalid_Magic { testing.expectf(t, false, "garbage: %v", e) }
 }

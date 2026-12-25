@@ -531,3 +531,32 @@ test_endless_bare_for_rejected :: proc(t: ^testing.T) {
 	expect_ok(t, "fn f(done: b32) { for { for { if done { return; } break; } } }")
 	expect_ok(t, "[[stage(.Fragment)]] fn f() { for { kill; } }")
 }
+
+@(test)
+test_reference_overlap_checking :: proc(t: ^testing.T) {
+	prefix :: `
+struct Pair { x: u32, y: u32 }
+fn swap(a: &thread u32, b: &thread u32) {
+	let tmp = *a;
+	*a = *b;
+	*b = tmp;
+}
+fn touch_pair(p: &thread Pair, x: &thread u32) { *x = p.y; }
+fn read_both(a: &thread u32, b: &thread u32) -> u32 { return *a + *b; }
+fn swap_vec(a: &thread f32x2, b: &thread f32x2) {
+	let tmp = *a;
+	*a = *b;
+	*b = tmp;
+}
+`
+	expect_error(t, prefix + "fn f(a: &thread u32) { swap(a, a); }", "overlapping reference arguments")
+	expect_error(t, prefix + "fn f(arr: &thread [array; 4]u32) { swap(&arr[0], &arr[0]); }", "overlapping reference arguments")
+	expect_error(t, prefix + "fn f(arr: &thread [array; 4]u32, i: u32, j: u32) { swap(&arr[i], &arr[j]); }", "overlapping reference arguments")
+	expect_error(t, prefix + "fn f(p: &thread Pair) { swap(&p.x, &p.x); }", "overlapping reference arguments")
+	expect_error(t, prefix + "fn f(p: &thread Pair) { touch_pair(p, &p.x); }", "overlapping reference arguments")
+	expect_ok(t, prefix + "fn f(p: &thread Pair) { swap(&p.x, &p.y); }")
+	expect_ok(t, prefix + "fn f(arr: &thread [array; 4]u32) { swap(&arr[0], &arr[1]); }")
+	expect_ok(t, prefix + "fn f(a: &thread u32) { let _ = read_both(a, a); }")
+	expect_ok(t, prefix + "fn f(a: &thread u32, b: &thread u32) { swap(a, b); }")
+	expect_ok(t, prefix + "fn f(v: &thread f32x4) { swap_vec(&v.xy, &v.zw); }")
+}

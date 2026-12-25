@@ -12,7 +12,7 @@ import "core:testing"
 @(private = "file")
 Decoded :: struct {
 	name: string,
-	module: ir.Module,
+	module: ^ir.Module,
 }
 
 @(private = "file")
@@ -24,7 +24,7 @@ Decoded_Set :: struct {
 decoded_load :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
 	set := (^Decoded_Set)(data)
 	for &item in set.items {
-		if item.name == name { return &item.module, true }
+		if item.name == name { return item.module, true }
 	}
 	return nil, false
 }
@@ -32,9 +32,8 @@ decoded_load :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
 @(private = "file")
 decoded_destroy :: proc(set: ^Decoded_Set) {
 	for &item in set.items {
-		shell := item.module.allocator.data
-		ir.module_destroy(&item.module)
-		free(shell)
+		ir.module_destroy(item.module)
+		free(item.module)
 	}
 	delete(set.items)
 }
@@ -85,8 +84,9 @@ test_gemv_compiles_from_sbc_imports :: proc(t: ^testing.T) {
 		bytes, ok := compile_encoded(t, &set, library.name, string(source), u32(index + 1) * 1000)
 		if !ok { return }
 		defer delete(bytes)
-		module, decode_err := sbc.decode(bytes)
-		if !testing.expectf(t, decode_err == .None, "decode %s: %v", library.name, decode_err) { return }
+		module := new(ir.Module)
+		decode_err := sbc.decode(bytes, module)
+		if !testing.expectf(t, decode_err == .None, "decode %s: %v", library.name, decode_err) { free(module); return }
 		append(&set.items, Decoded{library.name, module})
 	}
 	path := fmt.tprintf("%s../../../shaders/kernels/gemv.bento", #directory)

@@ -39,7 +39,7 @@ Entry_Point :: struct {
 	export_name: Name_Id,
 	stage: Stage,
 	workgroup_size: Local_Size,
-	workgroup_limit: u32,
+	workgroup_limit: Maybe(u32),
 	span: Span_Id,
 }
 

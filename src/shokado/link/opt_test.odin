@@ -74,13 +74,21 @@ test_opt_fold_and_algebra :: proc(t: ^testing.T) {
 	}
 	_, floating := opt_test_function(&mod, float_type, {float_type})
 	value := ir.block_get(floating.function, floating.block).params[0].value
-	floating.function.math = {.No_NaN, .No_Signed_Zero}
+	floating.function.math = {.No_NaN, .No_Inf, .No_Signed_Zero}
 	floating.math_policy = .Explicit_Strict
 	strict := opt_test_emit(&floating, .FMUL, float_type, {value, positive_zero})
 	floating.math_policy = .Inherited
 	fast := opt_test_emit(&floating, .FMUL, float_type, {value, positive_zero})
 	total := opt_test_emit(&floating, .FADD, float_type, {strict, fast})
 	ir.builder_terminate(&floating, .RETURN, {total})
+
+	// FMUL(x, 0.0) must NOT fold to 0.0 when .No_Inf is absent (Inf * 0.0 = NaN).
+	_, no_inf_fn := opt_test_function(&mod, float_type, {float_type})
+	ni_val := ir.block_get(no_inf_fn.function, no_inf_fn.block).params[0].value
+	no_inf_fn.function.math = {.No_NaN, .No_Signed_Zero}
+	no_inf_fn.math_policy = .Inherited
+	ni_mul := opt_test_emit(&no_inf_fn, .FMUL, float_type, {ni_val, positive_zero})
+	ir.builder_terminate(&no_inf_fn, .RETURN, {ni_mul})
 
 	opt_test_verify(t, &mod)
 	testing.expect(t, optimize(&mod, entry, {.Fold, .Algebra, .DCE}))
@@ -89,6 +97,7 @@ test_opt_fold_and_algebra :: proc(t: ^testing.T) {
 	testing.expect_value(t, opt_test_return(mod.functions[2], 1), ir.Operand(payload))
 	testing.expect_value(t, opt_test_count(floating.function, .FMUL), 1)
 	testing.expect_value(t, opt_test_return(floating.function, floating.block), ir.Operand(strict))
+	testing.expect_value(t, opt_test_count(no_inf_fn.function, .FMUL), 1)
 	opt_test_verify(t, &mod)
 }
 
@@ -827,5 +836,82 @@ test_opt_readonly_load_cse :: proc(t: ^testing.T) {
 	testing.expect(t, optimize(&mod, entry, {.Algebra, .CSE, .DCE}))
 	// 1 ro(idx 1) + 1 imm + 1 const + 2 rw + 2 sibling ro(idx 2) = 7 loads.
 	testing.expect_value(t, opt_test_count(b.function, .LOAD), 7)
+	opt_test_verify(t, &mod)
+}
+
+@(test)
+test_opt_fsub_fma_contraction :: proc(t: ^testing.T) {
+	run_case :: proc(t: ^testing.T, order_mul_first: bool, contract: bool) -> (int, int, int) {
+		mod: ir.Module
+		ir.module_init(&mod)
+		defer ir.module_destroy(&mod)
+		f32_ty := ir.type_intern(&mod.types, ir.Scalar.F32)
+		entry, b := opt_test_function(&mod, f32_ty, {f32_ty, f32_ty, f32_ty})
+		params := ir.block_get(b.function, b.block).params
+		a, x, c := params[0].value, params[1].value, params[2].value
+		if contract { b.function.math = {.Allow_Contract} }
+		prod := opt_test_emit(&b, .FMUL, f32_ty, {a, x})
+		res := opt_test_emit(&b, .FSUB, f32_ty, {prod, c} if order_mul_first else {c, prod})
+		ir.builder_terminate(&b, .RETURN, {res})
+		opt_test_verify(t, &mod)
+		testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+		opt_test_verify(t, &mod)
+		return opt_test_count(b.function, .FMA), opt_test_count(b.function, .FNEG), opt_test_count(b.function, .FSUB)
+	}
+	fma1, neg1, sub1 := run_case(t, true, true)
+	testing.expect_value(t, fma1, 1)
+	testing.expect_value(t, neg1, 1)
+	testing.expect_value(t, sub1, 0)
+
+	fma2, neg2, sub2 := run_case(t, false, true)
+	testing.expect_value(t, fma2, 1)
+	testing.expect_value(t, neg2, 1)
+	testing.expect_value(t, sub2, 0)
+
+	fma3, _, sub3 := run_case(t, true, false)
+	testing.expect_value(t, fma3, 0)
+	testing.expect_value(t, sub3, 1)
+}
+
+@(test)
+test_opt_cse_commutative_and_readonly_load_gating :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	ro_arr := ir.type_intern(&mod.types, ir.Array{word, ir.Runtime_Count{}})
+	ro_ref := ir.type_intern(&mod.types, ir.Ref{ro_arr, .Storage, .Read})
+	ro_elem_ref := ir.type_intern(&mod.types, ir.Ref{word, .Storage, .Read})
+	g := ir.global_add(&mod, {name = ir.name_intern(&mod, "ro"), type = ro_arr, binding = ir.Storage_Binding{0, 0}, access = .Read})
+
+	entry, b := opt_test_function(&mod, word, {word, word})
+	params := ir.block_get(b.function, b.block).params
+	a, x := params[0].value, params[1].value
+	s1 := opt_test_emit(&b, .IADD, word, {a, x})
+	s2 := opt_test_emit(&b, .IADD, word, {x, a})
+	e1 := opt_test_emit(&b, .IEQ, boolean, {word, a, x})
+	e2 := opt_test_emit(&b, .IEQ, boolean, {word, x, a})
+	eq_or := opt_test_emit(&b, .LOR, boolean, {e1, e2})
+	base := opt_test_emit(&b, .GLOBAL, ro_ref, {g})
+	p1 := opt_test_emit(&b, .ACCESS, ro_elem_ref, {base, ir.Literal_Operand(0)})
+	l1 := opt_test_emit(&b, .LOAD, word, {p1})
+	p2 := opt_test_emit(&b, .ACCESS, ro_elem_ref, {base, ir.Literal_Operand(0)})
+	l2 := opt_test_emit(&b, .LOAD, word, {p2})
+	sum := opt_test_emit(&b, .IADD, word, {s1, s2})
+	sum = opt_test_emit(&b, .IADD, word, {sum, l1})
+	sum = opt_test_emit(&b, .IADD, word, {sum, l2})
+	sel := opt_test_emit(&b, .SELECT, word, {eq_or, sum, a})
+	ir.builder_terminate(&b, .RETURN, {sel})
+
+	// Without .CSE, readonly loads are NOT CSE'd by .Algebra.
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra}))
+	testing.expect_value(t, opt_test_count(b.function, .LOAD), 2)
+
+	// With .CSE, commutative IADD and IEQ as well as readonly loads deduplicate.
+	testing.expect(t, optimize(&mod, entry, {.CSE}))
+	testing.expect_value(t, opt_test_count(b.function, .IEQ), 1)
+	testing.expect_value(t, opt_test_count(b.function, .LOAD), 1)
 	opt_test_verify(t, &mod)
 }

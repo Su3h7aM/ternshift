@@ -8,19 +8,20 @@ Reader :: struct {
 	err: Error,
 }
 
-decode :: proc(data: []u8, allocator := context.allocator) -> (ir.Module, Error) {
-	if len(data) < HEADER_SIZE { return {}, .Truncated }
-	if slice_neq4(data) { return {}, .Invalid_Magic }
+decode :: proc(data: []u8, out: ^ir.Module, allocator := context.allocator) -> Error {
+	out^ = {}
+	if len(data) < HEADER_SIZE { return .Truncated }
+	if slice_neq4(data) { return .Invalid_Magic }
 	r := Reader{data = data}
 	r.pos = 4
 	version := rd_u32(&r)
-	if r.err != .None { return {}, r.err }
-	if version != BASE_SCHEMA_VERSION && version != SCHEMA_VERSION { return {}, .Unsupported_Version }
+	if r.err != .None { return r.err }
+	if version != BASE_SCHEMA_VERSION && version != SCHEMA_VERSION { return .Unsupported_Version }
 	section_count := rd_u32(&r)
 	reserved := rd_u32(&r)
-	if r.err != .None { return {}, r.err }
-	if section_count != u32(SECTION_COUNT) || reserved != 0 { return {}, .Invalid_Section }
-	if len(data) < HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE { return {}, .Truncated }
+	if r.err != .None { return r.err }
+	if section_count != u32(SECTION_COUNT) || reserved != 0 { return .Invalid_Section }
+	if len(data) < HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE { return .Truncated }
 	sections: [SECTION_COUNT][]u8
 	expected := HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE
 	for index in 0 ..< SECTION_COUNT {
@@ -29,17 +30,16 @@ decode :: proc(data: []u8, allocator := context.allocator) -> (ir.Module, Error)
 		off := data_u32(data, at + 4)
 		length := data_u32(data, at + 8)
 		res := data_u32(data, at + 12)
-		if tag != u32(index + 1) || res != 0 { return {}, .Invalid_Section }
-		if int(off) != expected || u64(off) + u64(length) > u64(len(data)) { return {}, .Invalid_Section }
+		if tag != u32(index + 1) || res != 0 { return .Invalid_Section }
+		if int(off) != expected || u64(off) + u64(length) > u64(len(data)) { return .Invalid_Section }
 		sections[index] = data[int(off):int(off + length)]
 		expected += int(length)
 	}
-	if expected != len(data) { return {}, .Invalid_Section }
-	mod_ptr := new(ir.Module, allocator)
-	ir.module_init(mod_ptr, 0, allocator)
-	err := decode_sections(mod_ptr, &sections, version)
-	if err != .None { ir.module_destroy(mod_ptr); free(mod_ptr, allocator); return {}, err }
-	return mod_ptr^, .None
+	if expected != len(data) { return .Invalid_Section }
+	ir.module_init(out, 0, allocator)
+	err := decode_sections(out, &sections, version)
+	if err != .None { ir.module_destroy(out); return err }
+	return .None
 }
 
 slice_neq4 :: proc(data: []u8) -> bool { return data[0] != MAGIC[0] || data[1] != MAGIC[1] || data[2] != MAGIC[2] || data[3] != MAGIC[3] }
@@ -126,9 +126,7 @@ dec_spans :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 		if r.err != .None { return r.err }
 		if file_id != 0 && file_id > u32(len(mod.names)) { return .Invalid_Reference }
 		span := ir.Span{file = ir.name_get(mod, ir.Name_Id(file_id)), start = start, end = end, line = line, column = column}
-		mod.spans = mod.spans
-		id := ir.span_add(mod, span)
-		_ = id
+		_ = ir.span_add(mod, span)
 	}
 	return done(r)
 }
@@ -162,9 +160,6 @@ dec_type :: proc(mod: ^ir.Module, r: ^Reader) -> (ir.Type, Error) {
 	tag := rd_tag(r, u8(Type_Tag.Generic_Ref))
 	if r.err != .None { return nil, r.err }
 	ntypes := len(mod.types.items)
-	nnames := len(mod.names)
-	nnames_or := nnames
-	_ = nnames_or
 	switch Type_Tag(tag) {
 	case .Void: return ir.Void{}, .None
 	case .Poison: return ir.Poison{}, .None
@@ -352,16 +347,10 @@ dec_signature_type :: proc(mod: ^ir.Module, r: ^Reader, ntypes: int) -> (ir.Type
 
 
 dec_constants :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
+	// Expressions were already decoded by dec_exprs_raw from this section.
 	expr_count := rd_u32(r)
 	if !need(r, expr_count, 17) { return r.err }
-	for i in 0 ..< int(expr_count) {
-		op_raw := rd_enum_u8(r, 7); feature := rd_u32(r)
-		operands: [3]ir.Const_Id
-		for j in 0 ..< 3 { operands[j] = ir.Const_Id(rd_u32(r)) }
-		if r.err != .None { return r.err }
-		_ = ir.Feature_Expr{op = ir.Feature_Op(op_raw), feature = ir.Feature_Id(feature), operands = operands}
-		_ = i
-	}
+	r.pos += int(expr_count) * 17
 	count := rd_u32(r)
 	if !need(r, count, 5) { return r.err }
 	_ = reserve(&mod.constants.items, int(count))
@@ -623,10 +612,11 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader, version: u32) -> Error {
 		append(&mod.exports, ir.Export{name = ir.Name_Id(name), target = target, span = ir.Span_Id(span)})
 	}
 	ecount := rd_u32(r)
-	if !need(r, ecount, 25) { return r.err }
+	if !need(r, ecount, 26) { return r.err }
 	_ = reserve(&mod.entry_points, int(ecount))
 	for _ in 0 ..< int(ecount) {
-		func_id := rd_u32(r); export_name := rd_u32(r); stage := rd_enum_u8(r, 3); limit := rd_u32(r); span := rd_u32(r)
+		func_id := rd_u32(r); export_name := rd_u32(r); stage := rd_enum_u8(r, 3)
+		has_limit := rd_tag(r, 1); limit_val := rd_u32(r); span := rd_u32(r)
 		size: ir.Local_Size
 		for i in 0 ..< 3 {
 			tag := rd_tag(r, 1)
@@ -635,6 +625,8 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader, version: u32) -> Error {
 		}
 		if r.err != .None { return r.err }
 		if !check_id(func_id, len(mod.functions)) || !check_id(export_name, len(mod.names)) || !check_id(span, len(mod.spans)) { return .Invalid_Reference }
+		limit: Maybe(u32)
+		if has_limit == 1 { limit = limit_val }
 		append(&mod.entry_points, ir.Entry_Point{function = ir.Func_Id(func_id), export_name = ir.Name_Id(export_name), stage = ir.Stage(stage), workgroup_size = size, workgroup_limit = limit, span = ir.Span_Id(span)})
 	}
 	if version == BASE_SCHEMA_VERSION { return done(r) }
@@ -662,7 +654,11 @@ validate_module :: proc(mod: ^ir.Module) -> Error {
 	for item in mod.types.items {
 		#partial switch v in item {
 		case ir.Struct:
-			for field in v.fields { if !check_id(u32(field.type), len(mod.types.items)) || !check_id(u32(field.name), len(mod.names)) { return .Invalid_Reference } }
+			if v.feature != 0 && !check_id(u32(v.feature), len(mod.features)) { return .Invalid_Reference }
+			for field in v.fields {
+				if !check_id(u32(field.type), len(mod.types.items)) || !check_id(u32(field.name), len(mod.names)) { return .Invalid_Reference }
+				if field.feature != 0 && !check_id(u32(field.feature), len(mod.features)) { return .Invalid_Reference }
+			}
 			for arg in v.arguments { if err := validate_generic_arg(mod, arg); err != .None { return err } }
 		case ir.Array:
 			switch c in v.count {
@@ -672,6 +668,9 @@ validate_module :: proc(mod: ^ir.Module) -> Error {
 			case:
 			}
 		}
+	}
+	for global in mod.globals {
+		if global.feature != 0 && !check_id(u32(global.feature), len(mod.features)) { return .Invalid_Reference }
 	}
 	for expr in mod.constants.expressions {
 		if !check_id(u32(expr.feature), len(mod.features)) && expr.feature != 0 { return .Invalid_Reference }
@@ -693,11 +692,18 @@ validate_module :: proc(mod: ^ir.Module) -> Error {
 			}
 		}
 		for block in f.blocks {
-			for p in block.params { if !check_id(u32(p.value), len(f.values)) || !check_id(u32(p.type), len(mod.types.items)) { return .Invalid_Reference } }
-			for id in block.instructions { if !check_id(u32(id), len(f.instructions)) { return .Invalid_Reference } }
+			if block.name != 0 && !check_id(u32(block.name), len(mod.names)) { return .Invalid_Reference }
+			if block.span != 0 && !check_id(u32(block.span), len(mod.spans)) { return .Invalid_Reference }
+			for p in block.params {
+				if !check_id(u32(p.value), len(f.values)) || !check_id(u32(p.type), len(mod.types.items)) { return .Invalid_Reference }
+				if p.span != 0 && !check_id(u32(p.span), len(mod.spans)) { return .Invalid_Reference }
+			}
+			for id in block.instructions {
+				if id == 0 || !check_id(u32(id), len(f.instructions)) { return .Invalid_Reference }
+			}
 			if block.terminator != 0 && !check_id(u32(block.terminator), len(f.instructions)) { return .Invalid_Reference }
 			for edge in block.edges {
-				if !check_id(u32(edge.target), len(f.blocks)) { return .Invalid_Reference }
+				if edge.target == 0 || !check_id(u32(edge.target), len(f.blocks)) { return .Invalid_Reference }
 				for operand in edge.arguments { if err := validate_operand(mod, f, operand); err != .None { return err } }
 			}
 			if block.region.merge != 0 && !check_id(u32(block.region.merge), len(f.blocks)) { return .Invalid_Reference }

@@ -1317,7 +1317,7 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 	if stage, ok := decl.attrs.stage.?; ok {
 		entry_point := ir.Entry_Point{function = decl.func, export_name = name, stage = stage, span = function.span}
 		for dimension, i in decl.attrs.size { entry_point.workgroup_size[i] = dimension }
-		if limit, has := decl.attrs.limit.?; has { entry_point.workgroup_limit = limit }
+		entry_point.workgroup_limit = decl.attrs.limit
 		append(&c.module.entry_points, entry_point)
 	}
 }
