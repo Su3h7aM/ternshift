@@ -60,6 +60,8 @@ Device_Caps :: struct {
 	shader_int8:                       bool,
 	storage_buffer_16bit_access:       bool,
 	scalar_block_layout:               bool,
+	variable_pointers:                 bool,
+	variable_pointers_storage_buffer:  bool,
 	cooperative_matrix_compute:        bool,
 	cooperative_matrix_shape_count:    u32,
 	shader_integer_dot_product:        bool,
@@ -617,12 +619,12 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	}
 	vulkan.GetPhysicalDeviceProperties2(physical, &properties_2)
 
-	storage_16 := vulkan.PhysicalDevice16BitStorageFeatures {
-		sType = .PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+	features_11 := vulkan.PhysicalDeviceVulkan11Features {
+		sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
 	}
 	features_12 := vulkan.PhysicalDeviceVulkan12Features {
 		sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-		pNext = &storage_16,
+		pNext = &features_11,
 	}
 	features_2 := vulkan.PhysicalDeviceFeatures2 {
 		sType = .PHYSICAL_DEVICE_FEATURES_2,
@@ -750,7 +752,9 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 	ctx.caps.shader_float16 = bool(features_12.shaderFloat16)
 	ctx.caps.shader_int8 = bool(features_12.shaderInt8)
 	ctx.caps.scalar_block_layout = bool(features_12.scalarBlockLayout)
-	ctx.caps.storage_buffer_16bit_access = bool(storage_16.storageBuffer16BitAccess)
+	ctx.caps.variable_pointers = bool(features_11.variablePointers)
+	ctx.caps.variable_pointers_storage_buffer = bool(features_11.variablePointersStorageBuffer)
+	ctx.caps.storage_buffer_16bit_access = bool(features_11.storageBuffer16BitAccess)
 	ctx.caps.cooperative_matrix_compute =
 		bool(cooperative_matrix_features.cooperativeMatrix) &&
 		.COMPUTE in cooperative_matrix_properties.cooperativeMatrixSupportedStages
@@ -879,14 +883,14 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		shaderInt8                 = b32(ctx.caps.shader_int8),
 		shaderFloat16              = b32(ctx.caps.shader_float16),
 	}
-	storage_16 := vulkan.PhysicalDevice16BitStorageFeatures {
-		sType                    = .PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-		storageBuffer16BitAccess = b32(ctx.caps.storage_buffer_16bit_access),
+	features_11 := vulkan.PhysicalDeviceVulkan11Features {
+		sType                         = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+		storageBuffer16BitAccess      = b32(ctx.caps.storage_buffer_16bit_access),
+		variablePointersStorageBuffer = b32(ctx.caps.variable_pointers_storage_buffer),
+		variablePointers              = b32(ctx.caps.variable_pointers),
 	}
-	if ctx.caps.storage_buffer_16bit_access {
-		storage_16.pNext = features.pNext
-		features.pNext = &storage_16
-	}
+	features_11.pNext = features.pNext
+	features.pNext = &features_11
 
 	subgroup_control := vulkan.PhysicalDeviceSubgroupSizeControlFeatures {
 		sType                = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,

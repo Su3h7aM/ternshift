@@ -346,12 +346,14 @@ cmd_barrier_buffers :: proc(
 			flush(command, barriers[:], &count, src_access, dst_access, src_stage, dst_stage)
 		}
 		barriers[count] = vulkan.BufferMemoryBarrier{
-			sType           = .BUFFER_MEMORY_BARRIER,
-			srcAccessMask   = src_access,
-			dstAccessMask   = dst_access,
-			buffer          = buffer.handle,
-			offset          = 0,
-			size            = vulkan.DeviceSize(vulkan.WHOLE_SIZE),
+			sType               = .BUFFER_MEMORY_BARRIER,
+			srcAccessMask       = src_access,
+			dstAccessMask       = dst_access,
+			srcQueueFamilyIndex = vulkan.QUEUE_FAMILY_IGNORED,
+			dstQueueFamilyIndex = vulkan.QUEUE_FAMILY_IGNORED,
+			buffer              = buffer.handle,
+			offset              = 0,
+			size                = vulkan.DeviceSize(vulkan.WHOLE_SIZE),
 		}
 		count += 1
 	}

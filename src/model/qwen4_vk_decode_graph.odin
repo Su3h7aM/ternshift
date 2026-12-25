@@ -278,7 +278,7 @@ qwen4_vk_decode_graph_init :: proc(
 	direct_ffn_mixed := executor.trunk_enabled && !executor.hadamard_enabled &&
 		executor.batched_experts && executor.trunk_buffers.ffn_mixed.handle != 0
 	if direct_ffn_mixed {
-		max_sets := u32(len(executor.slab_pool))*2 + u32(len(executor.layers))*4 + 1
+		max_sets := u32(len(executor.slab_pool))*2 + u32(len(executor.layers))*4 + 2
 		arena, arena_err := vk.descriptor_arena_create(&executor.ctx, max_sets, max_sets*4)
 		if arena_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, arena_err)
@@ -377,7 +377,7 @@ qwen4_vk_decode_graph_init :: proc(
 			{buffer = &executor.buffers.batched_table},
 		}
 		graph.stream_sets.down = qwen4_vk_hybrid_bind_ranges(
-			executor, &executor.descriptors, &executor.pipelines.moe_down, down_ranges[:],
+			executor, stream_arena, &executor.pipelines.moe_down, down_ranges[:],
 		) or_return
 		graph.stream_enabled = true
 	}

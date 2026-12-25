@@ -2827,6 +2827,13 @@ test_qwen4_vk_hybrid_ensure_capacity_destroys_batch_and_accounts_peak :: proc(t:
 	old_kv := old_sizes[.K].bytes + old_sizes[.V].bytes + old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
 	new_sizes, new_state := qwen4_vk_hybrid_state_sizes(executor.weights, target, executor.alignment)
 	new_kv := new_sizes[.K].bytes + new_sizes[.V].bytes + new_sizes[.Index_Raw].bytes + new_sizes[.Index_Pool].bytes
+	qsa_delta: u64
+	if executor.trunk_bind.qsa_scratch.handle != 0 && new_sizes[.Qsa_Scratch].bytes > executor.trunk_bind.qsa_scratch.size {
+		qsa_delta += new_sizes[.Qsa_Scratch].bytes - executor.trunk_bind.qsa_scratch.size
+	}
+	if executor.trunk_bind.token_list.handle != 0 && new_sizes[.Token_List].bytes > executor.trunk_bind.token_list.size {
+		qsa_delta += new_sizes[.Token_List].bytes - executor.trunk_bind.token_list.size
+	}
 	tokens := qwen4_vk_hybrid_resident_chunk(&executor)
 	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
 	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, target, tokens)
@@ -2859,7 +2866,9 @@ test_qwen4_vk_hybrid_ensure_capacity_destroys_batch_and_accounts_peak :: proc(t:
 	testing.expect_value(t, slab_bytes_after, u64(0))
 	freed_slabs := slab_bytes_before - slab_bytes_after
 	testing.expect(t, freed_slabs > 0, "transient old + new peak must shrink slab pool")
-	testing.expect_value(t, executor.vram_accounted_bytes, accounted_before - batch_bytes - freed_slabs + new_kv - old_kv)
+	testing.expect_value(t, executor.vram_accounted_bytes, accounted_before - batch_bytes - freed_slabs + new_kv - old_kv + qsa_delta)
+	testing.expect(t, executor.trunk_bind.qsa_scratch.size >= new_sizes[.Qsa_Scratch].bytes)
+	testing.expect(t, executor.trunk_bind.token_list.size >= new_sizes[.Token_List].bytes)
 }
 
 // test_qwen4_vk_hybrid_gpu_router_budget_and_fallback pins the VRAM budget

@@ -4065,22 +4065,24 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	if manager.slab_cap <= 0 || surviving_slabs < manager.slab_cap {
 		manager.slab_cap = surviving_slabs
 	}
-	for chunk in keep_chunks ..< len(executor.slab_pool) {
-		released := executor.slab_pool[chunk].size
-		vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
-		executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, released)
-		freed_chunks += 1
-	}
+	freed_chunks = len(executor.slab_pool) - keep_chunks
 	if freed_chunks > 0 {
-		executor.slab_pool = executor.slab_pool[:keep_chunks]
-		executor.batched_sets = executor.batched_sets[:keep_chunks]
-		// The decode graph caches group/chunk geometry in pre-recorded
-		// commands and descriptor sets over the released chunks; destroy it
-		// so the next decode rebuilds against the smaller pool.
+		// Drain and drop cached command buffers, descriptor sets and transfer
+		// streams over the tail chunks BEFORE destroying the VkBuffers.
+		if executor.promotion_ring.timeline != 0 {
+			qwen4_vk_hybrid_drain_promotions(executor) or_return
+		}
 		qwen4_vk_decode_graph_destroy(executor)
 		if executor.batch != nil {
 			qwen4_vk_hybrid_batch_destroy(executor)
 		}
+		for chunk in keep_chunks ..< len(executor.slab_pool) {
+			released := executor.slab_pool[chunk].size
+			vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
+			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, released)
+		}
+		executor.slab_pool = executor.slab_pool[:keep_chunks]
+		executor.batched_sets = executor.batched_sets[:keep_chunks]
 	}
 	if surviving_slabs < len(executor.slabs) {
 		executor.slabs = executor.slabs[:surviving_slabs]
@@ -7165,7 +7167,15 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// so shrink the slab pool against the full transient peak (`old + new`),
 	// then restore `post_kv_ssm_bytes` once old_* is destroyed (or
 	// `prev_kv_ssm_bytes` on failure).
+	grow_qsa_scratch := bind.qsa_scratch.handle != 0 && new_sizes[.Qsa_Scratch].bytes > bind.qsa_scratch.size
+	grow_token_list := bind.token_list.handle != 0 && new_sizes[.Token_List].bytes > bind.token_list.size
 	previous_bytes := old_sizes[.K].bytes + old_sizes[.V].bytes + old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
+	if grow_qsa_scratch {
+		previous_bytes = saturating_add(previous_bytes, bind.qsa_scratch.size)
+	}
+	if grow_token_list {
+		previous_bytes = saturating_add(previous_bytes, bind.token_list.size)
+	}
 	prev_kv_ssm_bytes := executor.residency.kv_ssm_bytes
 	tokens := qwen4_vk_hybrid_resident_chunk(executor)
 	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
@@ -7193,7 +7203,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// New packed buffers; old ones stay alive until the prefix is copied.
 	// Any failure below destroys every temporary and keeps the accounting
 	// balanced (sizes are captured before destruction zeroes the structs).
-	new_k, new_v, new_idx, new_pool: vk.Buffer
+	new_k, new_v, new_idx, new_pool, new_qsa_scratch, new_token_list: vk.Buffer
 	discard_new :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, buffers: ..^vk.Buffer) {
 		for buffer in buffers {
 			size := buffer.size
@@ -7221,27 +7231,55 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return err
 	}
+	if grow_qsa_scratch {
+		if err := qwen4_vk_hybrid_create_buffer(executor, &new_qsa_scratch, new_sizes[.Qsa_Scratch].bytes, .Device_Local, usage); err != .None {
+			discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+			restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
+			return err
+		}
+	}
+	if grow_token_list {
+		if err := qwen4_vk_hybrid_create_buffer(executor, &new_token_list, new_sizes[.Token_List].bytes, .Device_Local, usage); err != .None {
+			discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch)
+			restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
+			return err
+		}
+	}
 	// Zero the tails so unwritten rows read as empty caches; the live
 	// prefix (including the pooled indexer keys) is copied over them next.
 	if err := vk.zero_buffer(&executor.ctx, &new_k); err != .None {
-		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_v); err != .None {
-		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_idx); err != .None {
-		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	if err := vk.zero_buffer(&executor.ctx, &new_pool); err != .None {
-		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	if grow_qsa_scratch {
+		if err := vk.zero_buffer(&executor.ctx, &new_qsa_scratch); err != .None {
+			discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
+			restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	}
+	if grow_token_list {
+		if err := vk.zero_buffer(&executor.ctx, &new_token_list); err != .None {
+			discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
+			restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
 	}
 	if copy_err := qwen4_vk_hybrid_copy_kv_prefix(
 		executor, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool, &new_k, &new_v, &new_idx, &new_pool,
@@ -7249,12 +7287,21 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		new_sizes[.K].stride, new_sizes[.Index_Raw].stride, new_sizes[.Index_Pool].stride,
 		old_capacity, filled,
 	); copy_err != .None {
-		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool)
+		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return copy_err
 	}
 	// Capture sizes before destruction zeroes the handles' accounting.
 	discard_new(executor, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool)
+	if grow_qsa_scratch {
+		discard_new(executor, &bind.qsa_scratch)
+		bind.qsa_scratch = new_qsa_scratch
+	}
+	if grow_token_list {
+		discard_new(executor, &bind.token_list)
+		bind.token_list = new_token_list
+		bind.list_stride = new_sizes[.Token_List].stride
+	}
 	if shrunk {
 		executor.residency.kv_ssm_bytes = post_kv_ssm_bytes
 		residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
@@ -7268,9 +7315,10 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	bind.idx_pool_stride = new_sizes[.Index_Pool].stride
 	bind.max_seq = capacity
 	// Rewrite the QSA descriptor ranges in place: the sets keep their
-	// allocation, only the K/V/indexer windows move. In the 16-binding
-	// set K is 5, V is 6, the raw indexer keys are 8 (7 is the indexer's
-	// query buffer, untouched), and the pooled keys are 11.
+	// allocation, only the K/V/indexer/scratch/list windows move. In the
+	// 16-binding set K is 5, V is 6, the raw indexer keys are 8 (7 is the
+	// indexer's query buffer, untouched), the pooled keys are 11, scratch is
+	// 12, and the compact token list is 13.
 	for layer in 0 ..< len(executor.layers) {
 		block := &executor.weights.blocks[layer]
 		if block.kind == .Recurrent {
@@ -7299,6 +7347,24 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, pool_ranges[:], 11); err != .None {
 			bind.poisoned = true
 			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		if grow_qsa_scratch {
+			scratch_ranges := [1]vk.Buffer_Range{
+				{buffer = &bind.qsa_scratch},
+			}
+			if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, scratch_ranges[:], 12); err != .None {
+				bind.poisoned = true
+				return qwen4_vk_hybrid_vk_failure(executor, err)
+			}
+		}
+		if grow_token_list {
+			list_ranges := [1]vk.Buffer_Range{
+				{buffer = &bind.token_list, offset = slot*bind.list_stride, size = new_sizes[.Token_List].layer_bytes},
+			}
+			if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, list_ranges[:], 13); err != .None {
+				bind.poisoned = true
+				return qwen4_vk_hybrid_vk_failure(executor, err)
+			}
 		}
 	}
 	return .None
