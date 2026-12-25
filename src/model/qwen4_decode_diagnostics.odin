@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:math"
 import "core:slice"
 import "vendor:vulkan"
+import cpu "../cpu"
 import vk "../vk"
 
 @(private)
@@ -110,6 +111,74 @@ qwen4_read_gdn_layer :: proc(ctx: ^vk.Compute_Context, src, dst: ^vk.Buffer, off
 }
 
 @(private)
+qwen4_vk_check_device_f32 :: proc(
+	ctx: ^vk.Compute_Context, readback: ^vk.Buffer, name: string, buffer: ^vk.Buffer,
+) {
+	if buffer == nil || buffer.handle == 0 || buffer.size < size_of(f32) {
+		return
+	}
+	check_bytes := min(buffer.size, readback.size)
+	check_bytes -= check_bytes % size_of(f32)
+	if check_bytes == 0 {
+		return
+	}
+	if err := qwen4_read_gdn_layer(ctx, buffer, readback, 0, check_bytes); err != .None {
+		fmt.eprintfln("  checkpoint=%s readback failed: %v", name, err)
+		return
+	}
+	values := slice.from_ptr((^f32)(readback.mapped), int(check_bytes/size_of(f32)))
+	if index := qwen4_first_nonfinite(values); index >= 0 {
+		fmt.eprintfln("  checkpoint=%s first_bad_index=%d value=%v (scanned %d/%d floats)",
+			name, index, values[index], len(values), buffer.size/size_of(f32))
+	} else {
+		fmt.eprintfln("  checkpoint=%s finite (scanned %d/%d floats)",
+			name, len(values), buffer.size/size_of(f32))
+	}
+}
+
+@(private)
+qwen4_vk_check_qsa_token_list :: proc(
+	ctx: ^vk.Compute_Context, readback: ^vk.Buffer, batch: ^Qwen4_Vk_Hybrid_Batch, cfg: ^Qwen4_Config,
+	base_pos, count: int,
+) {
+	list := &batch.list_b
+	if list.handle == 0 || list.size < size_of(u32) {
+		return
+	}
+	kpool := max(qwen4_state_compress_ratio(cfg), 1)
+	seq_len := base_pos + count
+	stride := cpu.QWEN4_QSA_TOP_K + kpool
+	if seq_len <= cpu.QWEN4_QSA_TOP_K {
+		return
+	}
+	max_count := min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool - 1)
+	for row in 0 ..< count {
+		offset := u64(row*stride)*size_of(u32)
+		size := u64(stride)*size_of(u32)
+		if offset + size > list.size || size > readback.size {
+			return
+		}
+		if err := qwen4_read_gdn_layer(ctx, list, readback, offset, size); err != .None {
+			fmt.eprintfln("  state=batch.list_b row=%d readback failed: %v", row, err)
+			return
+		}
+		words := slice.from_ptr((^u32)(readback.mapped), stride)
+		tok_count := int(words[0])
+		if tok_count > max_count {
+			fmt.eprintfln("  state=batch.list_b row=%d bad_count=%d max_count=%d seq_len=%d", row, tok_count, max_count, seq_len)
+			return
+		}
+		for i in 0 ..< tok_count {
+			if int(words[i+1]) >= seq_len {
+				fmt.eprintfln("  state=batch.list_b row=%d slot=%d bad_tok=%d seq_len=%d count=%d", row, i, words[i+1], seq_len, tok_count)
+				return
+			}
+		}
+	}
+	fmt.eprintfln("  state=batch.list_b valid (%d rows, seq_len=%d)", count, seq_len)
+}
+
+@(private)
 qwen4_vk_verify_failure :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, base_pos, row, count: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
 ) {
@@ -119,20 +188,44 @@ qwen4_vk_verify_failure :: proc(
 	residual := qwen4_diagnostic_row(&batch.res_read_b, row, cfg.embedding_length*cfg.hc_count)
 	found := qwen4_decode_check_buffer("final_residual", residual, true)
 	qwen4_decode_check_buffer("logits", qwen4_diagnostic_row(&batch.logits_b, row, cfg.vocab_size), !found)
+	qwen4_decode_check_buffer("batch.ffn_read_b", qwen4_diagnostic_row(&batch.ffn_read_b, row, cfg.embedding_length), false)
+	if batch.argmax_part_b.mapped != nil && batch.argmax_groups > 0 {
+		words := batch.argmax_groups*2
+		if u64((row+1)*words)*size_of(u32) <= batch.argmax_part_b.size {
+			partials := slice.from_ptr((^u32)(batch.argmax_part_b.mapped), (row+1)*words)[row*words:]
+			bad_groups := 0
+			first_bad := -1
+			for g in 0 ..< batch.argmax_groups {
+				if partials[2*g] == 0 {
+					if first_bad < 0 {
+						first_bad = g
+					}
+					bad_groups += 1
+				}
+			}
+			fmt.eprintfln("  checkpoint=batch.argmax_part_b row=%d bad_groups=%d/%d first_bad_group=%d",
+				row, bad_groups, batch.argmax_groups, first_bad)
+		}
+	}
 
 	bind := &executor.trunk_bind
 	rec := u64(cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size)*size_of(f32)
 	conv := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
-	if rec == 0 || bind.recurrent.handle == 0 {
-		return
-	}
 	ctx := &executor.ctx
-	readback, err := vk.create_buffer(ctx, max(rec, conv), .Readback, {.TRANSFER_DST})
+	diag_bytes := max(max(rec, conv), u64(256 << 10))
+	readback, err := vk.create_buffer(ctx, diag_bytes, .Readback, {.TRANSFER_DST})
 	if err != .None {
-		fmt.eprintfln("  GDN readback unavailable: %v", err)
+		fmt.eprintfln("  diagnostic readback unavailable: %v", err)
 		return
 	}
 	defer vk.destroy_buffer(ctx, &readback)
+	qwen4_vk_check_device_f32(ctx, &readback, "batch.attn_out_b", &batch.attn_out_b)
+	qwen4_vk_check_device_f32(ctx, &readback, "batch.moe_out_b", &batch.moe_out_b)
+	qwen4_vk_check_device_f32(ctx, &readback, "batch.score_b", &batch.score_b)
+	qwen4_vk_check_qsa_token_list(ctx, &readback, batch, cfg, base_pos, count)
+	if rec == 0 || bind.recurrent.handle == 0 {
+		return
+	}
 	checkpoints := [?]struct {name: string, buffer: ^vk.Buffer, stride, size: u64}{
 		{"bind.recurrent", &bind.recurrent, rec, rec},
 		{"bind.conv", &bind.conv, bind.conv_stride, conv},

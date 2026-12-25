@@ -85,6 +85,20 @@ fn qsa_sigmoid(x: f32) -> f32 {
 	return 1.0 / (1.0 + std::exp2(-x * attn_core::LOG2E));
 }
 
+fn qsa_safe_inv_rms(sq: f32, dim: u32, eps: f32) -> f32 {
+	let denom = sq / (dim as f32) + eps;
+	return (denom > 0.0 && denom < std::uint_bits_to_float(0x7f800000)) ? std::inverse_sqrt(denom) : 0.0;
+}
+
+fn qsa_finite_relu(value: f32) -> f32 {
+	return (value > 0.0 && value < std::uint_bits_to_float(0x7f800000)) ? value : 0.0;
+}
+
+fn qsa_finite_or_zero(value: f32) -> f32 {
+	let mag = std::float_bits_to_uint(value) & 0x7fffffff;
+	return mag < 0x7f800000 ? value : 0.0;
+}
+
 fn decode_partial_base(token: u32, head: u32, split: u32, max_splits: u32, n_head: u32, head_dim: u32) -> u32 {
 	return ((token * max_splits + split) * n_head + head) * (head_dim + 2);
 }
@@ -464,9 +478,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let v = cs.index_query[base + d];
 				sq = std::fma(v, v, sq);
 			}
-			let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+			let inv_rms = qsa_safe_inv_rms(subgroups::reduce_sum_64(sq, lane, &red), idx_dim, cs.pc.eps);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
-				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
+				let v = qsa_finite_or_zero(cs.index_query[base + d]);
+				row_values[d] = v * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
 			rotate_qsa(&row_values, lane, &cs.gate_or_index_projection, pos, cs.pc);
@@ -496,9 +511,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			row_values[d] = mean;
 			sq = std::fma(mean, mean, sq);
 		}
-		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+		let inv_rms = qsa_safe_inv_rms(subgroups::reduce_sum_64(sq, lane, &red), idx_dim, cs.pc.eps);
 		for let d: u32 = lane; d < idx_dim; d += 64 {
-			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
+			row_values[d] = qsa_finite_or_zero(row_values[d]) * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
 		rotate_qsa(&row_values, lane, &cs.gate_or_index_projection, pool * cs.pc.kpool, cs.pc);
@@ -563,12 +578,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
 								let qhb = q_tok_base + head * 128;
 								let partial = std::fma(cached_idx_q[qhb + lane], k0, cached_idx_q[qhb + lane + 64] * k1);
-								score += std::max(reduce_index_score(partial, lane, &red), 0.0);
+								score += qsa_finite_relu(reduce_index_score(partial, lane, &red));
 							}
 							thread if lane == 0 {
 								let t = t_start + lt;
 								let pc_lt = (cs.pc.pos_offset + t + 1) / cs.pc.kpool;
-								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(score) : 0xff800000;
+								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(qsa_finite_relu(score)) : 0xff800000;
 							}
 						}
 						workgroup for let lt: u32 = cached_tokens; lt < tile_tokens; lt += 1 {
@@ -577,12 +592,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							workgroup for let head: u32 = 0; head < cs.pc.idx_heads; head += 1 {
 								let qhb = q_tok_base + head * 128;
 								let partial = std::fma(cs.index_query[qhb + lane], k0, cs.index_query[qhb + lane + 64] * k1);
-								score += std::max(reduce_index_score(partial, lane, &red), 0.0);
+								score += qsa_finite_relu(reduce_index_score(partial, lane, &red));
 							}
 							thread if lane == 0 {
 								let t = t_start + lt;
 								let pc_lt = (cs.pc.pos_offset + t + 1) / cs.pc.kpool;
-								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(score) : 0xff800000;
+								cs.qsa_scratch[t * pool_count_total + pool] = pool < pc_lt ? std::float_bits_to_uint(qsa_finite_relu(score)) : 0xff800000;
 							}
 						}
 					} else {
@@ -603,10 +618,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 										let elem = key_base + d;
 										partial = std::fma(cached_idx_q[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 									}
-									score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
+									score += qsa_finite_relu(reduce_index_score(partial, lane, &red) * inv_sqrt_dim);
 								}
 								thread if lane == 0 {
-									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(score);
+									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(qsa_finite_relu(score));
 								}
 							}
 						}
@@ -627,10 +642,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 										let elem = key_base + d;
 										partial = std::fma(cs.index_query[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 									}
-									score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
+									score += qsa_finite_relu(reduce_index_score(partial, lane, &red) * inv_sqrt_dim);
 								}
 								thread if lane == 0 {
-									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(score);
+									cs.qsa_scratch[t * pool_count_total + pool] = std::float_bits_to_uint(qsa_finite_relu(score));
 								}
 							}
 						}
@@ -660,10 +675,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 							let elem = key_base + d;
 							partial = std::fma(cs.index_query[qhb + d], load_index_key(cs.pool_keys[index_f16 != 0 ? (elem >> 1) : elem], elem, index_f16), partial);
 						}
-						score += std::max(reduce_index_score(partial, lane, &red) * inv_sqrt_dim, 0.0);
+						score += qsa_finite_relu(reduce_index_score(partial, lane, &red) * inv_sqrt_dim);
 					}
 					thread if lane == 0 {
-						cs.qsa_scratch[score_idx] = std::float_bits_to_uint(score);
+						cs.qsa_scratch[score_idx] = std::float_bits_to_uint(qsa_finite_relu(score));
 					}
 				}
 			}
@@ -762,6 +777,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let first = split ? wg.id.z * QSA_DECODE_SPLIT_SIZE : 0;
 		let end = split ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
 		workgroup if first >= end {
+			workgroup if !split {
+				let dim = lane * 2;
+				const for let group: u32 = 0; group < 2; group += 1 {
+					workgroup if group < groups {
+						const for let head: u32 = 0; head < 4; head += 1 {
+							let slot = head_base + group * 4 + head;
+							let out = (token * cs.pc.n_head + slot) * cs.pc.head_dim;
+							cs.attention_output[out + dim] = 0.0;
+							cs.attention_output[out + dim + 1] = 0.0;
+							cs.attention_output[out + dim + 128] = 0.0;
+							cs.attention_output[out + dim + 129] = 0.0;
+						}
+					}
+				}
+			}
 			return;
 		}
 		let q_stride = interleaved ? 2 * cs.pc.head_dim : cs.pc.head_dim;
@@ -857,11 +887,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			mass = 0.0;
 			acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			let pos_inf = std::uint_bits_to_float(0x7f800000);
 			const for let other: u32 = 0; other < 4; other += 1 {
 				let index = col + other * 16;
-				let weight = stats[index].y > 0.0 ? attn_core::merge_weight(stats[index].x, peak) : 0.0;
-				mass = std::fma(stats[index].y, weight, mass);
-				acc = std::fma(outputs[index], f32x4 { weight, weight, weight, weight }, acc);
+				let part_mass = stats[index].y;
+				thread if part_mass > 0.0 && part_mass < pos_inf {
+					let weight = attn_core::merge_weight(stats[index].x, peak);
+					mass = std::fma(part_mass, weight, mass);
+					acc = std::fma(outputs[index], f32x4 { weight, weight, weight, weight }, acc);
+				}
 			}
 			let inv_mass = mass > 0.0 ? (1.0 / mass) : 0.0;
 			let base = (token * cs.pc.n_head + head) * cs.pc.head_dim;
@@ -953,10 +987,14 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					if !has1 {
 						score1 = neg_inf;
 					}
-					let new_max = std::max(rmax, std::max(score0, score1));
-					let corr = std::exp2(rmax - new_max);
-					let w0 = std::exp2(score0 - new_max);
-					let w1 = has1 ? std::exp2(score1 - new_max) : 0.0;
+					let pos_inf = std::uint_bits_to_float(0x7f800000);
+					let safe0 = (score0 < pos_inf) ? score0 : neg_inf;
+					let safe1 = (has1 && score1 < pos_inf) ? score1 : neg_inf;
+					let new_max = std::max(rmax, std::max(safe0, safe1));
+					let finite_max = new_max > neg_inf;
+					let corr = (finite_max && rmax > neg_inf) ? std::exp2(rmax - new_max) : 0.0;
+					let w0 = (finite_max && safe0 > neg_inf) ? std::exp2(safe0 - new_max) : 0.0;
+					let w1 = (has1 && finite_max && safe1 > neg_inf) ? std::exp2(safe1 - new_max) : 0.0;
 					rsum = std::fma(rsum, corr, w0 + w1);
 					acc0 = std::fma(f32x2 { w1, w1 }, v1a, std::fma(f32x2 { w0, w0 }, v0a, acc0 * corr));
 					acc1 = std::fma(f32x2 { w1, w1 }, v1b, std::fma(f32x2 { w0, w0 }, v0b, acc1 * corr));
@@ -1123,9 +1161,10 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 				let v = cs.index_query[base + d];
 				sq = std::fma(v, v, sq);
 			}
-			let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+			let inv_rms = qsa_safe_inv_rms(subgroups::reduce_sum_64(sq, lane, &red), idx_dim, cs.pc.eps);
 			for let d: u32 = lane; d < idx_dim; d += 64 {
-				row_values[d] = cs.index_query[base + d] * inv_rms * cs.index_query_norm[d];
+				let v = qsa_finite_or_zero(cs.index_query[base + d]);
+				row_values[d] = v * inv_rms * cs.index_query_norm[d];
 			}
 			subgroups::wg_barrier();
 			rope::rotate_reduced_row(&row_values, lane, cs.pc.pos_offset + cs.pc.rope_delta, cs.pc.n_rot, cs.pc.freq_base);
@@ -1149,9 +1188,9 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 			row_values[d] = mean;
 			sq = std::fma(mean, mean, sq);
 		}
-		let inv_rms = std::inverse_sqrt(subgroups::reduce_sum_64(sq, lane, &red) / (idx_dim as f32) + cs.pc.eps);
+		let inv_rms = qsa_safe_inv_rms(subgroups::reduce_sum_64(sq, lane, &red), idx_dim, cs.pc.eps);
 		for let d: u32 = lane; d < idx_dim; d += 64 {
-			row_values[d] = row_values[d] * inv_rms * cs.index_key_norm[d];
+			row_values[d] = qsa_finite_or_zero(row_values[d]) * inv_rms * cs.index_key_norm[d];
 		}
 		subgroups::wg_barrier();
 		rope::rotate_reduced_row(&row_values, lane, pool * cs.pc.kpool + cs.pc.rope_delta, cs.pc.n_rot, cs.pc.freq_base);

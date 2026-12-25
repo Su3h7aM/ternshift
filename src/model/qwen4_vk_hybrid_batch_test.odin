@@ -4102,3 +4102,251 @@ test_qwen4_vk_hybrid_prefill_is_deterministic :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_qwen4_vk_hybrid_batch_sparse_qsa_over_2048 :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.seq = 6800
+	shape.heads = 8
+	shape.kv_heads = 1
+	shape.v_heads = 16
+	shape.indexer_heads = 16
+	prompt := make([]i32, 6554)
+	defer delete(prompt)
+	for &tok, i in prompt {
+		tok = i32((i*7 + 3) % shape.vocab)
+	}
+	for all_resident in ([2]bool{true, false}) {
+		fx: Qwen4_Vk_Hybrid_Fixture
+		if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
+			return
+		}
+		defer qwen4_vk_hybrid_fixture_destroy(&fx)
+		all_experts := fx.cfg.trunk_block_count*fx.shape.experts
+		slab_limit := all_experts if all_resident else all_experts/2
+		executor: Qwen4_Vk_Hybrid_Executor
+		if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {max_seq = shape.seq, vram_total_bytes = 1 << 30, slab_limit = slab_limit}) {
+			return
+		}
+		defer qwen4_vk_hybrid_destroy(&executor)
+		if !executor.trunk_enabled {
+			fmt.println("skipping sparse QSA >2048 test: GPU trunk unavailable")
+			return
+		}
+		if all_resident && !qwen4_vk_hybrid_test_make_resident(t, &executor) {
+			return
+		}
+		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+
+		// Prefill across op=3 (2049..4096) and op=7..9 (>4096 with kpool=4 -> rank_tiles > 4).
+		all_stops := [?]int{3196, 4769, 5461, 6554}
+		half_stops := [?]int{4769, 6554}
+		stops := all_resident ? all_stops[:] : half_stops[:]
+		for stop in stops {
+			qwen4_state_reset(&fx.state)
+			logits, prefill_err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:stop], 0, true)
+			if !testing.expectf(t, prefill_err == .None, "resident=%v prefill to %d failed: %v", all_resident, stop, prefill_err) {
+				return
+			}
+			testing.expectf(t, qwen4_first_nonfinite(logits) < 0, "resident=%v prefill logits must be finite at pos %d", all_resident, stop)
+			testing.expectf(t, qwen4_first_nonfinite(fx.state.res_hc) < 0, "resident=%v prefill residual must be finite at pos %d", all_resident, stop)
+
+			snap: Qwen4_Vk_Hybrid_Snapshot
+			if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &fx.state), Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			defer qwen4_vk_hybrid_snapshot_destroy(&snap)
+			verify_tokens := [4]i32{5, 11, 17, 23}
+			verify_logits := make([]f32, len(verify_tokens)*fx.cfg.vocab_size)
+			defer delete(verify_logits)
+			res, verify_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, verify_tokens[:], verify_logits, nil, &fx.scratch, &fx.pool, &snap)
+			if !testing.expectf(t, verify_err == .None, "resident=%v verify at %d failed: %v", all_resident, stop, verify_err) {
+				return
+			}
+			testing.expect_value(t, res.count, len(verify_tokens))
+			testing.expectf(t, qwen4_first_nonfinite(verify_logits) < 0, "resident=%v verify logits must be finite at pos %d", all_resident, stop)
+		}
+	}
+}
+
+@(test)
+test_qwen4_vk_hybrid_batch_qsa_nonfinite_and_zero_count_guards :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if err := vk.vk_init(&ctx); err != .None {
+		fmt.printfln("skipping QSA nonfinite guard test: %v", err)
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+
+	shader, shader_err := vk.load_shader("attn_qsa.spv", ctx = &ctx)
+	if shader_err != .None {
+		fmt.printfln("skipping QSA nonfinite guard test: %v", shader_err)
+		return
+	}
+	defer vk.destroy_shader(&shader)
+
+	pipe, pipe_err := vk.create_compute_pipeline(&ctx, shader, 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params)))
+	if !testing.expect_value(t, pipe_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_compute_pipeline(&ctx, &pipe)
+
+	HEADS :: 4
+	HEAD_DIM :: 256
+	KPOOL :: 16
+	TOP_K :: 2048
+	SEQ_LEN :: 2064
+	LIST_WORDS :: TOP_K + KPOOL
+	MAX_SPLITS :: 65
+	SCRATCH_WORDS :: MAX_SPLITS * HEADS * (HEAD_DIM + 2)
+	OUT_FLOATS :: HEADS * HEAD_DIM
+
+	q_buf, q_err := vk.create_buffer(&ctx, u64(2*OUT_FLOATS)*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, q_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &q_buf)
+	mem.zero(q_buf.mapped, int(q_buf.size))
+
+	scratch_buf, sc_err := vk.create_buffer(&ctx, u64(SCRATCH_WORDS)*size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, sc_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &scratch_buf)
+
+	list_buf, l_err := vk.create_buffer(&ctx, u64(LIST_WORDS)*size_of(u32), .Host_Visible, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, l_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &list_buf)
+
+	out_buf, o_err := vk.create_buffer(&ctx, u64(OUT_FLOATS)*size_of(f32), .Readback, {.STORAGE_BUFFER})
+	if !testing.expect_value(t, o_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &out_buf)
+
+	bindings: [16]^vk.Buffer
+	for &b in bindings {
+		b = &q_buf
+	}
+	bindings[12] = &scratch_buf
+	bindings[13] = &list_buf
+	bindings[14] = &out_buf
+
+	arena, arena_err := vk.descriptor_arena_create(&ctx, 1, 16)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.descriptor_arena_destroy(&ctx, &arena)
+	set, set_err := vk.descriptor_arena_bind(&ctx, &arena, &pipe, bindings[:])
+	if !testing.expect_value(t, set_err, vk.Vk_Error.None) {
+		return
+	}
+
+	nan := transmute(f32)u32(0x7fc0_0000)
+
+	// 1) op=10 (non-split) with token_list count == 0 must overwrite stale NaN in attn_out with 0.
+	{
+		out_vals := slice.from_ptr((^f32)(out_buf.mapped), OUT_FLOATS)
+		for &v in out_vals {
+			v = nan
+		}
+		list_vals := slice.from_ptr((^u32)(list_buf.mapped), LIST_WORDS)
+		list_vals[0] = 0
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		vk.cmd_bind_pipeline(&cmd, &pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, &pipe, set)
+		params := Qwen4_Vk_Hybrid_Qsa_Params{
+			operation   = qwen4_vk_hybrid_batch_qsa_operation_flags(10, 128),
+			seq_len     = SEQ_LEN,
+			pos_offset  = SEQ_LEN - 1,
+			token_count = 1,
+			max_seq     = SEQ_LEN,
+			n_head      = HEADS,
+			n_head_kv   = 1,
+			head_dim    = HEAD_DIM,
+			idx_heads   = 4,
+			idx_dim     = 128,
+			kpool       = KPOOL,
+			top_k       = TOP_K,
+			pool_top_k  = 128,
+			scale       = 1.0 / 16.0,
+		}
+		vk.cmd_push_constants(&cmd, &pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, 1, 1)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+		for v, i in out_vals {
+			if !testing.expectf(t, v == 0.0, "op=10 zero-count left non-zero at %d: %v", i, v) {
+				return
+			}
+		}
+	}
+
+	// 2) op=14 merge with NaN payload in a zero-mass split and finite payload in another must remain finite.
+	{
+		sc_vals := slice.from_ptr((^f32)(scratch_buf.mapped), SCRATCH_WORDS)
+		for h in 0 ..< HEADS {
+			// Split 0: valid finite partial.
+			b0 := h * (HEAD_DIM + 2)
+			for d in 0 ..< HEAD_DIM {
+				sc_vals[b0 + d] = 1.0
+			}
+			sc_vals[b0 + HEAD_DIM] = 0.0
+			sc_vals[b0 + HEAD_DIM + 1] = 2.0
+			// Split 1: mass == 0 with poisoned NaN payload.
+			b1 := (HEADS + h) * (HEAD_DIM + 2)
+			for d in 0 ..< HEAD_DIM {
+				sc_vals[b1 + d] = nan
+			}
+			sc_vals[b1 + HEAD_DIM] = -math.INF_F32
+			sc_vals[b1 + HEAD_DIM + 1] = 0.0
+		}
+		list_vals := slice.from_ptr((^u32)(list_buf.mapped), LIST_WORDS)
+		list_vals[0] = 64 // 2 splits
+		out_vals := slice.from_ptr((^f32)(out_buf.mapped), OUT_FLOATS)
+		for &v in out_vals {
+			v = nan
+		}
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+			return
+		}
+		vk.cmd_bind_pipeline(&cmd, &pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, &pipe, set)
+		params := Qwen4_Vk_Hybrid_Qsa_Params{
+			operation   = qwen4_vk_hybrid_batch_qsa_operation_flags(14, 128),
+			seq_len     = SEQ_LEN,
+			pos_offset  = SEQ_LEN - 1,
+			token_count = 1,
+			max_seq     = SEQ_LEN,
+			n_head      = HEADS,
+			n_head_kv   = 1,
+			head_dim    = HEAD_DIM,
+			idx_heads   = 4,
+			idx_dim     = 128,
+			kpool       = KPOOL,
+			top_k       = TOP_K,
+			pool_top_k  = 128,
+			scale       = 1.0 / 16.0,
+		}
+		vk.cmd_push_constants(&cmd, &pipe, &params, u32(size_of(params)))
+		vk.cmd_dispatch(&cmd, HEADS, 1, 4)
+		vk.cmd_barrier_host_read(&cmd)
+		if !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+			return
+		}
+		testing.expect(t, qwen4_first_nonfinite(out_vals) < 0, "op=14 must ignore NaN payload in zero-mass split")
+		for v, i in out_vals {
+			if !testing.expectf(t, math.abs(v - 0.25) < 1e-5, "op=14 out[%d]=%v want 0.25", i, v) {
+				return
+			}
+		}
+	}
+}

@@ -3681,7 +3681,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			} else {
 				params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(3, idx_dim)
 				qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, 1, u32(rows))
-				if use_split_attn {
+				if use_split_attn || base+rows < tokens {
 					vk.cmd_barrier_compute_buffers(command, {&batch.score_b, &batch.list_b})
 				} else {
 					vk.cmd_barrier_compute_buffers(command, {&batch.list_b})
@@ -5317,8 +5317,12 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 			if promoted {
 				qwen4_vk_hybrid_barrier_all(&command)
 			} else {
+				qwen4_vk_hybrid_host_to_compute(&command)
 				routed_in := &batch.moe_mixed_rot_b if executor.hadamard_enabled else &batch.ffn_mixed_b
-				vk.cmd_barrier_compute_buffers(&command, {routed_in, &batch.moe_gate_b, &batch.moe_up_b, &batch.moe_sw_b, &batch.moe_out_b})
+				vk.cmd_barrier_compute_buffers(&command, {
+					routed_in, &batch.moe_gate_b, &batch.moe_up_b, &batch.moe_sw_b, &batch.moe_out_b,
+					&batch.row_ids_b, &batch.grouped_tiles,
+				})
 			}
 			qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, qwen4_layer_slab(executor, layer), &command, layer, slot_index^, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
 			if err := vk.cmd_end_and_submit_reuse_sync(&executor.ctx, &command, slot, wait_sem^, wait_val^); err != .None {
