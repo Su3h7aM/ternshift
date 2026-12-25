@@ -422,7 +422,7 @@ fn main(cs: Bindings) {
 		if fast {
 			testing.expectf(t, strings.contains(disassembly, "Fma"), "%s: fast arm must keep the fma:\n%s", label, disassembly)
 		} else {
-			testing.expectf(t, strings.contains(disassembly, "FMin"), "%s: slow arm must keep the min:\n%s", label, disassembly)
+			testing.expectf(t, strings.contains(disassembly, "NMin"), "%s: slow arm must keep the min:\n%s", label, disassembly)
 		}
 	}
 }

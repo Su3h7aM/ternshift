@@ -337,7 +337,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			let token = tile_base;
 			let batch_end = std::min(tile_end, first_snapshot);
 
-			workgroup if len4 {
+			if len4 {
 				// 4-token register-pipelined prefill batch (no snapshots).
 				for ; token + 4 <= batch_end; token += 4 {
 					let local_t = token - tile_base;

@@ -3590,6 +3590,7 @@ lfm3_vk_dispatch_attn_split :: proc(
 		has_gate     = layer.attn_gate.rows > 0 ? 1 : 0,
 		kv_type_k    = u32(ex.cache_type_k),
 		kv_type_v    = u32(ex.cache_type_v),
+		scale        = 1.0 / math.sqrt_f32(f32(cfg.key_length)),
 		n_rot        = u32(cfg.rope_dim),
 		fused        = fused ? 1 : 0,
 		has_factors  = layer.kind == .Full_Attn && ex.rope_freqs.rows > 0 ? 1 : 0,

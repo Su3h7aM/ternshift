@@ -353,7 +353,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			} else {
 				simdgroup if ch < width {
 					let mixed: f32 = 0.0;
-					workgroup if streams == 4 {
+					simdgroup if streams == 4 {
 						let raw = up_channel_logits_raw(&cs.up_weight, &cs.projection, ch, width, low_rank, token * rows, lane, step);
 						let logits = std::simdgroup_add(raw, .Reduce);
 						mixed = cs.normed[flat_base + ch] * norm_core::sigmoid(logits.x)
