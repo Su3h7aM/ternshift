@@ -445,7 +445,7 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 	trace_seq := trace_record_submit(
 		ctx, "oneshot", nil, nil,
 		command.trace_dispatches, command.trace_indirect_count, command.trace_workgroups,
-		command.trace_first_pipeline, command.trace_last_pipeline,
+		command.trace_first_pipeline, command.trace_last_pipeline, 0,
 	)
 	err := submit_and_wait(ctx, command.buffer, ctx.queue)
 	if err == .None {
@@ -726,13 +726,13 @@ cmd_submit_reuse :: proc(
 		lead.trace_seq = trace_record_submit(
 			ctx, submission_phase_label(lead.phase), lead.phase, lead.layer,
 			lead.trace_dispatches, lead.trace_indirect_count, lead.trace_workgroups,
-			lead.trace_first_pipeline, lead.trace_last_pipeline,
+			lead.trace_first_pipeline, lead.trace_last_pipeline, lead.fence,
 		)
 	}
 	resources.trace_seq = trace_record_submit(
 		ctx, submission_phase_label(resources.phase), resources.phase, resources.layer,
 		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
-		resources.trace_first_pipeline, resources.trace_last_pipeline,
+		resources.trace_first_pipeline, resources.trace_last_pipeline, resources.fence,
 	)
 	if submission_owner(ctx).gpu_sync_submits {
 		err := cmd_wait_reuse(ctx, resources)
@@ -796,7 +796,7 @@ cmd_submit_reuse_chain :: proc(
 	last.trace_seq = trace_record_submit(
 		ctx, submission_phase_label(last.phase), last.phase, last.layer,
 		last.trace_dispatches, last.trace_indirect_count, last.trace_workgroups,
-		last.trace_first_pipeline, last.trace_last_pipeline,
+		last.trace_first_pipeline, last.trace_last_pipeline, last.fence,
 	)
 	if submission_owner(ctx).gpu_sync_submits {
 		return cmd_wait_reuse(ctx, last)
@@ -977,7 +977,7 @@ cmd_submit_reuse_sync :: proc(
 	resources.trace_seq = trace_record_submit(
 		ctx, submission_phase_label(resources.phase), resources.phase, resources.layer,
 		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
-		resources.trace_first_pipeline, resources.trace_last_pipeline,
+		resources.trace_first_pipeline, resources.trace_last_pipeline, resources.fence,
 	)
 	if submission_owner(ctx).gpu_sync_submits {
 		return cmd_wait_reuse(ctx, resources)
@@ -1341,6 +1341,15 @@ trace_logf :: proc(ctx: ^Compute_Context, format: string, args: ..any) {
 }
 
 @(private)
+trace_copy_name :: proc(dst: []u8, src: string) -> u8 {
+	n := min(len(src), len(dst))
+	if n > 0 {
+		copy(dst[:n], transmute([]u8)src[:n])
+	}
+	return u8(n)
+}
+
+@(private)
 trace_record_submit :: proc(
 	ctx: ^Compute_Context,
 	label: string,
@@ -1351,6 +1360,7 @@ trace_record_submit :: proc(
 	workgroups: u64,
 	first_pipeline: string,
 	last_pipeline: string,
+	fence: vulkan.Fence = 0,
 ) -> u64 {
 	if ctx == nil {
 		return 0
@@ -1359,7 +1369,7 @@ trace_record_submit :: proc(
 	owner.trace_seq += 1
 	seq := owner.trace_seq
 	slot := int((seq - 1) % SUBMIT_TRACE_CAPACITY)
-	owner.trace_ring[slot] = Submit_Trace_Entry{
+	entry := Submit_Trace_Entry{
 		seq            = seq,
 		label          = label,
 		phase          = phase,
@@ -1367,10 +1377,12 @@ trace_record_submit :: proc(
 		dispatches     = dispatches,
 		indirect_count = indirect_count,
 		workgroups     = workgroups,
-		first_pipeline = first_pipeline,
-		last_pipeline  = last_pipeline,
+		fence          = fence,
 		submit_tick    = time.tick_now(),
 	}
+	entry.first_len = trace_copy_name(entry.first_buf[:], first_pipeline)
+	entry.last_len = trace_copy_name(entry.last_buf[:], last_pipeline)
+	owner.trace_ring[slot] = entry
 	return seq
 }
 
@@ -1407,21 +1419,34 @@ trace_dump_recent :: proc(owner: ^Compute_Context) {
 		if idx, ok := entry.layer.?; ok {
 			layer_str = fmt.bprintf(layer_buf[:], " layer=%d", idx)
 		}
-		state_buf: [32]u8
+		state_buf: [48]u8
 		state_str := ""
 		if entry.retired {
 			state_str = fmt.bprintf(state_buf[:], "RETIRED %.2f ms", f64(entry.elapsed_ns)/1e6)
 		} else {
 			age_ms := f64(max(time.duration_nanoseconds(time.tick_since(entry.submit_tick)), 0))/1e6
-			state_str = fmt.bprintf(state_buf[:], "IN-FLIGHT %.2f ms", age_ms)
+			fence_tag := "IN-FLIGHT"
+			if entry.fence != 0 && owner.device != nil {
+				#partial switch vulkan.GetFenceStatus(owner.device, entry.fence) {
+				case .SUCCESS:
+					fence_tag = "SIGNALED_UNOBSERVED"
+				case .NOT_READY:
+					fence_tag = "NOT_READY"
+				case .ERROR_DEVICE_LOST:
+					fence_tag = "DEVICE_LOST"
+				}
+			}
+			state_str = fmt.bprintf(state_buf[:], "%s %.2f ms", fence_tag, age_ms)
 		}
+		first_name := string(entry.first_buf[:entry.first_len])
+		last_name := string(entry.last_buf[:entry.last_len])
 		if entry.dispatches > 0 {
 			trace_logf(
 				owner,
 				"  #%d [%s] %s%s dispatches=%d indirect=%d wg=%d first=%s last=%s",
 				entry.seq, state_str, entry.label, layer_str,
 				entry.dispatches, entry.indirect_count, entry.workgroups,
-				entry.first_pipeline, entry.last_pipeline,
+				first_name, last_name,
 			)
 		} else {
 			trace_logf(owner, "  #%d [%s] %s%s", entry.seq, state_str, entry.label, layer_str)

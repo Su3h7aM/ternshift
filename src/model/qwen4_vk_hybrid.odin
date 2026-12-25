@@ -1026,6 +1026,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// them, so a decode step allocates no Vulkan submission objects.
 	decode_submits:    [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources,
 	decode_graph:      Qwen4_Vk_Decode_Graph,
+	// Owned copies of dynamically constructed shader names stored in
+	// `pipeline.profile_name`, kept alive until executor destruction.
+	shader_names:      [dynamic]string,
 	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
 	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
 	host_reclaimed_bytes: u64,
@@ -1513,6 +1516,10 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.cpu_swiglu, executor.allocator, loc)
 	delete(executor.cpu_down, executor.allocator, loc)
 	delete(executor.cpu_refs, executor.allocator, loc)
+	for name in executor.shader_names {
+		delete(name, executor.allocator, loc)
+	}
+	delete(executor.shader_names)
 	delete(executor.router_ids_host, executor.allocator, loc)
 	delete(executor.router_logits_host, executor.allocator, loc)
 	vk.vk_destroy(&executor.ctx)
@@ -4770,7 +4777,17 @@ qwen4_vk_hybrid_create_pipeline_spec_m :: proc(
 		executor.last_vk_error = pipeline_err
 		return .Vulkan
 	}
-	pipeline.profile_name = shader_name
+	owned_name, clone_err := strings.clone(shader_name, executor.allocator)
+	if clone_err != nil {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		return .Out_Of_Memory
+	}
+	if _, append_err := append(&executor.shader_names, owned_name); append_err != nil {
+		delete(owned_name, executor.allocator)
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		return .Out_Of_Memory
+	}
+	pipeline.profile_name = owned_name
 	dst^ = pipeline
 	return .None
 }
