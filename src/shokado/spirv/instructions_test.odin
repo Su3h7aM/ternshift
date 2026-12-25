@@ -98,6 +98,8 @@ core_arithmetic_and_math_decorations :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, emit_instruction(&ctx, neg, {ir.Value_Id(900)}))
 	testing.expect(t, instr_has_opcode(writer.functions[:], 127))
+	// OpFNegate must not receive NoContraction (only FADD above did).
+	testing.expect_value(t, len(writer.decorations), 3)
 	div := ir.Inst {
 		op     = .IDIV,
 		type   = types.i32,
@@ -138,20 +140,40 @@ glsl_extended_and_min_max_variants :: proc(t: ^testing.T) {
 		result = 1,
 	}
 	testing.expect(t, emit_instruction(&ctx, fmin, {ir.Value_Id(900), ir.Value_Id(901)}))
-	testing.expect(t, slice_equal_u32(writer.functions[:], []u32{0x7000c, 2, 3, 1, 37, 900, 901}))
+	// Strict IEEE (no .No_NaN) emits GLSL.std.450 NMin (79).
+	testing.expect(t, slice_equal_u32(writer.functions[:], []u32{0x7000c, 2, 3, 1, 79, 900, 901}))
 	start := len(writer.functions)
-	nmin := ir.Inst {
+	fmin_nonan := ir.Inst {
 		op          = .FMIN,
 		type        = types.f32,
 		result      = 2,
 		math        = {.No_NaN, .Allow_Contract},
 		math_policy = .Explicit_Flags,
 	}
-	testing.expect(t, emit_instruction(&ctx, nmin, {ir.Value_Id(900), ir.Value_Id(901)}))
+	testing.expect(t, emit_instruction(&ctx, fmin_nonan, {ir.Value_Id(900), ir.Value_Id(901)}))
+	// .No_NaN emits GLSL.std.450 FMin (37).
 	testing.expect(
 		t,
-		slice_equal_u32(writer.functions[start:], []u32{0x7000c, 2, 4, 1, 79, 900, 901}),
+		slice_equal_u32(writer.functions[start:], []u32{0x7000c, 2, 4, 1, 37, 900, 901}),
 	)
+	start = len(writer.functions)
+	fmax_strict := ir.Inst {op = .FMAX, type = types.f32, result = 6}
+	testing.expect(t, emit_instruction(&ctx, fmax_strict, {ir.Value_Id(900), ir.Value_Id(901)}))
+	testing.expect_value(t, writer.functions[start + 4], u32(80)) // NMax
+	start = len(writer.functions)
+	fmax_nonan := ir.Inst {op = .FMAX, type = types.f32, result = 7, math = {.No_NaN}, math_policy = .Explicit_Flags}
+	testing.expect(t, emit_instruction(&ctx, fmax_nonan, {ir.Value_Id(900), ir.Value_Id(901)}))
+	testing.expect_value(t, writer.functions[start + 4], u32(40)) // FMax
+	start = len(writer.functions)
+	fclamp_strict := ir.Inst {op = .FCLAMP, type = types.f32, result = 8}
+	testing.expect(t, emit_instruction(&ctx, fclamp_strict, {ir.Value_Id(900), ir.Value_Id(901), ir.Value_Id(902)}))
+	testing.expect_value(t, writer.functions[start + 4], u32(81)) // NClamp
+	start = len(writer.functions)
+	fclamp_nonan := ir.Inst {op = .FCLAMP, type = types.f32, result = 9, math = {.No_NaN}, math_policy = .Explicit_Flags}
+	testing.expect(t, emit_instruction(&ctx, fclamp_nonan, {ir.Value_Id(900), ir.Value_Id(901), ir.Value_Id(902)}))
+	testing.expect_value(t, writer.functions[start + 4], u32(43)) // FClamp
+	// None of FMIN/FMAX/FCLAMP/FABS/FFLOOR/FCEIL/FTRUNC/FROUND/FSIGN should emit NoContraction.
+	testing.expect_value(t, len(writer.decorations), 0)
 	start = len(writer.functions)
 	fma := ir.Inst {
 		op     = .FMA,
@@ -164,8 +186,10 @@ glsl_extended_and_min_max_variants :: proc(t: ^testing.T) {
 	)
 	testing.expect(
 		t,
-		slice_equal_u32(writer.functions[start:], []u32{0x8000c, 2, 5, 1, 50, 900, 901, 902}),
+		slice_equal_u32(writer.functions[start:], []u32{0x8000c, 2, writer.functions[start + 2], 1, 50, 900, 901, 902}),
 	)
+	// Fma (50) is valid for NoContraction.
+	testing.expect_value(t, len(writer.decorations), 3)
 	start = len(writer.functions)
 	pack := ir.Inst {
 		op     = .PACKHALF2X16,
@@ -417,6 +441,12 @@ memory_barriers_and_atomics :: proc(t: ^testing.T) {
 	testing.expect_value(t, spirv_semantics(.Acquire_Release, .Workgroup, false, 0x40), u32(0x48))
 	testing.expect_value(t, spirv_semantics(.Acquire, .Workgroup, false, 0x40), u32(0x42))
 	testing.expect_value(t, spirv_semantics(.Relaxed, .Workgroup, false, 0x140), u32(0))
+	// Bare SubgroupMemory (0x80) must not be emitted without an explicit storage class.
+	testing.expect_value(t, spirv_semantics(.Acquire, .Subgroup), u32(0x2))
+	testing.expect_value(t, spirv_semantics(.Acquire_Release, .Subgroup), u32(0x8))
+	// Sequential is prohibited in Vulkan 1.2 and must be rejected cleanly.
+	testing.expect_value(t, spirv_semantics(.Sequential, .Device), u32(0))
+	testing.expect(t, !emit_instruction(&ctx, barrier, {ir.Execution_Scope.Device, ir.Execution_Scope.Device, ir.Memory_Order.Sequential}))
 	start = len(writer.functions)
 	testing.expect(
 		t,
@@ -933,4 +963,77 @@ writer_word_limit_and_single_constituent_construct :: proc(t: ^testing.T) {
 	struct_construct := ir.Inst{op = .CONSTRUCT, type = one_field, result = 5}
 	testing.expect(t, emit_instruction(&ctx, struct_construct, {ir.Value_Id(2)}))
 	testing.expect(t, instr_has_opcode(writer.functions[start:], 80))
+}
+
+@(test)
+isnormal_uses_exponent_bit_mask :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	start := len(writer.functions)
+	isnorm := ir.Inst{op = .ISNORMAL, type = types.b32, result = 1}
+	testing.expect(t, emit_instruction(&ctx, isnorm, {ir.Type_Id(types.f32), ir.Value_Id(900)}))
+	ops := instr_opcodes(writer.functions[start:])
+	// Expect: OpBitcast (124), OpBitwiseAnd (199), OpINotEqual (171), OpINotEqual (171), OpLogicalAnd (167).
+	testing.expect(t, slice_equal_u32(ops, []u32{124, 199, 171, 171, 167}))
+}
+
+@(test)
+minmax_vector_scalar_broadcast :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	vec4_f32 := ir.type_intern(&module.types, ir.Vector{types.f32, 4})
+	fn: ir.Function
+	fn.allocator = context.allocator
+	ctx.function = &fn
+	defer {
+		delete(fn.values)
+		delete(fn.blocks)
+		delete(fn.instructions)
+		delete(fn.operands)
+	}
+	append(&fn.values, ir.Value_Def{type = vec4_f32}) // 1
+	append(&fn.values, ir.Value_Def{type = types.f32}) // 2
+	ctx.values[ir.Value_Id(1)] = 900
+	ctx.values[ir.Value_Id(2)] = 901
+
+	fmin := ir.Inst{op = .FMIN, type = vec4_f32, result = 3}
+	start := len(writer.functions)
+	testing.expect(t, emit_instruction(&ctx, fmin, {ir.Value_Id(1), ir.Value_Id(2)}))
+	words := writer.functions[start:]
+	testing.expect_value(t, words[0] & 0xffff, u32(80)) // OpCompositeConstruct splat
+	testing.expect_value(t, words[7] & 0xffff, u32(12)) // OpExtInst NMin (79)
+	testing.expect_value(t, words[11], u32(79))
+}
+
+@(test)
+non_arithmetic_ops_skip_no_contraction :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	f16 := ir.type_intern(&module.types, ir.Scalar.F16)
+	ops := [?]ir.Op{.FABS, .FFLOOR, .FCEIL, .FTRUNC, .FROUND, .FSIGN, .FNEG}
+	for op, index in ops {
+		inst := ir.Inst{op = op, type = types.f32, result = ir.Value_Id(index + 1)}
+		testing.expect(t, emit_instruction(&ctx, inst, {ir.Value_Id(900)}))
+	}
+	conv := ir.Inst{op = .CONVERT, type = f16, result = 20}
+	testing.expect(t, emit_instruction(&ctx, conv, {ir.Type_Id(types.f32), ir.Value_Id(900)}))
+	testing.expect_value(t, len(writer.decorations), 0)
 }

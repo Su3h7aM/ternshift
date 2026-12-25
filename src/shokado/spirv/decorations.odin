@@ -41,9 +41,30 @@ decorate_members :: proc(writer: ^Writer, id: u32, fields: []ir.Field_Layout) {
 	}
 }
 
-emit_math_decorations :: proc(writer: ^Writer, id: u32, flags: ir.Math_Flags) {
+@(private)
+opcode_supports_no_contraction :: proc(opcode: u32) -> bool {
+	switch opcode {
+	case 129, // OpFAdd
+	     131, // OpFSub
+	     133, // OpFMul
+	     136, // OpFDiv
+	     140, // OpFRem
+	     141, // OpFMod
+	     142, // OpVectorTimesScalar
+	     143, // OpMatrixTimesScalar
+	     144, // OpVectorTimesMatrix
+	     145, // OpMatrixTimesVector
+	     146, // OpMatrixTimesMatrix
+	     147, // OpOuterProduct
+	     148: // OpDot
+		return true
+	}
+	return false
+}
+
+emit_math_decorations :: proc(writer: ^Writer, id: u32, flags: ir.Math_Flags, allow_no_contraction := true) {
 	if !writer.target.options.float_controls2 {
-		if .Allow_Contract not_in flags { decorate(writer, id, .NoContraction) }
+		if allow_no_contraction && .Allow_Contract not_in flags { decorate(writer, id, .NoContraction) }
 		return
 	}
 	require_extension(writer, "SPV_KHR_float_controls2")

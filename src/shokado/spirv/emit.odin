@@ -39,7 +39,10 @@ emit_resource_global :: proc(ctx: ^Emit_Context, resource: ir.Interface_Resource
 	}
 	pointee, wrapped := block_pointee(ctx, resource.global, resource.type, layout)
 	if pointee == 0 { return false }
-	if wrapped { ctx.wrapped_globals[resource.global] = true }
+	if wrapped {
+		ctx.wrapped_globals[resource.global] = true
+		ctx.wrapped_pointees[resource.global] = pointee
+	}
 	pointer := emit_pointer(ctx.writer, storage, pointee)
 	id := alloc_id(ctx.writer)
 	emit_op(&ctx.writer.types_consts_globals, 59, pointer, id, storage)
@@ -187,6 +190,10 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 		// Capacity keeps the maps non-nil: a made-but-empty map compares
 		// equal to nil, which the pruning/wrapped checks rely on.
 		wrapped_globals = make(map[ir.Global_Id]bool, 16, writer.allocator),
+		wrapped_pointees = make(map[ir.Global_Id]u32, 16, writer.allocator),
+		promoted_params = make(map[^ir.Function][]u32, 16, writer.allocator),
+		wrapped_values = make(map[ir.Value_Id]u32, 16, writer.allocator),
+		func_uses = make(map[^ir.Function]Function_Uses, 16, writer.allocator),
 		prune_contexts = true,
 		live_contexts = make(map[^ir.Function][]bool, 16, writer.allocator),
 		computing = make(map[^ir.Function]bool, 16, writer.allocator),
@@ -242,6 +249,9 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 	// entry point never reads.
 	builtins := make(map[ir.Context_Kind]u32, writer.allocator)
 	defer delete(builtins)
+
+	// Analyze promoted wrapped-global StorageBuffer parameters before emission.
+	compute_promoted_params(&ctx, queue[:], entry)
 
 	// Emit callees first, then the entry point.
 	for id in queue {
@@ -354,10 +364,12 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 		emit_op(&writer.execution_modes, 16, entry_id, 17, dims[0], dims[1], dims[2])
 	}
 
-	if target.options.signed_zero_inf_nan_preserve {
+	if target.options.signed_zero_inf_nan_preserve && writer.float_widths != {} {
 		require_extension(&writer, "SPV_KHR_float_controls")
 		require_capability(&writer, 4466)
-		emit_op(&writer.execution_modes, 16, entry_id, 4461, 32)
+		if .F16 in writer.float_widths { emit_op(&writer.execution_modes, 16, entry_id, 4461, 16) }
+		if .F32 in writer.float_widths { emit_op(&writer.execution_modes, 16, entry_id, 4461, 32) }
+		if .F64 in writer.float_widths { emit_op(&writer.execution_modes, 16, entry_id, 4461, 64) }
 	}
 
 	if writer.overflow { return nil, .Unsupported }

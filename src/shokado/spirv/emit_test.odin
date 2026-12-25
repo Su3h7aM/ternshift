@@ -669,3 +669,164 @@ emit_callee_param_forwarded_through_later_args_validates :: proc(t: ^testing.T) 
 	validate_spv(t, bytes, {"vulkan1.2"})
 	delete(bytes)
 }
+
+@(test)
+emit_subgroup_builtin_requests_group_non_uniform :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	void_type := ir.type_intern(types, ir.Void{})
+
+	out_global := buffer_global(&mod, "out", u32_type, .Write, 101)
+	out_wrapper, _ := ir.global_get(&mod, out_global)
+	signature := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "sg_builtin"), signature, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "sg_builtin"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+	function := ir.function_get(&mod, entry_id)
+	builder := ir.builder_init(function)
+	ir.builder_block(&builder)
+	lane := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Lane_Id}))
+	sg_size := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Simdgroup_Size}))
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, u32_type, lane, sg_size)
+	ir.builder_terminate(&builder, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "sg_builtin"),
+		export_name = ir.name_intern(&mod, "sg_builtin"),
+		stage = .Compute,
+		local_size = {u32(64), u32(1), u32(1)},
+		resources = {{global = out_global, name = ir.name_intern(&mod, "out"), type = out_wrapper.type, space = .Storage, access = .Write, set = 0, binding = 0, layout = .Std430}},
+		builtins = {{kind = .Lane_Id, type = u32_type}, {kind = .Simdgroup_Size, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	defer delete(bytes)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	words := transmute([]u32)bytes
+	has_group_non_uniform := false
+	for offset := 5; offset < len(words); offset += int(words[offset] >> 16) {
+		if words[offset] & 0xffff == 17 && words[offset + 1] == 61 { has_group_non_uniform = true }
+	}
+	testing.expect(t, has_group_non_uniform)
+}
+
+@(test)
+emit_signed_zero_inf_nan_preserve_tracks_used_widths :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	f16_type := ir.type_intern(types, ir.Scalar.F16)
+	void_type := ir.type_intern(types, ir.Void{})
+
+	out_global := buffer_global(&mod, "out", f16_type, .Write, 111)
+	out_wrapper, _ := ir.global_get(&mod, out_global)
+	signature := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "f16_only"), signature, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "f16_only"), stage = .Compute, workgroup_size = {u32(1), u32(1), u32(1)}})
+	function := ir.function_get(&mod, entry_id)
+	builder := ir.builder_init(function)
+	ir.builder_block(&builder)
+	lane := res_of(function, ir.builder_emit(&builder, .INPUT, u32_type, {ir.Context_Kind.Workgroup_Thread_Index}))
+	val := ir.const_intern(&mod.constants, types, f16_type, ir.Literal{{0x3c00}})
+	sum := res_of(function, ir.builder_emit(&builder, .FADD, f16_type, {val, val}))
+	store_buffer_element(&builder, &mod, out_global, out_wrapper.type, f16_type, lane, sum)
+	ir.builder_terminate(&builder, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "f16_only"),
+		export_name = ir.name_intern(&mod, "f16_only"),
+		stage = .Compute,
+		local_size = {u32(1), u32(1), u32(1)},
+		resources = {{global = out_global, name = ir.name_intern(&mod, "out"), type = out_wrapper.type, space = .Storage, access = .Write, set = 0, binding = 0, layout = .Std430}},
+		builtins = {{kind = .Workgroup_Thread_Index, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2, signed_zero_inf_nan_preserve = true})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	defer delete(bytes)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	words := transmute([]u32)bytes
+	saw_16, saw_32 := false, false
+	for offset := 5; offset < len(words); offset += int(words[offset] >> 16) {
+		if words[offset] & 0xffff == 16 && words[offset + 2] == 4461 {
+			if words[offset + 3] == 16 { saw_16 = true }
+			if words[offset + 3] == 32 { saw_32 = true }
+		}
+	}
+	testing.expect(t, saw_16)
+	testing.expect(t, !saw_32)
+}
+
+@(test)
+emit_folded_wrapped_global_and_promoted_param_validates :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	types := &mod.types
+	u32_type := ir.type_intern(types, ir.Scalar.U32)
+	f32_type := ir.type_intern(types, ir.Scalar.F32)
+	arr_type := ir.type_intern(types, ir.Array{f32_type, ir.Runtime_Count{}})
+	arr_ref := ir.type_intern(types, ir.Ref{arr_type, .Storage, .Read})
+	elem_ref := ir.type_intern(types, ir.Ref{f32_type, .Storage, .Read})
+	void_type := ir.type_intern(types, ir.Void{})
+
+	in_global := ir.global_add(&mod, {name = ir.name_intern(&mod, "inp"), type = arr_type, binding = ir.Storage_Binding{}, access = .Read})
+	out_global := ir.global_add(&mod, {name = ir.name_intern(&mod, "out"), type = arr_type, binding = ir.Storage_Binding{}, access = .Write})
+	out_ref := ir.type_intern(types, ir.Ref{arr_type, .Storage, .Write})
+	out_elem_ref := ir.type_intern(types, ir.Ref{f32_type, .Storage, .Write})
+
+	helper_sig := ir.type_intern(types, ir.Signature{params = {arr_ref, u32_type}, result = f32_type})
+	helper_id := ir.function_add(&mod, ir.name_intern(&mod, "load_at"), helper_sig, .Specialized)
+	helper := ir.function_get(&mod, helper_id)
+	hb := ir.builder_init(helper)
+	ir.builder_block(&hb)
+	buf_p := ir.builder_param(&hb, arr_ref)
+	idx_p := ir.builder_param(&hb, u32_type)
+	ep := res_of(helper, ir.builder_emit(&hb, .ACCESS, elem_ref, {buf_p, idx_p}))
+	lv := emit_load(&hb, f32_type, ep)
+	ir.builder_terminate(&hb, .RETURN, {lv})
+
+	entry_sig := ir.type_intern(types, ir.Signature{result = void_type})
+	entry_id := ir.function_add(&mod, ir.name_intern(&mod, "entry"), entry_sig, .Specialized)
+	append(&mod.entry_points, {function = entry_id, export_name = ir.name_intern(&mod, "entry"), stage = .Compute, workgroup_size = {u32(1), u32(1), u32(1)}})
+	entry_fn := ir.function_get(&mod, entry_id)
+	eb := ir.builder_init(entry_fn)
+	ir.builder_block(&eb)
+	lane := res_of(entry_fn, ir.builder_emit(&eb, .INPUT, u32_type, {ir.Context_Kind.Workgroup_Thread_Index}))
+	in_ref_val := emit_global_ref(&eb, in_global, arr_ref)
+	loaded := res_of(entry_fn, ir.builder_emit(&eb, .CALL, f32_type, {helper_id, in_ref_val, lane}))
+	out_ref_val := emit_global_ref(&eb, out_global, out_ref)
+	out_ep := res_of(entry_fn, ir.builder_emit(&eb, .ACCESS, out_elem_ref, {out_ref_val, lane}))
+	ir.builder_emit(&eb, .STORE, 0, {out_ep, loaded})
+	ir.builder_terminate(&eb, .RETURN)
+
+	iface := ir.Entry_Interface{
+		entry_name = ir.name_intern(&mod, "entry"),
+		export_name = ir.name_intern(&mod, "entry"),
+		stage = .Compute,
+		local_size = {u32(1), u32(1), u32(1)},
+		resources = {
+			{global = in_global, name = ir.name_intern(&mod, "inp"), type = arr_type, space = .Storage, access = .Read, set = 0, binding = 0, layout = .Std430},
+			{global = out_global, name = ir.name_intern(&mod, "out"), type = arr_type, space = .Storage, access = .Write, set = 0, binding = 1, layout = .Std430},
+		},
+		builtins = {{kind = .Workgroup_Thread_Index, type = u32_type}},
+	}
+	bytes, err := emit_module(&mod, &iface, {vulkan = .V1_2})
+	if !testing.expect_value(t, err, Emit_Error.None) { return }
+	defer delete(bytes)
+	validate_spv(t, bytes, {"vulkan1.2"})
+	// Every OpAccessChain in this module must have 2 indices (0, lane) — zero single-index unwrap chains.
+	words := transmute([]u32)bytes
+	ac_count := 0
+	for offset := 5; offset < len(words); offset += int(words[offset] >> 16) {
+		wc := int(words[offset] >> 16)
+		if words[offset] & 0xffff == 65 {
+			ac_count += 1
+			testing.expect_value(t, wc, 6) // opcode, type, id, base, 0, idx
+		}
+	}
+	testing.expect_value(t, ac_count, 2)
+}

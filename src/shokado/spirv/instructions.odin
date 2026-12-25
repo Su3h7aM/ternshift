@@ -13,7 +13,18 @@ Emit_Context :: struct {
 	// Resources whose IR type is not a struct are declared as a one-field
 	// Block struct in SPIR-V; accesses from their global need a leading
 	// constant field index 0 that the IR does not carry.
-	wrapped_globals: map[ir.Global_Id]bool,
+	wrapped_globals:  map[ir.Global_Id]bool,
+	// SPIR-V type id of the one-field Block struct for each wrapped global.
+	wrapped_pointees: map[ir.Global_Id]u32,
+	// Per-function promoted parameter slots: param_index -> wrapper Block
+	// struct SPIR-V type id (0 means unpromoted).
+	promoted_params:  map[^ir.Function][]u32,
+	// Values in the current function that still hold a pointer to a
+	// one-field Block wrapper struct (unfolded .GLOBALs or promoted params).
+	wrapped_values:   map[ir.Value_Id]u32,
+	// Cached per-function use indices (populated once per function).
+	func_uses:        map[^ir.Function]Function_Uses,
+	uses:             ^Function_Uses,
 	// Per-function live masks over params+contexts (see live_mask in
 	// control_flow.odin); prune_contexts enables dropping dead ones.
 	// An empty mask compares equal to nil, so callers must not use nil
@@ -275,7 +286,7 @@ emit_result_op :: proc(
 	id := alloc_id(ctx.writer)
 	emit_op_typed(&ctx.writer.functions, opcode, []u32{result_type, id}, operands)
 	ctx.values[inst.result] = id
-	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst), opcode_supports_no_contraction(opcode))}
 	return true
 }
 
@@ -292,7 +303,7 @@ emit_temp_op :: proc(
 	if type_id == 0 {return 0}
 	id := alloc_id(ctx.writer)
 	emit_op_typed(&ctx.writer.functions, opcode, []u32{type_id, id}, operands)
-	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst), opcode_supports_no_contraction(opcode))}
 	return id
 }
 
@@ -323,7 +334,11 @@ emit_ext_result :: proc(
 	id := alloc_id(ctx.writer)
 	emit_op_typed(&ctx.writer.functions, 12, []u32{result_type, id, set, number}, operands)
 	ctx.values[inst.result] = id
-	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst))}
+	if math {
+		// Only GLSL.std.450 Fma (50) is valid for NoContraction among ext insts.
+		allow_nc := set == ctx.writer.glsl && number == 50
+		emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst), allow_nc)
+	}
 	return true
 }
 
@@ -345,30 +360,30 @@ spirv_scope :: proc(scope: ir.Execution_Scope) -> u32 {
 // spirv_semantics maps an IR ordering plus either an explicit memory-class
 // bitmask (from std.bento BARRIER/FENCE calls) or the memory scope it applies
 // to onto a SPIR-V memory semantics mask. The ordering bits are the
-// std.bento constants (ACQUIRE 0x2, RELEASE 0x4, ACQUIRE_RELEASE 0x8,
-// SEQUENTIALLY_CONSISTENT 0x10); when explicit_classes is 0, the memory-class
-// bit comes from the scope: Device storage is SPIR-V UniformMemory
-// (std::STORAGE_MEMORY, 0x40), Workgroup is WorkgroupMemory
-// (std::WORKGROUP_MEMORY, 0x100), Subgroup is SubgroupMemory (0x80), and an
-// image pointer adds ImageMemory (std::IMAGE_MEMORY, 0x800). When
-// explicit_classes is non-zero (e.g. 0x140 for Workgroup + Storage), those
-// bits are preserved verbatim so cross-wave storage barriers do not lose
-// UniformMemory. Relaxed maps to 0 (None): Vulkan forbids storage-class
-// memory bits with a relaxed memory order (VUID-StandaloneSpirv-MemorySemantics-10871).
+// std.bento constants (ACQUIRE 0x2, RELEASE 0x4, ACQUIRE_RELEASE 0x8);
+// Sequential (0x10) is prohibited in Vulkan 1.2 and callers reject it cleanly.
+// When explicit_classes is 0, the memory-class bit comes from the scope:
+// Device storage is SPIR-V UniformMemory (std::STORAGE_MEMORY, 0x40),
+// Workgroup is WorkgroupMemory (std::WORKGROUP_MEMORY, 0x100), and an image
+// pointer adds ImageMemory (std::IMAGE_MEMORY, 0x800). Bare SubgroupMemory
+// (0x80) is not emitted without an explicit storage class because Vulkan
+// forbids it alone. When explicit_classes is non-zero (e.g. 0x140 for
+// Workgroup + Storage), those bits are preserved verbatim so cross-wave
+// storage barriers do not lose UniformMemory. Relaxed maps to 0 (None):
+// Vulkan forbids storage-class memory bits with a relaxed memory order
+// (VUID-StandaloneSpirv-MemorySemantics-10871).
 @(private)
 spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false, explicit_classes: u32 = 0) -> u32 {
-	if order == .Relaxed { return 0 }
+	if order == .Relaxed || order == .Sequential { return 0 }
 	semantics: u32
 	switch order {
-	case .Relaxed:
+	case .Relaxed, .Sequential:
 	case .Acquire:
 		semantics |= 0x2
 	case .Release:
 		semantics |= 0x4
 	case .Acquire_Release:
 		semantics |= 0x8
-	case .Sequential:
-		semantics |= 0x10
 	}
 	if explicit_classes != 0 {
 		semantics |= explicit_classes & u32(ir.MEMORY_SEMANTICS_CLASS_MASK)
@@ -378,9 +393,7 @@ spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope
 			semantics |= 0x40 // UniformMemory
 		case .Workgroup:
 			semantics |= 0x100 // WorkgroupMemory
-		case .Subgroup:
-			semantics |= 0x80 // SubgroupMemory
-		case .Thread:
+		case .Subgroup, .Thread:
 		}
 	}
 	if image_memory {semantics |= 0x800} // ImageMemory
@@ -405,7 +418,7 @@ emit_barrier :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) 
 		execution, exec_ok := operands[0].(ir.Execution_Scope)
 		memory, mem_ok := operands[1].(ir.Execution_Scope)
 		order, order_ok := operands[2].(ir.Memory_Order)
-		if !exec_ok || !mem_ok || !order_ok {return false}
+		if !exec_ok || !mem_ok || !order_ok || order == .Sequential {return false}
 		explicit_classes: u32
 		if len(operands) == 4 {
 			raw, raw_ok := operands[3].(ir.Literal_Operand)
@@ -421,7 +434,7 @@ emit_barrier :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) 
 	if len(operands) != 2 && len(operands) != 3 {return false}
 	memory, mem_ok := operands[0].(ir.Execution_Scope)
 	order, order_ok := operands[1].(ir.Memory_Order)
-	if !mem_ok || !order_ok || order == .Relaxed {return false}
+	if !mem_ok || !order_ok || order == .Relaxed || order == .Sequential {return false}
 	explicit_classes: u32
 	if len(operands) == 3 {
 		raw, raw_ok := operands[2].(ir.Literal_Operand)
@@ -488,13 +501,22 @@ emit_atomic :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -
 	if len(operands) != expected {return false}
 	scope, scope_ok := operands[len(operands) - 2].(ir.Execution_Scope)
 	order, order_ok := operands[len(operands) - 1].(ir.Memory_Order)
-	if !scope_ok || !order_ok {return false}
+	if !scope_ok || !order_ok || order == .Sequential {return false}
 	pointer_type := operand_ir_type(ctx, operands[0])
 	image_memory := false
+	has_ref := false
+	explicit_classes: u32
 	scalar_type := operand_ir_type(ctx, operands[0])
 	if ref, ok := ir.type_get(&ctx.module.types, pointer_type).(ir.Ref); ok {
+		has_ref = true
 		scalar_type = ref.target
 		image_memory = ref.space == .Image
+		#partial switch ref.space {
+		case .Storage:
+			explicit_classes = 0x40 // UniformMemory
+		case .Workgroup:
+			explicit_classes = 0x100 // WorkgroupMemory
+		}
 	}
 	if inst.type != 0 && pointer_type == 0 {scalar_type = inst.type}
 	{
@@ -507,8 +529,9 @@ emit_atomic :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -
 			if info.bits < 32 {return false}
 		}
 	}
+	mem_scope: ir.Execution_Scope = .Thread if has_ref else scope
 	scope_id := scope_constant(ctx, scope)
-	sem_id := semantics_constant(ctx, order, scope, image_memory)
+	sem_id := semantics_constant(ctx, order, mem_scope, image_memory, explicit_classes)
 	pointer_id := operand_id(ctx, operands[0])
 	if scope_id == 0 || pointer_id == 0 {return false}
 	words: [8]u32
@@ -520,10 +543,8 @@ emit_atomic :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -
 	words[count] = sem_id
 	count += 1
 	if is_cmp {
-		unequal: u32 =
-			2 if order == .Acquire || order == .Acquire_Release else 18 if order == .Sequential else 0
-		words[count] =
-			semantics_constant(ctx, .Acquire, scope, image_memory) if unequal == 2 else semantics_constant(ctx, .Sequential, scope, image_memory) if unequal == 18 else semantics_constant(ctx, .Relaxed, scope, image_memory)
+		unequal_order: ir.Memory_Order = .Acquire if (order == .Acquire || order == .Acquire_Release) else .Relaxed
+		words[count] = semantics_constant(ctx, unequal_order, mem_scope, image_memory, explicit_classes)
 		count += 1
 		value_id := operand_id(ctx, operands[2])
 		expected_id := operand_id(ctx, operands[1])
@@ -949,7 +970,7 @@ emit_classify :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand)
 	case .ISINF:
 		ids := [1]u32{value}
 		return emit_result_op(ctx, inst, 157, ids[:])
-	case .ISFINITE, .ISNORMAL:
+	case .ISFINITE:
 		nan_id := emit_temp_op(ctx, inst.type, 156, []u32{value})
 		inf_id := emit_temp_op(ctx, inst.type, 157, []u32{value})
 		if nan_id == 0 || inf_id == 0 {return false}
@@ -957,21 +978,54 @@ emit_classify :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand)
 		not_inf := emit_temp_op(ctx, inst.type, 168, []u32{inf_id})
 		finite := emit_temp_op(ctx, inst.type, 167, []u32{not_nan, not_inf})
 		if finite == 0 {return false}
-		if inst.op == .ISFINITE {
-			ctx.values[inst.result] = finite
-			return true
-		}
-		named := operands[0].(ir.Type_Id)
-		named_id := emit_type(ctx.writer, &ctx.module.types, named)
-		result_id := emit_type(ctx.writer, &ctx.module.types, inst.type)
-		zero := emit_null(ctx.writer, named_id)
-		if named_id == 0 || result_id == 0 || zero == 0 {return false}
-		not_zero := alloc_id(ctx.writer)
-		emit_op(&ctx.writer.functions, 183, result_id, not_zero, value, zero)
-		both := alloc_id(ctx.writer)
-		emit_op(&ctx.writer.functions, 167, result_id, both, finite, not_zero)
-		ctx.values[inst.result] = both
+		ctx.values[inst.result] = finite
 		return true
+	case .ISNORMAL:
+		// Check exponent bits via unsigned bitcast: (exp != 0) && (exp != exp_mask).
+		// This returns false for subnormals, ±0, ±Inf, and NaN.
+		table := &ctx.module.types
+		named := operands[0].(ir.Type_Id)
+		float_scalar, scalar_ok := scalar_of_type(table, named)
+		if !scalar_ok {return false}
+		info := ir.scalar_info(float_scalar)
+		if info.class != .Float {return false}
+		uint_scalar: ir.Scalar
+		exp_mask: u64
+		switch info.bits {
+		case 16:
+			uint_scalar, exp_mask = .U16, 0x7c00
+		case 32:
+			uint_scalar, exp_mask = .U32, 0x7f800000
+		case 64:
+			uint_scalar, exp_mask = .U64, 0x7ff0000000000000
+		case:
+			return false
+		}
+		uint_scalar_type := ir.type_intern(table, uint_scalar)
+		uint_type := uint_scalar_type
+		mask_const: u32
+		zero_const: u32
+		if vector, is_vec := ir.type_get(table, named).(ir.Vector); is_vec {
+			if vector.lanes == 0 || vector.lanes > 16 {return false}
+			uint_type = ir.type_intern(table, ir.Vector{uint_scalar_type, vector.lanes})
+			vec_id := emit_type(ctx.writer, table, uint_type)
+			mask_scalar := emit_constant(ctx.writer, uint_scalar, exp_mask)
+			if vec_id == 0 || mask_scalar == 0 {return false}
+			parts: [16]u32
+			for lane in 0 ..< int(vector.lanes) {parts[lane] = mask_scalar}
+			mask_const = emit_composite(ctx.writer, vec_id, ..parts[:int(vector.lanes)])
+			zero_const = emit_null(ctx.writer, vec_id)
+		} else {
+			mask_const = emit_constant(ctx.writer, uint_scalar, exp_mask)
+			zero_const = emit_constant(ctx.writer, uint_scalar, 0)
+		}
+		if uint_type == 0 || mask_const == 0 || zero_const == 0 {return false}
+		bits := emit_temp_op(ctx, uint_type, 124, []u32{value})
+		exp := emit_temp_op(ctx, uint_type, 199, []u32{bits, mask_const})
+		exp_nz := emit_temp_op(ctx, inst.type, 171, []u32{exp, zero_const})
+		exp_nmax := emit_temp_op(ctx, inst.type, 171, []u32{exp, mask_const})
+		if bits == 0 || exp == 0 || exp_nz == 0 || exp_nmax == 0 {return false}
+		return emit_result_op(ctx, inst, 167, []u32{exp_nz, exp_nmax})
 	}
 	return false
 }
@@ -1322,11 +1376,13 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		if result_type == 0 || inst.result == 0 {return false}
 		base := operand_id(ctx, operands[0])
 		if base == 0 {return false}
-		// A wrapped (non-struct) resource global is a one-field Block
-		// struct in SPIR-V, so index field 0 before the IR indices.
+		// A wrapped (non-struct) resource global or promoted parameter is a
+		// one-field Block struct in SPIR-V, so index field 0 before the IR indices.
 		wrapped := false
-		if ctx.function != nil {
-			if base_value, is_value := operands[0].(ir.Value_Id); is_value {
+		if base_value, is_value := operands[0].(ir.Value_Id); is_value {
+			if ctx.uses != nil {
+				wrapped = ctx.wrapped_values != nil && ctx.wrapped_values[base_value] != 0
+			} else if ctx.function != nil {
 				base_inst := ir.inst_get(ctx.function, ir.value_get(ctx.function, base_value).inst)
 				if base_inst != nil && base_inst.op == .GLOBAL {
 					if base_operands, operands_ok := ir.inst_operands(ctx.function, base_inst^); operands_ok && len(base_operands) == 1 {
@@ -1635,13 +1691,13 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	case .MFINV:
 		return emit_glsl(ctx, inst, operands, 34, true)
 	case .UMIN:
-		return emit_glsl(ctx, inst, operands, 38, false)
+		return emit_glsl(ctx, inst, operands, 38, false, true)
 	case .IMIN:
-		return emit_glsl(ctx, inst, operands, 39, false)
+		return emit_glsl(ctx, inst, operands, 39, false, true)
 	case .UMAX:
-		return emit_glsl(ctx, inst, operands, 41, false)
+		return emit_glsl(ctx, inst, operands, 41, false, true)
 	case .IMAX:
-		return emit_glsl(ctx, inst, operands, 42, false)
+		return emit_glsl(ctx, inst, operands, 42, false, true)
 	case .UCLAMP:
 		return emit_glsl(ctx, inst, operands, 44, false)
 	case .ICLAMP:
@@ -1701,13 +1757,13 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	case .FROUND:
 		return emit_glsl(ctx, inst, operands, 2, true)
 	case .FMIN:
-		number: u32 = 79 if .No_NaN in math_flags_of(ctx, inst) else 37
-		return emit_glsl(ctx, inst, operands, number, true)
+		number: u32 = 37 if .No_NaN in math_flags_of(ctx, inst) else 79
+		return emit_glsl(ctx, inst, operands, number, true, true)
 	case .FMAX:
-		number: u32 = 80 if .No_NaN in math_flags_of(ctx, inst) else 40
-		return emit_glsl(ctx, inst, operands, number, true)
+		number: u32 = 40 if .No_NaN in math_flags_of(ctx, inst) else 80
+		return emit_glsl(ctx, inst, operands, number, true, true)
 	case .FCLAMP:
-		number: u32 = 81 if .No_NaN in math_flags_of(ctx, inst) else 43
+		number: u32 = 43 if .No_NaN in math_flags_of(ctx, inst) else 81
 		return emit_glsl(ctx, inst, operands, number, true)
 	}
 	return false

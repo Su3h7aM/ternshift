@@ -7,12 +7,15 @@ WORD_LIMIT :: 0xffff
 
 Words :: [dynamic]u32
 
+Float_Width :: enum u8 {F16, F32, F64}
+
 Writer :: struct {
 	arena: mem.Dynamic_Arena,
 	allocator: mem.Allocator,
 	target: Target,
 	bound, glsl: u32,
 	overflow: bool,
+	float_widths: bit_set[Float_Width],
 	capabilities, extensions, ext_inst_imports, memory_model: Words,
 	entry_points, execution_modes, debug_names, decorations: Words,
 	types_consts_globals, functions: Words,

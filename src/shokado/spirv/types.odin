@@ -39,8 +39,15 @@ emit_scalar :: proc(writer: ^Writer, scalar: ir.Scalar) -> u32 {
 	switch info.class {
 	case .Bool: return simple_type(writer, 20)
 	case .Float:
-		if bits == 16 { require_capability(writer, 9) }
-		if bits == 64 { require_capability(writer, 10) }
+		if bits == 16 {
+			writer.float_widths += {.F16}
+			require_capability(writer, 9)
+		} else if bits == 32 {
+			writer.float_widths += {.F32}
+		} else if bits == 64 {
+			writer.float_widths += {.F64}
+			require_capability(writer, 10)
+		}
 		return simple_type(writer, 22, bits)
 	case .Sint, .Uint:
 		if bits == 8 { require_capability(writer, 39) }

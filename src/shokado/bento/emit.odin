@@ -1635,10 +1635,32 @@ pure_expr :: proc(e: ^Emitter, id: Node_Id) -> bool {
 		var, found := find_var(e, data.name)
 		return found && var.kind != .Bindings
 	case Unary: return pure_expr(e, data.operand)
-	case Binary: return pure_expr(e, data.lhs) && pure_expr(e, data.rhs)
-	case Cast: return pure_expr(e, data.expr)
+	case Binary:
+		#partial switch data.op {
+		case .Div, .Mod: return false
+		}
+		return pure_expr(e, data.lhs) && pure_expr(e, data.rhs)
+	case Cast:
+		return safe_cast(e, data.expr, id) && pure_expr(e, data.expr)
 	case Conditional: return pure_expr(e, data.cond) && pure_expr(e, data.then) && pure_expr(e, data.else_)
 	}
+	return false
+}
+
+// safe_cast reports whether a cast is total (cannot trap or invoke undefined
+// behavior when speculated on an inactive branch of a scalar select).
+@(private = "file")
+safe_cast :: proc(e: ^Emitter, src_node, dst_node: Node_Id) -> bool {
+	source, target := shape_of(e, type_at(e, src_node)), shape_of(e, type_at(e, dst_node))
+	if !source.ok || !target.ok { return false }
+	if source.scalar == target.scalar { return true }
+	src_info, dst_info := ir.scalar_info(source.scalar), ir.scalar_info(target.scalar)
+	if dst_info.class == .Float {
+		return src_info.class == .Sint || src_info.class == .Uint || (src_info.class == .Float && dst_info.bits >= src_info.bits)
+	}
+	if src_info.class == .Sint && dst_info.class == .Sint { return dst_info.bits >= src_info.bits }
+	if src_info.class == .Uint && dst_info.class == .Uint { return dst_info.bits >= src_info.bits }
+	if src_info.class == .Uint && dst_info.class == .Sint { return dst_info.bits > src_info.bits }
 	return false
 }
 
@@ -1857,14 +1879,15 @@ execution_scope :: proc(value: u64) -> ir.Execution_Scope {
 }
 
 @(private = "file")
-memory_order :: proc(semantics: u64) -> ir.Memory_Order {
-	switch {
-	case semantics & 0x10 != 0: return .Sequential
-	case semantics & 0x8 != 0: return .Acquire_Release
-	case semantics & 0x4 != 0: return .Release
-	case semantics & 0x2 != 0: return .Acquire
+memory_order :: proc(semantics: u64) -> (ir.Memory_Order, bool) {
+	switch semantics & 0x1e {
+	case 0:    return .Relaxed, true
+	case 0x2:  return .Acquire, true
+	case 0x4:  return .Release, true
+	case 0x8:  return .Acquire_Release, true
+	case 0x10: return .Sequential, true
 	}
-	return .Relaxed
+	return .Relaxed, false
 }
 
 // emit_opcode emits the instruction a `[[opcode]]` function stands for.
@@ -1895,20 +1918,35 @@ emit_opcode :: proc(e: ^Emitter, id: Node_Id, op: ir.Op, args: []Node_Id) -> (va
 			return
 		}
 		raw_sem := lane(e, values[2])
-		append(&operands, exec_scope, execution_scope(lane(e, values[1])), memory_order(raw_sem))
+		order, order_ok := memory_order(raw_sem)
+		if !order_ok {
+			fail(e, id, "memory semantics must specify at most one ordering bit")
+			return
+		}
+		append(&operands, exec_scope, execution_scope(lane(e, values[1])), order)
 		if classes := raw_sem & ir.MEMORY_SEMANTICS_CLASS_MASK; classes != 0 {
 			append(&operands, ir.Literal_Operand(classes))
 		}
 	case .FENCE:
 		raw_sem := lane(e, values[1])
-		append(&operands, execution_scope(lane(e, values[0])), memory_order(raw_sem))
+		order, order_ok := memory_order(raw_sem)
+		if !order_ok {
+			fail(e, id, "memory semantics must specify at most one ordering bit")
+			return
+		}
+		append(&operands, execution_scope(lane(e, values[0])), order)
 		if classes := raw_sem & ir.MEMORY_SEMANTICS_CLASS_MASK; classes != 0 {
 			append(&operands, ir.Literal_Operand(classes))
 		}
 	case .LOAD, .STORE, .ATOMIC, .CMPXCHG:
 		count := len(values)
+		order, order_ok := memory_order(lane(e, values[count - 1]))
+		if !order_ok {
+			fail(e, id, "memory semantics must specify at most one ordering bit")
+			return
+		}
 		append(&operands, ..values[:count - 2])
-		append(&operands, execution_scope(lane(e, values[count - 2])), memory_order(lane(e, values[count - 1])))
+		append(&operands, execution_scope(lane(e, values[count - 2])), order)
 	case .SCAN, .BALLOTCOUNT, .QUADSWAP, .POWER, .SHUFFLE:
 		for operand, index in values { append(&operands, operand if index == 0 else literal(e, operand)) }
 	case .MASK2, .MASK3, .PICK, .GLOBAL, .INPUT:

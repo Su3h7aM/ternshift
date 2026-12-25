@@ -258,6 +258,62 @@ export fn choose(mask: b32x2, flag: b32, value: u32) -> u32x2 {
 }
 
 @(test)
+test_emit_conditional_no_speculate_div_mod_unsafe_cast :: proc(t: ^testing.T) {
+	module, ok := compile_source("sample", `
+export fn safe_div(d: i32, n: i32) -> i32 {
+	return d != 0 ? n / d : 0;
+}
+export fn safe_mod(d: i32, n: i32) -> i32 {
+	return d != 0 ? n % d : 0;
+}
+export fn safe_fdiv(d: f32, n: f32) -> f32 {
+	return d != 0.0 ? n / d : 0.0;
+}
+export fn safe_cast(x: f32) -> u32 {
+	return x >= 0.0 ? (x as u32) : 0;
+}
+export fn vec_select(mask: b32x2, a: f32x2, b: f32x2) -> f32x2 {
+	return mask ? (a / b) : b;
+}
+`)
+	if !testing.expect(t, ok) { return }
+	defer compile_destroy(module)
+	diagnostics: ir.Diagnostics
+	ir.diagnostics_init(&diagnostics)
+	defer ir.diagnostics_destroy(&diagnostics)
+	testing.expect(t, ir.verify_module(module, &diagnostics))
+	for index in 0 ..< 4 {
+		testing.expect_value(t, count_terminators(module.functions[index], .IF), 1)
+		testing.expect_value(t, count_ops(module.functions[index], .SELECT), 0)
+	}
+	// Vector condition preserves select semantics.
+	testing.expect_value(t, count_ops(module.functions[4], .SELECT), 1)
+	testing.expect_value(t, count_terminators(module.functions[4], .IF), 0)
+}
+
+@(test)
+test_emit_combined_memory_order_rejected :: proc(t: ^testing.T) {
+	world: World
+	world_init(&world)
+	defer world_destroy(&world)
+	unit := check_text(&world, "sample", `
+module sample;
+import std;
+export fn bad() {
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE | std::RELEASE | std::WORKGROUP_MEMORY);
+}
+`)
+	if !expect_clean(t, &world) { return }
+	diags: ir.Diagnostics
+	ir.diagnostics_init(&diags)
+	defer ir.diagnostics_destroy(&diags)
+	testing.expect(t, !emit_module(&unit.ast, unit.result, &diags))
+	formatted := ir.diagnostics_format(&diags)
+	defer delete(formatted)
+	testing.expect(t, strings.contains(formatted, "at most one ordering bit"))
+}
+
+@(test)
 test_emit_conditionless_scoped_loop :: proc(t: ^testing.T) {
 	diagnostics: ir.Diagnostics
 	ir.diagnostics_init(&diagnostics)
