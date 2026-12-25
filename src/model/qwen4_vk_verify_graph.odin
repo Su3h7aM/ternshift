@@ -372,7 +372,13 @@ qwen4_vk_verify_graph_cpu :: proc(
 	count := int(result[0])
 	entries := tokens*cfg.expert_used_count
 	if result[1] != 1 || count > entries {
-		qwen4_gpu_route_check(result[2+3*entries:][:entries], cfg.expert_count) or_return
+		route_u32 := result[2+3*entries:][:entries]
+		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
+			if route_err == .Non_Finite_Logits {
+				qwen4_gpu_route_failure(executor, "verify_graph", layer, -1, tokens, route_u32, &batch.ffn_read_b)
+			}
+			return route_err
+		}
 		return .Unsupported_Weights
 	}
 	elements := tokens*cfg.embedding_length

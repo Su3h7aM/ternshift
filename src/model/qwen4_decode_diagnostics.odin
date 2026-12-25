@@ -260,6 +260,63 @@ qwen4_vk_verify_failure :: proc(
 }
 
 @(private)
+qwen4_gpu_route_failure :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	stage: string,
+	layer: int,
+	pos: int,
+	tokens: int,
+	ids: []u32,
+	ffn_buf: ^vk.Buffer,
+) {
+	if executor == nil || executor.weights == nil {
+		return
+	}
+	cfg := &executor.weights.cfg
+	top_k := max(cfg.expert_used_count, 1)
+	kind_name := "unknown"
+	if layer >= 0 && layer < len(executor.weights.blocks) {
+		kind_name = executor.weights.blocks[layer].kind == .Recurrent ? "GDN" : "QSA"
+	}
+	bad_count := 0
+	first_bad_idx := -1
+	for expert, idx in ids {
+		if expert == max(u32) {
+			if first_bad_idx < 0 {
+				first_bad_idx = idx
+			}
+			bad_count += 1
+		}
+	}
+	first_tok := first_bad_idx >= 0 ? first_bad_idx / top_k : -1
+	first_slot := first_bad_idx >= 0 ? first_bad_idx % top_k : -1
+	ffn_bad := 0
+	ffn_first_tok := -1
+	ffn_first_dim := -1
+	ffn_first_val: f32 = 0
+	width := cfg.embedding_length
+	if ffn_buf != nil && ffn_buf.mapped != nil && width > 0 && tokens > 0 {
+		max_elems := int(min(ffn_buf.size/size_of(f32), u64(tokens*width)))
+		vals := slice.from_ptr((^f32)(ffn_buf.mapped), max_elems)
+		for v, idx in vals {
+			if math.is_nan(v) || math.is_inf(v) {
+				if ffn_first_tok < 0 {
+					ffn_first_tok = idx / width
+					ffn_first_dim = idx % width
+					ffn_first_val = v
+				}
+				ffn_bad += 1
+			}
+		}
+	}
+	fmt.eprintfln(
+		"ternshift: gpu route non-finite stage=%s layer=%d(%s) pos=%d tokens=%d bad_slots=%d/%d first=(tok=%d slot=%d) ffn_nonfinite=%d (first_tok=%d dim=%d val=%v)",
+		stage, layer, kind_name, pos, tokens, bad_count, len(ids), first_tok, first_slot,
+		ffn_bad, ffn_first_tok, ffn_first_dim, ffn_first_val,
+	)
+}
+
+@(private)
 qwen4_decode_print_slots :: proc(label: string, slots: []i32, experts: int) {
 	fmt.eprintfln("  %s (expert, slot; -2 means upload reserved)", label)
 	for offset := 0; offset < len(slots); offset += experts {

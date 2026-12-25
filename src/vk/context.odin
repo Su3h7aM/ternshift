@@ -160,6 +160,29 @@ Compute_Context :: struct {
 	pipelines_created:           int,
 	disk_cache_disabled:         bool,
 	submit_guard:                Submit_Guard,
+	gpu_trace:                   bool,
+	gpu_sync_submits:            bool,
+	trace_ring:                  [SUBMIT_TRACE_CAPACITY]Submit_Trace_Entry,
+	trace_seq:                   u64,
+}
+
+SUBMIT_TRACE_CAPACITY :: 32
+
+// Submit_Trace_Entry records one GPU queue submission for post-mortem crash
+// diagnostics (enabled automatically in debug builds or via TERNSHIFT_GPU_TRACE=1).
+Submit_Trace_Entry :: struct {
+	seq:            u64,
+	label:          string,
+	phase:          Maybe(Submission_Phase),
+	layer:          Maybe(int),
+	dispatches:     u32,
+	indirect_count: u32,
+	workgroups:     u64,
+	first_pipeline: string,
+	last_pipeline:  string,
+	submit_tick:    time.Tick,
+	elapsed_ns:     u64,
+	retired:        bool,
 }
 
 // Submit_Guard records per-submission fence latency when enabled (used by
@@ -200,6 +223,19 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	}
 	ctx.low_priority = options.low_priority
 	ctx.on_submit_timeout = options.on_submit_timeout
+	trace_env, trace_ok := os.lookup_env("TERNSHIFT_GPU_TRACE", context.temp_allocator)
+	ctx.gpu_trace = ODIN_DEBUG || (trace_ok && trace_env == "1")
+	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
+	ctx.gpu_sync_submits = sync_ok && sync_env == "1"
+	if ctx.gpu_sync_submits {
+		ctx.gpu_trace = true
+	}
+	if ctx.gpu_trace {
+		fmt.eprintfln(
+			"Vulkan GPU trace enabled (flight_recorder=%d, sync_submits=%v)",
+			SUBMIT_TRACE_CAPACITY, ctx.gpu_sync_submits,
+		)
+	}
 
 	library, loaded := dynlib.load_library(vulkan_library_name())
 	if !loaded {

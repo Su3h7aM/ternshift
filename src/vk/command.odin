@@ -23,6 +23,12 @@ Command :: struct {
 	// resets or barriers while it is positive: RADV on GFX8 hangs when those
 	// sit inside conditional rendering.
 	conditional_depth: int,
+	// Flight-recorder dispatch summary (populated when ctx.gpu_trace is true).
+	trace_dispatches:     u32,
+	trace_indirect_count: u32,
+	trace_workgroups:     u64,
+	trace_first_pipeline: string,
+	trace_last_pipeline:  string,
 }
 
 // cmd_slice_layers computes a layer-slice size bounded by `preferred` and
@@ -202,6 +208,14 @@ cmd_dispatch :: proc(
 		metrics_dispatch_start(command, slot, read_bytes)
 	}
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
+	if command.ctx != nil && submission_owner(command.ctx).gpu_trace {
+		command.trace_dispatches += 1
+		command.trace_workgroups += u64(group_count_x) * u64(group_count_y) * u64(group_count_z)
+		if command.trace_first_pipeline == "" {
+			command.trace_first_pipeline = command.profile_name
+		}
+		command.trace_last_pipeline = command.profile_name
+	}
 	if slot != nil {
 		metrics_dispatch_end(command, slot)
 	}
@@ -216,6 +230,14 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 		metrics_dispatch_start(command, slot, 0)
 	}
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
+	if command.ctx != nil && submission_owner(command.ctx).gpu_trace {
+		command.trace_dispatches += 1
+		command.trace_indirect_count += 1
+		if command.trace_first_pipeline == "" {
+			command.trace_first_pipeline = command.profile_name
+		}
+		command.trace_last_pipeline = command.profile_name
+	}
 	if slot != nil {
 		metrics_dispatch_end(command, slot)
 	}
@@ -407,7 +429,15 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &command.buffer)
 		return .Command_Record_Failed
 	}
+	trace_seq := trace_record_submit(
+		ctx, "oneshot", nil, nil,
+		command.trace_dispatches, command.trace_indirect_count, command.trace_workgroups,
+		command.trace_first_pipeline, command.trace_last_pipeline,
+	)
 	err := submit_and_wait(ctx, command.buffer, ctx.queue)
+	if err == .None {
+		trace_retire_submit(ctx, trace_seq)
+	}
 	if !submission_wait_failed(ctx) {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &command.buffer)
 	}
@@ -443,6 +473,12 @@ Command_Resources :: struct {
 	fence:       vulkan.Fence,
 	in_flight:   bool,
 	reuse_count: u64,
+	trace_seq:            u64,
+	trace_dispatches:     u32,
+	trace_indirect_count: u32,
+	trace_workgroups:     u64,
+	trace_first_pipeline: string,
+	trace_last_pipeline:  string,
 }
 
 // create_command_resources allocates the reusable buffer and fence once. It is
@@ -603,6 +639,11 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 		metrics_cmd_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
+	resources.trace_dispatches = command.trace_dispatches
+	resources.trace_indirect_count = command.trace_indirect_count
+	resources.trace_workgroups = command.trace_workgroups
+	resources.trace_first_pipeline = command.trace_first_pipeline
+	resources.trace_last_pipeline = command.trace_last_pipeline
 	return .None
 }
 
@@ -668,6 +709,25 @@ cmd_submit_reuse :: proc(
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
+	if lead != nil {
+		lead.trace_seq = trace_record_submit(
+			ctx, submission_phase_label(lead.phase), lead.phase, lead.layer,
+			lead.trace_dispatches, lead.trace_indirect_count, lead.trace_workgroups,
+			lead.trace_first_pipeline, lead.trace_last_pipeline,
+		)
+	}
+	resources.trace_seq = trace_record_submit(
+		ctx, submission_phase_label(resources.phase), resources.phase, resources.layer,
+		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
+		resources.trace_first_pipeline, resources.trace_last_pipeline,
+	)
+	if submission_owner(ctx).gpu_sync_submits {
+		err := cmd_wait_reuse(ctx, resources)
+		if err == .None && lead != nil {
+			trace_retire_submit(ctx, lead.trace_seq)
+		}
+		return err
+	}
 	return .None
 }
 
@@ -720,6 +780,14 @@ cmd_submit_reuse_chain :: proc(
 		return submission_error(ctx, result)
 	}
 	last.in_flight = true
+	last.trace_seq = trace_record_submit(
+		ctx, submission_phase_label(last.phase), last.phase, last.layer,
+		last.trace_dispatches, last.trace_indirect_count, last.trace_workgroups,
+		last.trace_first_pipeline, last.trace_last_pipeline,
+	)
+	if submission_owner(ctx).gpu_sync_submits {
+		return cmd_wait_reuse(ctx, last)
+	}
 	return .None
 }
 
@@ -893,6 +961,14 @@ cmd_submit_reuse_sync :: proc(
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
+	resources.trace_seq = trace_record_submit(
+		ctx, submission_phase_label(resources.phase), resources.phase, resources.layer,
+		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
+		resources.trace_first_pipeline, resources.trace_last_pipeline,
+	)
+	if submission_owner(ctx).gpu_sync_submits {
+		return cmd_wait_reuse(ctx, resources)
+	}
 	return .None
 }
 
@@ -967,6 +1043,7 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	label := submission_phase_label(resources.phase)
 	err := wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing, resources.phase)
 	if err == .None {
+		trace_retire_submit(ctx, resources.trace_seq)
 		metrics_cmd_retire(ctx, resources.buffer)
 	}
 	if err == .None || err == .Device_Lost {
@@ -1230,6 +1307,95 @@ log_submission_failure :: proc(
 		label, result, profile, phase_str, layer_str,
 		f64(owner.last_submission_ns)/1e6, f64(policy.watchdog_ns)/1e6, vram_str,
 	)
+	trace_dump_recent(owner)
+}
+
+@(private)
+trace_record_submit :: proc(
+	ctx: ^Compute_Context,
+	label: string,
+	phase: Maybe(Submission_Phase),
+	layer: Maybe(int),
+	dispatches: u32,
+	indirect_count: u32,
+	workgroups: u64,
+	first_pipeline: string,
+	last_pipeline: string,
+) -> u64 {
+	if ctx == nil {
+		return 0
+	}
+	owner := submission_owner(ctx)
+	owner.trace_seq += 1
+	seq := owner.trace_seq
+	slot := int((seq - 1) % SUBMIT_TRACE_CAPACITY)
+	owner.trace_ring[slot] = Submit_Trace_Entry{
+		seq            = seq,
+		label          = label,
+		phase          = phase,
+		layer          = layer,
+		dispatches     = dispatches,
+		indirect_count = indirect_count,
+		workgroups     = workgroups,
+		first_pipeline = first_pipeline,
+		last_pipeline  = last_pipeline,
+		submit_tick    = time.tick_now(),
+	}
+	return seq
+}
+
+@(private)
+trace_retire_submit :: proc(ctx: ^Compute_Context, seq: u64) {
+	if ctx == nil || seq == 0 {
+		return
+	}
+	owner := submission_owner(ctx)
+	slot := int((seq - 1) % SUBMIT_TRACE_CAPACITY)
+	entry := &owner.trace_ring[slot]
+	if entry.seq == seq && !entry.retired {
+		entry.retired = true
+		entry.elapsed_ns = u64(max(time.duration_nanoseconds(time.tick_since(entry.submit_tick)), 0))
+	}
+}
+
+@(private)
+trace_dump_recent :: proc(owner: ^Compute_Context) {
+	if owner == nil || owner.trace_seq == 0 {
+		return
+	}
+	total := owner.trace_seq
+	count := min(total, u64(SUBMIT_TRACE_CAPACITY))
+	start := total - count + 1
+	fmt.eprintfln("Vulkan GPU flight recorder (last %d of %d submissions):", count, total)
+	for seq in start ..= total {
+		entry := &owner.trace_ring[int((seq - 1) % SUBMIT_TRACE_CAPACITY)]
+		if entry.seq != seq {
+			continue
+		}
+		layer_buf: [24]u8
+		layer_str := ""
+		if idx, ok := entry.layer.?; ok {
+			layer_str = fmt.bprintf(layer_buf[:], " layer=%d", idx)
+		}
+		state_buf: [32]u8
+		state_str := ""
+		if entry.retired {
+			state_str = fmt.bprintf(state_buf[:], "RETIRED %.2f ms", f64(entry.elapsed_ns)/1e6)
+		} else {
+			age_ms := f64(max(time.duration_nanoseconds(time.tick_since(entry.submit_tick)), 0))/1e6
+			state_str = fmt.bprintf(state_buf[:], "IN-FLIGHT %.2f ms", age_ms)
+		}
+		if entry.dispatches > 0 {
+			fmt.eprintfln(
+				"  #%d [%s] %s%s dispatches=%d indirect=%d wg=%d first=%s last=%s",
+				entry.seq, state_str, entry.label, layer_str,
+				entry.dispatches, entry.indirect_count, entry.workgroups,
+				entry.first_pipeline, entry.last_pipeline,
+			)
+		} else {
+			fmt.eprintfln("  #%d [%s] %s%s", entry.seq, state_str, entry.label, layer_str)
+		}
+	}
 }
 
 @(private)

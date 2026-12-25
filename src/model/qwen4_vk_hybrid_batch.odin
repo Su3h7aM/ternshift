@@ -5986,7 +5986,14 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	if router_on_gpu {
 		route_elems := tokens*cfg.expert_used_count
 		mem.copy(raw_data(batch.route_ids), batch.router_ids_b.mapped, route_elems*size_of(i32))
-		qwen4_gpu_route_check(slice.reinterpret([]u32, batch.route_ids[:route_elems]), cfg.expert_count) or_return
+		route_u32 := slice.reinterpret([]u32, batch.route_ids[:route_elems])
+		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
+			if route_err == .Non_Finite_Logits {
+				stage_name := mode == .Prefill ? "prefill" : "verify_batch"
+				qwen4_gpu_route_failure(executor, stage_name, layer, -1, tokens, route_u32, &batch.ffn_read_b)
+			}
+			return route_err
+		}
 		mem.copy(raw_data(batch.route_weights), batch.router_weights_b.mapped, route_elems*size_of(f32))
 	} else {
 		qwen4_vk_hybrid_route_host(
@@ -7054,6 +7061,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		work_before := budget.work
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
+		if executor.ctx.gpu_trace {
+			fmt.eprintfln(
+				"ternshift: [gpu-trace] prefill chunk pos=%d..%d (%d tok) submits=%d gpu=%.1f ms max_submit=%.2f ms budget_work=%d",
+				start_pos+offset, start_pos+offset+count, count,
+				timing.submissions, f64(timing.gpu_ns)/1e6, f64(timing.max_gpu_ns)/1e6, budget.work,
+			)
+		}
 	}
 	if !compute_logits {
 		if all_logits != nil {

@@ -1516,7 +1516,13 @@ qwen4_vk_decode_graph_cpu :: proc(
 	slots.stream_promoted = 0
 	cpu_count := int(misses[0])
 	if misses[1] != 1 || cpu_count > top_k {
-		qwen4_gpu_route_check(misses[2+2*top_k:], cfg.expert_count) or_return
+		route_u32 := misses[2+2*top_k:]
+		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
+			if route_err == .Non_Finite_Logits {
+				qwen4_gpu_route_failure(executor, "decode_graph", layer, -1, 1, route_u32, &executor.trunk_buffers.ffn_readback)
+			}
+			return route_err
+		}
 		return .Unsupported_Weights
 	}
 	for slot in 0 ..< cpu_count {
