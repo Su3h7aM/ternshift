@@ -4036,6 +4036,9 @@ qwen4_vk_hybrid_kv_row_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64
 @(private)
 qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, budget: u64) -> (freed_chunks: int, err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
+	if executor.promotion_ring.timeline != 0 {
+		qwen4_vk_hybrid_drain_promotions(executor) or_return
+	}
 	manager := &executor.residency
 	// The manager also records the smaller budget so later promotions never
 	// re-grow past it; it evicts occupants above the new bound.
@@ -4067,11 +4070,8 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	}
 	freed_chunks = len(executor.slab_pool) - keep_chunks
 	if freed_chunks > 0 {
-		// Drain and drop cached command buffers, descriptor sets and transfer
-		// streams over the tail chunks BEFORE destroying the VkBuffers.
-		if executor.promotion_ring.timeline != 0 {
-			qwen4_vk_hybrid_drain_promotions(executor) or_return
-		}
+		// Drop cached command buffers, descriptor sets and transfer streams over
+		// the tail chunks BEFORE destroying the VkBuffers.
 		qwen4_vk_decode_graph_destroy(executor)
 		if executor.batch != nil {
 			qwen4_vk_hybrid_batch_destroy(executor)
@@ -7607,10 +7607,10 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 qwen4_vk_hybrid_cmd_copy_begin :: proc(command: ^vk.Command) {
 	barrier := vulkan.MemoryBarrier{
 		sType         = .MEMORY_BARRIER,
-		srcAccessMask = {.SHADER_READ, .SHADER_WRITE},
+		srcAccessMask = {.TRANSFER_WRITE, .SHADER_READ, .SHADER_WRITE},
 		dstAccessMask = {.TRANSFER_READ, .TRANSFER_WRITE},
 	}
-	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER, .COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
 }
 
 @(private)
@@ -8480,6 +8480,15 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		command, {&tb.ffn_mixed},
 		{.SHADER_WRITE}, {.TRANSFER_READ, .SHADER_READ},
 		{.COMPUTE_SHADER}, {.TRANSFER, .COMPUTE_SHADER},
+	)
+	copy_dsts := [2]^vk.Buffer{
+		&tb.ffn_readback,
+		copy_expert_input ? &executor.buffers.input : nil,
+	}
+	vk.cmd_barrier_buffers(
+		command, copy_dsts[:],
+		{.TRANSFER_WRITE, .SHADER_READ, .SHADER_WRITE}, {.TRANSFER_WRITE},
+		{.TRANSFER, .COMPUTE_SHADER}, {.TRANSFER},
 	)
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
 	if copy_expert_input {

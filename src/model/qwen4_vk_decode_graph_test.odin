@@ -794,3 +794,46 @@ test_qwen4_vk_decode_graph_wait_drains_in_flight_stream_experts :: proc(t: ^test
 	testing.expect(t, !executor.decode_graph.layers[0].experts.in_flight)
 	testing.expect(t, !executor.decode_graph.layers[0].stream_experts.in_flight)
 }
+
+@(test)
+test_qwen4_vk_decode_graph_stream_misses_rolls_back_on_error :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_count = 2, expert_used_count = 1}}
+	layers: [1]Qwen4_Vk_Decode_Layer
+	slabs: [1]Qwen4_Vk_Hybrid_Slab
+	slabs[0] = {chunk = -1}
+	placement := [2]i32{-1, -1}
+	protected: [1]int
+	targets: [1]Qwen4_Vk_Decode_Stream_Target
+	misses := [5]u32{1, 1, 0, 0, 0}
+	table: [1]Qwen4_Vk_Hybrid_Batched_Entry
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		slab_stride = 64,
+		slabs = slabs[:],
+		decode_max_promotions_per_token = 1,
+		decode_graph = {
+			layers = layers[:],
+			stream_slots = 1,
+			residency = {mapped = &placement[0]},
+			token_protected = protected[:],
+			stream_targets = targets[:],
+		},
+		buffers = {
+			batched_table = {mapped = &table[0], size = size_of(table)},
+		},
+	}
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 2, 1, 1)) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	executor.residency.promote_min_hits = 1
+	executor.decode_tokens = 1
+
+	err := qwen4_vk_decode_graph_stream_misses(&executor, 0, misses[:])
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.Invalid_Argument)
+	testing.expect(t, !executor.residency.slabs[0].occupant)
+	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
+	testing.expect_value(t, placement[0], i32(-1))
+	testing.expect_value(t, executor.residency.used_slabs, 0)
+	testing.expect_value(t, executor.decode_graph.layers[0].stream_promoted, 0)
+}

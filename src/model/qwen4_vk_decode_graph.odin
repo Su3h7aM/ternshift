@@ -1305,7 +1305,7 @@ qwen4_vk_decode_graph_record_stream_targets :: proc(
 qwen4_vk_decode_graph_stream_misses :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, misses: []u32,
 	pool: ^tensor.Thread_Pool = nil,
-) -> Qwen4_Vk_Hybrid_Error {
+) -> (err: Qwen4_Vk_Hybrid_Error) {
 	graph := &executor.decode_graph
 	cfg := &executor.weights.cfg
 	top_k := cfg.expert_used_count
@@ -1338,6 +1338,28 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 	dst_buffers: [vk.TRANSFER_STREAM_MAX_SLOTS]^vk.Buffer
 	dst_offsets: [vk.TRANSFER_STREAM_MAX_SLOTS]u64
 	stage_tasks: [vk.TRANSFER_STREAM_MAX_SLOTS]Qwen4_Vk_Hybrid_Stage_Task
+	placed_slabs: [vk.TRANSFER_STREAM_MAX_SLOTS]int
+	placed_experts: [vk.TRANSFER_STREAM_MAX_SLOTS]int
+	placed_count := 0
+	defer if err != .None && placed_count > 0 {
+		manager := &executor.residency
+		placement := slice.from_ptr((^i32)(graph.residency.mapped), len(manager.slab_for_expert))
+		for i in 0 ..< placed_count {
+			slab := placed_slabs[i]
+			expert := placed_experts[i]
+			residency_clear_slab(manager, slab)
+			if layer >= 0 && expert >= 0 && expert < manager.expert_count {
+				index := layer*manager.expert_count+expert
+				if index < len(placement) {
+					placement[index] = -1
+				}
+			}
+		}
+		for manager.used_slabs > 0 && !manager.slabs[manager.used_slabs-1].occupant {
+			manager.used_slabs -= 1
+		}
+		slots.stream_promoted = 0
+	}
 	for slot in 0 ..< miss_count {
 		expert := int(misses[2+2*slot])
 		if expert < 0 || expert >= cfg.expert_count {
@@ -1346,6 +1368,11 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 		slab := -1
 		if direct_allowed {
 			slab, _ = qwen4_vk_decode_graph_stream_place_slab(executor, layer, expert, selected)
+			if slab >= 0 {
+				placed_slabs[placed_count] = slab
+				placed_experts[placed_count] = expert
+				placed_count += 1
+			}
 		}
 		dst_buffer := &graph.stream_scratch
 		dst_offset := u64(slot)*layout.slab_stride
