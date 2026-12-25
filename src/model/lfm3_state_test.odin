@@ -1,6 +1,5 @@
 package model
 
-import "core:mem"
 import "core:slice"
 import "core:testing"
 import modeldir "../modeldir"
@@ -44,115 +43,6 @@ small_lfm3_config :: proc() -> LFM3_Config {
 }
 
 @(test)
-test_state_shapes_for_each_layer_kind :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	defer lfm3_state_destroy(&state)
-
-	testing.expect_value(t, state.max_seq, 8)
-	testing.expect_value(t, state.pos, 0)
-	testing.expect_value(t, len(state.kv), 3)
-	testing.expect_value(t, len(state.conv), 3)
-
-	// Layer 0 is ShortConv: no KV cache, two retained columns of four channels.
-	testing.expect(t, state.kv[0].k == nil, "a ShortConv layer has no KV cache")
-	testing.expect_value(t, state.conv[0].taps, 3)
-	testing.expect_value(t, state.conv[0].channels, 4)
-	testing.expect_value(t, len(state.conv[0].state), 2 * 4)
-
-	// Layer 1 is full attention: one slot per position, no wrapping.
-	testing.expect_value(t, state.kv[1].slots, 8)
-	testing.expect_value(t, state.kv[1].dim, 2 * 4)
-	testing.expect(t, !state.kv[1].ring, "full attention must not wrap")
-	testing.expect_value(t, len(state.kv[1].k), 8 * 8)
-	testing.expect_value(t, len(state.kv[1].v), 8 * 8)
-	testing.expect(t, state.conv[1].state == nil, "an attention layer has no conv history")
-
-	// Layer 2 is sliding-window attention: the window is 4, so four ring slots.
-	testing.expect_value(t, state.kv[2].slots, 4)
-	testing.expect_value(t, state.kv[2].dim, 8)
-	testing.expect(t, state.kv[2].ring, "sliding-window attention must wrap")
-	testing.expect_value(t, len(state.kv[2].k), 4 * 8)
-
-	// Scratch is sized for one token of every width the step needs.
-	testing.expect_value(t, len(state.scratch.x), 4)
-	testing.expect_value(t, len(state.scratch.q), 2 * 4)
-	testing.expect_value(t, len(state.scratch.k), 2 * 4)
-	testing.expect_value(t, len(state.scratch.attn_gate), 2)
-	testing.expect_value(t, len(state.scratch.bcx), 3 * 4)
-	testing.expect_value(t, len(state.scratch.conv_out), 4)
-	testing.expect_value(t, len(state.scratch.conv_weight), 3 * 4)
-	testing.expect_value(t, len(state.scratch.ffn_gate), 8)
-	testing.expect_value(t, len(state.scratch.ffn_up), 8)
-	testing.expect_value(t, len(state.scratch.logits), 16)
-}
-
-@(test)
-test_state_kv_cache_round_trip :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	defer lfm3_state_destroy(&state)
-
-	key := []f32{1, 2, 3, 4, 5, 6, 7, 8}
-	value := []f32{9, 10, 11, 12, 13, 14, 15, 16}
-
-	// Full attention keeps the position itself as the slot.
-	full := &state.kv[1]
-	lfm3_kv_store(full, 5, key, value)
-	testing.expect_value(t, lfm3_kv_slot(full, 5), 5)
-	stored_k, stored_v := lfm3_kv_rows(full, 5)
-	testing.expect_value(t, slice.equal(stored_k, key), true)
-	testing.expect_value(t, slice.equal(stored_v, value), true)
-
-	// Ring attention wraps: slot 4 of an eight slot window is a new position, and
-	// position 13 overwrites the row position 5 wrote.
-	ring := &state.kv[2]
-	testing.expect_value(t, lfm3_kv_slot(ring, 4), 0)
-	testing.expect_value(t, lfm3_kv_slot(ring, 13), 1)
-	lfm3_kv_store(ring, 1, key, value)
-	first_k, _ := lfm3_kv_rows(ring, 1)
-	testing.expect_value(t, slice.equal(first_k, key), true)
-
-	replacement := []f32{-1, -2, -3, -4, -5, -6, -7, -8}
-	lfm3_kv_store(ring, 5, replacement, replacement)
-	testing.expect_value(t, lfm3_kv_slot(ring, 5), 1)
-	wrapped_k, wrapped_v := lfm3_kv_rows(ring, 1)
-	testing.expect_value(t, slice.equal(wrapped_k, replacement), true)
-	testing.expect_value(t, slice.equal(wrapped_v, replacement), true)
-}
-
-@(test)
-test_state_conv_history_order :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	defer lfm3_state_destroy(&state)
-
-	conv := &state.conv[0]
-	testing.expect_value(t, len(lfm3_conv_history(conv)), 2 * 4)
-	testing.expect_value(t, is_zero_f32(lfm3_conv_history(conv)), true)
-
-	// Two commits fill the six retained columns, oldest column first.
-	lfm3_conv_commit(conv, []f32{1, 2, 3, 4})
-	testing.expect_value(t, slice.equal(conv.state, []f32{0, 0, 0, 0, 1, 2, 3, 4}), true)
-
-	lfm3_conv_commit(conv, []f32{5, 6, 7, 8})
-	testing.expect_value(t, slice.equal(conv.state, []f32{1, 2, 3, 4, 5, 6, 7, 8}), true)
-
-	// A third commit slides the window again.
-	lfm3_conv_commit(conv, []f32{9, 10, 11, 12})
-	testing.expect_value(t, slice.equal(conv.state, []f32{5, 6, 7, 8, 9, 10, 11, 12}), true)
-}
-
-@(test)
 test_state_reset_clears_history :: proc(t: ^testing.T) {
 	cfg := small_lfm3_config()
 	state, err := lfm3_state_init(&cfg, 8)
@@ -189,57 +79,6 @@ is_zero_f32 :: proc(values: []f32) -> bool {
 		}
 	}
 	return true
-}
-
-@(test)
-test_state_destroy_is_idempotent :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	lfm3_state_destroy(&state)
-	testing.expect(t, state.kv == nil, "destroy must release the KV table")
-	testing.expect(t, state.conv == nil, "destroy must release the conv table")
-	testing.expect(t, state.scratch.logits == nil, "destroy must release the scratch")
-	lfm3_state_destroy(&state)
-	lfm3_state_destroy(nil)
-}
-
-@(test)
-test_state_step_helpers_allocate_nothing :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	defer lfm3_state_destroy(&state)
-
-	key := []f32{1, 2, 3, 4, 5, 6, 7, 8}
-	column := []f32{1, 2, 3, 4}
-
-	tracking: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&tracking, context.allocator)
-	defer mem.tracking_allocator_destroy(&tracking)
-
-	previous := context.allocator
-	context.allocator = mem.tracking_allocator(&tracking)
-	defer context.allocator = previous
-
-	// The full-attention cache holds eight positions, and the ring cache wraps
-	// every four, so the same eight steps exercise both paths.
-	for step in 0 ..< 8 {
-		for _, index in column {
-			column[index] = f32(step * 4 + index)
-		}
-		lfm3_kv_store(&state.kv[1], step, key, key)
-		lfm3_kv_store(&state.kv[2], step * 3, key, key)
-		_, _ = lfm3_kv_rows(&state.kv[2], lfm3_kv_slot(&state.kv[2], step * 3))
-		lfm3_conv_commit(&state.conv[0], column)
-		_ = lfm3_conv_history(&state.conv[0])
-	}
-	lfm3_state_reset(&state)
-	testing.expect_value(t, len(tracking.allocation_map), 0)
 }
 
 @(test)

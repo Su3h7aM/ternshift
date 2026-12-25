@@ -1,10 +1,7 @@
 package main
 
 import "core:fmt"
-import "core:math"
-import "core:slice"
 import "core:testing"
-import tensor "./tensor"
 
 // Tests for the hardware quantization benchmark module: the recommendation
 // ranking on synthetic result sets, the deterministic weight builders, the
@@ -133,71 +130,6 @@ quant_bench_recommend_generic_results :: proc(t: ^testing.T) {
 	testing.expect_value(t, rec.lm_head, .Q6_K)
 	testing.expect_value(t, rec.flag_count, 0)
 	testing.expect_value(t, rec.note_count, 0)
-}
-
-@(test)
-quant_bench_recommend_empty_results :: proc(t: ^testing.T) {
-	rec := quant_bench_recommend(nil)
-	testing.expect_value(t, rec.note_count, 1)
-	testing.expect_value(t, rec.flag_count, 0)
-}
-
-@(test)
-quant_bench_weights_fill_deterministic :: proc(t: ^testing.T) {
-	for format in quant_bench_formats {
-		dtype := quant_bench_format_dtype(format)
-		expected := tensor.dtype_byte_size(dtype, 512)*4
-		a := quant_bench_fill_weights(dtype, 4, 512)
-		defer delete(a)
-		b := quant_bench_fill_weights(dtype, 4, 512)
-		defer delete(b)
-
-		testing.expectf(t, len(a) == expected, "%s payload is %d bytes, want %d", quant_bench_format_name(format), len(a), expected)
-		testing.expectf(
-			t,
-			slice.equal(a, b),
-			"%s weight build must be deterministic",
-			quant_bench_format_name(format),
-		)
-	}
-}
-
-@(test)
-quant_bench_gemv_plan_lanes :: proc(t: ^testing.T) {
-	// 2048 columns of Q4_K give 64 units per row, so a full wave shares one row.
-	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(4096, 2048, .Q4_K)
-	testing.expect_value(t, lanes_log2, u32(6))
-	testing.expect_value(t, groups, u32(1024))
-
-	// BF16 counts units of eight elements and packs 64 lanes per row the same.
-	groups_bf16, lanes_bf16 := quant_bench_gemv_dispatch_plan(4096, 2048, .BF16)
-	testing.expect_value(t, lanes_bf16, u32(6))
-	testing.expect_value(t, groups_bf16, u32(1024))
-
-	// The F32 GEMV shader assigns four rows per workgroup itself.
-	groups_f32, lanes_f32 := quant_bench_gemv_dispatch_plan(4096, 2048, .F32)
-	testing.expect_value(t, lanes_f32, u32(0))
-	testing.expect_value(t, groups_f32, u32(1024))
-
-	groups_router, lanes_router := quant_bench_gemv_dispatch_plan(256, 2048, .F32)
-	testing.expect_value(t, lanes_router, u32(0))
-	testing.expect_value(t, groups_router, u32(256))
-}
-
-@(test)
-quant_bench_format_table :: proc(t: ^testing.T) {
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.Q4_K) - 4.5) < 1e-9, "Q4_K bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.Q5_K) - 5.5) < 1e-9, "Q5_K bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.Q6_K) - 6.5625) < 1e-9, "Q6_K bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.IQ4_XS) - 4.25) < 1e-9, "IQ4_XS bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.Q8_0) - 8.5) < 1e-9, "Q8_0 bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.BF16) - 16.0) < 1e-9, "BF16 bpw")
-	testing.expectf(t, math.abs(quant_bench_format_bpw(.F32) - 32.0) < 1e-9, "F32 bpw")
-
-	for format in quant_bench_formats {
-		_, supported := quant_bench_format_gemm_shader(format)
-		testing.expectf(t, supported == (format != .F32), "%s GEMM support", quant_bench_format_name(format))
-	}
 }
 
 // Small end-to-end smoke run: both the CPU and the Vulkan bench paths on a

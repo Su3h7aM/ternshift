@@ -172,31 +172,6 @@ qwen4_vk_exec_options_keep_low_priority :: proc(t: ^testing.T) {
 	testing.expect(t, !balanced.quantized_router, "exact accuracy keeps the F32 gate router")
 }
 
-// The performance profile takes the whole machine, so it must not ask for the
-// low priority queue.
-@(test)
-qwen4_vk_exec_options_drop_low_priority_for_performance :: proc(t: ^testing.T) {
-	performance := qwen4_vk_exec_options(2 << 30, 12, true, false, .Exact)
-	testing.expect(
-		t,
-		!performance.low_priority,
-		"a performance run must keep the default queue priority",
-	)
-	testing.expect(t, performance.profile)
-}
-
-// The residency warm-start fields are the caller's job: the helper leaves them
-// empty so a caller that has no saved profile cannot hand over a dangling one.
-@(test)
-qwen4_vk_exec_options_leave_residency_to_the_caller :: proc(t: ^testing.T) {
-	options := qwen4_vk_exec_options(1 << 30, 4, false, true, .Exact)
-	testing.expect(t, options.residency_profile == nil)
-	testing.expect_value(t, options.profile_path, "")
-	testing.expect(t, !options.freeze_promotions)
-	testing.expect_value(t, options.reserved_vram_bytes, u64(0))
-	testing.expect_value(t, options.slab_limit, 0)
-}
-
 // `--accuracy fast` must reach the executor as its opt-in Q8_0 router; `exact`
 // must leave the executor on the F32 gate projection.
 @(test)

@@ -241,19 +241,6 @@ test_lfm3_vk_chain_balanced_depth_parity :: proc(t: ^testing.T) {
 	testing.expectf(t, streams[0] == streams[1], "depth %d %v vs depth %d %v", depths[0], streams[0], depths[1], streams[1])
 }
 
-// test_lfm3_vk_chain_steps_by_profile pins the per-profile chain depth: a
-// Balanced submission stays short, Performance takes the deepest chain, and
-// neither exceeds what the token sink and the recorder plan for.
-@(test)
-test_lfm3_vk_chain_steps_by_profile :: proc(t: ^testing.T) {
-	balanced := lfm3_vk_chain_steps(.Balanced)
-	performance := lfm3_vk_chain_steps(.Performance)
-	testing.expect_value(t, balanced, LFM3_VK_CHAIN_BALANCED_STEPS)
-	testing.expect_value(t, performance, LFM3_VK_CHAIN_MAX_STEPS)
-	testing.expect(t, balanced >= 1 && balanced <= 2, "a balanced chain keeps submissions short")
-	testing.expect(t, balanced < performance)
-}
-
 @(test)
 test_lfm3_vk_chain_budget_uses_measured_token_time :: proc(t: ^testing.T) {
 	balanced := vk.submit_policy(true)

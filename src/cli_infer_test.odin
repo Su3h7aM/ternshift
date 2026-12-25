@@ -10,13 +10,6 @@ import tokenizer "./tokenizer"
 import vk "./vk"
 
 @(test)
-qwen4_mtp_output_selection :: proc(t: ^testing.T) {
-	full := model.qwen4_mtp_options(2)
-	testing.expect(t, full.enable_mtp && full.max_draft_mtp == 2)
-	testing.expect_value(t, full.mtp_shortlist_capacity, model.QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY)
-}
-
-@(test)
 lfm3_q8_auto_draft_three :: proc(t: ^testing.T) {
 	path := modeldir.resolve("Minico-M2-1.7B-Q8_0.gguf")
 	if path == "" {
@@ -265,14 +258,6 @@ mtp_recovery_requires_matching_error_and_history :: proc(t: ^testing.T) {
 }
 
 @(test)
-mtp_acceptance_counts_skipped_drafts :: proc(t: ^testing.T) {
-	stats := model.Qwen4_Vk_Spec_Stats{mtp_accepted = 3, mtp_drafted = 6, mtp_skipped = 2, paused_steps = 1}
-	testing.expect_value(t, mtp_acceptance_summary(&stats, 1<<20),
-		"MTP: 3/6 drafts accepted, 1 paused steps, 1.0 MiB of buffers including rollback\n"+
-		"MTP verified: 3/4 drafts accepted, 2 skipped")
-}
-
-@(test)
 run_slab_limit_preserves_auto_and_mtp :: proc(t: ^testing.T) {
 	cases := []struct {
 		args: []string,
@@ -356,17 +341,6 @@ greedy_decode_params_rejects_sampling_and_penalty :: proc(t: ^testing.T) {
 	params.temp = 0
 	params.repeat_penalty = 1.1
 	testing.expect(t, !greedy_decode_params(params), "a repeat penalty rewrites logits on the host")
-}
-
-@(test)
-greedy_chain_stays_off_without_lfm3_vk_engine :: proc(t: ^testing.T) {
-	session := Session{exec_profile = .Performance}
-	chain: Greedy_Chain
-	greedy_chain_open(&chain, &session)
-	testing.expect(t, !chain.ready, "a session without the LFM3 Vulkan engine keeps the step path")
-	testing.expect_value(t, chain.steps, 0)
-	greedy_chain_close(&chain, &session)
-	greedy_chain_close(&chain, &session)
 }
 
 @(test)

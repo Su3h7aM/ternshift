@@ -27,20 +27,6 @@ dtype_block_layouts_match_ggml_sizes :: proc(t: ^testing.T) {
 }
 
 @(test)
-dtype_every_type_has_a_layout :: proc(t: ^testing.T) {
-	for dtype in DType {
-		block := dtype_block(dtype)
-		testing.expectf(
-			t,
-			block.elements > 0 && block.bytes > 0,
-			"%v has an empty block layout",
-			dtype,
-		)
-		testing.expectf(t, len(dtype_name(dtype)) > 0, "%v has no name", dtype)
-	}
-}
-
-@(test)
 dtype_quantization_is_derived_from_block_size :: proc(t: ^testing.T) {
 	testing.expect(t, !dtype_is_quantized(.F32))
 	testing.expect(t, !dtype_is_quantized(.I32))

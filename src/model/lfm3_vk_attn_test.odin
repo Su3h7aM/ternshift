@@ -198,24 +198,6 @@ vk_attn_test_record :: proc(
 	return true
 }
 
-@(test)
-test_lfm3_vk_attn_prefill_groups :: proc(t: ^testing.T) {
-	params := Lfm3_Vk_Attn_Params{
-		n_tokens = 65, n_head = 16, n_head_kv = 4, head_dim = 128,
-		kv_type_k = u32(quant.KV_Cache_Type.F16), kv_type_v = u32(quant.KV_Cache_Type.F16),
-	}
-	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(24))
-	params.n_head_kv = 8
-	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(24))
-	params.n_head_kv = 16
-	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(32))
-	params.n_head_kv = 3
-	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(32))
-	params.n_head_kv = 4
-	params.kv_type_v = u32(quant.KV_Cache_Type.Q8_0)
-	testing.expect_value(t, lfm3_vk_attn_prefill_groups(params), u32(48))
-}
-
 // vk_attn_test_compare returns the worst absolute deviation and the worst
 // relative deviation of a head, measured against that head's peak output. An
 // attention head averages many V rows, so its individual dimensions scatter

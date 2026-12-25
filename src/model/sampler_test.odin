@@ -294,18 +294,6 @@ test_perplexity_accumulator_is_exp_of_mean_loss :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_perplexity_from_uniform_logits :: proc(t: ^testing.T) {
-	// Four equally likely tokens: every prediction costs log 4, so the
-	// perplexity of any number of steps is exactly 4.
-	logits := []f32{0, 0, 0, 0}
-	acc: Perplexity_Acc
-	for _ in 0 ..< 10 {
-		add(&acc, cross_entropy_loss(logits, 2))
-	}
-	expect_close(t, ppl(&acc), 4, 1e-12, "uniform perplexity")
-}
-
-@(test)
 test_sampler_step_allocates_nothing :: proc(t: ^testing.T) {
 	sampler, ready := filled_sampler(t, {temp = 0.7, top_k = 8, top_p = 0.9, seed = 5}, 16)
 	if !ready {

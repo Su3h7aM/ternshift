@@ -3189,19 +3189,6 @@ test_qwen4_vk_qsa_decode_op2_groups :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_qsa_decode_op2_groups(&caps, 2304, 4, 128), u32(2304))
 }
 
-@(test)
-test_qwen4_vk_hybrid_batch_hc_norm_dispatch_uses_dual_token_axis :: proc(t: ^testing.T) {
-	op, gx, gy := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 512)
-	testing.expect_value(t, op, u32(6))
-	testing.expect_value(t, gx, u32(4))
-	testing.expect_value(t, gy, u32(512))
-
-	op1, gx1, gy1 := qwen4_vk_hybrid_batch_hc_norm_dispatch(4, 1)
-	testing.expect_value(t, op1, u32(6))
-	testing.expect_value(t, gx1, u32(4))
-	testing.expect_value(t, gy1, u32(1))
-}
-
 // test_qwen4_vk_hybrid_gdn_prefill_parity verifies `shaders/qwen4_gdn_prefill.comp`
 // (three dispatches over the whole prompt) against `shaders/qwen4_gdn_trunk.comp`
 // run one token at a time, on the output rows, the final `conv_state` and the

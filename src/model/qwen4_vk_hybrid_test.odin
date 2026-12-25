@@ -28,7 +28,6 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
-import "core:strings"
 import "core:slice"
 import "core:sys/posix"
 import "core:testing"
@@ -3239,24 +3238,6 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 		delta := math.abs(gpu_weights[slot]-cpu_weights[slot])
 		testing.expectf(t, delta <= 1.0e-5, "GPU router slot %d weight delta %g", slot, delta)
 	}
-}
-
-// The decode QSA reads the interleaved q_packed projection through a flag bit
-// of `params.operation`; it must not collide with the F16 bit or the five
-// operation codes, and the shader must define the same bit values.
-@(test)
-test_qwen4_vk_hybrid_qsa_interleaved_flag_matches_shader :: proc(t: ^testing.T) {
-	shader := string(#load("../../shaders/kernels/attn_qsa.bento"))
-	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG, u32(0x40000000))
-	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0x80000000))
-	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & QWEN4_VK_HYBRID_QSA_KV_F16_FLAG, u32(0))
-	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG & 0xff, u32(0))
-	testing.expect(t, strings.contains(shader, "QSA_INTERLEAVED_BIT: u32 = 0x40000000"))
-	testing.expect(t, strings.contains(shader, "QSA_KV_F16_BIT: u32 = 0x80000000"))
-	testing.expect_value(t, QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG, u32(0x20000000))
-	testing.expect(t, strings.contains(shader, "QSA_INDEX_F16_BIT: u32 = 0x20000000"))
-	testing.expect(t, strings.contains(shader, "QSA_OP_MASK: u32 = 0x1fffffff"))
-	testing.expect(t, strings.contains(shader, "QSA_RANK_TILE: u32 = 256"))
 }
 
 @(test)

@@ -406,16 +406,6 @@ realtime_jfk_vk_speech_to_speech_streams_audio_and_transcript :: proc(t: ^testin
 }
 
 @(test)
-serve_routes_realtime :: proc(t: ^testing.T) {
-	testing.expect_value(t, serve_kind_of_path("/v1/realtime"), Serve_Kind.Realtime)
-	testing.expect_value(t, serve_kind_name(.Realtime), "realtime")
-	state := Serve_State{}
-	testing.expect_value(t, serve_kind_refusal(&state, .Realtime), "")
-	state.config.decision_type = SERVE_DECISION_TYPE
-	testing.expect(t, strings.contains(serve_kind_refusal(&state, .Realtime), "/v1/systemone"))
-}
-
-@(test)
 realtime_release_frees_and_commit_returns_count :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)

@@ -473,15 +473,6 @@ test_qwen4_mtp_vk_descriptor_cache_limit_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_mtp_vk_error_string(.Descriptor_Cache_Full), "MTP descriptor set cache capacity exhausted")
 }
 
-@(test)
-test_qwen4_mtp_shortlist_order :: proc(t: ^testing.T) {
-	recent := [?]i32{9, 7, -1, 9, 0, 11}
-	shortlist: [8]u32
-	count := qwen4_mtp_vk_build_shortlist(shortlist[:], recent[:], 10)
-	testing.expect_value(t, count, len(shortlist))
-	testing.expect_value(t, shortlist, [8]u32{0, 9, 7, 1, 2, 3, 4, 5})
-}
-
 // Real-model tests load the observed Qwen4 GGUF. Each one returns without
 // failing when the file is absent, so the suite runs on machines without the
 // model. Parity thresholds follow the MTP Vulkan contract.

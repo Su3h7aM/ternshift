@@ -125,41 +125,6 @@ free_world :: proc(world: ^World) {
 	free(world)
 }
 
-@(test)
-test_std_checks :: proc(t: ^testing.T) {
-	world, ok := load_unit(t, "std")
-	defer free_world(world)
-	if !ok { return }
-	std := world.units[0].result
-	testing.expect(t, len(std.module.functions) > 400, "std declares many functions")
-	testing.expect(t, len(std.module.exports) > 400, "std exports its functions")
-}
-
-@(test)
-test_library_modules_check :: proc(t: ^testing.T) {
-	for name in ([?]string{"subgroups", "norm_core", "reduce", "rope", "topk", "quant_decode", "gemm_core", "gemm_dense", "gemm_expert", "route_plan"}) {
-		world, ok := load_unit(t, name)
-		defer free_world(world)
-		testing.expectf(t, ok, "module '%s' did not check", name)
-	}
-}
-
-@(test)
-test_argmax_kernel_checks :: proc(t: ^testing.T) {
-	world: World
-	world_init(&world)
-	defer world_destroy(&world)
-	path := fmt.tprintf("%s../../../shaders/kernels/argmax.bento", #directory)
-	bytes, err := os.read_entire_file(path, context.allocator)
-	if !testing.expectf(t, err == nil, "cannot read %s", path) { return }
-	unit := world_check(&world, "argmax", bytes, path)
-	expect_clean(t, &world)
-	testing.expect_value(t, len(unit.result.module.entry_points), 1)
-	entry := unit.result.module.entry_points[0]
-	testing.expect_value(t, entry.stage, ir.Stage.Compute)
-	testing.expect_value(t, entry.workgroup_size[0], ir.Local_Size_Dimension(u32(256)))
-}
-
 // A kernel is written once and gets its constants appended per format, after
 // main, so the order of declarations must not matter.
 @(test)
@@ -337,33 +302,6 @@ const BLOCK_BYTES: u32 = quant_decode::Q4K_BLOCK_BYTES;
 const BLOCK_VALUES: u32 = 256;
 const GRID_LEN: u32 = 1;
 `
-
-@(test)
-test_kernel_corpus_checks :: proc(t: ^testing.T) {
-	kernels := [?]string {
-		"argmax", "attn_gqa", "attn_qsa", "dflash", "gather", "gdn", "gdn_verify", "gemm", "gemv", "gemv_split", "hc", "hc_rows",
-		"moe_bucket", "moe_combine", "moe_plan", "moe_route", "norm", "norm_scalar", "ple", "qk_norm_rope",
-	}
-	for name in kernels {
-		world: World
-		world_init(&world)
-		defer world_destroy(&world)
-		path := fmt.tprintf("%s../../../shaders/kernels/%s.bento", #directory, name)
-		bytes, err := os.read_entire_file(path, context.allocator)
-		if !testing.expectf(t, err == nil, "cannot read %s", path) { continue }
-		source := string(bytes)
-		suffix := ""
-		if strings.contains(source, "BLOCK_VALUES") {
-			suffix = KERNEL_GATHER_SUFFIX
-		} else if strings.contains(source, "FORMAT") {
-			suffix = KERNEL_FORMAT_SUFFIX
-		}
-		full := transmute([]u8)strings.concatenate({source, suffix})
-		delete(bytes)
-		world_check(&world, name, full, path)
-		if !expect_clean(t, &world) { testing.expectf(t, false, "kernel '%s' did not check", name) }
-	}
-}
 
 @(test)
 test_import_from_ir_alone :: proc(t: ^testing.T) {

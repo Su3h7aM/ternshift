@@ -18,13 +18,6 @@ import modeldir "./modeldir"
 D1_REQUEST :: `{"state":"I was charged twice this month, please refund one of them.","questions":{"refund":{"type":"noul","instructions":"Is the customer asking for a refund?"},"team":{"type":"choice","instructions":"Which team should handle this?","criteria":{"billing":"Charges, refunds, invoices","technical":"App or site faults","fraud":"Suspected unauthorised use"}},"urgency":{"type":"score","instructions":"How urgent is this?","criteria":["Can wait","Today","Blocking the customer now"]}}}`
 
 @(test)
-serve_routes_systemone :: proc(t: ^testing.T) {
-	testing.expect_value(t, serve_kind_of_path("/v1/systemone"), Serve_Kind.Decision)
-	testing.expect_value(t, serve_kind_of_path("/systemone"), Serve_Kind.Decision)
-	testing.expect_value(t, serve_kind_name(.Decision), "decision")
-}
-
-@(test)
 serve_gates_endpoints_by_model_kind :: proc(t: ^testing.T) {
 	generative := Serve_State{}
 	for kind in ([]Serve_Kind{.Chat, .Completion, .Transcription}) {

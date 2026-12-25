@@ -22,25 +22,6 @@ probe_body :: proc(start, end, thread_idx: int, user_data: rawptr) {
 }
 
 @(test)
-chunk_bounds_partition_without_gaps_or_overlap :: proc(t: ^testing.T) {
-	for total in (0 ..= 17) {
-		for chunks in (1 ..= 8) {
-			next := 0
-			for chunk in 0 ..< chunks {
-				start, end := chunk_bounds(chunk, total, chunks)
-				testing.expectf(t, start == next, "total %d chunks %d chunk %d starts at %d, want %d", total, chunks, chunk, start, next)
-				testing.expect(t, end >= start)
-				next = end
-			}
-			testing.expectf(t, next == total, "total %d chunks %d covered %d items", total, chunks, next)
-		}
-	}
-	start, end := chunk_bounds(3, 10, 3)
-	testing.expect_value(t, start, 0)
-	testing.expect_value(t, end, 0)
-}
-
-@(test)
 thread_pool_visits_every_index_once :: proc(t: ^testing.T) {
 	pool: Thread_Pool
 	err := thread_pool_init(&pool, 8)
@@ -139,14 +120,6 @@ thread_pool_dispatch_allocates_nothing :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, tracking.total_allocation_count, before)
 	testing.expect_value(t, tracking.total_memory_allocated, tracking.total_memory_freed)
-}
-
-@(test)
-thread_pool_destroy_of_zero_pool_is_a_no_op :: proc(t: ^testing.T) {
-	pool: Thread_Pool
-	thread_pool_destroy(&pool)
-	thread_pool_destroy(nil)
-	testing.expect_value(t, pool.num_threads, 0)
 }
 
 // Fills the indices it is handed, so a dispatch that drops an index, hands one

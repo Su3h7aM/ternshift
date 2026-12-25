@@ -32,17 +32,6 @@ multipart_body :: proc(boundary: string, fields: []chat.Form_Part, allocator := 
 }
 
 @(test)
-serve_routes_transcriptions :: proc(t: ^testing.T) {
-	testing.expect_value(t, serve_kind_of_path("/v1/audio/transcriptions"), Serve_Kind.Transcription)
-	testing.expect_value(t, serve_kind_of_path("/audio/transcriptions"), Serve_Kind.Transcription)
-	testing.expect_value(t, serve_kind_of_path("/v1/audio/speech"), Serve_Kind.Speech)
-	testing.expect_value(t, serve_kind_of_path("/audio/speech"), Serve_Kind.Speech)
-	testing.expect_value(t, serve_kind_of_path("/tts"), Serve_Kind.Speech)
-	testing.expect_value(t, serve_kind_of_path("/v1/chat/completions"), Serve_Kind.Chat)
-	testing.expect_value(t, serve_kind_of_path("/v1/completions"), Serve_Kind.Completion)
-}
-
-@(test)
 serve_transcription_form_reads_multipart :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)

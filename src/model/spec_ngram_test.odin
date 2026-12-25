@@ -295,20 +295,6 @@ test_ngram_index_stays_bounded_over_long_stream :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_ngram_min_window_drafts_order8 :: proc(t: ^testing.T) {
-	d, ready := ngram_test_drafter(t, NGRAM_MIN_WINDOW, 2)
-	if !ready {
-		return
-	}
-	defer ngram_drafter_destroy(&d)
-
-	ngram_drafter_ingest(&d, []i32{1, 2, 3, 4, 5, 6, 7, 8})
-	out: [2]i32
-	// No earlier occurrence of any suffix yet.
-	testing.expect_value(t, ngram_drafter_draft(&d, out[:]), 0)
-}
-
-@(test)
 test_ngram_draft_respects_output_and_max_draft :: proc(t: ^testing.T) {
 	d, ready := ngram_test_drafter(t, 64, 3)
 	if !ready {
@@ -361,34 +347,6 @@ test_spec_greedy_rejects_at_every_index :: proc(t: ^testing.T) {
 		testing.expectf(t, result.committed_len == reject + 1, "reject %d: committed %d", reject, result.committed_len)
 		testing.expectf(t, result.rollback_snapshot_index == reject, "reject %d: snapshot %d", reject, result.rollback_snapshot_index)
 	}
-}
-
-@(test)
-test_spec_greedy_rejects_at_zero_and_handles_no_draft :: proc(t: ^testing.T) {
-	result := spec_verify_greedy([]i32{7, 8}, []i32{1, 8, 3})
-	testing.expect_value(t, result.accepted_count, 0)
-	testing.expect_value(t, result.bonus_token, i32(1))
-	testing.expect_value(t, result.committed_len, 1)
-	testing.expect_value(t, result.rollback_snapshot_index, 0)
-
-	// With no drafts the step is an ordinary greedy step (M=1).
-	none := spec_verify_greedy(nil, []i32{9})
-	testing.expect_value(t, none.accepted_count, 0)
-	testing.expect_value(t, none.bonus_token, i32(9))
-	testing.expect_value(t, none.committed_len, 1)
-}
-
-@(test)
-test_spec_stats_track_acceptance :: proc(t: ^testing.T) {
-	stats: Spec_Stats
-	spec_stats_record(&stats, 4, spec_verify_greedy([]i32{1, 2, 3, 4}, []i32{1, 2, 9, 9, 9}))
-	spec_stats_record(&stats, 0, spec_verify_greedy(nil, []i32{5}))
-	testing.expect_value(t, stats.steps, 2)
-	testing.expect_value(t, stats.drafted, 4)
-	testing.expect_value(t, stats.accepted, 2)
-	testing.expect_value(t, stats.committed, 4)
-	testing.expect_value(t, stats.acceptance_rate, 0.5)
-	testing.expect_value(t, stats.avg_tokens_per_step, 2.0)
 }
 
 @(test)

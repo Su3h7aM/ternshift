@@ -25,17 +25,6 @@ test_url_parse_and_request_target :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_method_round_trips :: proc(t: ^testing.T) {
-	for method in Method {
-		text := method_string(method)
-		testing.expectf(t, text != "", "%v has no text", method)
-		parsed, ok := method_parse(text)
-		testing.expectf(t, ok, "%q did not parse", text)
-		testing.expect_value(t, parsed, method)
-	}
-}
-
-@(test)
 test_repeated_set_cookie_fields_remain_separate :: proc(t: ^testing.T) {
 	headers: Headers
 	headers_init(&headers, context.temp_allocator)

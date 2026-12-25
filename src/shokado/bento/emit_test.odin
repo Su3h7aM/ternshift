@@ -42,7 +42,7 @@ test_emit_std :: proc(t: ^testing.T) {
 @(test)
 test_emit_library_modules :: proc(t: ^testing.T) {
 	names := [?]string{
-		"subgroups", "norm_core", "reduce", "rope", "topk", "quant_decode", "gemm_core", "gemm_dense", "gemm_expert",
+		"subgroups", "norm_core", "reduce", "rope", "topk", "quant_decode", "gemm_core", "gemm_dense", "gemm_expert", "route_plan",
 		"matvec_core", "attn_core",
 	}
 	for name in names {
