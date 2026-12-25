@@ -363,7 +363,7 @@ qwen4_vk_verify_graph_build_misses :: proc(
 
 @(private)
 qwen4_vk_verify_graph_cpu :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int, pool: ^tensor.Thread_Pool,
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int, pool: ^tensor.Thread_Pool, pos := -1,
 ) -> Qwen4_Vk_Hybrid_Error {
 	batch := executor.batch
 	graph := &batch.verify_graph
@@ -375,7 +375,7 @@ qwen4_vk_verify_graph_cpu :: proc(
 		route_u32 := result[2+3*entries:][:entries]
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
 			if route_err == .Non_Finite_Logits {
-				qwen4_gpu_route_failure(executor, "verify_graph", layer, -1, tokens, route_u32, &batch.ffn_read_b)
+				qwen4_gpu_route_failure(executor, "verify_graph", layer, pos, tokens, route_u32, &batch.ffn_read_b)
 			}
 			return route_err
 		}
@@ -579,7 +579,7 @@ qwen4_vk_verify_graph_run :: proc(
 		}
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 		qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
-		qwen4_vk_verify_graph_cpu(executor, layer, tokens, pool) or_return
+		qwen4_vk_verify_graph_cpu(executor, layer, tokens, pool, pos) or_return
 	}
 	if submit_err := vk.cmd_submit_reuse(ctx, &graph.tail); submit_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)

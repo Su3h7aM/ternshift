@@ -556,7 +556,7 @@ qwen4_vk_decode_graph_head_barrier :: proc(
 	graph := &executor.decode_graph
 	tb := &executor.trunk_buffers
 	expert_in := &tb.ffn_mixed if graph.direct_ffn_mixed else &executor.buffers.input
-	buffers := [18]^vk.Buffer{
+	buffers := [21]^vk.Buffer{
 		&executor.buffers.expert_outputs,
 		&executor.buffers.shared_out,
 		&executor.buffers.shared_gate,
@@ -572,6 +572,9 @@ qwen4_vk_decode_graph_head_barrier :: proc(
 		&tb.embd_buf,
 		&tb.ple_emb_buf,
 		&tb.ffn_readback,
+		&executor.trunk_bind.recurrent,
+		&executor.trunk_bind.conv,
+		&executor.trunk_bind.ple_conv,
 		&graph.residency,
 		&graph.layer_ready,
 		&graph.route_readback,
@@ -1397,6 +1400,9 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			entry = table_entries[entry_index]
 		}
 		if slab >= 0 {
+			if slab >= len(executor.slabs) {
+				return .Invalid_Argument
+			}
 			slab_data := &executor.slabs[slab]
 			if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
 				return .Invalid_Argument
@@ -1505,7 +1511,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 @(private)
 qwen4_vk_decode_graph_cpu :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, mixed: []f32, scratch: ^cpu.Scratch,
-	pool: ^tensor.Thread_Pool,
+	pool: ^tensor.Thread_Pool, pos := -1,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	top_k := cfg.expert_used_count
@@ -1518,7 +1524,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 		route_u32 := misses[2+2*top_k:]
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
 			if route_err == .Non_Finite_Logits {
-				qwen4_gpu_route_failure(executor, "decode_graph", layer, -1, 1, route_u32, &executor.trunk_buffers.ffn_readback)
+				qwen4_gpu_route_failure(executor, "decode_graph", layer, pos, 1, route_u32, &executor.trunk_buffers.ffn_readback)
 			}
 			return route_err
 		}
@@ -1729,7 +1735,7 @@ qwen4_vk_decode_graph_run :: proc(
 		if executor.router_prefetch.enabled {
 			qwen4_prefetch_begin(executor)
 		}
-		qwen4_vk_decode_graph_run_predicated(executor, state, scratch, pool) or_return
+		qwen4_vk_decode_graph_run_predicated(executor, state, scratch, pool, pos) or_return
 	} else {
 		// Record each layer while the previous one executes: recording every
 		// route up front (the attention routes cannot be cached, their
@@ -1797,7 +1803,7 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
-		qwen4_vk_decode_graph_cpu(executor, layer, state.scratch.mixed, scratch, pool) or_return
+		qwen4_vk_decode_graph_cpu(executor, layer, state.scratch.mixed, scratch, pool, pos) or_return
 	}
 	if submit_err := vk.cmd_submit_reuse(&executor.ctx, &graph.tail); submit_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -1822,6 +1828,7 @@ QWEN4_VK_DECODE_LOOKAHEAD :: 3
 @(private)
 qwen4_vk_decode_graph_run_predicated :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+	pos := -1,
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
 	layers := len(graph.layers)
@@ -1871,7 +1878,7 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 			}
 			tail_queued = false
 		}
-		qwen4_vk_decode_graph_resume(executor, checked, state.scratch.mixed, scratch, pool) or_return
+		qwen4_vk_decode_graph_resume(executor, checked, state.scratch.mixed, scratch, pool, pos) or_return
 		graph.resumes += 1
 		checked += 1
 		queued = checked
@@ -1890,12 +1897,13 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 @(private)
 qwen4_vk_decode_graph_resume :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, mixed: []f32, scratch: ^cpu.Scratch, pool: ^tensor.Thread_Pool,
+	pos := -1,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	executor.decode_graph.pending = nil
 	defer if err != .None {
 		executor.trunk_bind.poisoned = true
 	}
-	qwen4_vk_decode_graph_cpu(executor, layer, mixed, scratch, pool) or_return
+	qwen4_vk_decode_graph_cpu(executor, layer, mixed, scratch, pool, pos) or_return
 	if qwen4_vk_decode_graph_readback(executor, layer)[0] == 0 {
 		return .Unsupported_Weights
 	}

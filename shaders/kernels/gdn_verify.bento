@@ -244,8 +244,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let o1 = vo_buf[t * HEAD_DIM + lane + 64];
 				let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, lane, lane, 0, &red), HEAD_DIM, cs.pc.eps);
 				let out_base = (cs.pc.window_start + t) * cs.pc.n_v_heads * HEAD_DIM + vh * HEAD_DIM;
-				cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]);
-				cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane + 64]);
+				cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]) : 0.0;
+				cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane + 64]) : 0.0;
 			}
 		}
 	}

@@ -353,6 +353,112 @@ qwen4_gpu_route_failure :: proc(
 		stage, layer, kind_name, pos, tokens, bad_count, len(ids), first_tok, first_slot,
 		ffn_bad, ffn_first_tok, ffn_first_dim, ffn_first_val,
 	)
+	qwen4_gpu_route_dump_stages(executor, stage, tokens)
+}
+
+@(private)
+QWEN4_ROUTE_DIAG_READBACK_BYTES :: u64(256 << 10)
+
+@(private)
+qwen4_gpu_route_dump_stages :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	stage: string,
+	tokens: int,
+) {
+	ctx := &executor.ctx
+	if ctx.device == nil || ctx.wait_error != .None || executor.weights == nil || tokens <= 0 {
+		return
+	}
+	cfg := &executor.weights.cfg
+	width := max(cfg.embedding_length, 0)
+	hidden := max(cfg.hc_count, 1) * width
+	gdn_dim := max(cfg.ssm_time_step_rank, 0) * max(cfg.ssm_state_size, 0)
+
+	Stage_Check :: struct {
+		name:      string,
+		buffer:    ^vk.Buffer,
+		max_elems: int,
+	}
+	checks: [7]Stage_Check
+	check_count := 0
+	if stage != "decode_graph" && executor.batch != nil {
+		batch := executor.batch
+		checks = {
+			{"res_hc", &batch.res_b, tokens * hidden},
+			{"attn_mixed", &batch.attn_mixed_b, tokens * width},
+			{"gdn_out", &batch.gdn_out_b, tokens * gdn_dim},
+			{"layer_out", &batch.layer_out_b, tokens * width},
+			{"buffers.output", &executor.buffers.output, width},
+			{"batch.moe_out_b", &batch.moe_out_b, tokens * max(cfg.expert_used_count, 1) * width},
+			{"ffn_mixed", &batch.ffn_mixed_b, tokens * width},
+		}
+		check_count = 7
+	} else {
+		tb := &executor.trunk_buffers
+		checks = {
+			{"res_hc", &tb.res_hc, tokens * hidden},
+			{"attn_mixed", &tb.attn_mixed, tokens * width},
+			{"gdn_out", &tb.gdn_out, tokens * gdn_dim},
+			{"layer_out", &tb.layer_out, tokens * width},
+			{"buffers.output", &executor.buffers.output, tokens * width},
+			{"ffn_mixed", &tb.ffn_mixed, tokens * width},
+			{},
+		}
+		check_count = 6
+	}
+
+	readback, rb_err := vk.create_buffer(ctx, QWEN4_ROUTE_DIAG_READBACK_BYTES, .Readback, {.TRANSFER_DST})
+	if rb_err != .None {
+		vk.trace_logf(ctx, "  route_diag readback alloc failed: %v", rb_err)
+		return
+	}
+	defer vk.destroy_buffer(ctx, &readback)
+
+	first_producer := ""
+	for item in checks[:check_count] {
+		buf := item.buffer
+		if buf == nil || buf.handle == 0 || buf.size < size_of(f32) {
+			vk.trace_logf(ctx, "  route_diag stage=%s unavailable", item.name)
+			continue
+		}
+		limit_bytes := readback.size
+		if item.max_elems > 0 {
+			limit_bytes = min(limit_bytes, u64(item.max_elems) * size_of(f32))
+		}
+		check_bytes := min(buf.size, limit_bytes)
+		check_bytes -= check_bytes % size_of(f32)
+		if check_bytes == 0 {
+			vk.trace_logf(ctx, "  route_diag stage=%s skipped (0 bytes)", item.name)
+			continue
+		}
+		if copy_err := qwen4_read_gdn_layer(ctx, buf, &readback, 0, check_bytes); copy_err != .None {
+			vk.trace_logf(ctx, "  route_diag stage=%s readback failed: %v", item.name, copy_err)
+			return
+		}
+		values := slice.from_ptr((^f32)(readback.mapped), int(check_bytes / size_of(f32)))
+		total_elems := buf.size / size_of(f32)
+		if index := qwen4_first_nonfinite(values); index >= 0 {
+			val := values[index]
+			bits := transmute(u32)val
+			if first_producer == "" {
+				first_producer = item.name
+			}
+			vk.trace_logf(
+				ctx,
+				"  route_diag stage=%s first_bad_index=%d val=%v bits=0x%08x (scanned %d/%d floats)",
+				item.name, index, val, bits, len(values), total_elems,
+			)
+		} else {
+			vk.trace_logf(
+				ctx,
+				"  route_diag stage=%s finite (scanned %d/%d floats)",
+				item.name, len(values), total_elems,
+			)
+		}
+	}
+	if first_producer != "" {
+		vk.trace_logf(ctx, "  route_diag first_nonfinite_stage=%s", first_producer)
+	}
 }
 
 @(private)
