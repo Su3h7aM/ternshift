@@ -685,7 +685,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			above_cutoff += key > cutoff ? 1 : 0;
 		}
 		let sr = pool_count_scan(u32x2 { above_cutoff, 0 }, lane, &group_counts);
-		emit_pool_tokens(&cs.qsa_scratch, &cs.token_list, &group_counts, lane, cutoff, select_count - sr.total.x, 0, 0, pool_count_t, pool_count_t, visible, cs.pc.kpool, score_base, list_base);
+		let ties = select_count > sr.total.x ? select_count - sr.total.x : 0;
+		emit_pool_tokens(&cs.qsa_scratch, &cs.token_list, &group_counts, lane, cutoff, ties, 0, 0, pool_count_t, pool_count_t, visible, cs.pc.kpool, score_base, list_base);
 		return;
 	}
 
@@ -722,7 +723,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let sr = pool_count_scan(u32x2 { above_cutoff, 0 }, lane, &group_counts);
 			thread if lane == 0 {
 				cs.qsa_scratch[state_base] = cutoff;
-				cs.qsa_scratch[state_base + 1] = cutoff == 0 ? 0 : (select_count - sr.total.x);
+				let ties = select_count > sr.total.x ? select_count - sr.total.x : 0;
+				cs.qsa_scratch[state_base + 1] = cutoff == 0 ? 0 : ties;
 			}
 			return;
 		}
@@ -751,11 +753,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		workgroup if head_base + 4 * groups > cs.pc.n_head || visible == 0 || !kv_f16 {
 			return;
 		}
-		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
+		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
 		let kv_head = (head_base * cs.pc.n_head_kv) / cs.pc.n_head;
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
 		let sparse = visible > cs.pc.top_k;
-		let attention_count = sparse ? cs.token_list[list_base] : visible;
+		let attention_count = sparse ? std::min(cs.token_list[list_base], max_count) : visible;
 		let first = split ? wg.id.z * QSA_DECODE_SPLIT_SIZE : 0;
 		let end = split ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
 		workgroup if first >= end {
@@ -822,9 +825,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let col = lane & 15;
 		let dim = wg.id.z * 64 + col * 4;
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
-		let count = visible > cs.pc.top_k ? cs.token_list[list_base] : visible;
+		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
+		let raw_count = visible > cs.pc.top_k ? cs.token_list[list_base] : visible;
+		let count = std::min(raw_count, max_count);
 		let splits = (count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
-		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1);
 		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
 		let peak = std::uint_bits_to_float(0xff800000);
 		let mass = 0.0;
@@ -875,7 +879,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		workgroup if head >= cs.pc.n_head || visible == 0 || (op != 4 && !kv_f16) {
 			return;
 		}
-		let max_splits = (std::min(cs.pc.seq_len, cs.pc.top_k + cs.pc.kpool - 1) + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
+		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
 		let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 		let cache_head_base = kv_head * cs.pc.head_dim;
 		let query_base = token * q_count + head * cs.pc.head_dim;
@@ -883,7 +888,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let gate_base = interleaved ? (query_read + cs.pc.head_dim) : query_base;
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
 		let sparse = visible > cs.pc.top_k;
-		let attention_count = sparse ? cs.token_list[list_base] : visible;
+		let attention_count = sparse ? std::min(cs.token_list[list_base], max_count) : visible;
 
 		workgroup if kv_f16 {
 			let pair0 = lane;

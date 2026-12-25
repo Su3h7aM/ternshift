@@ -310,6 +310,41 @@ transfer_stream_init :: proc(
 	return .None
 }
 
+// transfer_stream_acquire_slot_at returns the mapped host pointer for `slot`,
+// waiting on `transfer_timeline` only if that slot's previous copy is still in
+// flight on the transfer queue.
+transfer_stream_acquire_slot_at :: proc(
+	ctx: ^Compute_Context,
+	stream: ^Transfer_Stream,
+	slot: int,
+) -> (mapped: rawptr, err: Vk_Error) {
+	if !transfer_stream_active(stream) || ctx == nil {
+		return nil, .Device_Unsupported
+	}
+	if slot < 0 || slot >= stream.slot_count {
+		return nil, .Invalid_Buffer_Size
+	}
+	if err = submission_status(ctx); err != .None {
+		return
+	}
+	needed := stream.slot_values[slot]
+	if needed > 0 {
+		completed: u64
+		if result := vulkan.GetSemaphoreCounterValue(ctx.device, stream.transfer_timeline, &completed); result != .SUCCESS {
+			return nil, submission_wait_result(ctx, result, "SDMA staging poll", stream.slot_layers[slot])
+		}
+		if completed < needed {
+			if wait_err := wait_timeline_semaphore(ctx, stream.transfer_timeline, needed, "SDMA staging reuse", stream.slot_layers[slot]); wait_err != .None {
+				return nil, wait_err
+			}
+		}
+		metrics_cmd_retire(ctx, stream.commands[slot])
+		stream.slot_values[slot] = 0
+	}
+	mapped = mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(slot)*stream.slot_bytes))
+	return mapped, .None
+}
+
 // transfer_stream_acquire_slot returns the next staging slot and its mapped
 // host pointer, waiting on `transfer_timeline` only if that slot's previous
 // copy is still in flight on the transfer queue.
@@ -320,25 +355,11 @@ transfer_stream_acquire_slot :: proc(
 	if !transfer_stream_active(stream) || ctx == nil {
 		return 0, nil, .Device_Unsupported
 	}
-	if err = submission_status(ctx); err != .None {
-		return
-	}
 	slot = stream.next_slot
-	needed := stream.slot_values[slot]
-	if needed > 0 {
-		completed: u64
-		if result := vulkan.GetSemaphoreCounterValue(ctx.device, stream.transfer_timeline, &completed); result != .SUCCESS {
-			return 0, nil, submission_wait_result(ctx, result, "SDMA staging poll", stream.slot_layers[slot])
-		}
-		if completed < needed {
-			if wait_err := wait_timeline_semaphore(ctx, stream.transfer_timeline, needed, "SDMA staging reuse", stream.slot_layers[slot]); wait_err != .None {
-				return 0, nil, wait_err
-			}
-		}
-		metrics_cmd_retire(ctx, stream.commands[slot])
-		stream.slot_values[slot] = 0
+	mapped, err = transfer_stream_acquire_slot_at(ctx, stream, slot)
+	if err != .None {
+		return 0, nil, err
 	}
-	mapped = mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(slot)*stream.slot_bytes))
 	return slot, mapped, .None
 }
 
@@ -360,6 +381,9 @@ transfer_stream_submit :: proc(
 	   dst == nil || dst.handle == 0 || copy_bytes == 0 || copy_bytes > stream.slot_bytes ||
 	   dst_offset > dst.size || copy_bytes > dst.size-dst_offset || (dst_offset|copy_bytes)%4 != 0 {
 		return 0, .Invalid_Buffer_Size
+	}
+	if stream.slot_values[slot] != 0 || wait_compute_value > stream.compute_submitted {
+		return 0, .Command_Record_Failed
 	}
 	if err = submission_status(ctx); err != .None {
 		return

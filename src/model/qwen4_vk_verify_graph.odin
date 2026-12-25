@@ -46,6 +46,11 @@ Qwen4_Vk_Verify_Graph :: struct {
 	plan:            vk.Compute_Pipeline,
 	plan_set:        vulkan.DescriptorSet,
 	tokens:          int,
+	bind_width:      int,
+	bind_rec:        vulkan.Buffer,
+	bind_conv:       vulkan.Buffer,
+	bind_ple_conv:   vulkan.Buffer,
+	bind_ple_weight: vulkan.Buffer,
 	snap_rec:        vulkan.Buffer,
 	snap_conv:       vulkan.Buffer,
 	account_epoch:   u64,
@@ -498,16 +503,29 @@ qwen4_vk_verify_graph_run :: proc(
 	ctx := &executor.ctx
 	cfg := &executor.weights.cfg
 	top_k := cfg.expert_used_count
+	bind_rec := executor.trunk_bind.recurrent.handle
+	bind_conv := executor.trunk_bind.conv.handle
+	bind_ple_conv := executor.trunk_bind.ple_conv.handle
+	bind_ple_weight := executor.trunk_bind.ple_conv_weight.handle
+	bind_width := cfg.embedding_length
 	snap_rec := snap != nil ? snap.recurrent.handle : 0
 	snap_conv := snap != nil ? snap.conv.handle : 0
-	if graph.tokens != tokens || graph.snap_rec != snap_rec || graph.snap_conv != snap_conv {
+	shape_changed := graph.tokens != tokens || graph.bind_width != bind_width
+	bindings_changed := graph.bind_rec != bind_rec || graph.bind_conv != bind_conv ||
+		graph.bind_ple_conv != bind_ple_conv || graph.bind_ple_weight != bind_ple_weight
+	if shape_changed || bindings_changed || graph.snap_rec != snap_rec || graph.snap_conv != snap_conv {
 		for &slots in graph.layers {
 			slots.route_cached = false
-			if graph.tokens != tokens {
+			if shape_changed {
 				slots.experts_cached = false
 			}
 		}
 		graph.tokens = tokens
+		graph.bind_width = bind_width
+		graph.bind_rec = bind_rec
+		graph.bind_conv = bind_conv
+		graph.bind_ple_conv = bind_ple_conv
+		graph.bind_ple_weight = bind_ple_weight
 		graph.snap_rec = snap_rec
 		graph.snap_conv = snap_conv
 	}

@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:testing"
+import "vendor:vulkan"
 import tensor "../tensor"
 import vk "../vk"
 
@@ -707,4 +708,89 @@ test_qwen4_vk_decode_graph_pack_stream_targets_groups_by_chunk :: proc(t: ^testi
 	}
 	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 0), 2)
 	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 2), 3)
+}
+
+@(test)
+test_qwen4_vk_verify_graph_invalidates_on_bind_change :: proc(t: ^testing.T) {
+	blocks: [1]Qwen4_Block_Weights
+	weights := Qwen4_Weights{
+		cfg = {embedding_length = 64, expert_used_count = 1},
+		blocks = blocks[:],
+	}
+	layers: [1]Qwen4_Vk_Verify_Layer
+	layers[0] = {route_cached = true, experts_cached = true}
+	batch := Qwen4_Vk_Hybrid_Batch{
+		verify_graph = {
+			layers = layers[:],
+			ready = 1,
+			tokens = 2,
+			bind_width = 64,
+			bind_rec = 10,
+			bind_conv = 20,
+			bind_ple_conv = 30,
+			bind_ple_weight = 40,
+		},
+	}
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights,
+		batch = &batch,
+		ctx = {device_lost = true},
+		trunk_bind = {
+			recurrent = {handle = 99},
+			conv = {handle = 20},
+			ple_conv = {handle = 30},
+			ple_conv_weight = {handle = 40},
+		},
+	}
+	// Run fails during recording because device_lost=true, after invalidating stale route_cached.
+	_ = qwen4_vk_verify_graph_run(&executor, nil, 0, 2, nil)
+	testing.expect(t, !batch.verify_graph.layers[0].route_cached)
+	testing.expect(t, batch.verify_graph.layers[0].experts_cached)
+	testing.expect(t, batch.verify_graph.bind_rec == 99)
+
+	// Changing embedding_length also invalidates experts_cached.
+	batch.verify_graph.layers[0] = {route_cached = true, experts_cached = true}
+	weights.cfg.embedding_length = 128
+	_ = qwen4_vk_verify_graph_run(&executor, nil, 0, 2, nil)
+	testing.expect(t, !batch.verify_graph.layers[0].route_cached)
+	testing.expect(t, !batch.verify_graph.layers[0].experts_cached)
+	testing.expect_value(t, batch.verify_graph.bind_width, 128)
+}
+
+@(private = "file")
+test_waited_fences: [2]vulkan.Fence
+@(private = "file")
+test_waited_count: int
+
+@(test)
+test_qwen4_vk_decode_graph_wait_drains_in_flight_stream_experts :: proc(t: ^testing.T) {
+	layers: [1]Qwen4_Vk_Decode_Layer
+	layers[0].experts = {fence = 1, in_flight = true}
+	layers[0].stream_experts = {fence = 2, in_flight = true}
+	executor := Qwen4_Vk_Hybrid_Executor{
+		decode_graph = {
+			layers = layers[:],
+			pending = &layers[0].experts,
+			submitted = 1,
+		},
+	}
+	// Stub fence waits: record which fence handles were waited on so we prove
+	// stream_experts is waited explicitly when pending is not graph.tail.
+	test_waited_fences = {}
+	test_waited_count = 0
+	prev_wait := vulkan.WaitForFences
+	defer vulkan.WaitForFences = prev_wait
+	vulkan.WaitForFences = proc "system" (_: vulkan.Device, _: u32, pFences: [^]vulkan.Fence, _: b32, _: u64) -> vulkan.Result {
+		if test_waited_count < len(test_waited_fences) {
+			test_waited_fences[test_waited_count] = pFences[0]
+		}
+		test_waited_count += 1
+		return .SUCCESS
+	}
+	err := qwen4_vk_decode_graph_wait(&executor)
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, test_waited_count, 2)
+	testing.expect(t, test_waited_fences[0] == 1 && test_waited_fences[1] == 2)
+	testing.expect(t, !executor.decode_graph.layers[0].experts.in_flight)
+	testing.expect(t, !executor.decode_graph.layers[0].stream_experts.in_flight)
 }

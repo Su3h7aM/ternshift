@@ -43,7 +43,8 @@ fn main(cs: Bindings) with (d: std::Dispatch, wg: std::WorkGroup) {
 		has_cpu = cs.pc.batch_cpu != 0;
 	} else {
 		if cs.pc.flags_or_top_k == 2 {
-			routes = std::uint_bits_to_float(cs.routed_meta[cs.pc.experts_or_tokens]) as u32;
+			let raw_routes = std::uint_bits_to_float(cs.routed_meta[cs.pc.experts_or_tokens]);
+			routes = raw_routes > 0.0 ? std::min(raw_routes as u32, cs.pc.experts_or_tokens) : 0;
 			has_cpu = std::uint_bits_to_float(cs.routed_meta[cs.pc.experts_or_tokens + 1]) != 0.0;
 		}
 	}
