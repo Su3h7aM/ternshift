@@ -660,6 +660,12 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 	return .None
 }
 
+@(private)
+should_sync_submit :: proc(ctx: ^Compute_Context, phase: Submission_Phase) -> bool {
+	owner := submission_owner(ctx)
+	return owner.gpu_sync_submits || (owner.gpu_sync_prefill && (phase == .Split || phase == .Experts))
+}
+
 cmd_submit_reuse :: proc(
 	ctx: ^Compute_Context,
 	resources: ^Command_Resources,
@@ -734,7 +740,7 @@ cmd_submit_reuse :: proc(
 		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
 		resources.trace_first_pipeline, resources.trace_last_pipeline, resources.fence,
 	)
-	if submission_owner(ctx).gpu_sync_submits {
+	if should_sync_submit(ctx, resources.phase) {
 		err := cmd_wait_reuse(ctx, resources)
 		if err == .None && lead != nil {
 			trace_retire_submit(ctx, lead.trace_seq)
@@ -798,7 +804,7 @@ cmd_submit_reuse_chain :: proc(
 		last.trace_dispatches, last.trace_indirect_count, last.trace_workgroups,
 		last.trace_first_pipeline, last.trace_last_pipeline, last.fence,
 	)
-	if submission_owner(ctx).gpu_sync_submits {
+	if should_sync_submit(ctx, last.phase) {
 		return cmd_wait_reuse(ctx, last)
 	}
 	return .None
@@ -979,7 +985,7 @@ cmd_submit_reuse_sync :: proc(
 		resources.trace_dispatches, resources.trace_indirect_count, resources.trace_workgroups,
 		resources.trace_first_pipeline, resources.trace_last_pipeline, resources.fence,
 	)
-	if submission_owner(ctx).gpu_sync_submits {
+	if should_sync_submit(ctx, resources.phase) {
 		return cmd_wait_reuse(ctx, resources)
 	}
 	return .None

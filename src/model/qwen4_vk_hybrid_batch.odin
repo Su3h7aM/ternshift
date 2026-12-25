@@ -482,6 +482,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	grouped_sets:  [][3][2]vulkan.DescriptorSet,
 	// Keeps the per-bucket expert GEMMs (tests compare the two paths).
 	grouped_disabled: bool,
+	// Isolation toggle (TERNSHIFT_GEMM_DENSE64=1): selects 64-row Dense64 GEMM
+	// kernels instead of 128-row Dense kernels for dense projections.
+	gemm_dense64: bool,
 	gemv_m_pipes:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_fixed:    [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
@@ -1054,24 +1057,32 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 }
 
 @(private)
+qwen4_vk_hybrid_batch_gemm_row_tile :: proc(dense64: bool) -> int {
+	return dense64 ? 64 : 128
+}
+
+@(private)
+qwen4_vk_hybrid_batch_gemm_family :: proc(dense64: bool) -> string {
+	return dense64 ? "gemm64" : "gemm"
+}
+
+@(private)
 qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 ) -> Qwen4_Vk_Hybrid_Error {
-	entries := [7]struct {
-		kernel: Qwen4_Vk_Hybrid_Gemv,
-		name:   string,
-	}{
-		{Qwen4_Vk_Hybrid_Gemv.F32, "gemm_f32.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.BF16, "gemm_bf16.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.Q8_0, "gemm_q8_0.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.Q4_K, "gemm_q4_k.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.Q5_K, "gemm_q5_k.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.Q6_K, "gemm_q6_k.spv"},
-		{Qwen4_Vk_Hybrid_Gemv.IQ4_XS, "gemm_iq4_xs.spv"},
+	dense64_env, dense64_ok := os.lookup_env("TERNSHIFT_GEMM_DENSE64", context.temp_allocator)
+	batch.gemm_dense64 = dense64_ok && dense64_env == "1"
+	gemm_family := qwen4_vk_hybrid_batch_gemm_family(batch.gemm_dense64)
+	if batch.gemm_dense64 {
+		vk.trace_logf(&executor.ctx, "ternshift: [gpu-trace] TERNSHIFT_GEMM_DENSE64=1 (using 64-row Dense64 GEMM kernels)")
 	}
-	for entry in entries {
-		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(entry.kernel)], entry.name, 3, size_of(vk.Gemm_Params)); err != .None {
+	entries := [7]Qwen4_Vk_Hybrid_Gemv{
+		.F32, .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS,
+	}
+	for kernel in entries {
+		name := qwen4_matrix_shader(gemm_family, kernel)
+		if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[int(kernel)], name, 3, size_of(vk.Gemm_Params)); err != .None {
 			return err
 		}
 	}
@@ -1087,8 +1098,8 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		index := int(kernel)
 		last_result := executor.ctx.last_result
 		last_vk_error := executor.last_vk_error
-		if batch.gemm_pipes[index].pipeline == 0 && qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, grid_words) {
-			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[index], qwen4_matrix_shader("gemm", kernel), 3, size_of(vk.Gemm_Params))
+		if batch.gemm_pipes[index].pipeline == 0 && qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, grid_words, routed = batch.gemm_dense64) {
+			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_pipes[index], qwen4_matrix_shader(gemm_family, kernel), 3, size_of(vk.Gemm_Params))
 		}
 		if kernel != .Q8_0 && qwen4_vk_hybrid_batch_iq_tiled_supported(&executor.ctx.caps, grid_words, routed = true) {
 			_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.indexed_pipes[index], qwen4_matrix_shader("gemm_indexed", kernel), 4, size_of(vk.Gemm_Params))
@@ -2617,7 +2628,7 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 		return .Invalid_Argument
 	}
 	pipeline := &batch.gemm_pipes[int(kernel)]
-	groups_x := u32(qwen4_vk_hybrid_batch_ceil(rows, 128))
+	groups_x := u32(qwen4_vk_hybrid_batch_ceil(rows, qwen4_vk_hybrid_batch_gemm_row_tile(batch.gemm_dense64)))
 	groups_y := u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS))
 	if cols%256 == 0 && tokens >= 6 && tokens <= 8 && batch.gemm8_pipes[int(kernel)].pipeline != 0 {
 		pipeline = &batch.gemm8_pipes[int(kernel)]
@@ -5973,6 +5984,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	mode: Qwen4_Vk_Hybrid_Batch_Mode,
 	moe: ^Qwen4_Vk_Hybrid_Batch_Moe,
 	combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
+	start_pos := -1,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
@@ -5996,7 +6008,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
 			if route_err == .Non_Finite_Logits {
 				stage_name := mode == .Prefill ? "prefill" : "verify_batch"
-				qwen4_gpu_route_failure(executor, stage_name, layer, -1, tokens, route_u32, &batch.ffn_read_b)
+				qwen4_gpu_route_failure(executor, stage_name, layer, start_pos, tokens, route_u32, &batch.ffn_read_b)
 			}
 			return route_err
 		}
@@ -6660,7 +6672,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		moe := next_moe
 		next_moe = {}
 		if layer > 0 {
-			qwen4_vk_hybrid_batch_moe_begin(executor, batch, layer-1, tokens_count, pool, mode, &moe, &combine) or_return
+			qwen4_vk_hybrid_batch_moe_begin(executor, batch, layer-1, tokens_count, pool, mode, &moe, &combine, start_pos) or_return
 			if mode == .Prefill {
 				qwen4_vk_hybrid_batch_moe_finish(executor, batch, layer-1, tokens_count, work_scratch, pool, mode, &moe) or_return
 				prefill_experts_pending = moe.experts_pending

@@ -162,6 +162,7 @@ Compute_Context :: struct {
 	submit_guard:                Submit_Guard,
 	gpu_trace:                   bool,
 	gpu_sync_submits:            bool,
+	gpu_sync_prefill:            bool,
 	gpu_sync_dispatches:         bool,
 	trace_file:                  ^os.File,
 	trace_ring:                  [SUBMIT_TRACE_CAPACITY]Submit_Trace_Entry,
@@ -232,9 +233,11 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	ctx.gpu_trace = ODIN_DEBUG || (trace_ok && trace_env == "1")
 	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
 	ctx.gpu_sync_submits = sync_ok && sync_env == "1"
+	sync_prefill_env, sync_prefill_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_PREFILL", context.temp_allocator)
+	ctx.gpu_sync_prefill = sync_prefill_ok && sync_prefill_env == "1"
 	sync_disp_env, sync_disp_ok := os.lookup_env("TERNSHIFT_VK_SYNC_DISPATCHES", context.temp_allocator)
 	ctx.gpu_sync_dispatches = sync_disp_ok && sync_disp_env == "1"
-	if ctx.gpu_sync_submits {
+	if ctx.gpu_sync_submits || ctx.gpu_sync_prefill {
 		ctx.gpu_trace = true
 	}
 	if trace_path, path_ok := os.lookup_env("TERNSHIFT_TRACE_FILE", context.temp_allocator); path_ok && len(trace_path) > 0 {
@@ -246,8 +249,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	if ctx.gpu_trace {
 		trace_logf(
 			ctx,
-			"Vulkan GPU trace enabled (flight_recorder=%d, sync_submits=%v, sync_dispatches=%v)",
-			SUBMIT_TRACE_CAPACITY, ctx.gpu_sync_submits, ctx.gpu_sync_dispatches,
+			"Vulkan GPU trace enabled (flight_recorder=%d, sync_submits=%v, sync_prefill=%v, sync_dispatches=%v)",
+			SUBMIT_TRACE_CAPACITY, ctx.gpu_sync_submits, ctx.gpu_sync_prefill, ctx.gpu_sync_dispatches,
 		)
 	}
 

@@ -301,3 +301,15 @@ test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 	)
 	testing.expectf(t, rows_256k >= 1 && rows_256k <= 12, "256K QSA slice_rows=%d", rows_256k)
 }
+
+@(test)
+test_qwen4_gemm_dense64_selection :: proc(t: ^testing.T) {
+	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_family(false), "gemm")
+	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_family(true), "gemm64")
+	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_row_tile(false), 128)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_row_tile(true), 64)
+	testing.expect_value(t, qwen4_matrix_shader(qwen4_vk_hybrid_batch_gemm_family(true), .Q8_0), "gemm64_q8_0.spv")
+	testing.expect_value(t, qwen4_matrix_shader(qwen4_vk_hybrid_batch_gemm_family(false), .Q8_0), "gemm_q8_0.spv")
+	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(true)), 32)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(false)), 16)
+}
