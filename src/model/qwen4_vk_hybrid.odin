@@ -2402,6 +2402,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		}
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.moe_input})
 	}
+	routed_swiglu_live := false
 	stride := executor.slot_stride
 	for first := 0; first < top_k; {
 		members: [QWEN4_VK_HYBRID_BATCH_SLOTS]int
@@ -2488,6 +2489,9 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		}
 		if first < top_k {
 			vk.cmd_barrier_compute(command)
+			routed_swiglu_live = false
+		} else {
+			routed_swiglu_live = true
 		}
 	}
 
@@ -2498,6 +2502,11 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 		shared_fused := layer_data.shared_fused_q8 && !shared_gate_lora && !shared_up_lora
 		executor.counters.expert_dispatches += 4 if shared_fused else 5
 		if shared_fused {
+			if routed_swiglu_live {
+				// Routed down projections read expert_swiglu; finish them before
+				// the fused shared gate+up overwrites it at offset 0.
+				vk.cmd_barrier_compute(command)
+			}
 			if fused_err := qwen4_vk_hybrid_dispatch_shared_gate_up(executor, command, layer); fused_err != .None {
 				return fused_err
 			}
