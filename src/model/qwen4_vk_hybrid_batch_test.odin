@@ -2753,7 +2753,7 @@ test_qwen4_batch_quantized_mat_dispatch :: proc(t: ^testing.T) {
 	batch: Qwen4_Vk_Hybrid_Batch
 	kernels := [?]Qwen4_Vk_Hybrid_Gemv{.Q8_0, .BF16, .IQ4_XS, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_K, .Q3_K, .IQ4_NL, .F16}
 	for kernel in kernels {
-		testing.expect_value(t, VK_GEMV_M_SHADERS[kernel].variable, qwen4_matrix_shader("qwen4_gemv_m", kernel))
+		testing.expect_value(t, VK_GEMV_M_SHADERS[kernel].variable, qwen4_matrix_shader("gemv_m", kernel))
 		batch.gemv_m_pipes[kernel].pipeline = 1
 		testing.expect(t, !qwen4_vk_hybrid_batch_gemv_m_capable(&batch, kernel, 2047, 2))
 		testing.expect_value(t, qwen4_vk_hybrid_batch_use_batched_mat(&batch, kernel, 2048, 1), false)

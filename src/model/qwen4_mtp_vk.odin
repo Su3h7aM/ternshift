@@ -1612,7 +1612,7 @@ qwen4_mtp_vk_shortlist_shader :: proc(dtype: tensor.DType) -> string {
 @(private)
 qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_Error {
 	names := [?]string{
-		"lfm3_gemv_m_q5_k.spv",
+		"gemv_m_q5_k.spv",
 		"hc.spv",
 		"hc_fused.spv",
 		"attn_qsa.spv",
@@ -1624,7 +1624,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"norm_dual_embedding.spv",
 		"moe_route_resident.spv",
 		"argmax_finish.spv",
-		"lfm3_gemv_m_q4_k.spv",
+		"gemv_m_q4_k.spv",
 	}
 	bindings := [len(names)]int{3, 9, 9, 16, 3, 6, 4, 2, 3, 5, 6, 3, 3}
 	push := [len(names)]u32{
@@ -1683,7 +1683,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		needed += {view.dtype}
 	}
 	for dtype in needed {
-		name := "qwen4_gemv_f32.spv" if dtype == .F32 else qwen4_matrix_shader("gemv", dtype)
+		name := "gemv_f32.spv" if dtype == .F32 else qwen4_matrix_shader("gemv", dtype)
 		mtp_load_matrix(state, &state.pipes.gemv[int(dtype)], name, 3, size_of(Qwen4_Vk_Hybrid_Gemv_Params)) or_return
 	}
 	return .None

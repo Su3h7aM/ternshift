@@ -1226,10 +1226,10 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		}
 	}
 	spec_names := #partial [Qwen4_Vk_Hybrid_Gemv]string{
-		.F32  = "qwen4_gemv_m_f32.spv",
-		.BF16 = "qwen4_gemv_m_bf16_lds.spv",
-		.Q8_0 = "qwen4_gemv_m_q8_0_lds.spv",
-		.Q6_K = "qwen4_gemv_m_q6_k_lds.spv",
+		.F32  = "gemv_m_f32.spv",
+		.BF16 = "gemv_m_bf16_lds.spv",
+		.Q8_0 = "gemv_m_q8_0_lds.spv",
+		.Q6_K = "gemv_m_q6_k_lds.spv",
 	}
 	for name, kernel in spec_names {
 		if name == "" {
@@ -1246,7 +1246,7 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 	_ = qwen4_vk_hybrid_create_pipeline(
 		executor,
 		&batch.gemv_m_q8_small,
-		"qwen4_gemv_m_q8_0_small.spv",
+		"gemv_m_q8_0_small.spv",
 		3,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 	)

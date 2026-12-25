@@ -10,12 +10,8 @@ Vk_Gemv_M_Shaders :: struct {
 
 @(private)
 vk_gemv_m_shaders :: proc "contextless" ($format: string) -> Vk_Gemv_M_Shaders {
-	name := "qwen4_gemv_m_" + format + ".spv"
-	when format == "q4_k" || format == "q5_k" || format == "q6_k" {
-		name = "lfm3_gemv_m_" + format + ".spv"
-	}
 	return {
-		variable = name,
+		variable = "gemv_m_" + format + ".spv",
 		fixed = {
 			"gemv_" + format + "_m2.spv", "gemv_" + format + "_m3.spv",
 			"gemv_" + format + "_m4.spv", "gemv_" + format + "_m5.spv",

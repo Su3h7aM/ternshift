@@ -1,6 +1,7 @@
 package model
 
 import "core:fmt"
+import "core:math"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -951,4 +952,164 @@ test_lfm3_vk_lora_quantized_operand_validation :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(failure, "whole Q8_0 blocks"), failure)
 		delete(failure)
 	}
+}
+
+// Regression: when tokens > 1 && tokens % 8 == 1 (here tokens = 9), the last
+// token tile enters the `live == 1` branch of `lfm3_lora_{b,b_multi}`. Verify
+// token 0 is untouched by token 8's delta and token 8 receives its own delta
+// for both the single-target and batched B kernels.
+@(test)
+test_lfm3_vk_lora_b_tokens_9_tail_single :: proc(t: ^testing.T) {
+	m: Synthetic_Model
+	if !synthetic_open(t, &m) {
+		return
+	}
+	defer synthetic_close(&m)
+	ex: LFM3_Vk_Executor
+	if !lfm3_vk_parity_test_init(&ex, &m) {
+		return
+	}
+	defer lfm3_vk_destroy(&ex)
+	names: LFM3_Vk_LoRA_Test_Names
+	lfm3_vk_lora_test_bind_names(&names, &m)
+
+	TOKENS :: 9
+	ROWS :: SYNTHETIC_FF
+	COLS :: SYNTHETIC_EMBEDDING
+	RANK :: 4
+	KEYS :: [2]string{"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"}
+
+	ta: LFM3_Vk_LoRA_Test_Adapter
+	lfm3_vk_lora_test_init_adapter(&ta)
+	defer lfm3_vk_lora_test_destroy_adapter(&ta)
+	lfm3_vk_lora_test_add_pair(&ta, 0, "ffn_gate.weight", RANK, ROWS, COLS, 1.5, 211, .F16, .F16)
+	lfm3_vk_lora_test_add_pair(&ta, 0, "ffn_up.weight", RANK, ROWS, COLS, 1.5, 223, .F16, .F16)
+	if !lfm3_vk_lora_test_set(t, &ex, &ta.adapter, "tokens=9 F16") {
+		return
+	}
+	testing.expect(t, ex.pipes.lora_b[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 B pipeline")
+	testing.expect(t, ex.pipes.lora_b_multi[int(vk.LoRA_Delta_Format.F16)].pipeline != 0, "missing F16 batched B pipeline")
+
+	src_data := make([]f32, TOKENS*COLS)
+	defer delete(src_data)
+	forward_test_fill(src_data, 307)
+	// Give token 8 a distinctly larger magnitude so overwriting token 0 is unmistakable.
+	for &v in src_data[8*COLS:] {
+		v *= 5.0
+	}
+
+	src_buf, src_err := vk.create_buffer(&ex.ctx, u64(len(src_data)*size_of(f32)), .Host_Visible)
+	if !testing.expectf(t, src_err == .None, "src buffer: %s", vk.vk_error_string(src_err)) {
+		return
+	}
+	defer vk.destroy_buffer(&ex.ctx, &src_buf)
+	if err := vk.upload_bytes(&ex.ctx, &src_buf, slice.to_bytes(src_data)); !testing.expectf(t, err == .None, "upload src: %s", vk.vk_error_string(err)) {
+		return
+	}
+
+	base_dst := make([]f32, TOKENS*ROWS)
+	defer delete(base_dst)
+	for &v, i in base_dst {
+		v = f32((i%17)-8) * 0.1
+	}
+
+	check_target :: proc(t: ^testing.T, label: string, got, base, src: []f32, adapter: ^LoRA_Adapter, key: string) {
+		pair := adapter.pairs[key]
+		want := slice.clone(base)
+		defer delete(want)
+		lora_apply_pair(adapter, pair, want, src, TOKENS)
+		worst_tok0 := f32(0)
+		worst_tok8 := f32(0)
+		worst_all := f32(0)
+		tok8_delta := f32(0)
+		for tok in 0 ..< TOKENS {
+			for row in 0 ..< ROWS {
+				idx := tok*ROWS + row
+				err := math.abs(got[idx] - want[idx])
+				worst_all = math.max(worst_all, err)
+				if tok == 0 {
+					worst_tok0 = math.max(worst_tok0, err)
+				} else if tok == 8 {
+					worst_tok8 = math.max(worst_tok8, err)
+					tok8_delta = math.max(tok8_delta, math.abs(want[idx] - base[idx]))
+				}
+			}
+		}
+		testing.expectf(t, tok8_delta > 1e-4, "%s (%s): token 8 reference delta too small (%v)", label, key, tok8_delta)
+		testing.expectf(t, worst_tok0 <= 1e-4, "%s (%s): token 0 corrupted, max err %v", label, key, worst_tok0)
+		testing.expectf(t, worst_tok8 <= 1e-4, "%s (%s): token 8 missing/wrong delta, max err %v", label, key, worst_tok8)
+		testing.expectf(t, worst_all <= 1e-4, "%s (%s): max err across %d tokens: %v", label, key, TOKENS, worst_all)
+	}
+
+	// Single-target path (`lfm3_lora_b`).
+	dst_single, dst_single_err := vk.create_buffer(&ex.ctx, u64(len(base_dst)*size_of(f32)), .Readback)
+	if !testing.expectf(t, dst_single_err == .None, "dst_single buffer: %s", vk.vk_error_string(dst_single_err)) {
+		return
+	}
+	defer vk.destroy_buffer(&ex.ctx, &dst_single)
+	if err := vk.upload_bytes(&ex.ctx, &dst_single, slice.to_bytes(base_dst)); !testing.expectf(t, err == .None, "upload dst_single: %s", vk.vk_error_string(err)) {
+		return
+	}
+	command, cmd_err := vk.cmd_begin(&ex.ctx)
+	if !testing.expectf(t, cmd_err == .None, "begin single: %s", vk.vk_error_string(cmd_err)) {
+		return
+	}
+	if err := lfm3_vk_apply_lora_buffers(
+		&ex, &command, KEYS[0],
+		&src_buf, 0, COLS,
+		&dst_single, 0, ROWS,
+		TOKENS,
+	); !testing.expectf(t, err == .None, "apply single: %s", lfm3_vk_error_string(err)) {
+		vk.cmd_cancel(&command)
+		return
+	}
+	if err := vk.cmd_end_and_submit(&command); !testing.expectf(t, err == .None, "submit single: %s", vk.vk_error_string(err)) {
+		return
+	}
+	got_single := make([]f32, TOKENS*ROWS)
+	defer delete(got_single)
+	if err := vk.download_bytes(&ex.ctx, &dst_single, slice.to_bytes(got_single)); !testing.expectf(t, err == .None, "download single: %s", vk.vk_error_string(err)) {
+		return
+	}
+	check_target(t, "b", got_single, base_dst, src_data, &ta.adapter, KEYS[0])
+
+	// Multi-target path (`lfm3_lora_b_multi`).
+	multi_dst := make([]f32, 2*TOKENS*ROWS)
+	defer delete(multi_dst)
+	copy(multi_dst[:TOKENS*ROWS], base_dst)
+	copy(multi_dst[TOKENS*ROWS:], base_dst)
+	dst_multi, dst_multi_err := vk.create_buffer(&ex.ctx, u64(len(multi_dst)*size_of(f32)), .Readback)
+	if !testing.expectf(t, dst_multi_err == .None, "dst_multi buffer: %s", vk.vk_error_string(dst_multi_err)) {
+		return
+	}
+	defer vk.destroy_buffer(&ex.ctx, &dst_multi)
+	if err := vk.upload_bytes(&ex.ctx, &dst_multi, slice.to_bytes(multi_dst)); !testing.expectf(t, err == .None, "upload dst_multi: %s", vk.vk_error_string(err)) {
+		return
+	}
+	target_stride_bytes := u64(TOKENS*ROWS*size_of(f32))
+	items := [2]LFM3_Vk_LoRA_Item{
+		{name = KEYS[0], src_buf = &src_buf, src_offset = 0, src_stride = COLS, dst_buf = &dst_multi, dst_offset = 0, dst_stride = ROWS, tokens = TOKENS},
+		{name = KEYS[1], src_buf = &src_buf, src_offset = 0, src_stride = COLS, dst_buf = &dst_multi, dst_offset = target_stride_bytes, dst_stride = ROWS, tokens = TOKENS},
+	}
+	command, cmd_err = vk.cmd_begin(&ex.ctx)
+	if !testing.expectf(t, cmd_err == .None, "begin multi: %s", vk.vk_error_string(cmd_err)) {
+		return
+	}
+	if err := lfm3_vk_apply_lora_batch(&ex, &command, items[:]); !testing.expectf(t, err == .None, "apply multi: %s", lfm3_vk_error_string(err)) {
+		vk.cmd_cancel(&command)
+		return
+	}
+	if err := vk.cmd_end_and_submit(&command); !testing.expectf(t, err == .None, "submit multi: %s", vk.vk_error_string(err)) {
+		return
+	}
+	got_multi := make([]f32, 2*TOKENS*ROWS)
+	defer delete(got_multi)
+	if err := vk.download_bytes(&ex.ctx, &dst_multi, slice.to_bytes(got_multi)); !testing.expectf(t, err == .None, "download multi: %s", vk.vk_error_string(err)) {
+		return
+	}
+	check_target(t, "b_multi[0]", got_multi[:TOKENS*ROWS], base_dst, src_data, &ta.adapter, KEYS[0])
+	check_target(t, "b_multi[1]", got_multi[TOKENS*ROWS:], base_dst, src_data, &ta.adapter, KEYS[1])
+
+	// End-to-end forward parity at tokens = 9.
+	lfm3_vk_lora_test_compare(t, &m, &ex, &ta.adapter, SYNTHETIC_TOKENS[:TOKENS], "tokens=9 prefill")
 }

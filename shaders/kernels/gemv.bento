@@ -138,6 +138,9 @@ fn run_multi_fused(
 	let out_base = pc.arg2;
 	let history: u32 = 0;
 	const if OP == .Conv {
+		workgroup if pc.arg3 == 0 {
+			return;
+		}
 		x_base = 0;
 		out_base = 0;
 		history = pc.arg3 - 1;
@@ -150,7 +153,7 @@ fn run_multi_fused(
 	}
 	let row = std::min(row_base, n - 1);
 	let next = std::min(row_base + 1, n - 1);
-	let live_cols = std::min(COLS, n);
+	let live_cols = COLS;
 	let sums: matvec_core::MultiCols;
 	const if OP == .Conv {
 		let rows = u32x4 { row, row + n, row + 2 * n, row + 2 * n };
@@ -233,6 +236,11 @@ fn run_multi_lds(
 	let k = pc.k;
 	workgroup if n == 0 {
 		return;
+	}
+	const if GemvSpec.Op == .Conv {
+		workgroup if pc.arg3 == 0 {
+			return;
+		}
 	}
 	matvec_core::init_grid(grid, lane, 64, FMT);
 	let group = wg.id.x + wg.id.y * wg.count.x;
@@ -497,6 +505,11 @@ fn run_m1(
 	workgroup if n == 0 {
 		return;
 	}
+	const if GemvSpec.Op == .Conv {
+		workgroup if pc.arg3 == 0 {
+			return;
+		}
+	}
 	matvec_core::init_grid(grid, lane, 64, FMT);
 
 	let log2: u32 = 6;
@@ -643,21 +656,65 @@ fn run_m1(
 	}
 }
 
-fn dispatch_multi_lds(
+fn dispatch_multi_cols(
 	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
 	output_data: &storage [array; _]f32, aux: &storage [array; _]u32,
-	grid: &workgroup [array; const GRID_LEN]u32,
+	filter: &storage [array; _]f32, conv_inputs: &storage [array; _]f32, conv_history: &storage [array; _]u32,
+	const COLS: u32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if GemvSpec.Op == .GateUp && GemvSpec.Geometry != .Rows16 {
+		const if COLS == 0 {
+			run_multi_fused(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, .GateUp, 5);
+		} else {
+			run_multi_fused(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, .GateUp, COLS);
+		}
+	} else const if GemvSpec.Op == .Conv {
+		const if COLS == 0 {
+			run_multi_fused(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, .Conv, 5);
+		} else {
+			run_multi_fused(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, .Conv, COLS);
+		}
+	} else const if GemvSpec.Geometry == .Rows16 {
+		let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
+		run_multi_lds(pc, weights, input_data, output_data, aux, &grid, FORMAT, FORMAT_BYTES, COLS, GemvSpec.Op);
+	} else const if FORMAT == .Q4_K || FORMAT == .Q5_K || FORMAT == .Q6_K {
+		run_multi_k_dense(pc, weights, input_data, output_data, FORMAT, FORMAT_BYTES, COLS);
+	} else const if FORMAT == .Q8_0 {
+		const if GemvSpec.Geometry == .Rows1 {
+			run_multi_q8_0(pc, weights, input_data, output_data, 0, .Rows1);
+		} else const if GemvSpec.Geometry == .Rows4 {
+			run_multi_q8_0(pc, weights, input_data, output_data, 0, .Rows4);
+		} else {
+			run_multi_q8_0(pc, weights, input_data, output_data, COLS, .Row4);
+		}
+	} else const if FORMAT == .IQ4_XS {
+		run_multi_iq4_xs(pc, weights, input_data, output_data, COLS);
+	} else const if FORMAT == .IQ3_XXS || FORMAT == .IQ3_S || FORMAT == .IQ2_XXS || FORMAT == .IQ2_XS || FORMAT == .IQ2_S || FORMAT == .IQ1_S || FORMAT == .IQ1_M ||
+	                FORMAT == .Q4_0 || FORMAT == .Q4_1 || FORMAT == .Q5_0 || FORMAT == .Q5_1 || FORMAT == .Q2_K || FORMAT == .Q3_K || FORMAT == .IQ4_NL || FORMAT == .F16 ||
+	                FORMAT == .Q2_0 {
+		run_multi_grid(pc, weights, input_data, output_data, FORMAT, FORMAT_BYTES, COLS);
+	} else const if FORMAT == .BF16 {
+		run_multi_float(pc, weights, input_data, output_data, .BF16, COLS);
+	} else {
+		run_multi_float(pc, weights, input_data, output_data, .F32, COLS);
+	}
+}
+
+fn dispatch_multi_cols_by_spec(
+	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32, aux: &storage [array; _]u32,
+	filter: &storage [array; _]f32, conv_inputs: &storage [array; _]f32, conv_history: &storage [array; _]u32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if GemvSpec.Columns == .M2 {
-		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 2, GemvSpec.Op);
+		dispatch_multi_cols(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, 2);
 	} else const if GemvSpec.Columns == .M3 {
-		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 3, GemvSpec.Op);
+		dispatch_multi_cols(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, 3);
 	} else const if GemvSpec.Columns == .M4 {
-		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 4, GemvSpec.Op);
+		dispatch_multi_cols(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, 4);
 	} else const if GemvSpec.Columns == .M5 {
-		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 5, GemvSpec.Op);
+		dispatch_multi_cols(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, 5);
 	} else {
-		run_multi_lds(pc, weights, input_data, output_data, aux, grid, FORMAT, FORMAT_BYTES, 0, GemvSpec.Op);
+		dispatch_multi_cols(pc, weights, input_data, output_data, aux, filter, conv_inputs, conv_history, 0);
 	}
 }
 
@@ -672,135 +729,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		} else {
 			run_m1(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
 		}
-	} else const if GemvSpec.Op == .GateUp && GemvSpec.Geometry != .Rows16 {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 4);
-		} else {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights, .GateUp, 5);
-		}
 	} else const if GemvSpec.Op == .Conv {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 4);
-		} else {
-			run_multi_fused(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history, .Conv, 5);
-		}
-	} else const if GemvSpec.Geometry == .Rows16 {
-		let grid: workgroup [array; FORMAT == .PTQ1_S ? 20 : (FORMAT == .IQ4_NL || FORMAT == .NVFP4 || FORMAT == .MXFP4 ? 16 : FORMAT_GRID)]u32;
-		const if GemvSpec.Op == .GateUp {
-			dispatch_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &grid);
-		} else {
-			dispatch_multi_lds(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &grid);
-		}
-	} else const if FORMAT == .Q4_K {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 5);
-		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q4_K, quant_decode::Q4K_BLOCK_BYTES, 0);
-		}
-	} else const if FORMAT == .Q5_K {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 5);
-		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q5_K, quant_decode::Q5K_BLOCK_BYTES, 0);
-		}
-	} else const if FORMAT == .Q6_K {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 5);
-		} else {
-			run_multi_k_dense(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .Q6_K, quant_decode::Q6K_BLOCK_BYTES, 0);
-		}
-	} else const if FORMAT == .Q8_0 {
-		const if GemvSpec.Geometry == .Rows1 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0, .Rows1);
-		} else const if GemvSpec.Geometry == .Rows4 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0, .Rows4);
-		} else const if GemvSpec.Columns == .M2 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 2, .Row4);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 3, .Row4);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 4, .Row4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 5, .Row4);
-		} else {
-			run_multi_q8_0(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0, .Row4);
-		}
-	} else const if FORMAT == .IQ4_XS {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 5);
-		} else {
-			run_multi_iq4_xs(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, 0);
-		}
-	} else const if FORMAT == .IQ3_XXS || FORMAT == .IQ3_S || FORMAT == .IQ2_XXS || FORMAT == .IQ2_XS || FORMAT == .IQ2_S || FORMAT == .IQ1_S || FORMAT == .IQ1_M ||
-	                FORMAT == .Q4_0 || FORMAT == .Q4_1 || FORMAT == .Q5_0 || FORMAT == .Q5_1 || FORMAT == .Q2_K || FORMAT == .Q3_K || FORMAT == .IQ4_NL || FORMAT == .F16 ||
-	                FORMAT == .Q2_0 {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 5);
-		} else {
-			run_multi_grid(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, FORMAT, FORMAT_BYTES, 0);
-		}
-	} else const if FORMAT == .BF16 {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 5);
-		} else {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .BF16, 0);
-		}
+		dispatch_multi_cols_by_spec(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.conv_filter, &cs.conv_inputs, &cs.conv_history);
+	} else const if GemvSpec.Op == .GateUp {
+		dispatch_multi_cols_by_spec(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.aux, &cs.output_data, &cs.output_data, &cs.weights);
 	} else {
-		const if GemvSpec.Columns == .M2 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .F32, 2);
-		} else const if GemvSpec.Columns == .M3 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .F32, 3);
-		} else const if GemvSpec.Columns == .M4 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .F32, 4);
-		} else const if GemvSpec.Columns == .M5 {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .F32, 5);
-		} else {
-			run_multi_float(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, .F32, 0);
-		}
+		dispatch_multi_cols_by_spec(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, &cs.weights, &cs.output_data, &cs.output_data, &cs.weights);
 	}
 }
 

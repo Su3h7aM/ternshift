@@ -6,8 +6,8 @@ for format in "${QUANT_FORMATS[@]}"; do
 done
 
 link_gemm() {
-  local name="$1" format="$2" mode="$3" header="$4"
-  link_spv "$name.spv" --feature="GemmSpec.Mode=$mode" \
+  local name="$1" format="$2" mode="$3" header="$4" entry="${5:-main}"
+  link_spv "$name.spv" --entry="$entry" --feature="GemmSpec.Mode=$mode" \
     --feature="gemm_core::GemmStage.Header=$header" \
     --feature="subgroups::SubgroupSpec.Mode=Portable" \
     "$SBC_DIR/gemm_${format,,}.sbc" "$SBC_DIR/gemm_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
@@ -35,9 +35,7 @@ for format in "${QUANT_FORMATS[@]}"; do
   case "$format" in
     Q4_K|Q5_K|Q6_K|Q4_0|Q8_0) header_stage=Block ;;
   esac
-  link_spv_variants "gemm_gate_up_${lower}" --entry=main_gate_up \
-    --feature="GemmSpec.Mode=Dense" --feature="gemm_core::GemmStage.Header=$header_stage" \
-    "$SBC_DIR/gemm_${lower}.sbc" "$SBC_DIR/gemm_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
+  link_gemm "gemm_gate_up_${lower}" "$format" Dense "$header_stage" main_gate_up
   link_spv_variants "gemm16_gate_up_${lower}" --entry=main_small16_gate_up \
     --feature="GemmSpec.Mode=Dense" --feature="gemm_core::GemmStage.Header=Block" \
     "$SBC_DIR/gemm_${lower}.sbc" "$SBC_DIR/gemm_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"

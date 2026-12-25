@@ -41,9 +41,7 @@ fn reduce_subrow(
 	let total = subgroups::reduce_vec4_subrow(
 		f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch,
 	);
-	const if subgroups::SubgroupSpec.Mode != .Native {
-		subgroups::wg_barrier();
-	}
+	subgroups::subrow_reuse_barrier(lanes);
 	return total;
 }
 
@@ -58,10 +56,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let lane = wg.thread.id.x;
 	let n = cs.pc.d_inner;
 	let k = cs.pc.k;
-	workgroup if n == 0 || k == 0 {
+	let lanes_log2 = cs.pc.lanes_per_row_log2 & 31;
+	workgroup if n == 0 || k == 0 || cs.pc.l_cache == 0 || lanes_log2 > 6 {
 		return;
 	}
-	let lanes_log2 = cs.pc.lanes_per_row_log2 & 31;
 	let lanes: u32 = 1 << lanes_log2;
 	let channels: u32 = 64 >> lanes_log2;
 	let group_channel = lane >> lanes_log2;

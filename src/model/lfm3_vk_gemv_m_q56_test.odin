@@ -121,7 +121,7 @@ gemv_m_q56_harness_begin :: proc(
 	}
 	h.pipeline = pipeline
 
-	format := "q5_k" if shader_name == "lfm3_gemv_m_q5_k.spv" else "q6_k"
+	format := "q5_k" if shader_name == "gemv_m_q5_k.spv" else "q6_k"
 	for width in 2 ..= GEMV_M_Q56_MAX {
 		buffer: [64]u8
 		name := fmt.bprintf(buffer[:], "gemv_%s_m%d.spv", format, width)
@@ -281,9 +281,9 @@ gemv_m_q56_kind_name :: proc(kind: Gemv_M_Q56_Kind) -> string {
 gemv_m_q56_kind_shader :: proc(kind: Gemv_M_Q56_Kind) -> string {
 	switch kind {
 	case .Q5_K:
-		return "lfm3_gemv_m_q5_k.spv"
+		return "gemv_m_q5_k.spv"
 	case .Q6_K:
-		return "lfm3_gemv_m_q6_k.spv"
+		return "gemv_m_q6_k.spv"
 	}
 	return ""
 }

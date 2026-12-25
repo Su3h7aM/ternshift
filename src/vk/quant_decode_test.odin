@@ -29,7 +29,7 @@ QUANT_DECODE_FORMATS :: [14]Quant_Decode_Format_Spec{
 	{"IQ2_XS",   74, 1024, "gemv_iq2_xs.spv",   "gemm_iq2_xs.spv"},
 	{"IQ4_XS",  136,   16, "gemv_iq4_xs.spv",   "gemm_iq4_xs.spv"},
 	{"BF16",     64,    1, "gemv_bf16.spv",     "gemm_bf16.spv"},
-	{"F32",     128,    1, "qwen4_gemv_f32.spv", ""},
+	{"F32",     128,    1, "gemv_f32.spv", ""},
 	{"IQ1_M",    56, 1024, "gemv_iq1_m.spv",    "gemm_iq1_m.spv"},
 	{"IQ1_S",    50, 1024, "gemv_iq1_s.spv",    "gemm_iq1_s.spv"},
 }

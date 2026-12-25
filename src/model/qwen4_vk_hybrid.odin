@@ -4533,7 +4533,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		}
 		name := qwen4_matrix_shader("gemv", kernel)
 		if kernel == .F32 {
-			name = "qwen4_gemv_f32.spv"
+			name = "gemv_f32.spv"
 		}
 		if err := qwen4_vk_hybrid_create_pipeline(
 			executor,

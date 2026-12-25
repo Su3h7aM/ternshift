@@ -96,7 +96,7 @@ gemv_m_harness_begin :: proc(
 	y_floats: int,
 ) -> bool {
 	h.ctx = ctx
-	shader, shader_err := vk.load_shader("lfm3_gemv_m_q4_k.spv", ctx = ctx)
+	shader, shader_err := vk.load_shader("gemv_m_q4_k.spv", ctx = ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping device test: %s; run `mise run shaders` first",

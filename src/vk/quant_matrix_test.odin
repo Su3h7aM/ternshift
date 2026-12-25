@@ -202,7 +202,7 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 			gemv.reserved[0] = tokens
 			matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s_m%d.spv", name, tokens), &weight_buffer, &input,
 				&gemv, size_of(gemv), (rows+3)/4, products[:])
-			matrix_test_dispatch(t, &ctx, fmt.tprintf("qwen4_gemv_m_%s.spv", name), &weight_buffer, &input,
+			matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_m_%s.spv", name), &weight_buffer, &input,
 				&gemv, size_of(gemv), (rows+3)/4, products[:])
 			if dtype == .Q2_0 {
 				// LDS-staged activations: 16 rows per workgroup, K a multiple of 256.

@@ -711,7 +711,7 @@ qwen4_f32_router_single_row_matches_cpu :: proc(t: ^testing.T) {
 		weights[(row+1)*k-1] = 0.25
 	}
 	params := Qwen4_GEMV_F32_Params{output_offset = 5, silu_rows = 7, single_row = 1}
-	shaders := [?]string{"qwen4_gemv_f32.spv", "qwen4_gemv_f32_portable.spv"}
+	shaders := [?]string{"gemv_f32.spv", "gemv_f32_portable.spv"}
 	for shader in shaders {
 		pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 3, u32(size_of(params)))
 		if !ok {
@@ -850,7 +850,7 @@ qwen4_f32_gemv_matches_cpu_and_reaches_rx580_bandwidth :: proc(t: ^testing.T) {
 	pipeline, pipeline_ok := qwen4_pipeline_create(
 		t,
 		&ctx,
-		"qwen4_gemv_f32.spv",
+		"gemv_f32.spv",
 		3,
 		u32(size_of(Qwen4_GEMV_F32_Params)),
 	)

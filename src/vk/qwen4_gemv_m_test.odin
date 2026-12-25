@@ -40,7 +40,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 		shader_name: string
 		switch shape.format {
 		case .Q8_0:
-			shader_name = "qwen4_gemv_m_q8_0.spv"
+			shader_name = "gemv_m_q8_0.spv"
 			weights := make([]quant.Block_Q8_0, ROWS*cols/quant.QK8_0)
 			defer delete(weights)
 			for &block, index in weights {
@@ -54,7 +54,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = qwen4_gpu_q8_bytes(t, weights)
 		case .BF16:
-			shader_name = "qwen4_gemv_m_bf16.spv"
+			shader_name = "gemv_m_bf16.spv"
 			weights := make([]u16, ROWS*cols)
 			defer delete(weights)
 			qwen4_fill_bf16_weights(weights)
@@ -63,7 +63,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .IQ4_XS:
-			shader_name = "qwen4_gemv_m_iq4_xs.spv"
+			shader_name = "gemv_m_iq4_xs.spv"
 			weights := make([]quant.Block_IQ4_XS, ROWS*cols/quant.QK_K)
 			defer delete(weights)
 			qwen4_gemm_iq4_xs_fill_weights(weights)
@@ -72,7 +72,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .Q6_K:
-			shader_name = "lfm3_gemv_m_q6_k.spv"
+			shader_name = "gemv_m_q6_k.spv"
 			weights := make([]quant.Block_Q6_K, ROWS*cols/quant.QK_K)
 			defer delete(weights)
 			fill_gemv_q6(weights)
@@ -81,7 +81,7 @@ qwen4_gemv_m_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .F32:
-			shader_name = "qwen4_gemv_m_f32.spv"
+			shader_name = "gemv_m_f32.spv"
 			weights := make([]f32, ROWS*cols)
 			defer delete(weights)
 			qwen4_gemv_m_f32_fixture(weights, x[INPUT_OFFSET:], want, ROWS, cols)
@@ -229,7 +229,7 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 		shader_name: string
 		switch shape.format {
 		case .Q8_0_LDS, .Q8_0_Small:
-			shader_name = shape.format == .Q8_0_LDS ? "qwen4_gemv_m_q8_0_lds.spv" : "qwen4_gemv_m_q8_0_small.spv"
+			shader_name = shape.format == .Q8_0_LDS ? "gemv_m_q8_0_lds.spv" : "gemv_m_q8_0_small.spv"
 			weights := make([]quant.Block_Q8_0, ROWS*cols/quant.QK8_0)
 			defer delete(weights)
 			for &block, index in weights {
@@ -243,7 +243,7 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = qwen4_gpu_q8_bytes(t, weights)
 		case .BF16:
-			shader_name = "qwen4_gemv_m_bf16_lds.spv"
+			shader_name = "gemv_m_bf16_lds.spv"
 			weights := make([]u16, ROWS*cols)
 			defer delete(weights)
 			qwen4_fill_bf16_weights(weights)
@@ -252,7 +252,7 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .Q6_K:
-			shader_name = "qwen4_gemv_m_q6_k_lds.spv"
+			shader_name = "gemv_m_q6_k_lds.spv"
 			weights := make([]quant.Block_Q6_K, ROWS*cols/quant.QK_K)
 			defer delete(weights)
 			fill_gemv_q6(weights)
@@ -261,7 +261,7 @@ qwen4_gemv_m_lds_matches_cpu :: proc(t: ^testing.T) {
 			}
 			bytes = slice.clone(slice.to_bytes(weights))
 		case .F32:
-			shader_name = "qwen4_gemv_m_f32.spv"
+			shader_name = "gemv_m_f32.spv"
 			weights := make([]f32, ROWS*cols)
 			defer delete(weights)
 			qwen4_gemv_m_f32_fixture(weights, x[INPUT_OFFSET:], want, ROWS, cols)
@@ -374,14 +374,14 @@ qwen4_gemv_m_iq_generic_matches_cpu :: proc(t: ^testing.T) {
 		dyn:          string,
 	}
 	shapes := [8]Shape{
-		{"IQ3_XXS", 3, 512, {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"}, "qwen4_gemv_m_iq3_xxs.spv"},
-		{"IQ3_XXS", 6, 2048, {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"}, "qwen4_gemv_m_iq3_xxs.spv"},
-		{"IQ3_S", 3, 256, {"gemv_iq3_s_m2.spv", "gemv_iq3_s_m3.spv", "gemv_iq3_s_m4.spv", "gemv_iq3_s_m5.spv"}, "qwen4_gemv_m_iq3_s.spv"},
-		{"IQ2_XXS", 4, 768, {"gemv_iq2_xxs_m2.spv", "gemv_iq2_xxs_m3.spv", "gemv_iq2_xxs_m4.spv", "gemv_iq2_xxs_m5.spv"}, "qwen4_gemv_m_iq2_xxs.spv"},
-		{"IQ2_XS", 5, 1024, {"gemv_iq2_xs_m2.spv", "gemv_iq2_xs_m3.spv", "gemv_iq2_xs_m4.spv", "gemv_iq2_xs_m5.spv"}, "qwen4_gemv_m_iq2_xs.spv"},
-		{"IQ2_S", 6, 2048, {"gemv_iq2_s_m2.spv", "gemv_iq2_s_m3.spv", "gemv_iq2_s_m4.spv", "gemv_iq2_s_m5.spv"}, "qwen4_gemv_m_iq2_s.spv"},
-		{"IQ1_S", 4, 512, {"gemv_iq1_s_m2.spv", "gemv_iq1_s_m3.spv", "gemv_iq1_s_m4.spv", "gemv_iq1_s_m5.spv"}, "qwen4_gemv_m_iq1_s.spv"},
-		{"IQ1_M", 3, 768, {"gemv_iq1_m_m2.spv", "gemv_iq1_m_m3.spv", "gemv_iq1_m_m4.spv", "gemv_iq1_m_m5.spv"}, "qwen4_gemv_m_iq1_m.spv"},
+		{"IQ3_XXS", 3, 512, {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"}, "gemv_m_iq3_xxs.spv"},
+		{"IQ3_XXS", 6, 2048, {"gemv_iq3_xxs_m2.spv", "gemv_iq3_xxs_m3.spv", "gemv_iq3_xxs_m4.spv", "gemv_iq3_xxs_m5.spv"}, "gemv_m_iq3_xxs.spv"},
+		{"IQ3_S", 3, 256, {"gemv_iq3_s_m2.spv", "gemv_iq3_s_m3.spv", "gemv_iq3_s_m4.spv", "gemv_iq3_s_m5.spv"}, "gemv_m_iq3_s.spv"},
+		{"IQ2_XXS", 4, 768, {"gemv_iq2_xxs_m2.spv", "gemv_iq2_xxs_m3.spv", "gemv_iq2_xxs_m4.spv", "gemv_iq2_xxs_m5.spv"}, "gemv_m_iq2_xxs.spv"},
+		{"IQ2_XS", 5, 1024, {"gemv_iq2_xs_m2.spv", "gemv_iq2_xs_m3.spv", "gemv_iq2_xs_m4.spv", "gemv_iq2_xs_m5.spv"}, "gemv_m_iq2_xs.spv"},
+		{"IQ2_S", 6, 2048, {"gemv_iq2_s_m2.spv", "gemv_iq2_s_m3.spv", "gemv_iq2_s_m4.spv", "gemv_iq2_s_m5.spv"}, "gemv_m_iq2_s.spv"},
+		{"IQ1_S", 4, 512, {"gemv_iq1_s_m2.spv", "gemv_iq1_s_m3.spv", "gemv_iq1_s_m4.spv", "gemv_iq1_s_m5.spv"}, "gemv_m_iq1_s.spv"},
+		{"IQ1_M", 3, 768, {"gemv_iq1_m_m2.spv", "gemv_iq1_m_m3.spv", "gemv_iq1_m_m4.spv", "gemv_iq1_m_m5.spv"}, "gemv_m_iq1_m.spv"},
 	}
 	for shape in shapes {
 		cols := shape.cols

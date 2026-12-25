@@ -3194,7 +3194,7 @@ test_qwen4_vk_hybrid_gdn_decode_parity :: proc(t: ^testing.T) {
 }
 
 // test_qwen4_vk_hybrid_gpu_router_parity verifies the exact F32 GPU router
-// (`qwen4_gemv_f32.spv` + `moe_route_single.spv`) matches the CPU F32 router
+// (`gemv_f32.spv` + `moe_route_single.spv`) matches the CPU F32 router
 // (`qwen4_router_cpu_route_batch`) on top-8 ids and renormalized weights at
 // Qwen4 dimensions (256 experts, width 2048). Skips cleanly without a Wave64 GPU.
 @(test)
@@ -3206,7 +3206,7 @@ test_qwen4_vk_hybrid_gpu_router_parity :: proc(t: ^testing.T) {
 	}
 	defer vk.vk_destroy(&ctx)
 
-	gemv_shader, gemv_shader_err := vk.load_shader("qwen4_gemv_f32.spv", ctx = &ctx)
+	gemv_shader, gemv_shader_err := vk.load_shader("gemv_f32.spv", ctx = &ctx)
 	if gemv_shader_err != .None {
 		fmt.printfln("skipping GPU router parity test: %v", gemv_shader_err)
 		return
@@ -3398,7 +3398,7 @@ test_qwen4_vk_gemv_fused_silu_parity :: proc(t: ^testing.T) {
 		tol:    f32,
 	}
 	cases := [?]Case{
-		{.F32, "qwen4_gemv_f32.spv", .F32, 1e-5},
+		{.F32, "gemv_f32.spv", .F32, 1e-5},
 		{.BF16, "gemv_bf16.spv", .BF16, 2e-2},
 		{.Q8_0, "gemv_q8_0.spv", .Q8_0, 2e-2},
 	}

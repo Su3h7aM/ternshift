@@ -50,7 +50,7 @@ fn store_split_rows(
 			subgroups::wg_barrier();
 		}
 	} else {
-		let partials: workgroup [array; 8][array; 6]f32;
+		let partials: workgroup [array; 32][array; 6]f32;
 		const for let row: u32 = 0; row < 6; row += 1 {
 			let live = true;
 			const if SplitGemvSpec.Rows == .R1 {
@@ -87,6 +87,7 @@ fn run(
 	const FMT: quant_decode::Format, const BLOCK_BYTES: u32, const VECTOR_K: b32,
 	const PORTABLE: b32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	workgroup if pc.n == 0 { return; }
 	matvec_core::init_grid(grid, wg.thread.id.x, 256, FMT);
 	let tid = wg.thread.id.x;
 	let wave = tid >> 6;

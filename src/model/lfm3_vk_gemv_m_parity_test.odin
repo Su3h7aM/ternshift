@@ -140,11 +140,11 @@ gemv_parity_plain_shader :: proc(kind: Gemv_Parity_Kind) -> string {
 gemv_parity_multi_shader :: proc(kind: Gemv_Parity_Kind) -> string {
 	switch kind {
 	case .Q4_K:
-		return "lfm3_gemv_m_q4_k.spv"
+		return "gemv_m_q4_k.spv"
 	case .Q5_K:
-		return "lfm3_gemv_m_q5_k.spv"
+		return "gemv_m_q5_k.spv"
 	case .Q6_K:
-		return "lfm3_gemv_m_q6_k.spv"
+		return "gemv_m_q6_k.spv"
 	}
 	return ""
 }
