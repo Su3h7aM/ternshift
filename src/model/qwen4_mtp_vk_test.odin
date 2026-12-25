@@ -1804,6 +1804,93 @@ test_qwen4_mtp_tight_vram_sizing_and_fallback :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_mtp_vk_ensure_capacity_accounts_peak_and_decrements_vram :: proc(t: ^testing.T) {
+	dims := Qwen4_Mtp_Vk_Dims{kv_dim = 64, idx_dim = 32, kpool = 4}
+	small := qwen4_mtp_vk_cache_bytes_for(dims, 16)
+	large := qwen4_mtp_vk_cache_bytes_for(dims, 32)
+	testing.expect(t, small > 0 && large > small)
+	testing.expect(t, qwen4_mtp_vk_cache_row_bytes(dims) > 0)
+	testing.expect_value(t, qwen4_mtp_vk_cache_bytes_for(dims, 0), u64(0))
+
+	// Rejects growth beyond max_seq.
+	overflow_state := Qwen4_Mtp_Vk_State{ready = true, dims = dims, capacity = 16, max_seq = 16}
+	testing.expect_value(t, qwen4_mtp_vk_ensure_capacity(&overflow_state, 17), Qwen4_Mtp_Vk_Error.Position_Overflow)
+
+	// Real buffer growth decrements `vram_device_bytes`, destroys the attached
+	// executor's lazy batch first, shrinks its slab pool for `old + new`, and
+	// records `mtp_kv_growth_bytes`.
+	state: Qwen4_Mtp_Vk_State
+	if vk_err := vk.vk_init(&state.ctx); vk_err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped capacity test: vk_init=%v", vk_err)
+		return
+	}
+	state.ctx_owned = true
+	defer qwen4_mtp_vk_destroy(&state)
+	state.allocator = context.allocator
+	state.dims = dims
+	state.capacity = 16
+	state.max_seq = 64
+	state.pos = 8
+	state.ready = true
+	state.owned = make([dynamic]vk.Buffer, 0, 16, context.allocator)
+	state.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, 4, context.allocator)
+	arena, arena_err := vk.descriptor_arena_create(&state.ctx, 4, 8)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	state.arena = arena
+	pool_cap := max(1, state.capacity/dims.kpool)
+	mtp_alloc(&state, &state.bufs.k_cache, u64(state.capacity*dims.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(&state, &state.bufs.v_cache, u64(state.capacity*dims.kv_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(&state, &state.bufs.index_keys, u64(state.capacity*dims.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(&state, &state.bufs.pool_keys, u64(pool_cap*dims.idx_dim*size_of(f32)), .Device_Local)
+	mtp_alloc(&state, &state.bufs.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
+	mtp_alloc(&state, &state.bufs.token_list, u64(qwen4_vk_qsa_list_words(state.capacity, dims.kpool)*size_of(u32)), .Device_Local)
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	testing.expect_value(t, state.vram_device_bytes, small)
+
+	executor: Qwen4_Vk_Hybrid_Executor
+	executor.ctx = state.ctx
+	executor.allocator = context.allocator
+	executor.plan_budget_bytes = RESIDENCY_HEADROOM_BYTES + qwen4_mtp_vk_cache_bytes_for(dims, 32) + 4096
+	layout := Residency_Layout{
+		expert_slab_bytes = 1024,
+		total_experts     = 4,
+		vram_budget_bytes = executor.plan_budget_bytes,
+	}
+	if !testing.expect_value(t, residency_manager_init(&executor.residency, layout, 1, 4), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&executor.residency)
+	batch := new(Qwen4_Vk_Hybrid_Batch)
+	batch.allocator = context.allocator
+	if !testing.expect_value(t, qwen4_vk_hybrid_create_buffer(&executor, &batch.res_b, 4096, .Device_Local), Qwen4_Vk_Hybrid_Error.None) {
+		free(batch)
+		return
+	}
+	executor.batch = batch
+	state.owner_executor = &executor
+	defer {
+		state.owner_executor = nil
+		executor.ctx = {}
+	}
+
+	err := qwen4_mtp_vk_ensure_capacity(&state, 17)
+	if !testing.expect_value(t, err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	testing.expect(t, executor.batch == nil, "MTP ensure_capacity must destroy owner executor batch")
+	testing.expect_value(t, state.capacity, 32)
+	testing.expect_value(t, state.vram_device_bytes, large)
+	testing.expect_value(t, len(state.owned), 6)
+	testing.expect_value(t, executor.mtp_kv_growth_bytes, large - small)
+	testing.expect_value(t, executor.residency.kv_ssm_bytes, large - small)
+	testing.expect_value(t, executor.vram_accounted_bytes, u64(0))
+}
+
+@(test)
 test_qwen4_mtp_shared_reserve_tight_budget :: proc(t: ^testing.T) {
 	// Minimal valid synthetic block for reserve calculation (no Vulkan needed).
 	weights: Qwen4_Mtp_Weights

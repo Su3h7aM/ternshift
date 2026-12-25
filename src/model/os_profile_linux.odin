@@ -36,8 +36,17 @@ BALANCED_VRAM_MARGIN_BYTES :: u64(1024 << 20)
 // following a larger card.
 BALANCED_VRAM_SLACK_BYTES :: u64(512 << 20)
 
-// PERFORMANCE_VRAM_MARGIN_BYTES leaves only driver and scanout headroom.
+// PERFORMANCE_VRAM_MARGIN_BYTES leaves free VRAM for driver bookkeeping,
+// scanout pinning and allocator fragmentation.
 PERFORMANCE_VRAM_MARGIN_BYTES :: u64(768 << 20)
+
+// PERFORMANCE_VRAM_SLACK_BYTES is the extra room a performance run keeps
+// between its planned VRAM use and the card's full size, on top of the
+// free-VRAM margin. On the measured 8 GiB card total use above roughly 7.4 GiB
+// thrashes the driver and fails framebuffer pinning (-ENOMEM), so this slack
+// fixes the performance ceiling at a safe 6.75 GiB there while scaling cleanly
+// with larger cards (14.75 GiB on 16 GiB, 30.75 GiB on 32 GiB).
+PERFORMANCE_VRAM_SLACK_BYTES :: u64(512 << 20)
 
 // BALANCED_RAM_MARGIN_BYTES is MemAvailable a balanced run never touches, so
 // expert and cache traffic cannot push the session into swap.
@@ -309,10 +318,11 @@ os_profile_limit_snapshot :: proc(host: Linux_Resource_Snapshot, vram, ram: u64)
 
 // os_profile_vram_total_used_ceiling is the total VRAM use (other clients plus
 // this run's budget) a profile tolerates on a card of `vram_total_bytes`.
-// Balanced reserves its margin plus slack below the card's full size so the
-// compositor keeps a frame; Performance claims the whole card and only its
-// free-VRAM margin applies. A missing reading (zero total) yields zero, so
-// nothing is planned.
+// Both profiles reserve their margin plus slack below the card's full size so
+// scanout pinning and driver allocations never hit -ENOMEM or evict active
+// compute buffers to GTT. Balanced holds back an extra slice for interactive
+// compositor work. A missing reading (zero total) yields zero, so nothing is
+// planned.
 os_profile_vram_total_used_ceiling :: proc(profile: Execution_Profile, vram_total_bytes: u64) -> u64 {
 	switch profile {
 	case .Balanced:
@@ -321,7 +331,10 @@ os_profile_vram_total_used_ceiling :: proc(profile: Execution_Profile, vram_tota
 			BALANCED_VRAM_MARGIN_BYTES + BALANCED_VRAM_SLACK_BYTES,
 		)
 	case .Performance:
-		return vram_total_bytes
+		return profile_sat_sub(
+			vram_total_bytes,
+			PERFORMANCE_VRAM_MARGIN_BYTES + PERFORMANCE_VRAM_SLACK_BYTES,
+		)
 	}
 	return 0
 }
@@ -332,8 +345,9 @@ os_profile_vram_total_used_ceiling :: proc(profile: Execution_Profile, vram_tota
 // VRAM is sized from the free VRAM the sysfs counters report (Vulkan's
 // VK_EXT_memory_budget reports zero on this RADV) minus the profile's margin,
 // and never lets total VRAM use (already used plus this budget) cross the
-// profile's ceiling for that card size: Balanced keeps its margin plus slack
-// free below the card's full size, Performance may plan up to the whole card.
+// profile's ceiling for that card size: both profiles keep their margin plus
+// slack free below the card's full size so scanout and driver allocations
+// never hit -ENOMEM or spill active buffers into GTT.
 // RAM is sized from MemAvailable minus the profile's margin. Neither profile
 // reserves a fixed percentage of the machine: an idle host runs at full speed in
 // both.

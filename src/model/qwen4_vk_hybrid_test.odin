@@ -2768,6 +2768,98 @@ test_qwen4_vk_hybrid_kv_capacity_growth :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 5000, 256000, ROW, 6000*ROW, true), 8192)
 	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(4096, 4097, 256000, ROW, 2*ROW*1024, true), 8192)
 
+	// Peak-aware free-bytes planning switches from geometric doubling to
+	// aligned steps when `old + doubled` exceeds the plan budget on an 8 GiB
+	// card, while 16 GiB and 32 GiB cards still double cleanly.
+	dense := u64(2600) << 20
+	qwen4_row := u64(24) << 10 // ~24 KiB/row f16 KV + indexer across 10 attn layers
+	old_64k := u64(65536) * qwen4_row
+	perf_8g := os_profile_vram_total_used_ceiling(.Performance, u64(8) << 30)
+	perf_16g := os_profile_vram_total_used_ceiling(.Performance, u64(16) << 30)
+	perf_32g := os_profile_vram_total_used_ceiling(.Performance, u64(32) << 30)
+	free_8g := qwen4_vk_hybrid_kv_grow_free_bytes(perf_8g, dense, old_64k, 0)
+	free_16g := qwen4_vk_hybrid_kv_grow_free_bytes(perf_16g, dense, old_64k, 0)
+	free_32g := qwen4_vk_hybrid_kv_grow_free_bytes(perf_32g, dense, old_64k, 0)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(65536, 65537, 256000, qwen4_row, free_8g, true), 65536 + QWEN4_VK_HYBRID_KV_GROW_ALIGN_ROWS)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(65536, 65537, 256000, qwen4_row, free_16g, true), 131072)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_rows(65536, 65537, 256000, qwen4_row, free_32g, true), 131072)
+	// Prior MTP KV growth reduces the remaining free bytes accordingly.
+	mtp_extra := u64(300) << 20
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_free_bytes(perf_8g, dense, old_64k, mtp_extra), free_8g - mtp_extra)
+	testing.expect_value(t, qwen4_vk_hybrid_kv_grow_free_bytes(dense, dense, old_64k, 0), u64(0))
+}
+
+@(test)
+test_qwen4_vk_hybrid_ensure_capacity_destroys_batch_and_accounts_peak :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.seq = 8192
+	fx: Qwen4_Vk_Hybrid_Fixture
+	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
+		return
+	}
+	defer qwen4_vk_hybrid_fixture_destroy(&fx)
+	executor: Qwen4_Vk_Hybrid_Executor
+	if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {max_seq = shape.seq, vram_total_bytes = 1 << 30}) {
+		return
+	}
+	defer qwen4_vk_hybrid_destroy(&executor)
+	if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &fx.state, true), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	initial := executor.trunk_bind.max_seq
+	if !testing.expect(t, initial < shape.seq && executor.residency.total_slabs > 0) {
+		return
+	}
+	// Attach a minimal lazy batch holding a device buffer so ensure_capacity
+	// must destroy it before allocating the new KV buffers and keep
+	// `vram_accounted_bytes` exact.
+	batch := new(Qwen4_Vk_Hybrid_Batch)
+	batch.allocator = context.allocator
+	batch_bytes := u64(1 << 20)
+	if !testing.expect_value(t, qwen4_vk_hybrid_create_buffer(&executor, &batch.res_b, batch_bytes, .Device_Local), Qwen4_Vk_Hybrid_Error.None) {
+		free(batch)
+		return
+	}
+	executor.batch = batch
+
+	target := min(shape.seq, initial*2)
+	old_sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, initial, executor.alignment)
+	old_kv := old_sizes[.K].bytes + old_sizes[.V].bytes + old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
+	new_sizes, new_state := qwen4_vk_hybrid_state_sizes(executor.weights, target, executor.alignment)
+	new_kv := new_sizes[.K].bytes + new_sizes[.V].bytes + new_sizes[.Index_Raw].bytes + new_sizes[.Index_Pool].bytes
+	tokens := qwen4_vk_hybrid_resident_chunk(&executor)
+	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
+	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, target, tokens)
+	extra_words := max(scores+list-initial_scores-initial_list, 0)
+
+	// Simulate prior MTP KV growth and set plan_budget_bytes so the transient
+	// `old + new` peak shrinks the slab pool (while post-growth stays valid).
+	mtp_extra := u64(4 << 20)
+	executor.mtp_kv_growth_bytes = mtp_extra
+	executor.residency.kv_ssm_bytes = saturating_add(executor.residency.kv_ssm_bytes, mtp_extra)
+	executor.plan_budget_bytes = executor.residency.dense_bytes + new_state + u64(extra_words)*size_of(f32) + mtp_extra + old_kv + RESIDENCY_HEADROOM_BYTES
+	accounted_before := executor.vram_accounted_bytes
+	slab_bytes_before := u64(0)
+	for chunk in executor.slab_pool {
+		slab_bytes_before += chunk.size
+	}
+	if !testing.expect_value(t, qwen4_vk_hybrid_ensure_capacity(&executor, initial+1, 0), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	testing.expect(t, executor.batch == nil, "ensure_capacity must destroy the lazy batch workspace")
+	testing.expect_value(t, executor.trunk_bind.max_seq, target)
+	expected_post_kv_ssm := new_state + u64(extra_words)*size_of(f32) + mtp_extra
+	testing.expect_value(t, executor.residency.kv_ssm_bytes, expected_post_kv_ssm)
+	testing.expect_value(t, executor.residency.slab_cap, 0)
+	testing.expect_value(t, executor.residency.total_slabs, 0)
+	slab_bytes_after := u64(0)
+	for chunk in executor.slab_pool {
+		slab_bytes_after += chunk.size
+	}
+	testing.expect_value(t, slab_bytes_after, u64(0))
+	freed_slabs := slab_bytes_before - slab_bytes_after
+	testing.expect(t, freed_slabs > 0, "transient old + new peak must shrink slab pool")
+	testing.expect_value(t, executor.vram_accounted_bytes, accounted_before - batch_bytes - freed_slabs + new_kv - old_kv)
 }
 
 // test_qwen4_vk_hybrid_gpu_router_budget_and_fallback pins the VRAM budget

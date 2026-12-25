@@ -18,7 +18,7 @@ os_profile_simulated_capacities :: proc(t: ^testing.T) {
 	testing.expect_value(t, snap.vram_total_bytes, 4 * OS_TEST_GIB)
 	testing.expect_value(t, snap.mem_available_bytes, 8 * OS_TEST_GIB)
 	testing.expect_value(t, os_profile_compute_budget(.Balanced, snap).vram_budget_bytes, 2560 * OS_TEST_MIB)
-	testing.expect_value(t, os_profile_compute_budget(.Performance, snap).vram_budget_bytes, 3328 * OS_TEST_MIB)
+	testing.expect_value(t, os_profile_compute_budget(.Performance, snap).vram_budget_bytes, 2816 * OS_TEST_MIB)
 	testing.expect_value(t, os_profile_limit_snapshot(host, 0, 0), host)
 	testing.expect_value(t, os_profile_limit_snapshot(host, 16 * OS_TEST_GIB, 64 * OS_TEST_GIB), host)
 	host.vram_used_bytes = 2 * OS_TEST_GIB
@@ -79,9 +79,13 @@ os_profile_performance_budget_uses_the_whole_rx580 :: proc(t: ^testing.T) {
 	budget := os_profile_compute_budget(.Performance, os_test_rx580_host())
 	testing.expect_value(t, budget.profile, Execution_Profile.Performance)
 	testing.expect_value(t, budget.threads, 8)
-	// Free VRAM is 8 GiB; the 768 MiB margin leaves 7.25 GiB, which is also
-	// everything the whole-card ceiling allows.
-	testing.expect_value(t, budget.vram_budget_bytes, u64(8) * OS_TEST_GIB - u64(768) * OS_TEST_MIB)
+	// Free VRAM is 8 GiB; the 768 MiB margin plus 512 MiB slack keeps a
+	// 6.75 GiB ceiling so scanout and driver allocations never hit -ENOMEM.
+	testing.expect_value(
+		t,
+		budget.vram_budget_bytes,
+		u64(8) * OS_TEST_GIB - PERFORMANCE_VRAM_MARGIN_BYTES - PERFORMANCE_VRAM_SLACK_BYTES,
+	)
 	testing.expect_value(t, budget.ram_budget_bytes, u64(17) * OS_TEST_GIB + OS_TEST_GIB / 2)
 	testing.expect_value(t, budget.schedule, Scheduling_Hints{})
 	testing.expect_value(t, budget.gpu, Gpu_Hints{})
@@ -95,12 +99,12 @@ os_profile_performance_keeps_a_tighter_vram_margin :: proc(t: ^testing.T) {
 	balanced := os_profile_compute_budget(.Balanced, snap)
 	performance := os_profile_compute_budget(.Performance, snap)
 	// The 6 GiB card's balanced ceiling is 4.5 GiB, so 1 GiB in use leaves 3.5
-	// GiB; Performance only holds its 768 MiB free-VRAM margin back.
+	// GiB; Performance's ceiling is 4.75 GiB, so 1 GiB in use leaves 3.75 GiB.
 	testing.expect_value(t, balanced.vram_budget_bytes, u64(4) * OS_TEST_GIB - OS_TEST_GIB / 2)
 	testing.expect_value(
 		t,
 		performance.vram_budget_bytes,
-		u64(5) * OS_TEST_GIB - u64(768) * OS_TEST_MIB,
+		u64(6) * OS_TEST_GIB - PERFORMANCE_VRAM_MARGIN_BYTES - PERFORMANCE_VRAM_SLACK_BYTES - u64(1) * OS_TEST_GIB,
 	)
 	testing.expect(
 		t,
@@ -111,26 +115,38 @@ os_profile_performance_keeps_a_tighter_vram_margin :: proc(t: ^testing.T) {
 
 @(test)
 os_profile_vram_ceiling_follows_the_card_size :: proc(t: ^testing.T) {
-	// Balanced keeps its margin plus slack free below the card, Performance may
-	// use the whole card; neither scales a fixed percentage of it.
-	testing.expect_value(
-		t,
-		os_profile_vram_total_used_ceiling(.Balanced, u64(8) * OS_TEST_GIB),
-		u64(8) * OS_TEST_GIB - BALANCED_VRAM_MARGIN_BYTES - BALANCED_VRAM_SLACK_BYTES,
-	)
-	testing.expect_value(
-		t,
-		os_profile_vram_total_used_ceiling(.Balanced, u64(24) * OS_TEST_GIB),
-		u64(24) * OS_TEST_GIB - BALANCED_VRAM_MARGIN_BYTES - BALANCED_VRAM_SLACK_BYTES,
-	)
-	testing.expect_value(
-		t,
-		os_profile_vram_total_used_ceiling(.Performance, u64(24) * OS_TEST_GIB),
-		u64(24) * OS_TEST_GIB,
-	)
+	// Both profiles reserve a fixed margin plus slack below the card size so
+	// 8 GiB, 16 GiB, and 32 GiB+ cards scale cleanly without percentage waste.
+	balanced_reserve := BALANCED_VRAM_MARGIN_BYTES + BALANCED_VRAM_SLACK_BYTES
+	perf_reserve := PERFORMANCE_VRAM_MARGIN_BYTES + PERFORMANCE_VRAM_SLACK_BYTES
+	testing.expect(t, perf_reserve < balanced_reserve, "performance keeps more usable VRAM than balanced")
+	for card_gib in ([?]u64{8, 16, 24, 32}) {
+		total := card_gib * OS_TEST_GIB
+		bal_ceil := os_profile_vram_total_used_ceiling(.Balanced, total)
+		perf_ceil := os_profile_vram_total_used_ceiling(.Performance, total)
+		testing.expect_value(t, bal_ceil, total - balanced_reserve)
+		testing.expect_value(t, perf_ceil, total - perf_reserve)
+		testing.expect(t, perf_ceil > bal_ceil, "performance ceiling must exceed balanced")
+		testing.expect(t, perf_ceil < total, "performance ceiling must leave scanout/driver headroom")
+		for used in ([?]u64{0, 256 * OS_TEST_MIB, 1 * OS_TEST_GIB, 2 * OS_TEST_GIB}) {
+			snap := Linux_Resource_Snapshot {
+				mem_available_bytes = u64(32) * OS_TEST_GIB,
+				vram_total_bytes    = total,
+				vram_used_bytes     = used,
+				physical_cores      = 8,
+				logical_cores       = 16,
+			}
+			bal := os_profile_compute_budget(.Balanced, snap)
+			perf := os_profile_compute_budget(.Performance, snap)
+			testing.expect(t, used + bal.vram_budget_bytes <= bal_ceil, "balanced total use must stay under ceiling")
+			testing.expect(t, used + perf.vram_budget_bytes <= perf_ceil, "performance total use must stay under ceiling")
+			testing.expect(t, perf.vram_budget_bytes >= bal.vram_budget_bytes, "performance budget must be >= balanced")
+		}
+	}
 
 	// A card smaller than the margin and a missing reading both yield zero.
 	testing.expect_value(t, os_profile_vram_total_used_ceiling(.Balanced, OS_TEST_MIB), u64(0))
+	testing.expect_value(t, os_profile_vram_total_used_ceiling(.Performance, OS_TEST_MIB), u64(0))
 	testing.expect_value(t, os_profile_vram_total_used_ceiling(.Performance, 0), u64(0))
 	testing.expect_value(t, os_profile_vram_total_used_ceiling(.Balanced, 0), u64(0))
 }

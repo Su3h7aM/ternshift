@@ -2137,9 +2137,37 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	return .None
 }
 
+// qwen4_mtp_vk_cache_bytes_for is the total device-local footprint of the
+// drafter's growing KV, indexer, pool and token-list caches at `capacity`.
+@(private)
+qwen4_mtp_vk_cache_bytes_for :: proc(dims: Qwen4_Mtp_Vk_Dims, capacity: int) -> u64 {
+	if capacity <= 0 {
+		return 0
+	}
+	kpool := max(dims.kpool, 1)
+	pool_cap := max(1, capacity/kpool)
+	return u64(capacity*dims.kv_dim*size_of(f32))*2 +
+		u64(capacity*dims.idx_dim*size_of(f32)) +
+		u64(pool_cap*dims.idx_dim*size_of(f32)) +
+		u64(pool_cap*size_of(f32)) +
+		u64(qwen4_vk_qsa_list_words(capacity, kpool)*size_of(u32))
+}
+
+// qwen4_mtp_vk_cache_row_bytes is the per-position footprint of the drafter's
+// growing caches, used to decide whether geometric doubling fits in budget.
+@(private)
+qwen4_mtp_vk_cache_row_bytes :: proc(dims: Qwen4_Mtp_Vk_Dims) -> u64 {
+	kpool := u64(max(dims.kpool, 1))
+	idx_bytes := u64(dims.idx_dim)*size_of(f32)
+	return u64(dims.kv_dim)*size_of(f32)*2 + idx_bytes + (idx_bytes + kpool - 1)/kpool + size_of(f32) + size_of(u32)
+}
+
 // qwen4_mtp_vk_ensure_capacity grows the drafter's physical caches so they
 // hold `needed` positions, copying the live prefix (`state.pos` rows, pools
 // included) device-to-device, mirroring the trunk's on-demand KV growth.
+// When attached to an executor, its lazy batch workspace is destroyed and its
+// slab pool is shrunk for the full transient (`old + new`) copy peak before
+// allocating the new caches; accounting is restored once `old` is released.
 // The descriptor set cache is keyed by buffer handle, so it is cleared.
 // Callers must have drained the device first; on failure the state is left
 // untouched and `state.err` describes the failure.
@@ -2148,9 +2176,70 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 	if state == nil || !state.ready || needed <= state.capacity {
 		return .None
 	}
+	if needed > state.max_seq {
+		return .Position_Overflow
+	}
+	executor := state.owner_executor
+	if executor != nil {
+		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None {
+			state.err = .Vulkan
+			return .Vulkan
+		}
+		if err := qwen4_vk_hybrid_drain_promotions(executor); err != .None {
+			state.err = .Vulkan
+			return .Vulkan
+		}
+		if executor.batch != nil {
+			if err := qwen4_vk_hybrid_batch_wait_pending(executor); err != .None {
+				state.err = .Vulkan
+				return .Vulkan
+			}
+			qwen4_vk_hybrid_batch_destroy(executor)
+		}
+	}
 	d := state.dims
 	b := &state.bufs
-	capacity := min(state.max_seq, max(needed, state.capacity*2))
+	old_capacity := state.capacity
+	free_bytes: u64
+	known: bool
+	if executor != nil && !executor.slab_limit_pinned && executor.plan_budget_bytes > 0 {
+		occupied := saturating_add(executor.residency.dense_bytes, executor.residency.kv_ssm_bytes)
+		occupied = saturating_add(occupied, RESIDENCY_HEADROOM_BYTES)
+		free_bytes = executor.plan_budget_bytes - min(executor.plan_budget_bytes, occupied)
+		known = true
+	} else if usage := vk.vram_usage(); usage.vram_hard_limit_bytes > 0 {
+		free_bytes = vk.vram_remaining(usage)
+		known = true
+	}
+	capacity := qwen4_vk_hybrid_kv_grow_rows(old_capacity, needed, state.max_seq, qwen4_mtp_vk_cache_row_bytes(d), free_bytes, known)
+	old_bytes := qwen4_mtp_vk_cache_bytes_for(d, old_capacity)
+	new_bytes := qwen4_mtp_vk_cache_bytes_for(d, capacity)
+	delta := new_bytes > old_bytes ? new_bytes - old_bytes : 0
+	prev_kv_ssm_bytes: u64
+	shrunk := false
+	if executor != nil {
+		prev_kv_ssm_bytes = executor.residency.kv_ssm_bytes
+		// old_bytes is already covered by the initial MTP reservation plus any
+		// prior `mtp_kv_growth_bytes`; new_bytes stays alive beside it during
+		// the prefix copy.
+		peak_kv_ssm_bytes := saturating_add(prev_kv_ssm_bytes, new_bytes)
+		if peak_kv_ssm_bytes > prev_kv_ssm_bytes && !executor.slab_limit_pinned && executor.plan_budget_bytes > 0 {
+			executor.residency.kv_ssm_bytes = peak_kv_ssm_bytes
+			if _, shrink_err := qwen4_vk_hybrid_shrink_slab_pool(executor, executor.plan_budget_bytes); shrink_err != .None {
+				executor.residency.kv_ssm_bytes = prev_kv_ssm_bytes
+				state.err = .Vulkan
+				return .Vulkan
+			}
+			shrunk = true
+		}
+	}
+	restore_executor_on_fail :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, shrunk: bool, prev_kv_ssm_bytes: u64) {
+		if executor == nil || !shrunk {
+			return
+		}
+		executor.residency.kv_ssm_bytes = prev_kv_ssm_bytes
+		residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+	}
 	pool_cap := max(1, capacity/d.kpool)
 	new_k, new_v, new_idx, new_pool, new_scores, new_list: vk.Buffer
 	mtp_alloc(state, &new_k, u64(capacity*d.kv_dim*size_of(f32)), .Device_Local)
@@ -2161,7 +2250,14 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 	mtp_alloc(state, &new_list, u64(qwen4_vk_qsa_list_words(capacity, d.kpool)*size_of(u32)), .Device_Local)
 	mtp_forget :: proc(state: ^Qwen4_Mtp_Vk_State, buffer: ^vk.Buffer) {
 		handle := buffer.handle
+		size := buffer.size
+		kind := buffer.kind
 		vk.destroy_buffer(&state.ctx, buffer)
+		if kind == .Device_Local {
+			state.vram_device_bytes -= min(state.vram_device_bytes, size)
+		} else {
+			state.vram_host_bytes -= min(state.vram_host_bytes, size)
+		}
 		for owned, index in state.owned {
 			if owned.handle == handle {
 				state.owned[index] = state.owned[len(state.owned)-1]
@@ -2177,6 +2273,7 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 				mtp_forget(state, buffer)
 			}
 		}
+		restore_executor_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return state.err
 	}
 	filled := min(state.pos, state.capacity)
@@ -2203,6 +2300,7 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 					mtp_forget(state, buffer)
 				}
 			}
+			restore_executor_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 			return state.err
 		}
 	}
@@ -2212,6 +2310,13 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 	mtp_forget(state, &b.pool_keys)
 	mtp_forget(state, &b.pool_scores)
 	mtp_forget(state, &b.token_list)
+	if executor != nil {
+		executor.mtp_kv_growth_bytes = saturating_add(executor.mtp_kv_growth_bytes, delta)
+		executor.residency.kv_ssm_bytes = saturating_add(prev_kv_ssm_bytes, delta)
+		if shrunk {
+			residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+		}
+	}
 	b.k_cache, b.v_cache, b.index_keys = new_k, new_v, new_idx
 	b.pool_keys, b.pool_scores, b.token_list = new_pool, new_scores, new_list
 	state.capacity = capacity
