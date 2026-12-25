@@ -1,6 +1,7 @@
 import std;
 import subgroups;
 import norm_core;
+import gdn_core;
 
 // Fused Qwen4 Gated DeltaNet trunk step for causal window M = 1..5.
 feature VerifySpec {
@@ -38,24 +39,6 @@ struct Bindings {
 const WAVE_WIDTH: u32 = 64;
 const HEAD_DIM: u32 = 128;
 
-fn softplus(x: f32) -> f32 {
-	let lo = std::log(1.0 + std::exp2(std::max(x, -88.0) * norm_core::LOG2E));
-	return x > 20.0 ? std::min(x, 1.0e20) : lo;
-}
-
-[[math()]]
-fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
-	let prod = a_log * softplus(raw_alpha);
-	let clamped = std::clamp(prod, -88.0, 0.0);
-	return prod == prod ? std::exp2(clamped * norm_core::LOG2E) : 0.0;
-}
-
-[[math()]]
-fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
-	let denom = sq + eps;
-	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;
-}
-
 fn convolve_gate(
 	input: &storage [array; _]f32,
 	state: &storage [array; _]f32,
@@ -77,10 +60,11 @@ fn convolve_gate(
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let q_buf: workgroup [array; 640]f32;
 	let k_buf: workgroup [array; 640]f32;
-	let v_buf: workgroup [array; 640]f32;
+	// v_buf and out_buf have disjoint per-(t, col) lifetimes, so they share LDS.
+	let vo_buf: workgroup [array; 640]f32;
 	let z_buf: workgroup [array; 640]f32;
-	let out_buf: workgroup [array; 640]f32;
-	let hist: workgroup [array; 768]f32;
+	let q_hist: [array; 6]f32;
+	let k_hist: [array; 6]f32;
 	let state_tile: workgroup [array; 8192]f32;
 	let state_column: [array; HEAD_DIM]f32;
 	let red: workgroup [array; 64]f32;
@@ -108,8 +92,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let slot: u32 = 0; slot < 2; slot += 1 {
 		let d = lane + slot * WAVE_WIDTH;
 		for let tap: u32 = 0; tap < 3; tap += 1 {
-			hist[tap * 256 + d] = cs.conv_state[tap * conv_channels + q_base + d];
-			hist[tap * 256 + HEAD_DIM + d] = cs.conv_state[tap * conv_channels + k_base + d];
+			q_hist[slot * 3 + tap] = cs.conv_state[tap * conv_channels + q_base + d];
+			k_hist[slot * 3 + tap] = cs.conv_state[tap * conv_channels + k_base + d];
 		}
 	}
 
@@ -120,28 +104,29 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let kv1: f32 = 0.0;
 		for let slot: u32 = 0; slot < 2; slot += 1 {
 			let d = lane + slot * WAVE_WIDTH;
+			let hbase = slot * 3;
 			let qc = q_base + d;
 			let kc = k_base + d;
 			let qnew = cs.conv_input[(cs.pc.window_start + t) * input_channels + qc];
 			let knew = cs.conv_input[(cs.pc.window_start + t) * input_channels + kc];
 			let qacc = std::fma(qnew, cs.conv_weight[qc * 4 + 3],
-				std::fma(hist[2 * 256 + d], cs.conv_weight[qc * 4 + 2],
-					std::fma(hist[1 * 256 + d], cs.conv_weight[qc * 4 + 1], hist[0 * 256 + d] * cs.conv_weight[qc * 4 + 0])));
+				std::fma(q_hist[hbase + 2], cs.conv_weight[qc * 4 + 2],
+					std::fma(q_hist[hbase + 1], cs.conv_weight[qc * 4 + 1], q_hist[hbase + 0] * cs.conv_weight[qc * 4 + 0])));
 			let kacc = std::fma(knew, cs.conv_weight[kc * 4 + 3],
-				std::fma(hist[2 * 256 + HEAD_DIM + d], cs.conv_weight[kc * 4 + 2],
-					std::fma(hist[1 * 256 + HEAD_DIM + d], cs.conv_weight[kc * 4 + 1], hist[0 * 256 + HEAD_DIM + d] * cs.conv_weight[kc * 4 + 0])));
+				std::fma(k_hist[hbase + 2], cs.conv_weight[kc * 4 + 2],
+					std::fma(k_hist[hbase + 1], cs.conv_weight[kc * 4 + 1], k_hist[hbase + 0] * cs.conv_weight[kc * 4 + 0])));
 			let qact = norm_core::silu(qacc);
 			let kact = norm_core::silu(kacc);
 			if slot == 0 { qv0 = qact; kv0 = kact; } else { qv1 = qact; kv1 = kact; }
-			hist[0 * 256 + d] = hist[1 * 256 + d];
-			hist[1 * 256 + d] = hist[2 * 256 + d];
-			hist[2 * 256 + d] = qnew;
-			hist[0 * 256 + HEAD_DIM + d] = hist[1 * 256 + HEAD_DIM + d];
-			hist[1 * 256 + HEAD_DIM + d] = hist[2 * 256 + HEAD_DIM + d];
-			hist[2 * 256 + HEAD_DIM + d] = knew;
+			q_hist[hbase + 0] = q_hist[hbase + 1];
+			q_hist[hbase + 1] = q_hist[hbase + 2];
+			q_hist[hbase + 2] = qnew;
+			k_hist[hbase + 0] = k_hist[hbase + 1];
+			k_hist[hbase + 1] = k_hist[hbase + 2];
+			k_hist[hbase + 2] = knew;
 		}
-		let q_scale = safe_l2_scale(subgroups::sum_row_64(qv0 * qv0 + qv1 * qv1, lane, lane, 0, &red), cs.pc.eps);
-		let k_scale = safe_l2_scale(subgroups::sum_row_64(kv0 * kv0 + kv1 * kv1, lane, lane, 0, &red), cs.pc.eps);
+		let q_scale = gdn_core::safe_l2_scale(subgroups::sum_row_64(qv0 * qv0 + qv1 * qv1, lane, lane, 0, &red), cs.pc.eps);
+		let k_scale = gdn_core::safe_l2_scale(subgroups::sum_row_64(kv0 * kv0 + kv1 * kv1, lane, lane, 0, &red), cs.pc.eps);
 		q_buf[t * HEAD_DIM + lane] = q_scale > 0.0 ? qv0 * q_scale : 0.0;
 		q_buf[t * HEAD_DIM + lane + 64] = q_scale > 0.0 ? qv1 * q_scale : 0.0;
 		k_buf[t * HEAD_DIM + lane] = k_scale > 0.0 ? kv0 * k_scale : 0.0;
@@ -151,8 +136,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let slot: u32 = 0; slot < 2; slot += 1 {
 		let d = lane + slot * WAVE_WIDTH;
 		for let tap: u32 = 0; tap < 3; tap += 1 {
-			cs.conv_state[tap * conv_channels + q_base + d] = hist[tap * 256 + d];
-			cs.conv_state[tap * conv_channels + k_base + d] = hist[tap * 256 + HEAD_DIM + d];
+			cs.conv_state[tap * conv_channels + q_base + d] = q_hist[slot * 3 + tap];
+			cs.conv_state[tap * conv_channels + k_base + d] = k_hist[slot * 3 + tap];
 		}
 	}
 	subgroups::wg_barrier();
@@ -168,18 +153,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		for let slot: u32 = 0; slot < 2; slot += 1 {
 			let d = lane + slot * WAVE_WIDTH;
 			for let tap: u32 = 0; tap < 3; tap += 1 {
-				hist[tap * 256 + d] = cs.conv_state[tap * conv_channels + v_ch_base + d];
+				q_hist[slot * 3 + tap] = cs.conv_state[tap * conv_channels + v_ch_base + d];
 			}
 		}
 		for let t: u32 = 0; t < tokens; t += 1 {
 			for let slot: u32 = 0; slot < 2; slot += 1 {
 				let d = lane + slot * WAVE_WIDTH;
+				let hbase = slot * 3;
 				let vc = v_ch_base + d;
 				let raw = cs.conv_input[(cs.pc.window_start + t) * input_channels + vc];
 				let acc = std::fma(raw, cs.conv_weight[vc * 4 + 3],
-					std::fma(hist[2 * 256 + d], cs.conv_weight[vc * 4 + 2],
-						std::fma(hist[1 * 256 + d], cs.conv_weight[vc * 4 + 1], hist[0 * 256 + d] * cs.conv_weight[vc * 4 + 0])));
-				v_buf[t * HEAD_DIM + d] = norm_core::silu(acc);
+					std::fma(q_hist[hbase + 2], cs.conv_weight[vc * 4 + 2],
+						std::fma(q_hist[hbase + 1], cs.conv_weight[vc * 4 + 1], q_hist[hbase + 0] * cs.conv_weight[vc * 4 + 0])));
+				vo_buf[t * HEAD_DIM + d] = norm_core::silu(acc);
 				let z_index = (cs.pc.window_start + t) * input_channels + z_ch_base + d;
 				const if VerifySpec.ConvolvedGate {
 					z_buf[t * HEAD_DIM + d] = convolve_gate(&cs.conv_input, &cs.conv_state, &cs.conv_weight,
@@ -187,15 +173,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				} else {
 					z_buf[t * HEAD_DIM + d] = cs.conv_input[z_index];
 				}
-				hist[0 * 256 + d] = hist[1 * 256 + d];
-				hist[1 * 256 + d] = hist[2 * 256 + d];
-				hist[2 * 256 + d] = raw;
+				q_hist[hbase + 0] = q_hist[hbase + 1];
+				q_hist[hbase + 1] = q_hist[hbase + 2];
+				q_hist[hbase + 2] = raw;
 			}
 		}
 		for let slot: u32 = 0; slot < 2; slot += 1 {
 			let d = lane + slot * WAVE_WIDTH;
 			for let tap: u32 = 0; tap < 3; tap += 1 {
-				cs.conv_state[tap * conv_channels + v_ch_base + d] = hist[tap * 256 + d];
+				cs.conv_state[tap * conv_channels + v_ch_base + d] = q_hist[slot * 3 + tap];
 			}
 		}
 
@@ -217,7 +203,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let gate_idx = (cs.pc.window_start + t) * 2 * cs.pc.n_v_heads + vh;
 				let beta = norm_core::sigmoid(cs.beta_alpha[gate_idx]);
-				let decay = gdn_decay(cs.ssm_a[vh], cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]);
+				let decay = gdn_core::gdn_decay(cs.ssm_a[vh], cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]);
 				let pred: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 					let previous: f32 = 0.0;
@@ -228,7 +214,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					}
 					pred = std::fma(previous * decay, k_buf[t * HEAD_DIM + i], pred);
 				}
-				let delta = (v_buf[t * HEAD_DIM + col] - pred) * beta;
+				let delta = (vo_buf[t * HEAD_DIM + col] - pred) * beta;
 				let out_v: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 					let updated: f32 = 0.0;
@@ -241,7 +227,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					}
 					out_v = std::fma(updated, q_buf[t * HEAD_DIM + i], out_v);
 				}
-				out_buf[t * HEAD_DIM + col] = out_v * inv_sqrt_hd;
+				vo_buf[t * HEAD_DIM + col] = out_v * inv_sqrt_hd;
 			}
 			for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 				const if subgroups::SubgroupSpec.Mode == .Native {
@@ -254,8 +240,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 		workgroup if cs.pc.state_only == 0 {
 			workgroup for let t: u32 = 0; t < tokens; t += 1 {
-				let o0 = out_buf[t * HEAD_DIM + lane];
-				let o1 = out_buf[t * HEAD_DIM + lane + 64];
+				let o0 = vo_buf[t * HEAD_DIM + lane];
+				let o1 = vo_buf[t * HEAD_DIM + lane + 64];
 				let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, lane, lane, 0, &red), HEAD_DIM, cs.pc.eps);
 				let out_base = (cs.pc.window_start + t) * cs.pc.n_v_heads * HEAD_DIM + vh * HEAD_DIM;
 				cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]);

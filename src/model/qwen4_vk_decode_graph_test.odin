@@ -837,3 +837,37 @@ test_qwen4_vk_decode_graph_stream_misses_rolls_back_on_error :: proc(t: ^testing
 	testing.expect_value(t, executor.residency.used_slabs, 0)
 	testing.expect_value(t, executor.decode_graph.layers[0].stream_promoted, 0)
 }
+
+@(test)
+test_qwen4_vk_decode_graph_route_fused_top_k_limit :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		top_k: int,
+		want:  bool,
+	}{
+		{63, true},
+		{64, true},
+		{65, false},
+		{256, false},
+	}
+	for tc in cases {
+		weights := Qwen4_Weights{cfg = {expert_used_count = tc.top_k}}
+		executor := Qwen4_Vk_Hybrid_Executor{
+			weights = &weights,
+			allocator = context.allocator,
+			router_mode = .Q8_0_GPU,
+			ctx = {device_lost = true},
+			pipelines = {route = {pipeline = 1}},
+		}
+		testing.expectf(
+			t,
+			qwen4_vk_decode_graph_route_fused_supported(&executor) == tc.want,
+			"top_k=%d expected supported=%v", tc.top_k, tc.want,
+		)
+		err := qwen4_vk_decode_graph_init_route_fused(&executor)
+		if tc.want {
+			testing.expectf(t, err == .Vulkan && executor.last_vk_error != .None, "top_k=%d should enter fused pipeline creation, got err=%v vk_err=%v", tc.top_k, err, executor.last_vk_error)
+		} else {
+			testing.expectf(t, err == .None && executor.decode_graph.route_fused.pipeline == 0, "top_k=%d should fall back to tiled moe_plan", tc.top_k)
+		}
+	}
+}

@@ -32,19 +32,6 @@ fn buf_wg_barrier() {
 	std::barrier(.Workgroup, .Workgroup, BUF_WG_ORDERED);
 }
 
-fn reduce_wg_256(val: f32, tid: u32, scratch: &workgroup [array; 256]f32) -> f32 {
-	scratch[tid] = val;
-	subgroups::wg_barrier();
-	const for let shift: u32 = 0; shift < 8; shift += 1 {
-		let step: u32 = 128 >> shift;
-		thread if tid < step {
-			scratch[tid] += scratch[tid + step];
-		}
-		subgroups::wg_barrier();
-	}
-	return scratch[0];
-}
-
 fn down_row_dot_raw(
 	down_inject: &storage [array; _]f32,
 	normed: &storage [array; _]f32,
@@ -298,7 +285,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let row = row_base + wave;
 			const if subgroups::SubgroupSpec.Mode == .Portable {
 				let raw = down_row_dot_raw(&cs.down_inject, &cs.normed, row * flat_width, flat_base, flat_width, lane, step);
-				let sum = reduce_wg_256(raw, lane, &red_f32);
+				let sum = reduce::sum_256(raw, lane, &red_f32);
 				thread if lane == 0 {
 					sum = sum / (streams as f32);
 					thread if row < low_rank {
@@ -354,7 +341,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 						for let r: u32 = lane; r < low_rank; r += step {
 							partial = std::fma(cs.up_weight[wbase + r], cs.projection[token * rows + r], partial);
 						}
-						let gl = reduce_wg_256(partial, lane, &red_f32);
+						let gl = reduce::sum_256(partial, lane, &red_f32);
 						thread if lane == 0 {
 							mixed = std::fma(cs.normed[flat_base + row], norm_core::sigmoid(gl), mixed);
 						}

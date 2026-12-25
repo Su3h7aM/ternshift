@@ -429,11 +429,26 @@ qwen4_vk_decode_graph_init :: proc(
 }
 
 @(private)
+QWEN4_VK_DECODE_ROUTE_FUSED_MAX_TOP_K :: 64
+
+@(private)
+qwen4_vk_decode_graph_route_fused_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	if !qwen4_router_on_gpu(executor.router_mode) || executor.pipelines.route.pipeline == 0 {
+		return false
+	}
+	if executor.weights == nil {
+		return false
+	}
+	top_k := executor.weights.cfg.expert_used_count
+	return top_k > 0 && top_k <= QWEN4_VK_DECODE_ROUTE_FUSED_MAX_TOP_K
+}
+
+@(private)
 qwen4_vk_decode_graph_init_route_fused :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
-	if !qwen4_router_on_gpu(executor.router_mode) || executor.pipelines.route.pipeline == 0 {
+	if !qwen4_vk_decode_graph_route_fused_supported(executor) {
 		return .None
 	}
 	qwen4_vk_hybrid_create_pipeline(

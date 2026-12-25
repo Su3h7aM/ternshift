@@ -1,0 +1,28 @@
+module gdn_core;
+
+import std;
+import norm_core;
+
+// Shared numerical helpers for Qwen4 Gated DeltaNet kernels (`gdn`, `gdn_verify`).
+
+// Overflow-safe softplus: take the linear branch before evaluating exp2 so
+// large inputs cannot overflow to inf/NaN inside the discarded branch.
+export fn softplus(x: f32) -> f32 {
+	if x > 20.0 {
+		return std::min(x, 1.0e20);
+	}
+	return std::log(1.0 + std::exp2(std::max(x, -88.0) * norm_core::LOG2E));
+}
+
+[[math()]]
+export fn gdn_decay(a_log: f32, raw_alpha: f32) -> f32 {
+	let prod = a_log * softplus(raw_alpha);
+	let clamped = std::clamp(prod, -88.0, 0.0);
+	return prod == prod ? std::exp2(clamped * norm_core::LOG2E) : 0.0;
+}
+
+[[math()]]
+export fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
+	let denom = sq + eps;
+	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;
+}

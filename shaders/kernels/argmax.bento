@@ -1,5 +1,6 @@
 import std;
 import subgroups;
+import reduce;
 import topk;
 
 feature ArgmaxSpec {
@@ -42,17 +43,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				local_sum += std::exp(value - max_val);
 			}
 		}
-		exp_sums[tid] = local_sum;
-		subgroups::wg_barrier();
-		const for let shift: u32 = 0; shift < 8; shift += 1 {
-			let stride: u32 = 128 >> shift;
-			thread if tid < stride {
-				exp_sums[tid] += exp_sums[tid + stride];
-			}
-			subgroups::wg_barrier();
-		}
+		let exp_sum = reduce::sum_256(local_sum, tid, &exp_sums);
 		thread if tid == 0 {
-			let prob = exp_sums[0] > 0.0 ? (1.0 / exp_sums[0]) : 0.0;
+			let prob = exp_sum > 0.0 ? (1.0 / exp_sum) : 0.0;
 			cs.winner[0] = u32x4 { winner.x, winner.y, std::float_bits_to_uint(prob), 0 };
 		}
 	} else {

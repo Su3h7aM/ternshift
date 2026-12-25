@@ -1,5 +1,6 @@
 import std;
 import route_plan;
+import subgroups;
 
 // Prefill MoE plan for gemm_grouped: one 256-thread workgroup per layer groups
 // the `tokens * top_k` routes by expert using a cooperative histogram, parallel
@@ -101,7 +102,7 @@ fn scan_inclusive_256(
 	scan_b: &workgroup [array; MAX_EXPERTS]u32x2,
 ) {
 	scan_a[lane] = value;
-	tile_barrier();
+	subgroups::wg_barrier();
 	const for let step: u32 = 0; step < 8; step += 1 {
 		let delta: u32 = 1 << step;
 		const if (step & 1) == 0 {
@@ -113,7 +114,7 @@ fn scan_inclusive_256(
 			if lane >= delta { sum += scan_b[lane - delta]; }
 			scan_a[lane] = sum;
 		}
-		tile_barrier();
+		subgroups::wg_barrier();
 	}
 }
 

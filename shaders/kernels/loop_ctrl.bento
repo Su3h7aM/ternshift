@@ -1,5 +1,4 @@
 import std;
-import subgroups;
 import reduce;
 import norm_core;
 
@@ -46,7 +45,6 @@ fn rms_of(source: &storage [array; _]f32x4, base: u32, n4: u32, width: u32, eps:
 		squares += std::dot(value, value);
 	}
 	let scale = norm_core::rms_scale(reduce::sum_256(squares, lane, scratch), width, eps);
-	subgroups::wg_barrier();
 	return scale;
 }
 

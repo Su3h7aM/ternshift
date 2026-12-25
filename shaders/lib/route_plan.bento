@@ -98,3 +98,113 @@ export fn class_count(classes: &workgroup [array; 64]u32, live: u32, class: u32)
 	}
 	return count;
 }
+
+// Single-token plan entry written by both `moe_route` (fused tail) and
+// `moe_plan` (non-batch single-tile path).
+[[layout(.Std430)]]
+export struct PlanEntry {
+	gate:      u32,
+	up:        u32,
+	down:      u32,
+	slot:      u32,
+	input_row: u32,
+}
+
+export struct SinglePlanParams {
+	layer:           u32,
+	experts:         u32,
+	top_k:           u32,
+	chunks:          u32,
+	slabs_per_chunk: u32,
+	stride:          u32,
+	up_offset:       u32,
+	down_offset:     u32,
+	gate_groups:     u32,
+	down_groups:     u32,
+	slab_reciprocal: u32,
+	stream_chunk:    u32,
+}
+
+// plan_single_tile executes the single-tile (top_k <= 64) single-token
+// residency plan shared between `moe_route` (fused tail) and `moe_plan`.
+export fn plan_single_tile(
+	pc: SinglePlanParams,
+	expert: u32,
+	weight_bits: u32,
+	residency: &storage [array; _]i32,
+	expert_table: &storage [array; _]PlanEntry,
+	indirect: &storage [array; _]u32,
+	combine: &storage [array; _]u32,
+	readback: &storage [array; _]u32,
+	layer_ready: &storage [array; _]u32,
+	classes: &workgroup [array; 64]u32,
+	lane: u32,
+) {
+	let route_count = pc.top_k;
+	workgroup if route_count > 64 {
+		return;
+	}
+	let base = pc.layer * (2 + 3 * route_count);
+	let ids_base = base + 2 + 2 * route_count;
+	let stream_chunk: u32 = pc.stream_chunk < pc.chunks ? pc.stream_chunk : INVALID;
+	let miss_class = stream_chunk < CPU ? stream_chunk : CPU;
+	let class = INVALID;
+	let offset: u32 = 0;
+	thread if lane < route_count {
+		let location = locate(residency, pc.layer, pc.experts, expert,
+			pc.chunks, pc.slabs_per_chunk, pc.slab_reciprocal, pc.stride, miss_class);
+		class = location.class;
+		offset = location.offset;
+	}
+	classes[lane] = class;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let ranks = prefix_ranks(classes, route_count, lane, class, stream_chunk, Totals { 0, 0, 0, 1 });
+	let chunk_rank = ranks.chunk;
+	let gpu_rank = ranks.gpu;
+	let cpu_rank = ranks.cpu;
+	let gpu_count = ranks.totals.gpu;
+	let cpu_count = ranks.totals.cpu;
+	let stream_count = ranks.totals.stream;
+	let valid = ranks.totals.valid;
+	thread if lane < route_count {
+		readback[ids_base + lane] = expert;
+		thread if class < CPU {
+			let entry = chunk_rank;
+			let write_offset = offset;
+			if stream_chunk < CPU {
+				if class == stream_chunk {
+					write_offset = entry * pc.stride;
+					let miss = base + 2 + 2 * entry;
+					readback[miss] = expert;
+					readback[miss + 1] = weight_bits;
+				}
+			}
+			expert_table[class * route_count + entry] = PlanEntry {
+				.gate = write_offset, .up = write_offset + pc.up_offset, .down = write_offset + pc.down_offset,
+				.slot = gpu_rank, .input_row = 0,
+			};
+			combine[gpu_rank] = weight_bits;
+		} else if class == CPU {
+			let miss = base + 2 + 2 * cpu_rank;
+			readback[miss] = expert;
+			readback[miss + 1] = weight_bits;
+		}
+	}
+	for let chunk: u32 = lane; chunk < pc.chunks; chunk += 64 {
+		let count = class_count(classes, route_count, chunk);
+		let args = chunk * 6;
+		indirect[args] = pc.gate_groups;
+		indirect[args + 1] = count;
+		indirect[args + 2] = 1;
+		indirect[args + 3] = pc.down_groups;
+		indirect[args + 4] = count;
+		indirect[args + 5] = 1;
+	}
+	thread if lane == 0 {
+		readback[base] = cpu_count + stream_count;
+		readback[base + 1] = valid;
+		combine[pc.top_k] = std::float_bits_to_uint(gpu_count as f32);
+		combine[pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
+		layer_ready[pc.layer + 1] = cpu_count == 0 && stream_count == 0 && valid == 1 ? 1 : 0;
+	}
+}

@@ -63,29 +63,31 @@ fn elementwise(cs: Bindings) with (d: std::Dispatch) {
 	} else const if ScalarSpec.Mode == .Conv {
 		let tokens = cs.pc.width;
 		let width = cs.pc.streams;
-		thread if index < width {
+		thread if index < width && cs.pc.eps_or_cache > 0 {
 			let taps = cs.pc.eps_or_cache - 1;
-			let state: [array; 8]f32;
-			for let tap: u32 = 0; tap < taps; tap += 1 {
-				state[tap] = std::uint_bits_to_float(cs.embedding[tap * width + index]);
-			}
-			for let token: u32 = 0; token < tokens; token += 1 {
-				let base = token * 3 * width + index;
-				let bx = cs.hidden[base] * cs.hidden[base + 2 * width];
-				let acc = bx * cs.hidden_norm[taps * width + index];
+			thread if taps <= 8 {
+				let state: [array; 8]f32;
 				for let tap: u32 = 0; tap < taps; tap += 1 {
-					acc = std::fma(state[tap], cs.hidden_norm[tap * width + index], acc);
+					state[tap] = std::uint_bits_to_float(cs.embedding[tap * width + index]);
 				}
-				cs.embed_norm[token * width + index] = acc * cs.hidden[base + width];
-				for let tap: u32 = 0; tap + 1 < taps; tap += 1 {
-					state[tap] = state[tap + 1];
+				for let token: u32 = 0; token < tokens; token += 1 {
+					let base = token * 3 * width + index;
+					let bx = cs.hidden[base] * cs.hidden[base + 2 * width];
+					let acc = bx * cs.hidden_norm[taps * width + index];
+					for let tap: u32 = 0; tap < taps; tap += 1 {
+						acc = std::fma(state[tap], cs.hidden_norm[tap * width + index], acc);
+					}
+					cs.embed_norm[token * width + index] = acc * cs.hidden[base + width];
+					for let tap: u32 = 0; tap + 1 < taps; tap += 1 {
+						state[tap] = state[tap + 1];
+					}
+					if taps > 0 {
+						state[taps - 1] = bx;
+					}
 				}
-				if taps > 0 {
-					state[taps - 1] = bx;
+				for let tap: u32 = 0; tap < taps; tap += 1 {
+					cs.embedding[tap * width + index] = std::float_bits_to_uint(state[tap]);
 				}
-			}
-			for let tap: u32 = 0; tap < taps; tap += 1 {
-				cs.embedding[tap * width + index] = std::float_bits_to_uint(state[tap]);
 			}
 		}
 	}
@@ -210,7 +212,7 @@ struct ShortconvCommitBindings {
 fn shortconv_commit(cs: ShortconvCommitBindings) with (d: std::Dispatch) {
 	let index = d.thread.id.x;
 	let width = cs.pc.d_inner;
-	thread if index >= width || cs.pc.l_cache <= 1 {
+	thread if index >= width || cs.pc.l_cache <= 1 || cs.pc.l_cache > 9 {
 		return;
 	}
 	let taps = cs.pc.l_cache - 1;

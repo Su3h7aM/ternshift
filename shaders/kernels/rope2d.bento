@@ -29,13 +29,13 @@ struct Bindings {
 }
 
 [[stage(.Compute), workgroup_size(64)]]
-fn main(cs: Bindings) with (wg: std::WorkGroup) {
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32;
 	let cos_vals: workgroup [array; 128]f32;
 	let sin_vals: workgroup [array; 128]f32;
 	let lane = wg.thread.id.x;
 	let token = wg.id.x;
-	workgroup if token >= cs.pc.tokens {
+	workgroup if token >= cs.pc.tokens || cs.pc.head_dim > 256 || cs.pc.grid_w == 0 {
 		return;
 	}
 	let dim = cs.pc.head_dim;
@@ -52,17 +52,16 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
-	for let head: u32 = 0; head < cs.pc.heads; head += 1 {
+	workgroup for let head: u32 = 0; head < cs.pc.heads; head += 1 {
 		let base = (token * cs.pc.heads + head) * dim;
 		let scale: f32 = 1.0;
-		if cs.pc.has_norm != 0 {
+		workgroup if cs.pc.has_norm != 0 {
 			let sq: f32 = 0.0;
 			for let i: u32 = lane; i < dim; i += 64 {
 				let v = cs.data[base + i];
 				sq = std::fma(v, v, sq);
 			}
 			scale = norm_core::rms_scale(reduce::sum_64(sq, lane, &scratch), dim, cs.pc.eps);
-			std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 		}
 		for let d: u32 = lane; d < half; d += 64 {
 			let a = cs.data[base + d] * scale * (cs.pc.has_norm != 0 ? cs.weight[d] : 1.0);

@@ -61,6 +61,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let flags = cs.pc.flags;
 	let n4 = cs.pc.width >> 2;
 	let rows = cs.pc.rows;
+	workgroup if (flags & MIX_PASSTHROUGH) == 0 && rows >= MAX_SCORES {
+		return;
+	}
 	let blocks_base = (cs.pc.blocks_offset + token * cs.pc.blocks_stride) >> 2;
 	let current_base = (cs.pc.current_offset + token * cs.pc.current_stride) >> 2;
 	let query_base = (cs.pc.query_offset + query_row * cs.pc.query_stride) >> 2;
@@ -74,7 +77,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			squares += std::dot(value, value);
 		}
 		current_scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.current_eps);
-		subgroups::wg_barrier();
 	}
 	workgroup if (flags & MIX_STORE_CURRENT) != 0 && query_row == 0 {
 		let stored = blocks_base + rows * n4;
@@ -120,8 +122,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				scores[row] = weight;
 				mass += weight;
 			}
+			let inv_mass: f32 = mass > 0.0 ? (1.0 / mass) : 0.0;
 			for let row: u32 = 0; row <= rows; row += 1 {
-				scores[row] /= mass;
+				scores[row] *= inv_mass;
 			}
 		}
 		subgroups::wg_barrier();

@@ -111,7 +111,8 @@ fn quantize_q8_0(cs: QuantBindings) with (wg: std::WorkGroup) {
 	let base = block * 32;
 	let scratch: workgroup [array; 32]f32;
 	let index = base + lane;
-	let value = cs.values[index];
+	let in_bounds = index < cs.pc.count;
+	let value = in_bounds ? cs.values[index] : 0.0;
 	let magnitude = std::abs(value);
 	scratch[lane] = magnitude;
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
@@ -143,5 +144,7 @@ fn quantize_q8_0(cs: QuantBindings) with (wg: std::WorkGroup) {
 	let whole = std::trunc(scaled);
 	let frac = scaled - whole;
 	let q: f32 = whole + (std::abs(frac) >= 0.5 ? (scaled < 0.0 ? -1.0 : 1.0) : 0.0);
-	cs.values[index] = dh * q;
+	thread if in_bounds {
+		cs.values[index] = dh * q;
+	}
 }

@@ -6,15 +6,6 @@ feature PlanSpec {
 }
 
 [[layout(.Std430)]]
-struct Expert {
-	gate:      u32,
-	up:        u32,
-	down:      u32,
-	slot:      u32,
-	input_row: u32,
-}
-
-[[layout(.Std430)]]
 struct Params {
 	layer:           u32,
 	experts:         u32,
@@ -39,7 +30,7 @@ struct Bindings {
 	[[storage(0)]]   selected_ids:     [array; _]u32,
 	[[storage(1)]]   selected_weights: [array; _]f32,
 	[[storage(2)]]   residency:        [array; _]i32,
-	[[storage(3)]]   expert_table:     [array; _]Expert,
+	[[storage(3)]]   expert_table:     [array; _]route_plan::PlanEntry,
 	[[storage(4)]]   dispatches:       [array; _]u32,
 	[[storage(5)]]   combine:          [array; _]u32,
 	[[storage(6)]]   readback:         [array; _]u32,
@@ -72,6 +63,34 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	const if !PlanSpec.Batch {
 		miss_class = cs.pc.tokens < CPU ? cs.pc.tokens : CPU;
 		stream_class = cs.pc.tokens;
+	}
+	const if !PlanSpec.Batch {
+		workgroup if route_count <= 64 {
+			let expert = INVALID;
+			let weight_bits: u32 = 0;
+			thread if lane < route_count {
+				expert = cs.selected_ids[lane];
+				weight_bits = std::float_bits_to_uint(cs.selected_weights[lane]);
+			}
+			let single_pc = route_plan::SinglePlanParams {
+				.layer = cs.pc.layer,
+				.experts = cs.pc.experts,
+				.top_k = cs.pc.top_k,
+				.chunks = cs.pc.chunks,
+				.slabs_per_chunk = cs.pc.slabs_per_chunk,
+				.stride = cs.pc.stride,
+				.up_offset = cs.pc.up_offset,
+				.down_offset = cs.pc.down_offset,
+				.gate_groups = cs.pc.gate_groups,
+				.down_groups = cs.pc.down_groups,
+				.slab_reciprocal = cs.pc.slab_reciprocal,
+				.stream_chunk = cs.pc.tokens,
+			};
+			route_plan::plan_single_tile(
+				single_pc, expert, weight_bits, &cs.residency, &cs.expert_table, &cs.dispatches, &cs.combine, &cs.readback, &cs.layer_ready, &classes, lane,
+			);
+			return;
+		}
 	}
 	let totals = route_plan::Totals { 0, 0, 0, 1 };
 
@@ -124,7 +143,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 						cs.readback[miss + 1] = weight;
 					}
 				}
-				cs.expert_table[class * route_count + entry] = Expert {
+				cs.expert_table[class * route_count + entry] = route_plan::PlanEntry {
 					.gate = write_offset, .up = write_offset + cs.pc.up_offset, .down = write_offset + cs.pc.down_offset,
 					.slot = gpu_rank, .input_row = row,
 				};

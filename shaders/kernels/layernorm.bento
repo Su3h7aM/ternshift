@@ -22,27 +22,71 @@ struct Bindings {
 }
 
 [[stage(.Compute), workgroup_size(256)]]
-fn main(cs: Bindings) with (wg: std::WorkGroup) {
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 256]f32;
 	let tid = wg.thread.id.x;
-	let n4 = cs.pc.n >> 2;
+	let n = cs.pc.n;
+	let n4 = n >> 2;
 	let base = wg.id.x * n4;
+
+	workgroup if n4 <= 1024 {
+		let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let c0 = zero;
+		let c1 = zero;
+		let c2 = zero;
+		let c3 = zero;
+		let i0 = tid;
+		let i1 = tid + 256;
+		let i2 = tid + 512;
+		let i3 = tid + 768;
+		let total: f32 = 0.0;
+		thread if i0 < n4 { let v = cs.x[base + i0]; c0 = v; total += v.x + v.y + v.z + v.w; }
+		thread if i1 < n4 { let v = cs.x[base + i1]; c1 = v; total += v.x + v.y + v.z + v.w; }
+		thread if i2 < n4 { let v = cs.x[base + i2]; c2 = v; total += v.x + v.y + v.z + v.w; }
+		thread if i3 < n4 { let v = cs.x[base + i3]; c3 = v; total += v.x + v.y + v.z + v.w; }
+		let mean = reduce::sum_256(total, tid, &scratch) / (n as f32);
+		let mean4 = f32x4 { mean, mean, mean, mean };
+
+		let sq: f32 = 0.0;
+		thread if i0 < n4 { let d = c0 - mean4; c0 = d; sq += std::dot(d, d); }
+		thread if i1 < n4 { let d = c1 - mean4; c1 = d; sq += std::dot(d, d); }
+		thread if i2 < n4 { let d = c2 - mean4; c2 = d; sq += std::dot(d, d); }
+		thread if i3 < n4 { let d = c3 - mean4; c3 = d; sq += std::dot(d, d); }
+		let inv = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), n, cs.pc.eps);
+		let inv4 = f32x4 { inv, inv, inv, inv };
+		thread if i0 < n4 {
+			let value = c0 * inv4 * cs.weight[i0];
+			cs.out[base + i0] = cs.pc.has_bias != 0 ? value + cs.bias[i0] : value;
+		}
+		thread if i1 < n4 {
+			let value = c1 * inv4 * cs.weight[i1];
+			cs.out[base + i1] = cs.pc.has_bias != 0 ? value + cs.bias[i1] : value;
+		}
+		thread if i2 < n4 {
+			let value = c2 * inv4 * cs.weight[i2];
+			cs.out[base + i2] = cs.pc.has_bias != 0 ? value + cs.bias[i2] : value;
+		}
+		thread if i3 < n4 {
+			let value = c3 * inv4 * cs.weight[i3];
+			cs.out[base + i3] = cs.pc.has_bias != 0 ? value + cs.bias[i3] : value;
+		}
+		return;
+	}
 
 	let total: f32 = 0.0;
 	for let i: u32 = tid; i < n4; i += 256 {
 		let v = cs.x[base + i];
 		total += v.x + v.y + v.z + v.w;
 	}
-	let mean = reduce::sum_256(total, tid, &scratch) / (cs.pc.n as f32);
-	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let mean = reduce::sum_256(total, tid, &scratch) / (n as f32);
+	let mean4 = f32x4 { mean, mean, mean, mean };
 
 	let sq: f32 = 0.0;
 	for let i: u32 = tid; i < n4; i += 256 {
-		let d = cs.x[base + i] - f32x4 { mean, mean, mean, mean };
+		let d = cs.x[base + i] - mean4;
 		sq += std::dot(d, d);
 	}
-	let inv = std::inverse_sqrt(reduce::sum_256(sq, tid, &scratch) / (cs.pc.n as f32) + cs.pc.eps);
-	let mean4 = f32x4 { mean, mean, mean, mean };
+	let inv = norm_core::rms_scale(reduce::sum_256(sq, tid, &scratch), n, cs.pc.eps);
 	let inv4 = f32x4 { inv, inv, inv, inv };
 	for let i: u32 = tid; i < n4; i += 256 {
 		let value = (cs.x[base + i] - mean4) * inv4 * cs.weight[i];

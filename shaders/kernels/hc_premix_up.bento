@@ -42,6 +42,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 64]f32x4;
 	let lane = wg.thread.id.x;
 	let width = cs.pc.width;
+	workgroup if width == 0 {
+		return;
+	}
 	let low_rank = cs.pc.low_rank;
 	let log2: u32 = 6;
 	const if FORMAT != .F32 {

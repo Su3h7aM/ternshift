@@ -1,5 +1,4 @@
 import std;
-import subgroups;
 import reduce;
 import norm_core;
 import topk;
@@ -234,7 +233,6 @@ fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::
 	}
 
 	let winner = topk::reduce_best_256(local_best, tid, &best_scratch);
-	subgroups::wg_barrier();
 	let wg_max = winner.x != 0 ? topk::key_to_f32(winner.x) : -3.402823466e38;
 	let scaled_sum: f32 = 0.0;
 	if has_any != 0 && winner.x != 0 {
@@ -254,7 +252,7 @@ fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::
 	}
 
 	let prev = winner;
-	for let r: u32 = 1; r < k_want; r += 1 {
+	workgroup for let r: u32 = 1; r < k_want; r += 1 {
 		thread if prev.x != 0 && local_best.y == prev.y {
 			let next_best = u32x2 { 0, topk::MISSING };
 			for let idx: u32 = wg_start; idx < count; idx += wg_stride {
@@ -267,7 +265,6 @@ fn top16_lse_partial(cs: Top16LseBindings) with (wg: std::WorkGroup, simd: std::
 			local_best = next_best;
 		}
 		let next_winner = topk::reduce_best_256(local_best, tid, &best_scratch);
-		subgroups::wg_barrier();
 		thread if tid == 0 {
 			if next_winner.x != 0 {
 				cs.partials[out_base + 1 + r] = next_winner;

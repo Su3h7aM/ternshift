@@ -27,7 +27,6 @@ struct Bindings {
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let scratch: workgroup [array; 256]f32;
-	let next_scratch: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
 	let n = cs.pc.n;
@@ -172,7 +171,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 
-		let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), n, eps);
+		let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), n, eps);
 		thread if i0 < n4 { cs.next_out[base + i0] = c0 * (cs.next_w[i0] * next_scale); }
 		thread if i1 < n4 { cs.next_out[base + i1] = c1 * (cs.next_w[i1] * next_scale); }
 		thread if i2 < n4 { cs.next_out[base + i2] = c2 * (cs.next_w[i2] * next_scale); }
@@ -208,9 +207,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 
-	let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &next_scratch), n, eps);
+	let next_scale = norm_core::rms_scale(reduce::sum_256(sum_sq, tid, &scratch), n, eps);
 	for let i: u32 = tid; i < n4; i += 256 {
-		let total = cs.sub[base + i] + cs.x_in[base + i];
-		cs.next_out[base + i] = total * (cs.next_w[i] * next_scale);
+		cs.next_out[base + i] = cs.sum_out[base + i] * (cs.next_w[i] * next_scale);
 	}
 }

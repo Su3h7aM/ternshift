@@ -43,6 +43,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let width = cs.pc.width;
 	let flat_width = cs.pc.streams * width;
 	let ks = cs.pc.kernel_size;
+	workgroup if ks == 0 {
+		return;
+	}
 	let history = (ks - 1) * cs.pc.dilation;
 	let token_base = token * flat_width;
 	let base = token_base + stream * width;

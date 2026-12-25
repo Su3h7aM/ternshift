@@ -29,6 +29,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	const if GatherSpec.Indirect {
 		width = cs.pc.tokens_or_width;
 	}
+	workgroup if width < BLOCK_VALUES {
+		return;
+	}
 	let blocks_per_row = width / BLOCK_VALUES;
 	let block = wg.id.x;
 	let token: u32 = 0;
@@ -52,10 +55,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		thread if block == 0 && lane == 0 {
 			cs.token_out[cs.pc.slot] = row_token;
 		}
+		workgroup if block >= blocks_per_row {
+			return;
+		}
 	} else {
 		token = block / blocks_per_row;
 		block %= blocks_per_row;
-		if token >= cs.pc.tokens_or_width {
+		workgroup if token >= cs.pc.tokens_or_width {
 			return;
 		}
 		row_token = cs.indices[token];
