@@ -412,6 +412,26 @@ memory_barriers_and_atomics :: proc(t: ^testing.T) {
 		),
 	)
 	testing.expect(t, instr_has_opcode(writer.functions[start:], 224))
+	// Explicit memory-class bits must be preserved (e.g. UniformMemory | WorkgroupMemory = 0x140).
+	testing.expect_value(t, spirv_semantics(.Acquire_Release, .Workgroup, false, 0x140), u32(0x148))
+	testing.expect_value(t, spirv_semantics(.Acquire_Release, .Workgroup, false, 0x40), u32(0x48))
+	testing.expect_value(t, spirv_semantics(.Acquire, .Workgroup, false, 0x40), u32(0x42))
+	testing.expect_value(t, spirv_semantics(.Relaxed, .Workgroup, false, 0x140), u32(0))
+	start = len(writer.functions)
+	testing.expect(
+		t,
+		emit_instruction(
+			&ctx,
+			barrier,
+			{
+				ir.Execution_Scope.Workgroup,
+				ir.Execution_Scope.Workgroup,
+				ir.Memory_Order.Acquire_Release,
+				ir.Literal_Operand(0x140),
+			},
+		),
+	)
+	testing.expect(t, instr_has_opcode(writer.functions[start:], 224))
 	start = len(writer.functions)
 	fence := ir.Inst {
 		op = .FENCE,
@@ -419,6 +439,12 @@ memory_barriers_and_atomics :: proc(t: ^testing.T) {
 	testing.expect(
 		t,
 		emit_instruction(&ctx, fence, {ir.Execution_Scope.Subgroup, ir.Memory_Order.Acquire}),
+	)
+	testing.expect(t, instr_has_opcode(writer.functions[start:], 225))
+	start = len(writer.functions)
+	testing.expect(
+		t,
+		emit_instruction(&ctx, fence, {ir.Execution_Scope.Workgroup, ir.Memory_Order.Acquire_Release, ir.Literal_Operand(0x40)}),
 	)
 	testing.expect(t, instr_has_opcode(writer.functions[start:], 225))
 	start = len(writer.functions)

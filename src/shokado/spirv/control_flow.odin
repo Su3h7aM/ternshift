@@ -344,10 +344,15 @@ emit_global_value :: proc(ctx: ^Emit_Context, inst: ir.Inst, global: ir.Global_I
 	index_id := emit_constant(ctx.writer, .U32, 0)
 	if pointer_type == 0 || index_id == 0 { return 0 }
 	// The adjusted pointer is a computed (variable) pointer, e.g. when
-	// it is passed to a helper as a parameter.
+	// it is passed to a helper as a parameter. StorageBuffer pointers only
+	// require VariablePointersStorageBuffer; VariablePointers is reserved
+	// for non-Storage spaces such as Workgroup.
 	require_extension(ctx.writer, "SPV_KHR_variable_pointers")
-	require_capability(ctx.writer, 4442) // VariablePointers
-	if ref.space == .Storage { require_capability(ctx.writer, 4441) } // VariablePointersStorageBuffer
+	if ref.space == .Storage {
+		require_capability(ctx.writer, 4441) // VariablePointersStorageBuffer
+	} else {
+		require_capability(ctx.writer, 4442) // VariablePointers
+	}
 	access_id := alloc_id(ctx.writer)
 	emit_op_typed(&ctx.writer.functions, 65, []u32{pointer_type, access_id, base}, []u32{index_id})
 	return access_id

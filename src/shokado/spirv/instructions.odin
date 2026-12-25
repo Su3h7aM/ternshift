@@ -347,19 +347,21 @@ spirv_scope :: proc(scope: ir.Execution_Scope) -> u32 {
 	return 0
 }
 
-// spirv_semantics maps an IR ordering plus the memory scope it applies
+// spirv_semantics maps an IR ordering plus either an explicit memory-class
+// bitmask (from std.bento BARRIER/FENCE calls) or the memory scope it applies
 // to onto a SPIR-V memory semantics mask. The ordering bits are the
 // std.bento constants (ACQUIRE 0x2, RELEASE 0x4, ACQUIRE_RELEASE 0x8,
-// SEQUENTIALLY_CONSISTENT 0x10); the memory-class bit comes from the
-// scope: Device storage is SPIR-V UniformMemory (std::STORAGE_MEMORY,
-// 0x40), Workgroup is WorkgroupMemory (std::WORKGROUP_MEMORY, 0x100),
-// Subgroup is SubgroupMemory (0x80), and an image pointer adds
-// ImageMemory (std::IMAGE_MEMORY, 0x800). A barrier between
-// Workgroup scopes with Acquire_Release therefore emits 0x108.
-// Relaxed maps to 0 (None): Vulkan forbids storage-class memory bits
-// with a relaxed memory order (VUID-StandaloneSpirv-MemorySemantics-10871).
+// SEQUENTIALLY_CONSISTENT 0x10); when explicit_classes is 0, the memory-class
+// bit comes from the scope: Device storage is SPIR-V UniformMemory
+// (std::STORAGE_MEMORY, 0x40), Workgroup is WorkgroupMemory
+// (std::WORKGROUP_MEMORY, 0x100), Subgroup is SubgroupMemory (0x80), and an
+// image pointer adds ImageMemory (std::IMAGE_MEMORY, 0x800). When
+// explicit_classes is non-zero (e.g. 0x140 for Workgroup + Storage), those
+// bits are preserved verbatim so cross-wave storage barriers do not lose
+// UniformMemory. Relaxed maps to 0 (None): Vulkan forbids storage-class
+// memory bits with a relaxed memory order (VUID-StandaloneSpirv-MemorySemantics-10871).
 @(private)
-spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false) -> u32 {
+spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false, explicit_classes: u32 = 0) -> u32 {
 	if order == .Relaxed { return 0 }
 	semantics: u32
 	switch order {
@@ -373,14 +375,18 @@ spirv_semantics :: proc(order: ir.Memory_Order, memory_scope: ir.Execution_Scope
 	case .Sequential:
 		semantics |= 0x10
 	}
-	switch memory_scope {
-	case .Device:
-		semantics |= 0x40 // UniformMemory
-	case .Workgroup:
-		semantics |= 0x100 // WorkgroupMemory
-	case .Subgroup:
-		semantics |= 0x80 // SubgroupMemory
-	case .Thread:
+	if explicit_classes != 0 {
+		semantics |= explicit_classes & u32(ir.MEMORY_SEMANTICS_CLASS_MASK)
+	} else {
+		switch memory_scope {
+		case .Device:
+			semantics |= 0x40 // UniformMemory
+		case .Workgroup:
+			semantics |= 0x100 // WorkgroupMemory
+		case .Subgroup:
+			semantics |= 0x80 // SubgroupMemory
+		case .Thread:
+		}
 	}
 	if image_memory {semantics |= 0x800} // ImageMemory
 	return semantics
@@ -393,31 +399,43 @@ scope_constant :: proc(ctx: ^Emit_Context, scope: ir.Execution_Scope) -> u32 {
 }
 
 @(private)
-semantics_constant :: proc(ctx: ^Emit_Context, order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false) -> u32 {
-	return emit_constant(ctx.writer, .U32, u64(spirv_semantics(order, memory_scope, image_memory)))
+semantics_constant :: proc(ctx: ^Emit_Context, order: ir.Memory_Order, memory_scope: ir.Execution_Scope = .Thread, image_memory := false, explicit_classes: u32 = 0) -> u32 {
+	return emit_constant(ctx.writer, .U32, u64(spirv_semantics(order, memory_scope, image_memory, explicit_classes)))
 }
 
 @(private)
 emit_barrier :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
 	if inst.op == .BARRIER {
-		if len(operands) != 3 {return false}
+		if len(operands) != 3 && len(operands) != 4 {return false}
 		execution, exec_ok := operands[0].(ir.Execution_Scope)
 		memory, mem_ok := operands[1].(ir.Execution_Scope)
 		order, order_ok := operands[2].(ir.Memory_Order)
 		if !exec_ok || !mem_ok || !order_ok {return false}
+		explicit_classes: u32
+		if len(operands) == 4 {
+			raw, raw_ok := operands[3].(ir.Literal_Operand)
+			if !raw_ok {return false}
+			explicit_classes = u32(raw)
+		}
 		exec_id := scope_constant(ctx, execution)
 		mem_id := scope_constant(ctx, memory)
 		if exec_id == 0 || mem_id == 0 {return false}
-		emit_op(&ctx.writer.functions, 224, exec_id, mem_id, semantics_constant(ctx, order, memory))
+		emit_op(&ctx.writer.functions, 224, exec_id, mem_id, semantics_constant(ctx, order, memory, false, explicit_classes))
 		return true
 	}
-	if len(operands) != 2 {return false}
+	if len(operands) != 2 && len(operands) != 3 {return false}
 	memory, mem_ok := operands[0].(ir.Execution_Scope)
 	order, order_ok := operands[1].(ir.Memory_Order)
 	if !mem_ok || !order_ok || order == .Relaxed {return false}
+	explicit_classes: u32
+	if len(operands) == 3 {
+		raw, raw_ok := operands[2].(ir.Literal_Operand)
+		if !raw_ok {return false}
+		explicit_classes = u32(raw)
+	}
 	mem_id := scope_constant(ctx, memory)
 	if mem_id == 0 {return false}
-	emit_op(&ctx.writer.functions, 225, mem_id, semantics_constant(ctx, order, memory))
+	emit_op(&ctx.writer.functions, 225, mem_id, semantics_constant(ctx, order, memory, false, explicit_classes))
 	return true
 }
 

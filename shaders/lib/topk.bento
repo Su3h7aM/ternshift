@@ -23,6 +23,7 @@ export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 				best = std::max(std::max(best, scratch[2]), scratch[3]);
 			}
 		}
+		subgroups::wg_barrier();
 		return best;
 	} else {
 		scratch[lane] = val;
@@ -34,7 +35,9 @@ export fn reduce_max_64(val: f32, lane: u32, scratch: &workgroup [array; 64]f32)
 			}
 			subgroups::wg_barrier();
 		}
-		return scratch[0];
+		let best = scratch[0];
+		subgroups::wg_barrier();
+		return best;
 	}
 }
 
@@ -58,6 +61,7 @@ fn reduce_min_u32_64(val: u32, lane: u32, scratch: &workgroup [array; 64]u32) ->
 				best = std::min(std::min(best, scratch[2]), scratch[3]);
 			}
 		}
+		subgroups::wg_barrier();
 		return best;
 	} else {
 		scratch[lane] = val;
@@ -69,7 +73,9 @@ fn reduce_min_u32_64(val: u32, lane: u32, scratch: &workgroup [array; 64]u32) ->
 			}
 			subgroups::wg_barrier();
 		}
-		return scratch[0];
+		let best = scratch[0];
+		subgroups::wg_barrier();
+		return best;
 	}
 }
 
@@ -134,6 +140,7 @@ export fn reduce_best_256(best: u32x2, tid: u32, scratch: &workgroup [array; 256
 			subgroups::wg_barrier();
 		}
 		let winner = scratch[0];
+		subgroups::wg_barrier();
 		return winner;
 	} else {
 		let wave_key = std::simdgroup_max(best.x, .Reduce);
@@ -162,6 +169,7 @@ export fn reduce_best_256(best: u32x2, tid: u32, scratch: &workgroup [array; 256
 				winner = pick_better(winner, scratch[wave]);
 			}
 		}
+		subgroups::wg_barrier();
 		return winner;
 	}
 }

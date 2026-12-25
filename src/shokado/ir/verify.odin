@@ -1412,8 +1412,10 @@ verify_operand_encoding :: proc(module: ^Module, function: ^Function, encoding: 
 		case .TYPED:
 			if index == 0 { _, ok = arg.(Type_Id) }
 		case .GLOBAL: _, ok = arg.(Global_Id)
-		case .BARRIER: ok = scope if index < 2 else order
-		case .FENCE: ok = scope if index == 0 else order
+		case .BARRIER:
+			ok = scope if index < 2 else order if index == 2 else literal && (u64(arg.(Literal_Operand)) & ~MEMORY_SEMANTICS_CLASS_MASK) == 0
+		case .FENCE:
+			ok = scope if index == 0 else order if index == 1 else literal && (u64(arg.(Literal_Operand)) & ~MEMORY_SEMANTICS_CLASS_MASK) == 0
 		case .LOAD, .STORE, .ATOMIC, .CMPXCHG:
 			if index == len(operands)-2 { ok = scope }
 			if index == len(operands)-1 { ok = order }

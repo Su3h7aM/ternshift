@@ -1866,9 +1866,17 @@ emit_opcode :: proc(e: ^Emitter, id: Node_Id, op: ir.Op, args: []Node_Id) -> (va
 		append(&operands, operand_type(e, values[0]))
 		append(&operands, ..values[:])
 	case .BARRIER:
-		append(&operands, execution_scope(lane(e, values[0])), execution_scope(lane(e, values[1])), memory_order(lane(e, values[2])))
+		raw_sem := lane(e, values[2])
+		append(&operands, execution_scope(lane(e, values[0])), execution_scope(lane(e, values[1])), memory_order(raw_sem))
+		if classes := raw_sem & ir.MEMORY_SEMANTICS_CLASS_MASK; classes != 0 {
+			append(&operands, ir.Literal_Operand(classes))
+		}
 	case .FENCE:
-		append(&operands, execution_scope(lane(e, values[0])), memory_order(lane(e, values[1])))
+		raw_sem := lane(e, values[1])
+		append(&operands, execution_scope(lane(e, values[0])), memory_order(raw_sem))
+		if classes := raw_sem & ir.MEMORY_SEMANTICS_CLASS_MASK; classes != 0 {
+			append(&operands, ir.Literal_Operand(classes))
+		}
 	case .LOAD, .STORE, .ATOMIC, .CMPXCHG:
 		count := len(values)
 		append(&operands, ..values[:count - 2])

@@ -5,6 +5,10 @@ import "core:mem"
 Range :: struct {start, count: int}
 Execution_Scope :: enum u8 {Thread, Subgroup, Workgroup, Device}
 Memory_Order :: enum u8 {Relaxed, Acquire, Release, Acquire_Release, Sequential}
+// SPIR-V memory-class semantics bits preserved on BARRIER/FENCE as an optional
+// trailing Literal_Operand: UniformMemory (0x40 / std::STORAGE_MEMORY),
+// SubgroupMemory (0x80), WorkgroupMemory (0x100), ImageMemory (0x800).
+MEMORY_SEMANTICS_CLASS_MASK :: u64(0x40 | 0x80 | 0x100 | 0x800)
 Literal_Operand :: distinct u64
 Operand :: union {
 	Value_Id, Const_Id, Global_Id, Func_Id, Type_Id, Context_Kind,

@@ -15,17 +15,17 @@ export fn sum_64(value: f32, lane: u32, scratch: &workgroup [array; 64]f32) -> f
 
 export fn sum_128(value: f32, lane: u32, scratch: &workgroup [array; 128]f32) -> f32 with (simd: std::SimdGroup) {
 	const if subgroups::SubgroupSpec.Mode == .Portable {
-		return sum_portable(value, lane, scratch, false);
+		return sum_portable(value, lane, scratch, true);
 	} else {
-		return sum_subgroups(value, scratch, false);
+		return sum_subgroups(value, scratch, true);
 	}
 }
 
 export fn sum_256(value: f32, lane: u32, scratch: &workgroup [array; 256]f32) -> f32 with (simd: std::SimdGroup) {
 	const if subgroups::SubgroupSpec.Mode == .Portable {
-		return sum_portable(value, lane, scratch, false);
+		return sum_portable(value, lane, scratch, true);
 	} else {
-		return sum_subgroups(value, scratch, false);
+		return sum_subgroups(value, scratch, true);
 	}
 }
 
