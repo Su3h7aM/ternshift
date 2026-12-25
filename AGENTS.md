@@ -11,12 +11,31 @@ Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists
 
 - Any code change: `mise run check` and `mise run test --changed`, which tests the packages changed since `main` and every package that imports them.
 - While iterating, test only the part you are working on: `mise run test http`, `mise run test shokado`, `mise run test model --filter lora`. `--list` shows what a command selects.
-- The whole suite, `mise run test`, runs once on the combined result before it lands on `main`.
 - Pointer, allocator, container or foreign-memory code: also `mise run test --changed --asan`.
-- Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
 - Documentation-only changes need no gates.
+- Nothing heavier runs per change: see "Validation: focused during the work, full at the end".
 
 Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run shaders` (`build` runs it first).
+
+## Validation: focused during the work, full at the end
+
+The full battery takes a long time and the whole machine. The user cannot work beside it, and their work would distort its numbers. It therefore runs once, as the last step of a thread, and never for a single change.
+
+During the work, for each change:
+
+- Check only what the change touches, with the smallest run that can show it is right. For a kernel, run that kernel's tests: `mise run test vk --filter gemm`.
+- When speed is the point of the change, time only that part, before and after: `ternshift quant-bench` for GEMV and GEMM kernels, or one short `ternshift bench` run of the affected model and mode. Keep it to a few minutes. The result is an indication, not the final number.
+- Do not run `mise run test --models`, `mise run ab`, `mise run eval` or comparisons with other engines. To chase a bug that only a real model shows, run just its test: `mise run test model --models --filter <test>`.
+- Commit once the gates above pass. Say in the commit or report what the focused check covered and what is left for the final battery.
+
+At the end of the thread, once, on all of its changes together:
+
+1. Finish every change first, and tell the user the battery is ready and roughly how long it takes. Start when they say the machine is free.
+2. Run `mise run test`, then `mise run test --models` (needs `TERNSHIFT_MODEL_DIR`) if engine, kernel or model code changed, then `mise run ab --quick` against `main` if performance can have changed.
+3. The thread closes when the results show no unjustified regression and, for performance work, a measured gain. Report both to the user.
+4. If something fails or regresses, find the commit with focused runs, fix it, and repeat only the part of the battery that failed.
+
+A subagent runs only focused checks. The orchestrator runs the battery, or delegates it once for the whole thread.
 
 ## Package map
 
@@ -69,7 +88,7 @@ Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run
 
 ## Testing requirements
 
-- Add focused `@(test)` procedures for observable behavior and regressions.
+- Prefer tests that prove a whole feature works, such as parity with a reference, over one test per function. Add a small test only for a regression or an edge case that no broader test reaches. Do not put benchmarks in the test suite.
 - Keep tests deterministic and run them with `ODIN_TEST_THREADS=1`.
 - Model-loading tests are skipped unless `mise run test --models` is used, so every test still lives in the tree and runs in one of the three modes.
 
@@ -80,16 +99,16 @@ Build tasks: `mise run build` (debug), `mise run build --release`, and `mise run
 - GPU submissions must stay short (hang risk: amdgpu ring timeout); slice by layers (`vk.MAX_LAYERS_PER_SUBMIT` / `vk.cmd_slice_layers`); never record a whole model or encoder in one submit.
 - `Performance` takes the whole machine.
 - Quality and speed are a trade-off, not exact gates: no bitwise parity is required. Judge quality by PPL, KLD and top-1 agreement against the speed gained.
-- Regressions follow the same trade-off. A slowdown in any metric (prefill, decode, MTP, Balanced, VRAM, latency) is acceptable only when it buys a much larger gain elsewhere. Every change reports before/after for the metrics it can affect, measured on matched conditions (same residency, heat, page cache, profile, uninstrumented), and names any regression with its justification.
+- Regressions follow the same trade-off. A slowdown in any metric (prefill, decode, MTP, Balanced, VRAM, latency) is acceptable only when it buys a much larger gain elsewhere. The final battery reports before/after for the metrics the thread can affect, measured on matched conditions (same residency, heat, page cache, profile, uninstrumented), and names any regression with its justification.
 - Heat skews back-to-back runs: a GPU that warms up throttles, so the last run of a series reads slow. Before each timed run, let the GPU cool to a fixed starting temperature (read its hwmon sensor), record the start and end temperature with the result, and alternate the order of the builds being compared. When a pair differs by more than the expected noise, cool down and rerun it before calling it a regression or a gain.
 - Label every decode number with its decoding mode: plain, `--mtp N` or `--draft N`, with the draft acceptance rate when drafting is on. Compare plain with plain and each speculative mode with the same mode.
 - Log GPU metrics during every timed run, for example with `radeontop -d <log> -i 1` on AMD (busy %, VRAM, memory and shader clocks). Report mean busy %, the lowest and mean clocks and peak VRAM with the result. A clock drop below the profile's set clock marks throttling only when it persists under sustained high busy or the edge temperature is hot (above the cool target by more than 15 C); a low-load DPM dip alone does not. Rerun a throttled run after cooling.
-- Kernel and engine performance changes land with a `mise run ab --quick` report against the current main pasted in the commit message. Any REGRESSION flag in it needs a fix or an explicit justification under the trade-off rule above.
+- Kernel and engine performance work lands with one `mise run ab --quick` report against the current main for the whole thread, pasted in the message of its last commit. Any REGRESSION flag in it needs a fix or an explicit justification under the trade-off rule above. If the matrix does not execute the changed code, say so instead of presenting it as evidence.
 - Run every benchmark that compares ternshift with llama.cpp or any other engine in `Performance` mode, on an otherwise idle machine, and record the profile, build flags (`-o:speed -microarch:native`), prompt size and page-cache state with the numbers.
 
 ## Shared hardware lock (agents)
 
-CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` test suites) need the orchestrator's lock. One holder at a time. Unit tests (`mise run test`), `mise run check` and builds do not need it; `mise run test --models` and `mise run eval` do.
+CPU-heavy or GPU runs (timed runs, however short, `mise run test --models`, `mise run ab`, `mise run eval`) need the orchestrator's lock. One holder at a time. `mise run test` without `--models`, `mise run check` and builds do not need it.
 
 - Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
 - After: ask `FREE <task>` with the result in one line.
