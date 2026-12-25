@@ -341,7 +341,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let index = vh * HEAD_DIM + d;
 			let value = cs.output_data[index];
 			let inv = norm_core::rms_scale(reduce::sum_128(value * value, d, &pred_sh), HEAD_DIM, cs.pc.eps);
-			cs.output_data[index] = value * inv * cs.norm_weight[d] * norm_core::sigmoid(cs.conv_input[z_base + index]);
+			cs.output_data[index] = inv > 0.0 ? value * inv * cs.norm_weight[d] * norm_core::sigmoid(cs.conv_input[z_base + index]) : 0.0;
 			return;
 		}
 		let t = wg.id.y * 2 + lwave;
@@ -355,8 +355,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, d, lane, lwave, &pred_sh), HEAD_DIM, cs.pc.eps);
 		thread if t < tokens {
 			let z_idx = t * input_channels + z_base + vh * HEAD_DIM;
-			cs.output_data[out_base + lane] = o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]);
-			cs.output_data[out_base + lane + 64] = o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(cs.conv_input[z_idx + lane + 64]);
+			cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]) : 0.0;
+			cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(cs.conv_input[z_idx + lane + 64]) : 0.0;
 		}
 	}
 }

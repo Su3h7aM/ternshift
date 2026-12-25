@@ -275,6 +275,11 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		vk_destroy(ctx)
 		return choice_err
 	}
+	if no_xfer_env, no_xfer_ok := os.lookup_env("TERNSHIFT_VK_NO_TRANSFER_QUEUE", context.temp_allocator); no_xfer_ok && no_xfer_env == "1" {
+		choice.has_dedicated_transfer = false
+		choice.transfer_family = choice.compute_family
+		choice.transfer_timestamp_bits = choice.compute_timestamp_bits
+	}
 	ctx.physical_device = choice.physical_device
 	ctx.compute_family = choice.compute_family
 	ctx.transfer_family = choice.transfer_family
