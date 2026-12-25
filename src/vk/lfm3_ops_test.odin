@@ -1132,6 +1132,7 @@ lfm3_run_attention_split :: proc(
 		has_gate     = 1,
 		kv_type_k    = u32(key_type),
 		kv_type_v    = u32(value_type),
+		scale        = c.scale,
 		splits       = u32(splits),
 	}
 	split_buffers := []^Buffer{

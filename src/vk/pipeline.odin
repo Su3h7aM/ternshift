@@ -99,10 +99,41 @@ load_shader :: proc(
 		}
 		shader = runtime_shader(selected, recipe, ctx, allocator, extra_features, width) or_return
 		shader.properties = shader_properties(shader.words)
-		if !(shader.properties.subgroup_operations <= ctx.caps.subgroup_supported_operations) ||
-		   (shader.properties.subgroup_operations != {} && .COMPUTE not_in ctx.caps.subgroup_supported_stages) {
+		for !shader_device_supported(&ctx.caps, shader.properties) {
+			next_variant: Shader_Variant
+			next_width: string
+			if !variant.portable {
+				next_variant, next_width = select_subgroup_fallback(
+					&ctx.caps,
+					shader.properties.workgroup_x,
+					recipe_min_subgroup_width(base.body),
+				)
+			} else if variant.native_reductions {
+				next_variant = {portable = true}
+			} else {
+				destroy_shader(&shader, allocator)
+				return {}, .Device_Unsupported
+			}
+			next_name := variant_name(name, next_variant)
+			if next_name == selected {
+				destroy_shader(&shader, allocator)
+				return {}, .Device_Unsupported
+			}
 			destroy_shader(&shader, allocator)
-			return {}, .Device_Unsupported
+			variant = next_variant
+			width = next_width
+			selected = next_name
+			if selected == name {
+				recipe = base
+			} else {
+				next_recipe, recipe_err := shader_recipe(selected)
+				if recipe_err != .None {
+					return {}, .Device_Unsupported
+				}
+				recipe = next_recipe
+			}
+			shader = runtime_shader(selected, recipe, ctx, allocator, extra_features, width) or_return
+			shader.properties = shader_properties(shader.words)
 		}
 	} else {
 		if len(extra_features) > 0 {
@@ -121,13 +152,29 @@ load_shader :: proc(
 		}
 		shader.properties = shader_properties(shader.words)
 		variant = choose_shader_variant(&ctx.caps, name, shader.properties)
+		selected := name
 		if variant.portable {
-			destroy_shader(&shader, allocator)
-			shader = read_shader_file(shader_path_for(directory, variant_name(name, variant)), allocator) or_return
-			shader.properties = shader_properties(shader.words)
+			next_name := variant_name(name, variant)
+			if next_name != selected {
+				destroy_shader(&shader, allocator)
+				selected = next_name
+				shader = read_shader_file(shader_path_for(directory, selected), allocator) or_return
+				shader.properties = shader_properties(shader.words)
+			}
+		}
+		if !shader_device_supported(&ctx.caps, shader.properties) && variant.portable && variant.native_reductions {
+			fallback := Shader_Variant{portable = true}
+			fallback_name := variant_name(name, fallback)
+			if fallback_name != selected {
+				destroy_shader(&shader, allocator)
+				variant = fallback
+				selected = fallback_name
+				shader = read_shader_file(shader_path_for(directory, selected), allocator) or_return
+				shader.properties = shader_properties(shader.words)
+			}
 		}
 	}
-	if shader.properties.shared_memory_bytes > ctx.caps.max_compute_shared_memory_size {
+	if !shader_device_supported(&ctx.caps, shader.properties) {
 		destroy_shader(&shader, allocator)
 		return {}, .Device_Unsupported
 	}
@@ -286,6 +333,15 @@ create_loaded_compute_pipeline :: proc(
 	}
 	if properties.entry == nil {
 		return {}, .Shader_Read_Failed
+	}
+	overrides: [1]Spec_Override
+	override_slice: []Spec_Override
+	if shader.specialized_x != 0 {
+		overrides[0] = {spec_id = 0, value = shader.specialized_x}
+		override_slice = overrides[:]
+	}
+	if !shader_device_supported(&ctx.caps, properties, override_slice) {
+		return {}, .Device_Unsupported
 	}
 	layout_push_size := max(push_const_size, properties.push_bytes)
 	if layout_push_size > ctx.caps.max_push_constants_size {

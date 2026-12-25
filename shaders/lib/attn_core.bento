@@ -19,9 +19,20 @@ export struct SoftmaxWeights4 {
 	weight: f32x4,
 }
 
-fn clamp_f16(value: f32) -> f32 {
+export fn clamp_f16(value: f32) -> f32 {
 	let clamped = std::clamp(value, -65504.0, 65504.0);
 	return value == value ? clamped : 0.0;
+}
+
+export fn sanitize_score4(score: f32x4) -> f32x4 {
+	let pos_inf = std::uint_bits_to_float(0x7f800000);
+	let neg_inf = -pos_inf;
+	return f32x4 {
+		score.x < pos_inf ? score.x : neg_inf,
+		score.y < pos_inf ? score.y : neg_inf,
+		score.z < pos_inf ? score.z : neg_inf,
+		score.w < pos_inf ? score.w : neg_inf,
+	};
 }
 
 // Online softmax (Milakov and Gimelshein, arXiv:1805.02867).
@@ -38,14 +49,7 @@ export fn softmax_weights(peak: f32, score: f32) -> SoftmaxWeights {
 }
 
 export fn softmax_weights4(peak: f32x4, score: f32x4) -> SoftmaxWeights4 {
-	let pos_inf = std::uint_bits_to_float(0x7f800000);
-	let neg_inf = -pos_inf;
-	let safe_score = f32x4 {
-		score.x < pos_inf ? score.x : neg_inf,
-		score.y < pos_inf ? score.y : neg_inf,
-		score.z < pos_inf ? score.z : neg_inf,
-		score.w < pos_inf ? score.w : neg_inf,
-	};
+	let safe_score = sanitize_score4(score);
 	let delta = safe_score - peak;
 	let scale = std::exp2(-LOG2E * std::abs(delta));
 	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -79,22 +83,32 @@ export fn softmax_weights_exp2(peak: f32, score: f32) -> SoftmaxWeights {
 }
 
 export fn tile_weight(peak: f32, merged_peak: f32) -> f32 {
-	return std::exp2((peak - merged_peak) * LOG2E);
+	let diff = peak - merged_peak;
+	return diff == diff ? std::exp2(std::min(diff, 0.0) * LOG2E) : 0.0;
 }
 
 // Flash-Decoding merges a partition's unnormalized output and softmax mass
-// after rescaling both to the same peak.
+// after rescaling both to the same peak. Zero weights skip multiplication so
+// empty or invalid lanes cannot introduce 0 * NaN / 0 * Inf.
 export fn merge_mass(mass: f32, part_mass: f32, weights: SoftmaxWeights) -> f32 {
-	return std::fma(part_mass, weights.weight, mass * weights.correction);
+	let lhs = weights.correction > 0.0 ? mass * weights.correction : 0.0;
+	let rhs = weights.weight > 0.0 ? part_mass * weights.weight : 0.0;
+	return lhs + rhs;
 }
 
 export fn merge_value(value: f32x2, part_value: f32x2, weights: SoftmaxWeights) -> f32x2 {
-	return std::fma(part_value, f32x2 { weights.weight, weights.weight }, value * weights.correction);
+	let zero = f32x2 { 0.0, 0.0 };
+	let lhs = weights.correction > 0.0 ? value * weights.correction : zero;
+	let rhs = weights.weight > 0.0 ? part_value * f32x2 { weights.weight, weights.weight } : zero;
+	return lhs + rhs;
 }
 
 export fn merge_value4(value: f32x4, part_value: f32x4, weights: SoftmaxWeights) -> f32x4 {
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let weight = weights.weight;
-	return std::fma(part_value, f32x4 { weight, weight, weight, weight }, value * weights.correction);
+	let lhs = weights.correction > 0.0 ? value * weights.correction : zero;
+	let rhs = weight > 0.0 ? part_value * f32x4 { weight, weight, weight, weight } : zero;
+	return lhs + rhs;
 }
 
 export fn kv_row(pos: u32, mask: u32) -> u32 {
@@ -682,7 +696,7 @@ fn store_kv_fixed(
 		for let i = lane; writer && i < (width >> 1); i += 64 {
 			let pair = f32x2 { row[2 * i], row[2 * i + 1] };
 			const if fmt == .F16 {
-				cache[base + i] = std::pack_half2x16(pair);
+				cache[base + i] = std::pack_half2x16(f32x2 { clamp_f16(pair.x), clamp_f16(pair.y) });
 			} else {
 				cache[base + i] = (std::float_bits_to_uint(pair.x) >> 16) | (std::float_bits_to_uint(pair.y) & 0xffff0000);
 			}
@@ -1026,6 +1040,7 @@ export fn paired_partition(
 		}
 		let score: [array; 4]f32x4;
 		let peak = state.peak;
+		let neg_inf4 = f32x4 { neg_inf, neg_inf, neg_inf, neg_inf };
 		const for let u: u32 = 0; u < unroll; u += 1 {
 			let k = key[u];
 			let dot = std::fma(query.lo, k.xxxx, std::fma(query.hi, k.yyyy, std::fma(query.lo_next, k.zzzz, query.hi_next * k.wwww)));
@@ -1039,23 +1054,38 @@ export fn paired_partition(
 					}
 				}
 			}
-			score[u] = reduced + f32x4 { p, p, p, p };
+			// Sanitize +Inf/NaN before masking so +Inf + (-Inf) cannot produce NaN.
+			score[u] = p == 0.0 ? sanitize_score4(reduced) : neg_inf4;
 			peak = std::max(peak, score[u]);
 		}
-		let correction = std::exp2(state.peak - peak);
-		let mass = state.mass * correction;
-		let lo = state.lo * correction;
-		let hi = state.hi * correction;
-		let lo_next = state.lo_next * correction;
-		let hi_next = state.hi_next * correction;
+		let corr_diff = state.peak - peak;
+		let correction = f32x4 {
+			corr_diff.x == corr_diff.x ? std::exp2(std::min(corr_diff.x, 0.0)) : 0.0,
+			corr_diff.y == corr_diff.y ? std::exp2(std::min(corr_diff.y, 0.0)) : 0.0,
+			corr_diff.z == corr_diff.z ? std::exp2(std::min(corr_diff.z, 0.0)) : 0.0,
+			corr_diff.w == corr_diff.w ? std::exp2(std::min(corr_diff.w, 0.0)) : 0.0,
+		};
+		let corr_pos = b32x4 { correction.x > 0.0, correction.y > 0.0, correction.z > 0.0, correction.w > 0.0 };
+		let mass = std::select(corr_pos, state.mass * correction, zero);
+		let lo = std::select(corr_pos, state.lo * correction, zero);
+		let hi = std::select(corr_pos, state.hi * correction, zero);
+		let lo_next = std::select(corr_pos, state.lo_next * correction, zero);
+		let hi_next = std::select(corr_pos, state.hi_next * correction, zero);
 		const for let u: u32 = 0; u < unroll; u += 1 {
-			let weight = std::exp2(score[u] - peak);
+			let w_diff = score[u] - peak;
+			let weight = f32x4 {
+				w_diff.x == w_diff.x ? std::exp2(std::min(w_diff.x, 0.0)) : 0.0,
+				w_diff.y == w_diff.y ? std::exp2(std::min(w_diff.y, 0.0)) : 0.0,
+				w_diff.z == w_diff.z ? std::exp2(std::min(w_diff.z, 0.0)) : 0.0,
+				w_diff.w == w_diff.w ? std::exp2(std::min(w_diff.w, 0.0)) : 0.0,
+			};
+			let w_pos = b32x4 { weight.x > 0.0, weight.y > 0.0, weight.z > 0.0, weight.w > 0.0 };
 			let v = value[u];
 			mass += weight;
-			lo = std::fma(weight, v.xxxx, lo);
-			hi = std::fma(weight, v.yyyy, hi);
-			lo_next = std::fma(weight, v.zzzz, lo_next);
-			hi_next = std::fma(weight, v.wwww, hi_next);
+			lo = std::select(w_pos, std::fma(weight, v.xxxx, lo), lo);
+			hi = std::select(w_pos, std::fma(weight, v.yyyy, hi), hi);
+			lo_next = std::select(w_pos, std::fma(weight, v.zzzz, lo_next), lo_next);
+			hi_next = std::select(w_pos, std::fma(weight, v.wwww, hi_next), hi_next);
 		}
 		state = GroupedPartial { peak, mass, lo, hi, lo_next, hi_next };
 	}

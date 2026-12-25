@@ -63,9 +63,11 @@ Shader_Properties :: struct {
 	local_size:          [3]u32, // LocalSize, or LocalSizeId with default spec values
 	has_spec_local_size: bool,
 	local_size_spec_ids: [3]u32, // SpecId per axis, NO_SPEC_ID when the axis is a plain constant
-	spec_constants:      [MAX_SPEC_CONSTANTS]Spec_Constant,
-	spec_constant_count: u32,
-	shared_memory_bytes: u32,
+	spec_constants:                   [MAX_SPEC_CONSTANTS]Spec_Constant,
+	spec_constant_count:              u32,
+	shared_memory_bytes:              u32,
+	variable_pointers_storage_buffer: bool,
+	variable_pointers:                bool,
 }
 
 // resolved_local_size returns the workgroup size after applying `overrides`
@@ -119,6 +121,10 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	STORAGE_CLASS_WORKGROUP :: 4
 	GROUP_NON_UNIFORM :: 61
 	GROUP_NON_UNIFORM_QUAD :: 68
+	GROUP_NON_UNIFORM_PARTITIONED :: 5297
+	GROUP_NON_UNIFORM_ROTATE :: 6026
+	VARIABLE_POINTERS_STORAGE_BUFFER :: 4441
+	VARIABLE_POINTERS :: 4442
 
 	type_sizes := make(map[u32]u32, 32, context.temp_allocator)
 	ptr_elem := make(map[u32]u32, 16, context.temp_allocator)
@@ -151,6 +157,14 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 				capability := words[offset + 1]
 				if GROUP_NON_UNIFORM <= capability && capability <= GROUP_NON_UNIFORM_QUAD {
 					properties.subgroup_operations += {vulkan.SubgroupFeatureFlag(capability - GROUP_NON_UNIFORM)}
+				} else if capability == GROUP_NON_UNIFORM_PARTITIONED {
+					properties.subgroup_operations += {.PARTITIONED_EXT}
+				} else if capability == GROUP_NON_UNIFORM_ROTATE {
+					properties.subgroup_operations += {.ROTATE}
+				} else if capability == VARIABLE_POINTERS_STORAGE_BUFFER {
+					properties.variable_pointers_storage_buffer = true
+				} else if capability == VARIABLE_POINTERS {
+					properties.variable_pointers = true
 				}
 			}
 		case OP_EXECUTION_MODE:
@@ -275,6 +289,97 @@ variant_name :: proc(name: string, variant: Shader_Variant) -> string {
 }
 
 @(private)
+shader_min_subgroup_width :: proc(name: string, entry: string) -> u32 {
+	if entry == "prefill" || strings.contains(name, "attn_gqa_prefill") {
+		return 32
+	}
+	return 8
+}
+
+@(private)
+recipe_min_subgroup_width :: proc(recipe: string) -> u32 {
+	if strings.contains(recipe, "\n--entry=prefill\n") {
+		return 32
+	}
+	return 8
+}
+
+@(private)
+shader_requires_clustered_native :: proc(name: string, entry: string) -> bool {
+	return entry == "split_decode" || entry == "prefill" ||
+		strings.contains(name, "attn_gqa_prefill") ||
+		strings.contains(name, "attn_gqa_split")
+}
+
+@(private)
+recipe_requires_clustered_native :: proc(recipe: string) -> bool {
+	return strings.contains(recipe, "\n--entry=split_decode\n") ||
+		strings.contains(recipe, "\n--entry=prefill\n")
+}
+
+@(private)
+shader_device_supported :: proc(
+	caps: ^Device_Caps,
+	props: Shader_Properties,
+	overrides: []Spec_Override = nil,
+) -> bool {
+	if props.shared_memory_bytes > caps.max_compute_shared_memory_size {
+		return false
+	}
+	size := resolved_local_size(props, overrides)
+	if size[0] > 0 || size[1] > 0 || size[2] > 0 {
+		if size[0] > caps.max_compute_workgroup_size[0] ||
+		   size[1] > caps.max_compute_workgroup_size[1] ||
+		   size[2] > caps.max_compute_workgroup_size[2] {
+			return false
+		}
+		invocations := u64(max(size[0], 1)) * u64(max(size[1], 1)) * u64(max(size[2], 1))
+		if invocations > u64(caps.max_compute_workgroup_invocations) {
+			return false
+		}
+	}
+	if props.subgroup_operations != {} {
+		if .COMPUTE not_in caps.subgroup_supported_stages ||
+		   !(props.subgroup_operations <= caps.subgroup_supported_operations) {
+			return false
+		}
+	}
+	if props.variable_pointers_storage_buffer && !caps.variable_pointers_storage_buffer {
+		return false
+	}
+	if props.variable_pointers && !caps.variable_pointers {
+		return false
+	}
+	return true
+}
+
+@(private)
+select_subgroup_fallback :: proc(
+	caps: ^Device_Caps,
+	workgroup_x: u32,
+	minimum: u32,
+	start_size: u32 = 64,
+) -> (variant: Shader_Variant, width: string) {
+	variant = {portable = true}
+	native_operations: vulkan.SubgroupFeatureFlags = {.BASIC, .ARITHMETIC, .SHUFFLE}
+	if !caps.compute_full_subgroups ||
+	   .COMPUTE not_in caps.subgroup_supported_stages ||
+	   !(native_operations <= caps.subgroup_supported_operations) {
+		return variant, ""
+	}
+	for size := start_size; size >= minimum; size >>= 1 {
+		if required_size, supported := stage_subgroup_size(caps, size, workgroup_x); supported {
+			variant.native_reductions = true
+			variant.full_subgroups = true
+			variant.required_subgroup = required_size
+			width = size == 8 ? "Runtime" : fmt.tprintf("W%d", size)
+			return variant, width
+		}
+	}
+	return variant, ""
+}
+
+@(private)
 runtime_shader_variant :: proc(caps: ^Device_Caps, recipe: string) -> (variant: Shader_Variant, width: string, err: Vk_Error) {
 	if !strings.has_prefix(recipe, "--workgroup-x=") {
 		return {}, "", .None
@@ -293,24 +398,22 @@ runtime_shader_variant :: proc(caps: ^Device_Caps, recipe: string) -> (variant: 
 	   !(operations <= caps.subgroup_supported_operations) {
 		return {portable = true}, "", .None
 	}
-	if strings.contains(recipe, "\n--entry=split_decode\n") {
-		operations += {.CLUSTERED}
+	native_operations := operations
+	if recipe_requires_clustered_native(recipe) {
+		native_operations += {.CLUSTERED}
 	}
 	native := strings.contains(recipe, "\n--feature=subgroups::SubgroupSpec.Mode=Native\n")
 	if strings.contains(recipe, "\ngdn_verify.sbc\n") {
 		native = native && caps.max_compute_shared_memory_size >= (5 * 640 + 768 + 8192 + 64) * 4
 	}
-	minimum: u32 = 8
-	if strings.contains(recipe, "\n--entry=prefill\n") {
-		minimum = 32
-	}
+	minimum := recipe_min_subgroup_width(recipe)
 	for size: u32 = 64; size >= minimum; size >>= 1 {
 		required, supported := stage_subgroup_size(caps, size, u32(workgroup))
 		if !supported {
 			continue
 		}
 		variant = {required_subgroup = required, full_subgroups = true}
-		if native && size == 64 && operations <= caps.subgroup_supported_operations {
+		if native && size == 64 && native_operations <= caps.subgroup_supported_operations {
 			return variant, "W64", .None
 		}
 		variant.portable = true
@@ -324,38 +427,28 @@ runtime_shader_variant :: proc(caps: ^Device_Caps, recipe: string) -> (variant: 
 @(private)
 choose_shader_variant :: proc(
 	caps: ^Device_Caps,
-	_: string,
+	name: string,
 	shader: Shader_Properties,
 ) -> Shader_Variant {
 	if shader.subgroup_operations == {} {
 		return {}
 	}
 	native_size :: 64
-	workgroup_limit := workgroup_limit_x(caps)
+	entry := string(shader.entry) if shader.entry != nil else ""
+	required_native_ops := shader.subgroup_operations
+	if shader_requires_clustered_native(name, entry) {
+		required_native_ops += {.CLUSTERED}
+	}
 	required_native, native_supported := stage_subgroup_size(caps, native_size, shader.workgroup_x)
 	if .COMPUTE in caps.subgroup_supported_stages &&
 	   caps.compute_full_subgroups &&
-	   shader.subgroup_operations <= caps.subgroup_supported_operations &&
-	   shader.workgroup_x <= workgroup_limit &&
-	   shader.shared_memory_bytes <= caps.max_compute_shared_memory_size &&
+	   required_native_ops <= caps.subgroup_supported_operations &&
+	   shader_device_supported(caps, shader) &&
 	   native_supported {
 		return {required_subgroup = required_native, full_subgroups = true}
 	}
-	variant := Shader_Variant{portable = true}
-	portable_x := shader.workgroup_x
-	native_operations: vulkan.SubgroupFeatureFlags = {.BASIC, .ARITHMETIC, .SHUFFLE}
-	if .COMPUTE in caps.subgroup_supported_stages &&
-	   caps.compute_full_subgroups &&
-	   native_operations <= caps.subgroup_supported_operations {
-		for size: u32 = 32; size >= 8; size >>= 1 {
-			if required_size, supported := stage_subgroup_size(caps, size, portable_x); supported {
-				variant.native_reductions = true
-				variant.full_subgroups = true
-				variant.required_subgroup = required_size
-				break
-			}
-		}
-	}
+	minimum := shader_min_subgroup_width(name, entry)
+	variant, _ := select_subgroup_fallback(caps, shader.workgroup_x, minimum)
 	return variant
 }
 

@@ -13,7 +13,16 @@ export fn silu(value: f32) -> f32 {
 }
 
 export fn rms_scale(squares: f32, width: u32, eps: f32) -> f32 {
-	return std::inverse_sqrt(squares / (width as f32) + eps);
+	if width == 0 {
+		return 0.0;
+	}
+	let pos_inf = std::uint_bits_to_float(0x7f800000);
+	let denom = squares / (width as f32) + eps;
+	if !(squares >= 0.0 && squares < pos_inf && denom > 0.0 && denom < pos_inf) {
+		return 0.0;
+	}
+	let inv = std::inverse_sqrt(denom);
+	return inv > 0.0 && inv < pos_inf ? inv : 0.0;
 }
 
 export fn conv4(history: f32x4, weight: f32x4) -> f32 {

@@ -301,7 +301,15 @@ runtime_shader_caches_by_target_and_recipe :: proc(t: ^testing.T) {
 	}
 	defer delete(home)
 	defer os.remove_all(home)
-	ctx := Compute_Context{pipeline_cache_path = shader_path_for(home, "pipeline.bin")}
+	ctx := Compute_Context{
+		pipeline_cache_path = shader_path_for(home, "pipeline.bin"),
+		caps = {
+			max_compute_workgroup_invocations = 256,
+			max_compute_workgroup_size = {256, 256, 64},
+			max_compute_shared_memory_size = INFERENCE_MIN_SHARED_MEMORY,
+			variable_pointers_storage_buffer = true,
+		},
+	}
 	first, err := load_shader("vec_add.spv", ctx = &ctx)
 	if !testing.expect_value(t, err, Vk_Error.None) {
 		return
