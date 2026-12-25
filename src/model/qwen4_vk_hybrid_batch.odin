@@ -177,11 +177,11 @@ QWEN4_VK_HYBRID_GROUPED_MIN_WAVE_ROWS :: 256
 @(private)
 QWEN4_VK_HYBRID_PROACTIVE_SPLIT_TOKENS :: 1024
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF :: 32
+QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF :: 64
 @(private)
 QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED :: 16
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF :: 2048
+QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF :: 4096
 @(private)
 QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED :: 512
 @(private)
@@ -1486,6 +1486,10 @@ qwen4_borrow_carve :: proc(
 			if largest == 0 && residual_row_bytes != 0 {
 				base -= base%residual_row_bytes
 				for base%256 != 0 {
+					if base < residual_row_bytes {
+						base = 0
+						break
+					}
 					base -= residual_row_bytes
 				}
 			}

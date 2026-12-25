@@ -45,6 +45,7 @@ Device_Caps :: struct {
 	required_subgroup_size_stages:     vulkan.ShaderStageFlags,
 	subgroup_broadcast_dynamic_id:     bool,
 	timeline_semaphore:                bool,
+	host_query_reset:                  bool,
 	max_compute_workgroup_invocations: u32,
 	max_compute_workgroup_size:        [3]u32,
 	max_compute_workgroup_count:       [3]u32,
@@ -234,7 +235,7 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
 	ctx.gpu_sync_submits = sync_ok && sync_env == "1"
 	sync_prefill_env, sync_prefill_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_PREFILL", context.temp_allocator)
-	ctx.gpu_sync_prefill = !(sync_prefill_ok && sync_prefill_env == "0")
+	ctx.gpu_sync_prefill = sync_prefill_ok && sync_prefill_env == "1"
 	sync_disp_env, sync_disp_ok := os.lookup_env("TERNSHIFT_VK_SYNC_DISPATCHES", context.temp_allocator)
 	ctx.gpu_sync_dispatches = sync_disp_ok && sync_disp_env == "1"
 	if ctx.gpu_sync_submits {
@@ -812,6 +813,7 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 
 	ctx.caps.subgroup_broadcast_dynamic_id = bool(features_12.subgroupBroadcastDynamicId)
 	ctx.caps.timeline_semaphore = bool(features_12.timelineSemaphore)
+	ctx.caps.host_query_reset = bool(features_12.hostQueryReset)
 	ctx.caps.shader_float16 = bool(features_12.shaderFloat16)
 	ctx.caps.shader_int8 = bool(features_12.shaderInt8)
 	ctx.caps.scalar_block_layout = bool(features_12.scalarBlockLayout)
@@ -942,6 +944,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		sType                      = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
 		subgroupBroadcastDynamicId = b32(ctx.caps.subgroup_broadcast_dynamic_id),
 		timelineSemaphore          = b32(ctx.caps.timeline_semaphore),
+		hostQueryReset             = b32(ctx.caps.host_query_reset),
 		scalarBlockLayout          = b32(ctx.caps.scalar_block_layout),
 		shaderInt8                 = b32(ctx.caps.shader_int8),
 		shaderFloat16              = b32(ctx.caps.shader_float16),

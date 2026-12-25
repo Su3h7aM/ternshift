@@ -1111,11 +1111,19 @@ cmd_close_conditional :: proc(command: ^Command) {
 
 // GPU timestamp query pool used to time kernels.
 Timestamp_Queries :: struct {
-	pool:  vulkan.QueryPool,
-	count: u32,
+	pool:       vulkan.QueryPool,
+	count:      u32,
 	// False when the compute queue reports no timestamp support; reads then
 	// return zero rather than lying.
-	valid: bool,
+	valid:      bool,
+	// True when the pool has already been reset on the host and can be written
+	// without recording vkCmdResetQueryPool.
+	host_reset: bool,
+}
+
+@(private)
+host_query_reset_enabled :: proc(ctx: ^Compute_Context) -> bool {
+	return ctx != nil && ctx.caps.host_query_reset && vulkan.ResetQueryPool != nil
 }
 
 // Accumulates completed GPU timestamp samples through a reusable command slot.
@@ -1126,7 +1134,10 @@ Submission_Sample :: struct {
 
 cmd_begin_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample) {
 	if sample.queries.valid && command.conditional_depth == 0 {
-		cmd_reset_timestamps(command, &sample.queries)
+		if !(command.ctx != nil && host_query_reset_enabled(command.ctx) && sample.queries.host_reset) {
+			cmd_reset_timestamps(command, &sample.queries)
+		}
+		sample.queries.host_reset = false
 		vulkan.CmdWriteTimestamp(command.buffer, {.TOP_OF_PIPE}, sample.queries.pool, 0)
 	}
 }
@@ -1146,6 +1157,10 @@ collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sam
 	result := vulkan.GetQueryPoolResults(
 		ctx.device, sample.queries.pool, 0, 2, size_of(ticks), &ticks[0], size_of(u64), {._64},
 	)
+	if host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) && sample.queries.pool != 0 {
+		vulkan.ResetQueryPool(ctx.device, sample.queries.pool, 0, sample.queries.count)
+		sample.queries.host_reset = true
+	}
 	if result != .SUCCESS {
 		return
 	}
@@ -1180,6 +1195,10 @@ create_timestamp_queries :: proc(
 	if result != .SUCCESS {
 		return {}, .Query_Pool_Create_Failed
 	}
+	if host_query_reset_enabled(ctx) {
+		vulkan.ResetQueryPool(ctx.device, queries.pool, 0, count)
+		queries.host_reset = true
+	}
 	queries.valid = true
 	return queries, .None
 }
@@ -1198,7 +1217,11 @@ destroy_timestamp_queries :: proc(ctx: ^Compute_Context, queries: ^Timestamp_Que
 // Resets every slot so the pool can be recorded into again.
 cmd_reset_timestamps :: proc(command: ^Command, queries: ^Timestamp_Queries) {
 	if queries.valid && command.conditional_depth == 0 {
+		if command.ctx != nil && host_query_reset_enabled(command.ctx) && queries.host_reset {
+			return
+		}
 		vulkan.CmdResetQueryPool(command.buffer, queries.pool, 0, queries.count)
+		queries.host_reset = false
 	}
 }
 
@@ -1208,6 +1231,7 @@ cmd_reset_timestamps :: proc(command: ^Command, queries: ^Timestamp_Queries) {
 cmd_write_timestamp :: proc(command: ^Command, queries: ^Timestamp_Queries, index: u32) {
 	ensure(index < queries.count, "timestamp index out of range")
 	if queries.valid && command.conditional_depth == 0 {
+		queries.host_reset = false
 		vulkan.CmdWriteTimestamp(command.buffer, {.BOTTOM_OF_PIPE}, queries.pool, index)
 	}
 }

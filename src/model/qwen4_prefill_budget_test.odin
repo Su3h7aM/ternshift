@@ -274,11 +274,21 @@ test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 		64, 64, g64, d64,
 		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
-	// Adding a 33rd sparse 10-row bucket (each padded to 64 rows!) is blocked
-	// proactively even though total real rows (330) << 2048 and tiles << 8192.
+	// Adding a 65th sparse 10-row bucket (each padded to 64 rows!) is blocked
+	// proactively even though total real rows (650) << 2048 and tiles << 8192.
 	g10, d10 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(10, 512, 2048)
-	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
+	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
 		32, 32*10, 32*64, 32*g10, 32*d10,
+		10, 64, g10, d10,
+		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	))
+	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
+		63, 63*10, 63*64, 63*g10, 63*d10,
+		10, 64, g10, d10,
+		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	))
+	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
+		64, 64*10, 64*64, 64*g10, 64*d10,
 		10, 64, g10, d10,
 		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
@@ -359,4 +369,23 @@ test_qwen4_gemm_dense64_selection :: proc(t: ^testing.T) {
 	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
 	testing.expect_value(t, gx, u32(32))
 	testing.expect_value(t, gy, u32(1))
+}
+
+@(test)
+test_qwen4_borrow_carve_underflow_guard :: proc(t: ^testing.T) {
+	chunks := [?]vk.Buffer{{handle = 1, size = 1024}}
+	slabs := [?]Qwen4_Vk_Hybrid_Slab{{chunk = 0}}
+	sizes: [36]u64
+	sizes[0] = 256
+	// residual_row_bytes = 384 causes aligned base (512) to drop to 384, which
+	// is not 256-byte aligned; the next step must clamp safely to 0 without
+	// u64 underflow.
+	windows, _, ok := qwen4_borrow_carve(chunks[:], slabs[:], sizes, 384, 768)
+	testing.expect(t, ok)
+	testing.expect_value(t, windows.buffers[0].base, u64(0))
+	testing.expect_value(t, windows.buffers[0].size, u64(256))
+	// Non-power-of-two row size larger than aligned base must also stay >= 0.
+	windows, _, ok = qwen4_borrow_carve(chunks[:], slabs[:], sizes, 600, 768)
+	testing.expect(t, ok)
+	testing.expect_value(t, windows.buffers[0].base, u64(0))
 }

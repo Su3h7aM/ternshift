@@ -166,6 +166,7 @@ Tick_Range :: struct {
 Submission_Timing :: struct {
 	buffer: vulkan.CommandBuffer,
 	queries: Timestamp_Queries,
+	queries_dirty: u32,
 	dispatches: u32,
 	unprofiled_dispatches: u64,
 	transfer: bool,
@@ -314,9 +315,10 @@ metrics_cmd_begin :: proc(
 		slot = &metrics.slots[len(metrics.slots)-1]
 	}
 	queries := slot.queries
+	queries_dirty := slot.queries_dirty
 	operands := slot.operands
 	clear(&operands)
-	slot^ = {buffer = buffer, queries = queries, transfer = transfer, phase = phase, operands = operands}
+	slot^ = {buffer = buffer, queries = queries, queries_dirty = queries_dirty, transfer = transfer, phase = phase, operands = operands}
 	if metrics_timestamp_bits(ctx, slot) == 0 {
 		return
 	}
@@ -327,9 +329,18 @@ metrics_cmd_begin :: proc(
 		if slot.queries.pool == 0 {
 			return
 		}
+		slot.queries_dirty = 0
 	}
-	vulkan.CmdResetQueryPool(buffer, slot.queries.pool, 0, METRICS_QUERY_RESET_BATCH)
+	if host_query_reset_enabled(ctx) {
+		if slot.queries_dirty > 0 {
+			vulkan.ResetQueryPool(ctx.device, slot.queries.pool, 0, min(slot.queries_dirty, slot.queries.count))
+			slot.queries_dirty = 0
+		}
+	} else {
+		vulkan.CmdResetQueryPool(buffer, slot.queries.pool, 0, METRICS_QUERY_RESET_BATCH)
+	}
 	metrics_timestamp(buffer, slot, 0, {.TOP_OF_PIPE})
+	slot.queries_dirty = max(slot.queries_dirty, 2)
 }
 
 // metrics_dispatch_slot returns the timing slot a dispatch records its
@@ -353,16 +364,17 @@ metrics_dispatch_slot :: proc(command: ^Command, indirect: bool) -> ^Submission_
 @(private)
 metrics_dispatch_start :: proc(command: ^Command, slot: ^Submission_Timing, read_bytes: u64) {
 	index := 2 + slot.dispatches*2
-	if index >= slot.queries.count || command.conditional_depth > 0 || metrics_timestamp_bits(command.ctx, slot) == 0 {
+	if index + 1 >= slot.queries.count || command.conditional_depth > 0 || metrics_timestamp_bits(command.ctx, slot) == 0 {
 		return
 	}
 	if command.ctx.metrics.profile_shaders {
 		append(&slot.operands, Dispatch_Operands{command.profile_name, read_bytes})
 	}
-	if index % METRICS_QUERY_RESET_BATCH == 0 {
+	if !host_query_reset_enabled(command.ctx) && index % METRICS_QUERY_RESET_BATCH == 0 {
 		vulkan.CmdResetQueryPool(command.buffer, slot.queries.pool, index, METRICS_QUERY_RESET_BATCH)
 	}
 	metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
+	slot.queries_dirty = max(slot.queries_dirty, index + 1)
 	vulkan.CmdPipelineBarrier(command.buffer, {.ALL_COMMANDS}, {.COMPUTE_SHADER}, {}, 0, nil, 0, nil, 0, nil)
 }
 
@@ -372,9 +384,11 @@ metrics_dispatch_end :: proc(command: ^Command, slot: ^Submission_Timing) {
 		return
 	}
 	index := 3 + slot.dispatches*2
-	if index < slot.queries.count && metrics_timestamp_bits(command.ctx, slot) > 0 {
-		metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
+	if index >= slot.queries.count || metrics_timestamp_bits(command.ctx, slot) == 0 {
+		return
 	}
+	metrics_timestamp(command.buffer, slot, index, {.COMPUTE_SHADER})
+	slot.queries_dirty = max(slot.queries_dirty, index + 1)
 	slot.dispatches += 1
 }
 
@@ -446,7 +460,14 @@ metrics_cmd_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) 
 	if slot == nil {
 		return
 	}
-	defer slot.buffer = nil
+	defer {
+		if host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) &&
+		   slot.queries.pool != 0 && metrics_timestamp_bits(ctx, slot) > 0 && slot.queries_dirty > 0 {
+			vulkan.ResetQueryPool(ctx.device, slot.queries.pool, 0, min(slot.queries_dirty, slot.queries.count))
+			slot.queries_dirty = 0
+		}
+		slot.buffer = nil
+	}
 	if metrics.submissions == nil {
 		return
 	}
@@ -552,20 +573,35 @@ queue_submit_batch :: proc(
 			waitSemaphoreValueCount = 1,
 			pWaitSemaphoreValues = &acquire.value,
 		}
-		stack_submissions: [3]vulkan.SubmitInfo
-		submissions := stack_submissions[:1+len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, 1+len(infos))
-		defer if len(infos) > 2 {
-			delete(submissions)
+		result: vulkan.Result
+		if len(infos) > 0 && infos[0].waitSemaphoreCount == 0 && infos[0].signalSemaphoreCount == 0 && infos[0].pNext == nil {
+			stack_submissions: [2]vulkan.SubmitInfo
+			submissions := stack_submissions[:len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, len(infos))
+			defer if len(infos) > 2 {
+				delete(submissions)
+			}
+			copy(submissions, infos)
+			submissions[0].pNext = &timeline
+			submissions[0].waitSemaphoreCount = 1
+			submissions[0].pWaitSemaphores = &acquire.semaphore
+			submissions[0].pWaitDstStageMask = &stage
+			result = queue_submit_raw(ctx, queue, submissions, fence)
+		} else {
+			stack_submissions: [3]vulkan.SubmitInfo
+			submissions := stack_submissions[:1+len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, 1+len(infos))
+			defer if len(infos) > 2 {
+				delete(submissions)
+			}
+			submissions[0] = {
+				sType = .SUBMIT_INFO,
+				pNext = &timeline,
+				waitSemaphoreCount = 1,
+				pWaitSemaphores = &acquire.semaphore,
+				pWaitDstStageMask = &stage,
+			}
+			copy(submissions[1:], infos)
+			result = queue_submit_raw(ctx, queue, submissions, fence)
 		}
-		submissions[0] = {
-			sType = .SUBMIT_INFO,
-			pNext = &timeline,
-			waitSemaphoreCount = 1,
-			pWaitSemaphores = &acquire.semaphore,
-			pWaitDstStageMask = &stage,
-		}
-		copy(submissions[1:], infos)
-		result := queue_submit_raw(ctx, queue, submissions, fence)
 		if result == .SUCCESS {
 			acquire^ = {}
 		}
