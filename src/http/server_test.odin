@@ -128,6 +128,9 @@ exchange :: proc(t: ^testing.T, endpoint: net.Endpoint, request: string, continu
 	buffer: [1024]byte
 	for {
 		count, recv_err := net.recv_tcp(socket, buffer[:])
+		if recv_err == .Interrupted {
+			continue
+		}
 		if recv_err != nil || count == 0 { break }
 		strings.write_bytes(&received, buffer[:count])
 		if pending != "" {
@@ -213,6 +216,9 @@ test_server_streams_a_body_while_another_thread_produces_it :: proc(t: ^testing.
 	gate_open := false
 	for {
 		count, recv_err := net.recv_tcp(socket, buffer[:])
+		if recv_err == .Interrupted {
+			continue
+		}
 		if recv_err != nil || count == 0 { break }
 		strings.write_bytes(&received, buffer[:count])
 		// The first chunk arrives while the producer still waits, so it was

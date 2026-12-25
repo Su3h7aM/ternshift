@@ -99,6 +99,9 @@ rt_client_read_event :: proc(c: ^Realtime_Test_Client, timeout := 120 * time.Sec
 		}
 		chunk: [8192]u8
 		count, err := net.recv_tcp(c.socket, chunk[:])
+		if err == .Interrupted {
+			continue
+		}
 		if err != nil || count <= 0 {
 			c.last_error = fmt.aprintf("recv err=%v count=%d", err, count, allocator = context.temp_allocator)
 			return "", false
@@ -126,6 +129,9 @@ rt_connect :: proc(port: int, c: ^Realtime_Test_Client) -> bool {
 	head_len := 0
 	for {
 		count, recv_err := net.recv_tcp(socket, head[head_len:])
+		if recv_err == .Interrupted {
+			continue
+		}
 		if recv_err != nil || count <= 0 {
 			return false
 		}

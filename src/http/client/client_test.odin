@@ -22,6 +22,9 @@ canned_serve :: proc(canned: ^Canned) {
 	buffer: [4096]u8
 	for {
 		count, err := net.recv_tcp(socket, buffer[:])
+		if err == .Interrupted {
+			continue
+		}
 		if err != nil || count <= 0 {
 			return
 		}
@@ -172,9 +175,13 @@ rejects_garbage_and_truncated_bodies :: proc(t: ^testing.T) {
 
 @(test)
 connect_refused_is_reported :: proc(t: ^testing.T) {
-	listener, _ := net.listen_tcp({net.IP4_Loopback, 0})
-	endpoint, _ := net.bound_endpoint(listener)
-	net.close(listener)
+	// Bound but not listening: the port refuses connections and no other process can take it.
+	socket, socket_err := net.create_socket(.IP4, .TCP)
+	testing.expect_value(t, socket_err, nil)
+	defer net.close(socket)
+	testing.expect_value(t, net.bind(socket, {net.IP4_Loopback, 0}), nil)
+	endpoint, endpoint_err := net.bound_endpoint(socket.(net.TCP_Socket))
+	testing.expect_value(t, endpoint_err, nil)
 	err := request(endpoint, "GET", "/", nil, nil, {})
 	testing.expect_value(t, err, Error.Connect)
 }

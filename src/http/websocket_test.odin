@@ -207,6 +207,9 @@ ws_client_read_frame :: proc(
 		}
 		chunk: [1024]u8
 		count, err := net.recv_tcp(socket, chunk[:])
+		if err == .Interrupted {
+			continue
+		}
 		if err != nil || count <= 0 {
 			return {}, false
 		}
@@ -247,6 +250,9 @@ websocket_server_echoes_fragments_ping_and_closes :: proc(t: ^testing.T) {
 	head_len := 0
 	for {
 		count, recv_err := net.recv_tcp(socket, head[head_len:])
+		if recv_err == .Interrupted {
+			continue
+		}
 		if recv_err != nil || count <= 0 {
 			break
 		}
@@ -339,6 +345,9 @@ websocket_pipelined_close_with_handshake_ends_cleanly :: proc(t: ^testing.T) {
 	head_len := 0
 	for {
 		count, recv_err := net.recv_tcp(socket, head[head_len:])
+		if recv_err == .Interrupted {
+			continue
+		}
 		if recv_err != nil || count <= 0 {
 			break
 		}
