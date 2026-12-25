@@ -6922,6 +6922,15 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, start_pos+len(tokens), start_pos); grow_err != .None {
 		return nil, grow_err
 	}
+	use_mtp := qwen4_vk_hybrid_mtp_aligned(executor.mtp_prefill, state)
+	if use_mtp {
+		if mtp_needed := start_pos + len(tokens) - 1; mtp_needed > 0 {
+			if mtp_err := qwen4_mtp_vk_ensure_capacity(executor.mtp_prefill, mtp_needed); mtp_err != .None {
+				executor.mtp_prefill.err = mtp_err
+				return nil, .Mtp_Prefill
+			}
+		}
+	}
 	borrowed := false
 	if len(tokens) > 512 && all_logits == nil && max_chunk_tokens > 512 {
 		candidate := qwen4_vk_hybrid_prefill_chunk(executor)
@@ -6944,7 +6953,6 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil {
 		chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
 	}
-	use_mtp := qwen4_vk_hybrid_mtp_aligned(executor.mtp_prefill, state)
 	if use_mtp && start_pos > 0 && len(tokens) > 0 {
 		hidden := weights.cfg.hc_count * weights.cfg.embedding_length
 		if err := qwen4_mtp_vk_append_kv_host(
