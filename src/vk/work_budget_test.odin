@@ -115,3 +115,110 @@ test_submit_budget_bounded_slices_do_not_pin_at_floor :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, submit_budget_rows(budget, 512, 0, work_per_row), 512)
 }
+
+@(test)
+test_fail_fast_blocks_recording_and_submit_after_timeout_or_device_loss :: proc(t: ^testing.T) {
+	wait_for_fences := vulkan.WaitForFences
+	queue_submit_fn := vulkan.QueueSubmit
+	alloc_cmd := vulkan.AllocateCommandBuffers
+	create_fence := vulkan.CreateFence
+	create_sem := vulkan.CreateSemaphore
+	reset_fences := vulkan.ResetFences
+	cmd_dispatch_fn := vulkan.CmdDispatch
+	cmd_dispatch_indirect_fn := vulkan.CmdDispatchIndirect
+	defer {
+		vulkan.WaitForFences = wait_for_fences
+		vulkan.QueueSubmit = queue_submit_fn
+		vulkan.AllocateCommandBuffers = alloc_cmd
+		vulkan.CreateFence = create_fence
+		vulkan.CreateSemaphore = create_sem
+		vulkan.ResetFences = reset_fences
+		vulkan.CmdDispatch = cmd_dispatch_fn
+		vulkan.CmdDispatchIndirect = cmd_dispatch_indirect_fn
+	}
+
+	// Poison any driver calls that must never execute after timeout/device loss.
+	vulkan.QueueSubmit = nil
+	vulkan.AllocateCommandBuffers = nil
+	vulkan.CreateFence = nil
+	vulkan.CreateSemaphore = nil
+	vulkan.ResetFences = nil
+	vulkan.CmdDispatch = nil
+	vulkan.CmdDispatchIndirect = nil
+
+	for want_result, want_err in ([2]struct{res: vulkan.Result, err: Vk_Error}{
+		{.TIMEOUT, .Submit_Timed_Out},
+		{.ERROR_DEVICE_LOST, .Device_Lost},
+	}) {
+		vulkan.WaitForFences = proc "system" (
+			_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
+		) -> vulkan.Result {
+			return .TIMEOUT
+		}
+		if want_result.res == .ERROR_DEVICE_LOST {
+			vulkan.WaitForFences = proc "system" (
+				_: vulkan.Device, _: u32, _: [^]vulkan.Fence, _: b32, _: u64,
+			) -> vulkan.Result {
+				return .ERROR_DEVICE_LOST
+			}
+		}
+
+		owner := Compute_Context{last_submission_ns = 42_000_000}
+		borrowed := Compute_Context{submission_owner = &owner}
+		borrowed.caps.timeline_semaphore = true
+		slot := Command_Resources{
+			buffer    = cast(vulkan.CommandBuffer)&owner,
+			fence     = 1,
+			layer     = 17,
+			phase     = .Experts,
+			in_flight = true,
+		}
+		testing.expect_value(t, cmd_wait_reuse(&borrowed, &slot), want_result.err)
+		testing.expect_value(t, submission_status(&owner), want_result.err)
+		testing.expect_value(t, submission_status(&borrowed), want_result.err)
+		testing.expect_value(t, owner.last_result, want_result.res)
+		testing.expect_value(t, owner.last_submission_label, "experts")
+		testing.expect_value(t, owner.last_submission_layer.?, 17)
+		testing.expect_value(t, owner.last_submission_phase.?, Submission_Phase.Experts)
+
+		// All subsequent allocate/record/submit paths must fail fast without calling Vulkan.
+		_, begin_err := cmd_begin(&borrowed)
+		testing.expect_value(t, begin_err, want_result.err)
+		_, begin_reuse_err := cmd_begin_reuse(&borrowed, &slot)
+		testing.expect_value(t, begin_reuse_err, want_result.err)
+		empty_slot: Command_Resources
+		testing.expect_value(t, create_command_resources(&borrowed, &empty_slot), want_result.err)
+		_, sem_err := create_timeline_semaphore(&borrowed)
+		testing.expect_value(t, sem_err, want_result.err)
+		owner.device = cast(vulkan.Device)&owner
+		borrowed.device = owner.device
+		testing.expect_value(t, submit_guard_begin(&borrowed), want_result.err)
+
+		idle_slot := Command_Resources{buffer = cast(vulkan.CommandBuffer)&owner, fence = 2}
+		cmd := Command{ctx = &borrowed, buffer = idle_slot.buffer, active = true}
+		cmd_dispatch(&cmd, 1, 1, 1)
+		buf := Buffer{}
+		cmd_dispatch_indirect(&cmd, &buf, 0)
+		testing.expect_value(t, cmd_end_reuse(&borrowed, &cmd, &idle_slot), want_result.err)
+		testing.expect_value(t, cmd_end_and_submit(&cmd), want_result.err)
+		testing.expect_value(t, cmd_submit_reuse(&borrowed, &idle_slot), want_result.err)
+		chain := [1]vulkan.CommandBuffer{idle_slot.buffer}
+		testing.expect_value(t, cmd_submit_reuse_chain(&borrowed, chain[:], &idle_slot), want_result.err)
+		testing.expect_value(t, cmd_submit_reuse_sync(&borrowed, &idle_slot, 1, 1), want_result.err)
+		fence: vulkan.Fence = 3
+		testing.expect_value(t, cmd_submit_chain_wait(&borrowed, chain[:], &fence, "chain"), want_result.err)
+		testing.expect_value(t, wait_timeline_semaphore(&borrowed, 1, 1), want_result.err)
+		testing.expect_value(t, wait_queued_work(&borrowed, "drain"), want_result.err)
+		_ = want_err
+	}
+
+	// Argument validation on submit helpers (nil lead / nil chain buffer).
+	fresh: Compute_Context
+	res := Command_Resources{buffer = cast(vulkan.CommandBuffer)&fresh, fence = 1}
+	nil_lead := Command_Resources{fence = 2}
+	testing.expect_value(t, cmd_submit_reuse(&fresh, &res, &nil_lead, 1, 1), Vk_Error.Command_Record_Failed)
+	bad_chain := [2]vulkan.CommandBuffer{nil, res.buffer}
+	testing.expect_value(t, cmd_submit_reuse_chain(&fresh, bad_chain[:], &res), Vk_Error.Command_Record_Failed)
+	fence: vulkan.Fence = 3
+	testing.expect_value(t, cmd_submit_chain_wait(&fresh, bad_chain[:], &fence), Vk_Error.Command_Record_Failed)
+}

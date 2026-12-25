@@ -236,3 +236,68 @@ test_qwen4_router_bf16_rounding :: proc(t: ^testing.T) {
 	nan := qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x7f800001))
 	testing.expect(t, nan&0x7f80 == 0x7f80 && nan&0x7f != 0)
 }
+
+@(test)
+test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
+	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = 2048}
+
+	// Dense/GDN layers split proactively at >= 1024 tokens in Performance mode
+	// even before any reactive overrun, while smaller chunks stay un-split.
+	testing.expect(t, !qwen4_vk_hybrid_batch_should_split_dense(&batch, 512, false))
+	testing.expect(t, qwen4_vk_hybrid_batch_should_split_dense(&batch, 1024, false))
+	testing.expect(t, qwen4_vk_hybrid_batch_should_split_dense(&batch, 2048, false))
+	testing.expect(t, qwen4_vk_hybrid_batch_should_split_dense(&batch, 128, true))
+	batch.gdn_force_split = true
+	testing.expect(t, qwen4_vk_hybrid_batch_should_split_dense(&batch, 128, false))
+
+	// Grouped MoE waves proactively cap distinct experts and padded rows so
+	// high-fanout sparse buckets cannot pack 150 experts into one submission,
+	// while well-packed dense waves stay intact.
+	perf_buckets, perf_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(false)
+	bal_buckets, bal_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(true)
+	testing.expect_value(t, perf_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF)
+	testing.expect_value(t, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF)
+	testing.expect_value(t, bal_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED)
+	testing.expect_value(t, bal_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED)
+
+	// 16 dense 128-row buckets fit in one Performance wave (2048 real & padded rows).
+	g128, d128 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(128, 512, 2048)
+	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
+		15, 15*128, 15*128, 15*g128, 15*d128,
+		128, 128, g128, d128,
+		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	))
+	// 32 dense 64-row buckets fit in one Performance wave.
+	g64, d64 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(64, 512, 2048)
+	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
+		31, 31*64, 31*64, 31*g64, 31*d64,
+		64, 64, g64, d64,
+		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	))
+	// Adding a 33rd sparse 10-row bucket (each padded to 64 rows!) is blocked
+	// proactively even though total real rows (330) << 2048 and tiles << 8192.
+	g10, d10 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(10, 512, 2048)
+	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
+		32, 32*10, 32*64, 32*g10, 32*d10,
+		10, 64, g10, d10,
+		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	))
+	// Balanced blocks the 9th 10-row bucket (512 padded rows limit).
+	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
+		8, 8*10, 8*64, 8*g10, 8*d10,
+		10, 64, g10, d10,
+		bal_buckets, 512, bal_padded, 2048,
+	))
+
+	// Long-context QSA clamps an inflated 2x seed budget back to seed past 64K.
+	seed := QWEN4_QSA_SLICE_WORK_PERFORMANCE
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(0, seed, 0, 2048), seed)
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(2*seed, seed, 0, 2048), 2*seed)
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(2*seed, seed, 256000-2048, 2048), seed)
+	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(seed/2, seed, 256000-2048, 2048), seed/2)
+	rows_256k := qwen4_vk_hybrid_qsa_slice_rows(
+		qwen4_vk_hybrid_qsa_effective_slice_work(2*seed, seed, 256000-2048, 2048),
+		256000-2048, 2048, 4,
+	)
+	testing.expectf(t, rows_256k >= 1 && rows_256k <= 12, "256K QSA slice_rows=%d", rows_256k)
+}

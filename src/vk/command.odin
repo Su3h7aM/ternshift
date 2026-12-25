@@ -57,6 +57,9 @@ submit_guard_begin :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	if ctx == nil || ctx.device == nil {
 		return .Device_Unsupported
 	}
+	if err := submission_status(ctx); err != .None {
+		return err
+	}
 	submit_guard_end(ctx)
 	fence_info := vulkan.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
 	fence: vulkan.Fence
@@ -191,6 +194,9 @@ cmd_dispatch :: proc(
 	group_count_z: u32 = 1,
 	read_bytes: u64 = 0,
 ) {
+	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
+		return
+	}
 	slot := metrics_dispatch_slot(command, false)
 	if slot != nil {
 		metrics_dispatch_start(command, slot, read_bytes)
@@ -202,6 +208,9 @@ cmd_dispatch :: proc(
 }
 
 cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64) {
+	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
+		return
+	}
 	slot := metrics_dispatch_slot(command, true)
 	if slot != nil {
 		metrics_dispatch_start(command, slot, 0)
@@ -382,6 +391,11 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 		return .Command_Record_Failed
 	}
 	ctx := command.ctx
+	if err := submission_status(ctx); err != .None {
+		command.active = false
+		metrics_cmd_discard(ctx, command.buffer)
+		return err
+	}
 	metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
@@ -437,6 +451,9 @@ create_command_resources :: proc(
 ) -> Vk_Error {
 	if ctx == nil || resources == nil {
 		return .Command_Buffer_Create_Failed
+	}
+	if err := submission_status(ctx); err != .None {
+		return err
 	}
 	if resources.buffer == nil {
 		allocate_info := vulkan.CommandBufferAllocateInfo {
@@ -595,15 +612,25 @@ cmd_submit_reuse :: proc(
 	ready_value: u64 = 0,
 ) -> Vk_Error {
 	if ctx == nil || resources == nil || resources.buffer == nil || resources.fence == 0 ||
-	   resources.in_flight || (lead != nil && (lead.in_flight || ready == 0)) {
+	   resources.in_flight || (lead != nil && (lead.buffer == nil || lead.in_flight || ready == 0)) {
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
+		metrics_cmd_discard(ctx, resources.buffer)
+		if lead != nil {
+			metrics_cmd_discard(ctx, lead.buffer)
+		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
 		metrics_cmd_discard(ctx, resources.buffer)
+		if lead != nil {
+			metrics_cmd_discard(ctx, lead.buffer)
+		}
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
+		}
 		return submission_error(ctx, result)
 	}
 	submissions := [2]vulkan.SubmitInfo {
@@ -633,6 +660,9 @@ cmd_submit_reuse :: proc(
 		if lead != nil {
 			metrics_cmd_discard(ctx, lead.buffer)
 		}
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
+		}
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
@@ -652,13 +682,24 @@ cmd_submit_reuse_chain :: proc(
 	   len(buffers) == 0 || buffers[len(buffers)-1] != last.buffer {
 		return .Command_Record_Failed
 	}
+	for buffer in buffers {
+		if buffer == nil {
+			return .Command_Record_Failed
+		}
+	}
 	if err := submission_status(ctx); err != .None {
+		for buffer in buffers {
+			metrics_cmd_discard(ctx, buffer)
+		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &last.fence)
 	if result != .SUCCESS {
 		for buffer in buffers {
 			metrics_cmd_discard(ctx, buffer)
+		}
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
 		}
 		return submission_error(ctx, result)
 	}
@@ -670,6 +711,9 @@ cmd_submit_reuse_chain :: proc(
 	if result != .SUCCESS {
 		for buffer in buffers {
 			metrics_cmd_discard(ctx, buffer)
+		}
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
 		}
 		return submission_error(ctx, result)
 	}
@@ -690,12 +734,20 @@ cmd_submit_chain_wait :: proc(
 	if ctx == nil || fence == nil || fence^ == 0 || len(buffers) == 0 {
 		return .Command_Record_Failed
 	}
+	for buffer in buffers {
+		if buffer == nil {
+			return .Command_Record_Failed
+		}
+	}
 	if err := submission_status(ctx); err != .None {
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, label, nil, nil)
+		}
 		return submission_error(ctx, result)
 	}
 	// Queue each slice as its own short submission. The final slice carries the
@@ -714,12 +766,18 @@ cmd_submit_chain_wait :: proc(
 			result = vulkan.ResetFences(ctx.device, 1, &guard_fence)
 			ctx.last_result = result
 			if result != .SUCCESS {
+				if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+					log_submission_failure(ctx, result, label, nil, nil)
+				}
 				return submission_error(ctx, result)
 			}
 			started := time.tick_now()
 			result = queue_submit_batch(ctx, ctx.queue, submission[:], guard_fence)
 			ctx.last_result = result
 			if result != .SUCCESS {
+				if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+					log_submission_failure(ctx, result, label, nil, nil)
+				}
 				return submission_error(ctx, result)
 			}
 			err := wait_for_submission(ctx, &guard_fence, label)
@@ -731,6 +789,9 @@ cmd_submit_chain_wait :: proc(
 			result = vulkan.ResetFences(ctx.device, 1, &guard_fence)
 			ctx.last_result = result
 			if result != .SUCCESS {
+				if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+					log_submission_failure(ctx, result, label, nil, nil)
+				}
 				return submission_error(ctx, result)
 			}
 		}
@@ -745,6 +806,9 @@ cmd_submit_chain_wait :: proc(
 		result = queue_submit_batch(ctx, ctx.queue, submission[:], last ? fence^ : 0)
 		ctx.last_result = result
 		if result != .SUCCESS {
+			if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+				log_submission_failure(ctx, result, label, nil, nil)
+			}
 			return submission_error(ctx, result)
 		}
 	}
@@ -753,6 +817,9 @@ cmd_submit_chain_wait :: proc(
 		result = vulkan.ResetFences(ctx.device, 1, fence)
 		ctx.last_result = result
 		if result != .SUCCESS {
+			if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+				log_submission_failure(ctx, result, label, nil, nil)
+			}
 			return submission_error(ctx, result)
 		}
 	}
@@ -779,11 +846,15 @@ cmd_submit_reuse_sync :: proc(
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
+		metrics_cmd_discard(ctx, resources.buffer)
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
 		metrics_cmd_discard(ctx, resources.buffer)
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
+		}
 		return submission_error(ctx, result)
 	}
 	wait_sem := wait_semaphore
@@ -814,6 +885,9 @@ cmd_submit_reuse_sync :: proc(
 	ctx.last_result = result
 	if result != .SUCCESS {
 		metrics_cmd_discard(ctx, resources.buffer)
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
+		}
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
@@ -821,6 +895,9 @@ cmd_submit_reuse_sync :: proc(
 }
 
 create_timeline_semaphore :: proc(ctx: ^Compute_Context) -> (semaphore: vulkan.Semaphore, err: Vk_Error) {
+	if err = submission_status(ctx); err != .None {
+		return
+	}
 	info := vulkan.SemaphoreTypeCreateInfo {
 		sType = .SEMAPHORE_TYPE_CREATE_INFO,
 		semaphoreType = .TIMELINE,
@@ -886,7 +963,7 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 		return .None
 	}
 	label := submission_phase_label(resources.phase)
-	err := wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing)
+	err := wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing, resources.phase)
 	if err == .None {
 		metrics_cmd_retire(ctx, resources.buffer)
 	}
@@ -1081,13 +1158,15 @@ timestamp_delta :: proc(begin_ticks, end_ticks: u64, valid_bits: u32) -> u64 {
 
 @(private)
 submission_error :: proc(ctx: ^Compute_Context, result: vulkan.Result) -> Vk_Error {
+	owner := submission_owner(ctx)
 	ctx.last_result = result
+	owner.last_result = result
 	if result == .ERROR_DEVICE_LOST {
-		submission_owner(ctx).device_lost = true
+		owner.device_lost = true
 		return .Device_Lost
 	}
 	if result == .TIMEOUT {
-		submission_owner(ctx).wait_error = .Submit_Timed_Out
+		owner.wait_error = .Submit_Timed_Out
 		return .Submit_Timed_Out
 	}
 	return .Submit_Failed
@@ -1111,30 +1190,68 @@ submission_status :: proc(ctx: ^Compute_Context) -> Vk_Error {
 }
 
 @(private)
+log_submission_failure :: proc(
+	ctx: ^Compute_Context,
+	result: vulkan.Result,
+	label: string,
+	layer: Maybe(int),
+	phase: Maybe(Submission_Phase),
+) {
+	owner := submission_owner(ctx)
+	policy := submit_policy(owner.low_priority)
+	profile := owner.low_priority ? "balanced" : "performance"
+	phase_buf: [64]u8
+	phase_str := ""
+	if p, has_phase := phase.?; has_phase {
+		phase_str = fmt.bprintf(phase_buf[:], ", phase=%s", submission_phase_label(p))
+	}
+	layer_buf: [32]u8
+	layer_str := ""
+	if index, known := layer.?; known {
+		layer_str = fmt.bprintf(layer_buf[:], ", layer=%d", index)
+	}
+	vram_buf: [96]u8
+	vram_str := ""
+	if owner.physical_device != nil {
+		budget := query_memory_budget(owner)
+		if budget.device_local_size_bytes > 0 {
+			vram_str = fmt.bprintf(
+				vram_buf[:],
+				", VRAM %.1f/%.1f MiB (total %.1f MiB)",
+				f64(budget.device_local_usage_bytes)/(1024*1024),
+				f64(budget.device_local_budget_bytes)/(1024*1024),
+				f64(budget.device_local_size_bytes)/(1024*1024),
+			)
+		}
+	}
+	fmt.eprintfln(
+		"Vulkan %s wait failed (%v), profile=%s%s%s, last GPU submission %.3f ms (watchdog %.1f ms)%s",
+		label, result, profile, phase_str, layer_str,
+		f64(owner.last_submission_ns)/1e6, f64(policy.watchdog_ns)/1e6, vram_str,
+	)
+}
+
+@(private)
 submission_wait_result :: proc(
 	ctx: ^Compute_Context,
 	result: vulkan.Result,
 	label: string,
 	layer: Maybe(int),
+	phase: Maybe(Submission_Phase) = nil,
 ) -> Vk_Error {
 	ctx.last_result = result
 	if result == .SUCCESS {
 		return .None
 	}
-	err := submission_error(ctx, result)
-	if err == .Device_Lost {
-		return err
-	}
 	owner := submission_owner(ctx)
-	owner.last_result = result
-	owner.wait_error = err
-	if index, known := layer.?; known {
-		fmt.eprintfln("Vulkan %s wait failed (%v), layer %d, last GPU submission %.3f ms",
-			label, result, index, f64(owner.last_submission_ns)/1e6)
-	} else {
-		fmt.eprintfln("Vulkan %s wait failed (%v), last GPU submission %.3f ms",
-			label, result, f64(owner.last_submission_ns)/1e6)
+	owner.last_submission_label = label
+	owner.last_submission_layer = layer
+	owner.last_submission_phase = phase
+	err := submission_error(ctx, result)
+	if err != .Device_Lost {
+		owner.wait_error = err
 	}
+	log_submission_failure(ctx, result, label, layer, phase)
 	if err == .Submit_Timed_Out && owner.on_submit_timeout != nil {
 		owner.on_submit_timeout(submit_policy(owner.low_priority).watchdog_ns)
 	}
@@ -1147,10 +1264,17 @@ wait_for_submission :: proc(
 	label: string = "compute submission",
 	layer: Maybe(int) = nil,
 	sample: ^Submission_Sample = nil,
+	phase: Maybe(Submission_Phase) = nil,
 ) -> Vk_Error {
-	err := wait_submission_fences(ctx, 1, fence, label, layer)
-	if err == .None && sample != nil {
-		collect_submission_sample(ctx, sample)
+	err := wait_submission_fences(ctx, 1, fence, label, layer, phase)
+	if err == .None {
+		owner := submission_owner(ctx)
+		owner.last_submission_label = label
+		owner.last_submission_layer = layer
+		owner.last_submission_phase = phase
+		if sample != nil {
+			collect_submission_sample(ctx, sample)
+		}
 	}
 	return err
 }
@@ -1162,13 +1286,14 @@ wait_submission_fences :: proc(
 	fences: [^]vulkan.Fence,
 	label: string,
 	layer: Maybe(int),
+	phase: Maybe(Submission_Phase) = nil,
 ) -> Vk_Error {
 	if err := submission_status(ctx); err != .None {
 		return err
 	}
 	timeout := submit_policy(submission_owner(ctx).low_priority).watchdog_ns
 	result := wait_fences(ctx, count, fences, timeout)
-	return submission_wait_result(ctx, result, label, layer)
+	return submission_wait_result(ctx, result, label, layer, phase)
 }
 
 // A fence on an empty submission retires all earlier submissions on its queue.
@@ -1261,6 +1386,9 @@ submit_transfer_and_wait :: proc(
 	command_buffer: vulkan.CommandBuffer,
 	fence: ^vulkan.Fence,
 ) -> Vk_Error {
+	if err := submission_status(ctx); err != .None {
+		return err
+	}
 	semaphore_info := vulkan.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO}
 	compute_done, transfer_done: vulkan.Semaphore
 	result := vulkan.CreateSemaphore(ctx.device, &semaphore_info, nil, &compute_done)
@@ -1305,6 +1433,9 @@ submit_transfer_and_wait :: proc(
 	}
 	result = queue_submit(ctx, ctx.queue, &submissions[0], 0)
 	if result != .SUCCESS {
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			log_submission_failure(ctx, result, "one-shot transfer", nil, .SDMA)
+		}
 		return submission_error(ctx, result)
 	}
 	result = queue_submit(ctx, ctx.transfer_queue, &submissions[1], 0)
@@ -1312,12 +1443,14 @@ submit_transfer_and_wait :: proc(
 		result = queue_submit(ctx, ctx.queue, &submissions[2], fence^)
 	}
 	if result != .SUCCESS {
-		if result != .ERROR_DEVICE_LOST {
+		if result != .ERROR_DEVICE_LOST && result != .TIMEOUT {
 			if idle_err := wait_queued_work(ctx, "one-shot transfer drain", true); idle_err != .None {
 				return idle_err
 			}
+		} else {
+			log_submission_failure(ctx, result, "one-shot transfer", nil, .SDMA)
 		}
 		return submission_error(ctx, result)
 	}
-	return wait_for_submission(ctx, fence, "one-shot transfer")
+	return wait_for_submission(ctx, fence, "one-shot transfer", phase = .SDMA)
 }

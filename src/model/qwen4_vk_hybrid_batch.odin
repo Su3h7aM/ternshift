@@ -170,6 +170,76 @@ QWEN4_VK_HYBRID_GROUPED_MIN_MAX_TILES :: 1024
 @(private)
 QWEN4_VK_HYBRID_GROUPED_MIN_WAVE_ROWS :: 256
 
+// Proactive submission caps apply from the very first chunk so high-fanout
+// MoE layers, large GDN prefill chunks, and long-context QSA layers stay
+// safely below the 1 s watchdog without waiting for a reactive overrun.
+@(private)
+QWEN4_VK_HYBRID_PROACTIVE_SPLIT_TOKENS :: 1024
+@(private)
+QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF :: 32
+@(private)
+QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED :: 16
+@(private)
+QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF :: 2048
+@(private)
+QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED :: 512
+@(private)
+QWEN4_QSA_PROACTIVE_SPLIT_POOLS :: 16384
+@(private)
+QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS :: 4096
+@(private)
+QWEN4_QSA_FALLBACK_RANK_MAX_ROWS :: 4
+@(private)
+QWEN4_QSA_LONG_CONTEXT_POS :: 65536
+
+@(private)
+qwen4_vk_hybrid_batch_should_split_dense :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	tokens: int,
+	low_priority: bool,
+) -> bool {
+	return low_priority || batch.gdn_force_split || tokens >= QWEN4_VK_HYBRID_PROACTIVE_SPLIT_TOKENS
+}
+
+@(private)
+qwen4_vk_hybrid_batch_grouped_wave_caps :: proc(
+	balanced: bool,
+) -> (max_buckets: int, max_padded_rows: int) {
+	if balanced {
+		return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED
+	}
+	return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF
+}
+
+@(private)
+qwen4_vk_hybrid_batch_grouped_wave_fits :: proc(
+	bucket_count, rows, padded_rows, gate_tiles, down_tiles: int,
+	add_rows, add_padded_rows, add_gate_tiles, add_down_tiles: int,
+	max_buckets, wave_cap, max_padded_rows, max_tiles: int,
+) -> bool {
+	return bucket_count < max_buckets &&
+		rows + add_rows <= wave_cap &&
+		padded_rows + add_padded_rows <= max_padded_rows &&
+		gate_tiles + add_gate_tiles <= max_tiles &&
+		down_tiles + add_down_tiles <= max_tiles
+}
+
+@(private)
+qwen4_vk_hybrid_qsa_effective_slice_work :: proc(
+	work, seed: u64,
+	pos, tokens: int,
+) -> u64 {
+	if work == 0 {
+		return seed
+	}
+	// If an earlier short-context chunk grew `qsa_slice_work` up to 2x seed,
+	// clamp back to the seed budget when crossing into long-context regimes.
+	if seed > 0 && pos + tokens > QWEN4_QSA_LONG_CONTEXT_POS && work > seed {
+		return seed
+	}
+	return work
+}
+
 @(private)
 qwen4_vk_hybrid_batch_grouped_limits :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
@@ -3401,6 +3471,11 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 		for op in 0 ..< 3 {
+			if op > 0 && split_dense {
+				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
+				vk.cmd_bind_pipeline(command, pipeline)
+				qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+			}
 			params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
 				base = {
 					n_qk_heads       = n_qk,
@@ -3548,10 +3623,22 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length, tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
 	// Selection and attention grow with position. Slice them along tokens,
 	// one submission per slice, so no submission grows with context length.
+	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
+	max_tiled_rows := qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(
+		rank_tiles, tokens, pool_total, batch.score_b.size/size_of(u32),
+		executor.ctx.caps.max_compute_workgroup_count[0],
+		executor.ctx.caps.max_compute_workgroup_count[1],
+	)
 	slice_rows := tokens
 	if split_dense && !use_split_attn && batch.qsa_slice_work > 0 {
-		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(batch.qsa_slice_work, pos, tokens, kpool)
+		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
+		effective_work := qwen4_vk_hybrid_qsa_effective_slice_work(batch.qsa_slice_work, qsa_seed, pos, tokens)
+		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(effective_work, pos, tokens, kpool)
+		if sparse_needed && max_tiled_rows == 0 && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
+			slice_rows = min(slice_rows, QWEN4_QSA_FALLBACK_RANK_MAX_ROWS)
+		}
 	}
+	split_qsa_stages := split_dense && sparse_needed && pool_total >= QWEN4_QSA_PROACTIVE_SPLIT_POOLS
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 	for base := 0; base < tokens; base += slice_rows {
 		rows := min(slice_rows, tokens-base)
@@ -3565,17 +3652,17 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			groups_x, groups_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, rows, idx_heads, idx_dim)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 			vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
+			if split_qsa_stages {
+				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
+			}
 		}
 		if sparse_needed {
-			rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
-			max_tiled_rows := qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(
-				rank_tiles, tokens, pool_total, batch.score_b.size/size_of(u32),
-				executor.ctx.caps.max_compute_workgroup_count[0],
-				executor.ctx.caps.max_compute_workgroup_count[1],
-			)
 			if max_tiled_rows > 0 {
 				rank_params := params
 				for sub_base := 0; sub_base < rows; sub_base += max_tiled_rows {
+					if sub_base > 0 && split_qsa_stages {
+						qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
+					}
 					sub_rows := min(max_tiled_rows, rows-sub_base)
 					rank_params.token_base = u32(base + sub_base)
 					rank_params.slice_rows = u32(sub_rows)
@@ -3599,6 +3686,9 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 				} else {
 					vk.cmd_barrier_compute_buffers(command, {&batch.list_b})
 				}
+			}
+			if split_qsa_stages {
+				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot) or_return
 			}
 		}
 		if use_split_attn {
@@ -4648,12 +4738,8 @@ qwen4_vk_hybrid_batch_wait_experts :: proc(
 }
 
 @(private)
-qwen4_vk_hybrid_batch_retire_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
-	slot := &executor.batch.verify_experts
-	if slot.in_flight {
-		slot.in_flight = false
-		vk.metrics_cmd_retire(&executor.ctx, slot.buffer)
-	}
+qwen4_vk_hybrid_batch_retire_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> vk.Vk_Error {
+	return vk.cmd_wait_reuse(&executor.ctx, &executor.batch.verify_experts)
 }
 
 @(private)
@@ -4694,22 +4780,14 @@ qwen4_vk_hybrid_batch_wait_pending :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 	batch := executor.batch
 	qwen4_vk_verify_graph_wait(executor) or_return
 	ctx := &executor.ctx
-	if batch.verify_experts.in_flight && !batch.submit.in_flight {
-		command, begin_err := vk.cmd_begin_reuse(ctx, &batch.submit)
-		if begin_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, begin_err)
-		}
-		defer vk.cmd_abandon_reuse(&command)
-		if err := vk.cmd_end_and_submit_reuse(ctx, &command, &batch.submit); err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, err)
-		}
-	}
 	for slot_index in 0 ..< QWEN4_VK_HYBRID_BATCH_DENSE_SLOTS {
 		if err := vk.cmd_wait_reuse(ctx, qwen4_vk_hybrid_batch_dense_slot(batch, slot_index)); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 	}
-	qwen4_vk_hybrid_batch_retire_verify_experts(executor)
+	if err := qwen4_vk_hybrid_batch_retire_verify_experts(executor); err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
 	if err := qwen4_vk_hybrid_batch_wait_experts(executor, batch); err != .None {
 		return err
 	}
@@ -5200,16 +5278,19 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	ff := cfg.expert_ff_len
+	max_buckets, max_padded_rows := qwen4_vk_hybrid_batch_grouped_wave_caps(executor.ctx.low_priority)
 	wave: [dynamic]Qwen4_Vk_Hybrid_Grouped_Entry
 	defer delete(wave)
 	gpu_offset := 0
 	bucket_index := 0
 	for bucket_index <= len(gpu_buckets) {
 		flush := bucket_index == len(gpu_buckets)
-		rows, gate_tiles, down_tiles := 0, 0, 0
+		rows, padded_rows, gate_tiles, down_tiles := 0, 0, 0, 0
 		for entry in wave {
-			g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(int(entry.bucket.count), ff, width)
-			rows += int(entry.bucket.count)
+			count := int(entry.bucket.count)
+			g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(count, ff, width)
+			rows += count
+			padded_rows += qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
 			gate_tiles += g
 			down_tiles += d
 		}
@@ -5218,9 +5299,14 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 			bucket := gpu_buckets[bucket_index]
 			eligible = qwen4_vk_hybrid_batch_grouped_eligible(bucket, true, promoted, batched_resident, resident_gemm_min, wave_cap)
 			if eligible {
-				g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(int(bucket.count), ff, width)
-				fits := rows+int(bucket.count) <= wave_cap && gate_tiles+g <= max_tiles &&
-					down_tiles+d <= max_tiles
+				count := int(bucket.count)
+				g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(count, ff, width)
+				add_padded := qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+				fits := qwen4_vk_hybrid_batch_grouped_wave_fits(
+					len(wave), rows, padded_rows, gate_tiles, down_tiles,
+					count, add_padded, g, d,
+					max_buckets, wave_cap, max_padded_rows, max_tiles,
+				)
 				flush = !fits && len(wave) > 0
 			}
 		}
@@ -5991,7 +6077,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 			}
 			gpu_offset += int(bucket.count)
 		}
-		if submit_err := qwen4_vk_hybrid_submit_no_fence(executor, &command, slot); submit_err != .None {
+		if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 		}
 		moe.last_experts = slot.buffer
@@ -6028,6 +6114,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	}
 	defer if err != .None {
 		_ = qwen4_vk_hybrid_batch_wait_experts(executor, batch)
+		_ = vk.cmd_wait_reuse(&executor.ctx, &batch.verify_experts)
 		_ = qwen4_vk_hybrid_batch_drain_offload_stream(executor, batch)
 		qwen4_vk_hybrid_batch_finish_uploads(executor, batch, false)
 	}
@@ -6288,11 +6375,12 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	dense_slot: ^int = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	block := &executor.weights.blocks[layer]
-	// In Performance mode keep GDN layers in a single dense submission while
-	// measured GPU durations stay comfortably below the safety ceiling; split
-	// automatically in Balanced mode or once observed time exceeds it.
-	split_outer := split_dense && (executor.ctx.low_priority || batch.gdn_force_split)
-	split_gdn := split_dense && (executor.ctx.low_priority || batch.gdn_force_split)
+	// In Balanced mode, on large Performance chunks (>= 1024 tokens), or once
+	// observed time exceeds the safety ceiling, split GDN layers proactively
+	// so no single submission accumulates the whole layer.
+	should_split := split_dense && qwen4_vk_hybrid_batch_should_split_dense(batch, tokens, executor.ctx.low_priority)
+	split_outer := should_split
+	split_gdn := should_split
 	if block.has_ple {
 		qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
 	}
@@ -6542,6 +6630,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	prefill_experts_pending := false
 	defer if err != .None {
 		_ = qwen4_vk_hybrid_batch_wait_experts(executor, batch)
+		_ = vk.cmd_wait_reuse(&executor.ctx, &batch.verify_experts)
 		_ = qwen4_vk_hybrid_batch_drain_offload_stream(executor, batch)
 		qwen4_vk_hybrid_batch_finish_uploads(executor, batch, false)
 	}
@@ -6574,7 +6663,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		}
 		dense_start := qwen4_vk_hybrid_tick(executor)
 		dense_slot := 0
-		split_layer := split_dense && !head && (executor.ctx.low_priority || executor.weights.blocks[layer].kind != .Recurrent || batch.gdn_force_split)
+		split_layer := split_dense && !head && (executor.weights.blocks[layer].kind != .Recurrent || qwen4_vk_hybrid_batch_should_split_dense(batch, tokens_count, executor.ctx.low_priority))
 		batch.submit.phase = split_layer ? .Split : .Dense
 		command, command_err := vk.cmd_begin_reuse(&executor.ctx, qwen4_vk_hybrid_batch_dense_slot(batch, dense_slot))
 		if command_err != .None {
@@ -6645,6 +6734,10 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		}
 		wait_start = qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, final_submit); wait_err != .None {
+			if (wait_err == .Submit_Timed_Out || wait_err == .Device_Lost) && batch.verify_experts.in_flight {
+				fmt.eprintfln("Vulkan note: verify_experts (layer=%v) was still in flight when %s wait failed",
+					batch.verify_experts.layer, vk.submission_phase_label(final_submit.phase))
+			}
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
 		for slot_index in 0 ..< QWEN4_VK_HYBRID_BATCH_DENSE_SLOTS {
@@ -6691,7 +6784,9 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
 		}
 		if batch.verify_experts.in_flight {
-			qwen4_vk_hybrid_batch_retire_verify_experts(executor)
+			if wait_err := qwen4_vk_hybrid_batch_retire_verify_experts(executor); wait_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+			}
 			qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 			qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
 		}
@@ -6946,7 +7041,6 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		)
 		work_before := budget.work
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
-		qwen4_vk_hybrid_qsa_slice_observe(batch, budget.policy, qsa_seed, timing.max_gpu_ns)
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
 	}
 	if !compute_logits {
