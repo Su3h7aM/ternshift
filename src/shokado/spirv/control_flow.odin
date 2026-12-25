@@ -288,7 +288,10 @@ emit_call :: proc(ctx: ^Emit_Context, funcs: map[ir.Func_Id]u32,
 		if value == 0 { return false }
 		append(&words, value)
 	}
-	emit_op_words(&ctx.writer.functions, 57, words[:])
+	if !emit_op_words(&ctx.writer.functions, 57, words[:]) {
+		ctx.writer.overflow = true
+		return false
+	}
 	if inst.result != 0 { ctx.values[inst.result] = words[1] }
 	return true
 }
@@ -732,7 +735,11 @@ emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_I
 						append(&patches, Phi_Patch{value_word, argument})
 					}
 				}
-				emit_op_words(&ctx.writer.functions, 245, words[:])
+				if !emit_op_words(&ctx.writer.functions, 245, words[:]) {
+					delete(words)
+					ctx.writer.overflow = true
+					return false
+				}
 				delete(words)
 				ctx.values[param.value] = id
 			}

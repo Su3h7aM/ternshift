@@ -302,6 +302,10 @@ link_spirv :: proc(
 			ir.diagnostic_addf(&collected, .Error, {}, "cannot decode module %d: %v", index, decode_err)
 			return fail(&collected, allocator, .Decode_Failed)
 		}
+		if !ir.verify_module(&module, &collected, .Mixed, allocator) {
+			destroy_decoded(&module, allocator)
+			return fail(&collected, allocator, .Decode_Failed)
+		}
 		decoded[count] = module
 		count += 1
 	}
@@ -359,13 +363,22 @@ link_decoded :: proc(
 	if .Opt in opts.flags {
 		entry = optimize_entry(&linked, entry, link.OPT_ALL, &collected)
 		if entry == 0 { return fail(&collected, allocator, .Specialize_Failed) }
+		if !ir.verify_module(&linked, &collected, .Specialized, allocator) {
+			return fail(&collected, allocator, .Specialize_Failed)
+		}
 	}
 	if !link.lower_for_target(&linked, entry, lowering_flags(target.options), &collected) {
+		return fail(&collected, allocator, .Lower_Failed)
+	}
+	if !ir.verify_module(&linked, &collected, .Specialized, allocator) {
 		return fail(&collected, allocator, .Lower_Failed)
 	}
 	if .Opt in opts.flags {
 		entry = optimize_entry(&linked, entry, link.OPT_POST_LOWER, &collected)
 		if entry == 0 { return fail(&collected, allocator, .Lower_Failed) }
+		if !ir.verify_module(&linked, &collected, .Specialized, allocator) {
+			return fail(&collected, allocator, .Lower_Failed)
+		}
 	}
 	if !link.check_uniformity(&linked, entry, &collected) {
 		return fail(&collected, allocator, .Lower_Failed)

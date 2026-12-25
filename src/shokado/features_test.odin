@@ -598,3 +598,36 @@ fn main(cs: Bindings) {
 		testing.expectf(t, strings.contains(slow_dis, "Binding 1"), "live arm storage binding must remain:\n%s", slow_dis)
 	}
 }
+
+@(test)
+test_fake_workgroup_if_rejected_end_to_end :: proc(t: ^testing.T) {
+	source := `
+import std;
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+}
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	workgroup if wg.thread.id.x < 16 {
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		cs.out[wg.thread.id.x] = 1;
+	}
+}
+`
+	// Compile std + shader to SBC, then link with optimization and verification active.
+	std_src :: #load("../../third_party/shokado/std.bento", string)
+	std_sbc, std_diags, std_err := compile_sbc("std.bento", std_src)
+	defer delete(std_diags)
+	if !testing.expectf(t, std_err == .None, "compile std: %v\n%s", std_err, std_diags) { return }
+	defer delete(std_sbc)
+
+	sbc_bytes, compiled := features_compile(t, "fake_wg.bento", source, {std_sbc})
+	if !compiled { return }
+	defer delete(sbc_bytes)
+
+	spirv_bytes, diags, err := link_spirv({std_sbc, sbc_bytes}, {entry = "main", flags = {.Opt}})
+	defer delete(spirv_bytes)
+	defer delete(diags)
+	testing.expect(t, err != .None)
+	testing.expectf(t, strings.contains(diags, "less uniform than its declared scope"), "unexpected diags:\n%s", diags)
+}

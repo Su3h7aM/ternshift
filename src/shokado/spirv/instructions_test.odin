@@ -867,3 +867,70 @@ fma_vector_scalar_broadcast :: proc(t: ^testing.T) {
 	testing.expect_value(t, words[13], splat_id)
 	testing.expect_value(t, words[14], u32(902))
 }
+
+@(test)
+writer_word_limit_and_single_constituent_construct :: proc(t: ^testing.T) {
+	// 1. Word-limit guard refuses >65535-word instructions without truncating.
+	section := make(Words)
+	defer delete(section)
+	ok_ops := make([]u32, WORD_LIMIT - 1) // 65534 operands + 1 header = 65535 words
+	defer delete(ok_ops)
+	testing.expect(t, emit_op_words(&section, 80, ok_ops))
+	testing.expect_value(t, section[0] >> 16, u32(WORD_LIMIT))
+	testing.expect_value(t, len(section), WORD_LIMIT)
+
+	too_many := make([]u32, WORD_LIMIT) // 65535 operands + 1 header = 65536 words (overflow)
+	defer delete(too_many)
+	before := len(section)
+	testing.expect(t, !emit_op_words(&section, 80, too_many))
+	testing.expect_value(t, len(section), before)
+
+	long_str := make([]u8, WORD_LIMIT * 4)
+	defer delete(long_str)
+	for &ch in long_str { ch = 'a' }
+	testing.expect(t, !emit_string(&section, 10, string(long_str)))
+	testing.expect_value(t, len(section), before)
+
+	testing.expect(t, !emit_string(&section, 10, "ab\x00cd"))
+	testing.expect_value(t, len(section), before)
+
+	// 2. Single-constituent identity CONSTRUCT forwards operand instead of emitting OpCompositeConstruct.
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	vec4_f32 := ir.type_intern(&module.types, ir.Vector{types.f32, 4})
+	one_field := ir.type_intern(&module.types, ir.Struct{identity = {0, 99}, fields = {{type = types.f32}}})
+	fn: ir.Function
+	fn.allocator = context.allocator
+	ctx.function = &fn
+	defer {
+		delete(fn.values)
+		delete(fn.blocks)
+		delete(fn.instructions)
+		delete(fn.operands)
+	}
+	append(&fn.values, ir.Value_Def{type = vec4_f32}) // Value_Id 1
+	append(&fn.values, ir.Value_Def{type = types.f32}) // Value_Id 2
+	ctx.values[ir.Value_Id(1)] = 900
+	ctx.values[ir.Value_Id(2)] = 901
+
+	start := len(writer.functions)
+	id_construct := ir.Inst{op = .CONSTRUCT, type = vec4_f32, result = 3}
+	testing.expect(t, emit_instruction(&ctx, id_construct, {ir.Value_Id(1)}))
+	testing.expect_value(t, len(writer.functions), start)
+	testing.expect_value(t, ctx.values[ir.Value_Id(3)], u32(900))
+
+	// Mismatched single-constituent vector CONSTRUCT is refused.
+	bad_construct := ir.Inst{op = .CONSTRUCT, type = vec4_f32, result = 4}
+	testing.expect(t, !emit_instruction(&ctx, bad_construct, {ir.Value_Id(2)}))
+
+	// 1-field struct CONSTRUCT still emits OpCompositeConstruct (different type).
+	struct_construct := ir.Inst{op = .CONSTRUCT, type = one_field, result = 5}
+	testing.expect(t, emit_instruction(&ctx, struct_construct, {ir.Value_Id(2)}))
+	testing.expect(t, instr_has_opcode(writer.functions[start:], 80))
+}

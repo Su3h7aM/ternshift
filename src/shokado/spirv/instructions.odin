@@ -253,20 +253,12 @@ resolve_operands :: proc(ctx: ^Emit_Context, operands: []ir.Operand, ids: []u32)
 
 
 @(private)
-emit_op_words :: proc(section: ^Words, opcode: u32, words: []u32) {
-	assert(opcode <= 0xffff && len(words) < 0xffff)
-	append(section, u32(len(words) + 1) << 16 | opcode)
-	append(section, ..words)
-}
-
-@(private)
 emit_op_typed :: proc(section: ^Words, opcode: u32, prefix: []u32, operands: []u32) -> bool {
 	if len(prefix) + len(operands) > 32 {return false}
 	words: [34]u32
 	copy(words[:], prefix)
 	copy(words[len(prefix):], operands)
-	emit_op_words(section, opcode, words[:len(prefix) + len(operands)])
-	return true
+	return emit_op_words(section, opcode, words[:len(prefix) + len(operands)])
 }
 
 @(private)
@@ -308,7 +300,10 @@ emit_temp_op :: proc(
 import_ext_inst :: proc(writer: ^Writer, name: string) -> u32 {
 	if id, ok := writer.declarations[name]; ok {return id}
 	id := alloc_id(writer)
-	emit_string(&writer.ext_inst_imports, 11, name, id)
+	if !emit_string(&writer.ext_inst_imports, 11, name, id) {
+		writer.overflow = true
+		return 0
+	}
 	writer.declarations[name] = id
 	return id
 }
@@ -544,7 +539,10 @@ emit_atomic :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -
 		count += 1
 	}
 	if opcode == 228 {
-		emit_op_words(&ctx.writer.functions, opcode, words[:count])
+		if !emit_op_words(&ctx.writer.functions, opcode, words[:count]) {
+			ctx.writer.overflow = true
+			return false
+		}
 		return true
 	}
 	return emit_result_op(ctx, inst, opcode, words[:count])
@@ -1284,6 +1282,17 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		return emit_result_op(ctx, inst, 169, []u32{condition, arms[0], arms[1]})
 	case .CONSTRUCT:
 		if len(operands) == 0 || len(operands) > 16 {return false}
+		if len(operands) == 1 {
+			if operand_ir_type(ctx, operands[0]) == inst.type {
+				value := operand_id(ctx, operands[0])
+				if value == 0 {return false}
+				ctx.values[inst.result] = value
+				return true
+			}
+			if _, is_vec := ir.type_get(&ctx.module.types, inst.type).(ir.Vector); is_vec {
+				return false
+			}
+		}
 		ids: [16]u32
 		if !resolve_operands(ctx, operands, ids[:]) {return false}
 		return emit_result_op(ctx, inst, 80, ids[:len(operands)])
@@ -1720,6 +1729,7 @@ is_scalar_ir_type :: proc(table: ^ir.Type_Table, type: ir.Type_Id) -> bool {
 @(private)
 splat_scalar :: proc(ctx: ^Emit_Context, result_type: ir.Type_Id, value: u32, lanes: int) -> u32 {
 	if value == 0 || lanes <= 0 || lanes > 16 {return 0}
+	if lanes == 1 {return value}
 	parts: [16]u32
 	for lane in 0 ..< lanes {parts[lane] = value}
 	return emit_temp_op(ctx, result_type, 80, parts[:lanes])

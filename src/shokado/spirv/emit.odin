@@ -285,7 +285,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 		}
 		append(&entry_words, word)
 		for variable in interface_vars { append(&entry_words, variable) }
-		emit_op_words(&writer.entry_points, 15, entry_words[:])
+		if !emit_op_words(&writer.entry_points, 15, entry_words[:]) { return nil, .Unsupported }
 	}
 
 	// Local size: LocalSizeId when spec constants are used and maintenance4
@@ -329,7 +329,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 				return nil, .Invalid_Interface
 			}
 		}
-		emit_op_words(&writer.execution_modes, 331, words[:])
+		if !emit_op_words(&writer.execution_modes, 331, words[:]) { return nil, .Unsupported }
 	} else {
 		dims: [3]u32
 		for dim, index in iface.local_size {
@@ -360,6 +360,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 		emit_op(&writer.execution_modes, 16, entry_id, 4461, 32)
 	}
 
+	if writer.overflow { return nil, .Unsupported }
 	words := assemble_module(&writer, allocator)
 	spirv_bytes = make([]u8, len(words) * size_of(u32), allocator)
 	mem.copy(raw_data(spirv_bytes), raw_data(words), len(spirv_bytes))

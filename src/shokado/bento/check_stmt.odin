@@ -598,6 +598,43 @@ check_const_if :: proc(c: ^Checker, id: Node_Id, data: Const_If) {
 	if data.else_ != NIL { check_block(c, data.else_) }
 }
 
+// has_loop_exit reports whether a statement contains a break targeting the
+// enclosing loop, a return, or a kill. Breaks inside nested loops target those
+// inner loops instead, so only return/kill count inside nested loops.
+has_loop_exit :: proc(c: ^Checker, id: Node_Id, in_nested_loop := false) -> bool {
+	if id == NIL { return false }
+	switch data in c.ast.nodes[id].data {
+	case Poison:
+		return true
+	case Return:
+		return true
+	case Jump:
+		if data.kind == .Kill { return true }
+		return data.kind == .Break && !in_nested_loop
+	case Block:
+		for stmt in ast_list(c.ast, data.stmts) {
+			if has_loop_exit(c, stmt, in_nested_loop) { return true }
+		}
+	case If:
+		return has_loop_exit(c, data.then, in_nested_loop) || has_loop_exit(c, data.else_, in_nested_loop)
+	case Const_If:
+		return has_loop_exit(c, data.then, in_nested_loop) || has_loop_exit(c, data.else_, in_nested_loop)
+	case Attributed:
+		return has_loop_exit(c, data.node, in_nested_loop)
+	case For:
+		return has_loop_exit(c, data.body, true)
+	case For_In:
+		return has_loop_exit(c, data.body, true)
+	case Const_For:
+		return has_loop_exit(c, data.body, true)
+	case Root, Module, Import, Using, Fn, Param, With_Param, Generic, Struct, Field, Enum, Enumerator, Domain, Alias,
+	     Const, Attr, Binding, Pattern, Bit_Field, Let, Assign, Expr_Stmt, Ident, Literal, Selector, Unary, Ref, Deref,
+	     Binary, Range, Conditional, Cast, Spread, Key_Value, Call, Instance, Placeholder, Index, Field_Expr, Compound, Pack,
+	     Type_Name, Type_Bracket, Type_Tuple, Type_Ref, Type_Function, Type_Space:
+	}
+	return false
+}
+
 check_for :: proc(c: ^Checker, id: Node_Id, data: For) {
 	scope_push(c)
 	defer scope_pop(c)
@@ -609,6 +646,9 @@ check_for :: proc(c: ^Checker, id: Node_Id, data: For) {
 	c.fn.loops += 1
 	check_block(c, data.body)
 	c.fn.loops -= 1
+	if data.cond == NIL && !has_loop_exit(c, data.body) {
+		error_at(c, id, "loop has no condition and no 'break', 'return', or 'kill'")
+	}
 }
 
 check_const_for :: proc(c: ^Checker, id: Node_Id, data: Const_For) {

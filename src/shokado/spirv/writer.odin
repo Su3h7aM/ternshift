@@ -3,6 +3,8 @@ package spirv
 import "core:mem"
 import "core:strings"
 
+WORD_LIMIT :: 0xffff
+
 Words :: [dynamic]u32
 
 Writer :: struct {
@@ -10,6 +12,7 @@ Writer :: struct {
 	allocator: mem.Allocator,
 	target: Target,
 	bound, glsl: u32,
+	overflow: bool,
 	capabilities, extensions, ext_inst_imports, memory_model: Words,
 	entry_points, execution_modes, debug_names, decorations: Words,
 	types_consts_globals, functions: Words,
@@ -52,18 +55,36 @@ alloc_id :: proc(writer: ^Writer) -> u32 {
 	return id
 }
 
-emit_op :: proc(section: ^Words, opcode: u32, operands: ..u32) {
-	assert(opcode <= 0xffff && len(operands) < 0xffff)
-	append(section, u32(len(operands)+1) << 16 | opcode)
-	append(section, ..operands)
+// emit_op_words appends a SPIR-V instruction and returns false without mutating
+// section if opcode or the total word count exceeds the 16-bit SPIR-V limit.
+emit_op_words :: proc(section: ^Words, opcode: u32, words: []u32) -> bool {
+	if opcode > WORD_LIMIT || len(words) < 0 || len(words) >= WORD_LIMIT { return false }
+	append(section, u32(len(words) + 1) << 16 | opcode)
+	append(section, ..words)
+	return true
 }
 
-emit_string :: proc(section: ^Words, opcode: u32, text: string, prefix: ..u32) {
+emit_op :: proc(section: ^Words, opcode: u32, operands: ..u32) {
+	if !emit_op_words(section, opcode, operands) {
+		panic("SPIR-V instruction exceeds 65535-word limit")
+	}
+}
+
+// emit_string appends a SPIR-V instruction with a NUL-terminated UTF-8 string
+// operand and returns false without mutating section if the instruction would
+// exceed the 16-bit SPIR-V word limit or the string contains an embedded NUL.
+emit_string :: proc(section: ^Words, opcode: u32, text: string, prefix: ..u32) -> bool {
+	string_words := len(text) / 4 + 1
+	if opcode > WORD_LIMIT || len(prefix) + string_words >= WORD_LIMIT { return false }
+	for index in 0 ..< len(text) {
+		if text[index] == 0 { return false }
+	}
 	start := len(section)
-	emit_op(section, opcode, ..prefix)
+	total_words := 1 + len(prefix) + string_words
+	append(section, u32(total_words) << 16 | opcode)
+	append(section, ..prefix)
 	word: u32
-	for index in 0..<len(text) {
-		assert(text[index] != 0)
+	for index in 0 ..< len(text) {
 		word |= u32(text[index]) << (8 * uint(index % 4))
 		if index % 4 == 3 {
 			append(section, word)
@@ -71,8 +92,8 @@ emit_string :: proc(section: ^Words, opcode: u32, text: string, prefix: ..u32) {
 		}
 	}
 	append(section, word)
-	assert(len(section)-start <= 0xffff)
-	section[start] = u32(len(section)-start) << 16 | opcode
+	assert(len(section) - start == total_words)
+	return true
 }
 
 require_capability :: proc(writer: ^Writer, capability: u32) {
@@ -84,13 +105,16 @@ require_capability :: proc(writer: ^Writer, capability: u32) {
 require_extension :: proc(writer: ^Writer, extension: string) {
 	if writer.exts[extension] { return }
 	writer.exts[strings.clone(extension, writer.allocator)] = true
-	emit_string(&writer.extensions, 10, extension)
+	if !emit_string(&writer.extensions, 10, extension) { writer.overflow = true }
 }
 
 import_glsl_std_450 :: proc(writer: ^Writer) -> u32 {
 	if writer.glsl == 0 {
 		writer.glsl = alloc_id(writer)
-		emit_string(&writer.ext_inst_imports, 11, "GLSL.std.450", writer.glsl)
+		if !emit_string(&writer.ext_inst_imports, 11, "GLSL.std.450", writer.glsl) {
+			writer.overflow = true
+			return 0
+		}
 	}
 	return writer.glsl
 }

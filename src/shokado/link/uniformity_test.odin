@@ -210,3 +210,112 @@ test_uniformity_subgroup_vs_thread :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(diags.items[0].message, "subgroup-divergent"))
 	}
 }
+
+@(test)
+test_uniformity_generalized_ops_and_stages :: proc(t: ^testing.T) {
+	// 1. Subgroup shuffle under thread-divergent control flow is rejected.
+	{
+		mod: ir.Module
+		ir.module_init(&mod)
+		defer ir.module_destroy(&mod)
+		u32_ty := ir.type_intern(&mod.types, ir.Scalar.U32)
+		u32x3_ty := ir.type_intern(&mod.types, ir.Vector{u32_ty, 3})
+		b32_ty := ir.type_intern(&mod.types, ir.Scalar.B32)
+		one := intern_lane(&mod, u32_ty, 1)
+		entry, builder := uniformity_test_entry(&mod, {{kind = .Workgroup_Thread_Id, type = u32x3_ty}})
+		entry_block := builder.block
+		local_id := ir.block_get(builder.function, entry_block).params[0].value
+		local_x := opt_test_emit(&builder, .EXTRACT, u32_ty, {local_id, ir.Literal_Operand(0)})
+		cond := opt_test_emit(&builder, .ULT, b32_ty, {u32_ty, local_x, one})
+		then_b := ir.builder_block(&builder)
+		merge_b := ir.builder_block(&builder)
+		ir.builder_position(&builder, entry_block)
+		ir.builder_if(&builder, cond, {target = then_b}, {target = merge_b}, merge_b)
+		ir.builder_position(&builder, then_b)
+		opt_test_emit(&builder, .SIMDSHUFFLEXOR, u32_ty, {local_x, one})
+		ir.builder_terminate(&builder, .YIELD, edges = {{merge_b, nil}})
+		ir.builder_position(&builder, merge_b)
+		ir.builder_terminate(&builder, .RETURN)
+		diags: ir.Diagnostics
+		ir.diagnostics_init(&diags)
+		defer ir.diagnostics_destroy(&diags)
+		testing.expect(t, !check_uniformity(&mod, entry, &diags))
+		testing.expect_value(t, diags.error_count, 1)
+		if len(diags.items) == 1 {
+			testing.expect(t, strings.contains(diags.items[0].message, "simdshufflexor"))
+		}
+	}
+	// 2. Fragment derivative under thread-divergent control flow is rejected.
+	{
+		mod: ir.Module
+		ir.module_init(&mod)
+		defer ir.module_destroy(&mod)
+		f32_ty := ir.type_intern(&mod.types, ir.Scalar.F32)
+		f32x4_ty := ir.type_intern(&mod.types, ir.Vector{f32_ty, 4})
+		b32_ty := ir.type_intern(&mod.types, ir.Scalar.B32)
+		void_ty := ir.type_intern(&mod.types, ir.Void{})
+		sig := ir.type_intern(&mod.types, ir.Signature{contexts = {{kind = .Frag_Coord, type = f32x4_ty}}, result = void_ty})
+		entry := ir.function_add(&mod, ir.name_intern(&mod, "frag"), sig, .Specialized)
+		fn := ir.function_get(&mod, entry)
+		fn.definition = .Body
+		builder := ir.builder_init(fn)
+		entry_b := ir.builder_block(&builder)
+		coord := ir.builder_param(&builder, f32x4_ty, .Thread)
+		x := opt_test_emit(&builder, .EXTRACT, f32_ty, {coord, ir.Literal_Operand(0)})
+		zero := intern_lane(&mod, f32_ty, 0)
+		cond := opt_test_emit(&builder, .FLT, b32_ty, {f32_ty, x, zero})
+		then_b := ir.builder_block(&builder)
+		merge_b := ir.builder_block(&builder)
+		ir.builder_position(&builder, entry_b)
+		ir.builder_if(&builder, cond, {target = then_b}, {target = merge_b}, merge_b)
+		ir.builder_position(&builder, then_b)
+		opt_test_emit(&builder, .DPDX, f32_ty, {x})
+		ir.builder_terminate(&builder, .YIELD, edges = {{merge_b, nil}})
+		ir.builder_position(&builder, merge_b)
+		ir.builder_terminate(&builder, .RETURN)
+		append(&mod.entry_points, ir.Entry_Point{
+			function = entry,
+			export_name = ir.name_intern(&mod, "frag"),
+			stage = .Fragment,
+		})
+		diags: ir.Diagnostics
+		ir.diagnostics_init(&diags)
+		defer ir.diagnostics_destroy(&diags)
+		testing.expect(t, !check_uniformity(&mod, entry, &diags))
+		testing.expect_value(t, diags.error_count, 1)
+		if len(diags.items) == 1 {
+			testing.expect(t, strings.contains(diags.items[0].message, "dpdx"))
+		}
+	}
+	// 3. Fake `workgroup if <thread-varying>` is rejected even with no barrier inside.
+	{
+		mod: ir.Module
+		ir.module_init(&mod)
+		defer ir.module_destroy(&mod)
+		u32_ty := ir.type_intern(&mod.types, ir.Scalar.U32)
+		u32x3_ty := ir.type_intern(&mod.types, ir.Vector{u32_ty, 3})
+		b32_ty := ir.type_intern(&mod.types, ir.Scalar.B32)
+		one := intern_lane(&mod, u32_ty, 1)
+		entry, builder := uniformity_test_entry(&mod, {{kind = .Workgroup_Thread_Id, type = u32x3_ty}})
+		entry_block := builder.block
+		local_id := ir.block_get(builder.function, entry_block).params[0].value
+		local_x := opt_test_emit(&builder, .EXTRACT, u32_ty, {local_id, ir.Literal_Operand(0)})
+		cond := opt_test_emit(&builder, .ULT, b32_ty, {u32_ty, local_x, one})
+		then_b := ir.builder_block(&builder)
+		merge_b := ir.builder_block(&builder)
+		ir.builder_position(&builder, entry_block)
+		ir.builder_if(&builder, cond, {target = then_b}, {target = merge_b}, merge_b, .Workgroup)
+		ir.builder_position(&builder, then_b)
+		ir.builder_terminate(&builder, .YIELD, edges = {{merge_b, nil}})
+		ir.builder_position(&builder, merge_b)
+		ir.builder_terminate(&builder, .RETURN)
+		diags: ir.Diagnostics
+		ir.diagnostics_init(&diags)
+		defer ir.diagnostics_destroy(&diags)
+		testing.expect(t, !check_uniformity(&mod, entry, &diags))
+		testing.expect_value(t, diags.error_count, 1)
+		if len(diags.items) == 1 {
+			testing.expect(t, strings.contains(diags.items[0].message, "thread-divergent"))
+		}
+	}
+}

@@ -16,10 +16,14 @@ declare :: proc(writer: ^Writer, opcode, result_type, tag: u32, operands: ..u32)
 	bytes := string(mem.slice_to_bytes(key))
 	if existing, ok := writer.declarations[bytes]; ok { return existing, false }
 	id = alloc_id(writer)
-	writer.declarations[strings.clone(bytes, writer.allocator)] = id
 	key[1], key[2] = result_type, id
 	start := 2 if result_type == 0 else 1
-	emit_op(&writer.types_consts_globals, opcode, ..key[start:])
+	if !emit_op_words(&writer.types_consts_globals, opcode, key[start:]) {
+		writer.overflow = true
+		return 0, false
+	}
+	key[1], key[2] = result_type, tag
+	writer.declarations[strings.clone(bytes, writer.allocator)] = id
 	return id, true
 }
 

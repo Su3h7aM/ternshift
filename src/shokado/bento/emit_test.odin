@@ -264,8 +264,11 @@ test_emit_conditionless_scoped_loop :: proc(t: ^testing.T) {
 	defer ir.diagnostics_destroy(&diagnostics)
 	module, ok := compile_source("sample", `
 module sample;
-export fn spin() {
-	workgroup for { continue; }
+export fn spin(done: b32) {
+	workgroup for {
+		if done { break; }
+		continue;
+	}
 }
 `, {diagnostics = &diagnostics})
 	defer compile_destroy(module)

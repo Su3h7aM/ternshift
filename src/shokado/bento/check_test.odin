@@ -519,3 +519,15 @@ fn use() {
 `)
 	expect_error(t, "fn pick(a: u32) {}\nfn pick(a: u64) {}\nfn use() { pick(1); }", "ambiguous")
 }
+
+@(test)
+test_endless_bare_for_rejected :: proc(t: ^testing.T) {
+	expect_error(t, "fn f() { for { continue; } }", "no condition and no 'break'")
+	expect_error(t, "fn f() { for { } }", "no condition and no 'break'")
+	// A break inside a nested loop targets the inner loop, not the outer loop.
+	expect_error(t, "fn f() { for { for { break; } } }", "no condition and no 'break'")
+	expect_ok(t, "fn f(done: b32) { for { if done { break; } continue; } }")
+	expect_ok(t, "fn f(done: b32) { for { if done { return; } } }")
+	expect_ok(t, "fn f(done: b32) { for { for { if done { return; } break; } } }")
+	expect_ok(t, "[[stage(.Fragment)]] fn f() { for { kill; } }")
+}

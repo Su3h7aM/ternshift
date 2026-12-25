@@ -402,3 +402,160 @@ test_verify_barrier_and_fence_semantics :: proc(t: ^testing.T) {
 		testing.expectf(t, ok == tc.want_ok, "case %d (%v): got ok=%v, want %v (errors=%d)", index, tc.op, ok, tc.want_ok, diagnostics.error_count)
 	}
 }
+
+@(test)
+test_verify_written_uniformity_scope_proven :: proc(t: ^testing.T) {
+	Case :: struct {
+		cond_u:  Uniformity,
+		scope:   Uniformity,
+		want_ok: bool,
+	}
+	cases := []Case{
+		{.Thread, .Workgroup, false},
+		{.Thread, .Subgroup, false},
+		{.Subgroup, .Workgroup, false},
+		{.Workgroup, .Workgroup, true},
+		{.Subgroup, .Subgroup, true},
+		{.Const, .Workgroup, true},
+		{.Thread, .Thread, true},
+	}
+	for tc, index in cases {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		boolean := type_intern(&module.types, Scalar.B32)
+		void := type_intern(&module.types, Void{})
+		signature := type_intern(&module.types, Signature{params = {boolean}, result = void})
+		function := function_get(&module, function_add(&module, 0, signature, .Specialized))
+		builder := builder_init(function)
+		builder_block(&builder)
+		cond := builder_param(&builder, boolean, tc.cond_u)
+		left := builder_block(&builder)
+		right := builder_block(&builder)
+		merge := builder_block(&builder)
+		builder_if(&builder, cond, {target = left}, {target = right}, merge, tc.scope)
+		builder_position(&builder, left)
+		if tc.scope == .Workgroup {
+			builder_emit(&builder, .BARRIER, 0, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Acquire_Release})
+		}
+		builder_terminate(&builder, .YIELD, edges = {{target = merge}})
+		builder_position(&builder, right)
+		builder_terminate(&builder, .YIELD, edges = {{target = merge}})
+		builder_position(&builder, merge)
+		builder_terminate(&builder, .RETURN)
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		formatted := diagnostics_format(&diagnostics)
+		defer delete(formatted)
+		testing.expectf(t, ok == tc.want_ok, "case %d (%v in %v): got ok=%v want %v\n%s", index, tc.cond_u, tc.scope, ok, tc.want_ok, formatted)
+		if !tc.want_ok {
+			testing.expect(t, strings.contains(formatted, "less uniform than its declared scope"))
+		}
+	}
+}
+
+@(test)
+test_verify_workgroup_limit_bytes_and_dedup :: proc(t: ^testing.T) {
+	// Helper and entry both reference the same 256-byte workgroup global;
+	// thread count is 512 (> 256), so checking bytes counts it once as 256 bytes.
+	build_case :: proc(limit: u32, add_second: bool) -> (bool, string) {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		arr64 := type_intern(&module.types, Array{u32_ty, u64(64)}) // 256 bytes
+		ref64 := type_intern(&module.types, Ref{arr64, .Workgroup, .Read_Write})
+		void := type_intern(&module.types, Void{})
+		g1 := global_add(&module, {name = name_intern(&module, "shared1"), type = arr64, binding = Workgroup_Binding{}, access = .Read_Write})
+		g2: Global_Id
+		if add_second {
+			g2 = global_add(&module, {name = name_intern(&module, "shared2"), type = arr64, binding = Workgroup_Binding{}, access = .Read_Write})
+		}
+		helper_sig := type_intern(&module.types, Signature{result = void})
+		helper_id := function_add(&module, name_intern(&module, "helper"), helper_sig, .Specialized)
+		hb := builder_init(function_get(&module, helper_id))
+		builder_block(&hb)
+		builder_emit(&hb, .GLOBAL, ref64, {g1})
+		if add_second { builder_emit(&hb, .GLOBAL, ref64, {g2}) }
+		builder_terminate(&hb, .RETURN)
+
+		entry_id := function_add(&module, name_intern(&module, "main"), helper_sig, .Specialized)
+		eb := builder_init(function_get(&module, entry_id))
+		builder_block(&eb)
+		builder_emit(&eb, .GLOBAL, ref64, {g1})
+		builder_emit(&eb, .CALL, 0, {helper_id})
+		builder_terminate(&eb, .RETURN)
+		append(&module.entry_points, Entry_Point{
+			function = entry_id,
+			export_name = name_intern(&module, "main"),
+			stage = .Compute,
+			workgroup_size = {u32(512), u32(1), u32(1)},
+			workgroup_limit = limit,
+		})
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		return ok, diagnostics_format(&diagnostics)
+	}
+	ok1, msg1 := build_case(256, false)
+	defer delete(msg1)
+	testing.expectf(t, ok1, "256B shared (deduped across caller+callee) with 512 threads must fit 256B limit: %s", msg1)
+
+	ok2, msg2 := build_case(255, false)
+	defer delete(msg2)
+	testing.expect(t, !ok2 && strings.contains(msg2, "workgroup memory exceeds its workgroup limit"))
+
+	ok3, msg3 := build_case(256, true)
+	defer delete(msg3)
+	testing.expect(t, !ok3 && strings.contains(msg3, "workgroup memory exceeds its workgroup limit"))
+}
+
+@(test)
+test_verify_storage_load_uniformity :: proc(t: ^testing.T) {
+	// Read-only storage load at a workgroup-uniform index satisfies `workgroup if`;
+	// writing to the storage buffer in the same dispatch makes it thread-varying.
+	run_case :: proc(write_buf: bool) -> (bool, string) {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		u32_ty := type_intern(&module.types, Scalar.U32)
+		b32_ty := type_intern(&module.types, Scalar.B32)
+		arr_ty := type_intern(&module.types, Array{u32_ty, Runtime_Count{}})
+		arr_ref := type_intern(&module.types, Ref{arr_ty, .Storage, .Read_Write})
+		elem_ref := type_intern(&module.types, Ref{u32_ty, .Storage, .Read_Write})
+		void := type_intern(&module.types, Void{})
+		zero := const_intern(&module.constants, &module.types, u32_ty, Literal{{0}})
+		g := global_add(&module, {name = name_intern(&module, "meta"), type = arr_ty, binding = Storage_Binding{0, 0}, access = .Read_Write})
+		sig := type_intern(&module.types, Signature{result = void})
+		entry_id := function_add(&module, name_intern(&module, "main"), sig, .Specialized)
+		b := builder_init(function_get(&module, entry_id))
+		builder_block(&b)
+		base := inst_get(b.function, builder_emit(&b, .GLOBAL, arr_ref, {g})).result
+		ptr := inst_get(b.function, builder_emit(&b, .ACCESS, elem_ref, {base, zero})).result
+		if write_buf { builder_emit(&b, .STORE, 0, {ptr, zero}) }
+		val := inst_get(b.function, builder_emit(&b, .LOAD, u32_ty, {ptr})).result
+		cond := inst_get(b.function, builder_emit(&b, .IEQ, b32_ty, {u32_ty, val, zero})).result
+		then_b := builder_block(&b)
+		merge_b := builder_block(&b)
+		builder_if(&b, cond, {target = then_b}, {target = merge_b}, merge_b, .Workgroup)
+		builder_position(&b, then_b)
+		builder_terminate(&b, .YIELD, edges = {{target = merge_b}})
+		builder_position(&b, merge_b)
+		builder_terminate(&b, .RETURN)
+		append(&module.entry_points, Entry_Point{function = entry_id, export_name = name_intern(&module, "main"), stage = .Compute, workgroup_size = {u32(64), u32(1), u32(1)}})
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		return ok, diagnostics_format(&diagnostics)
+	}
+	ok_ro, msg_ro := run_case(false)
+	defer delete(msg_ro)
+	testing.expectf(t, ok_ro, "read-only storage load at constant index should satisfy workgroup if: %s", msg_ro)
+	ok_rw, msg_rw := run_case(true)
+	defer delete(msg_rw)
+	testing.expect(t, !ok_rw && strings.contains(msg_rw, "less uniform than its declared scope"))
+}

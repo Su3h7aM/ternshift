@@ -1214,10 +1214,10 @@ fn eval_iq4_xs_row(
 		let xb = xb_base + c;
 		s0 += std::dot(p.v0, x[xb]) + std::dot(p.v1, x[xb + 4]);
 		const if COLS == 0 {
-			workgroup if columns > 1 { s1 += std::dot(p.v0, x[xb + x_stride]) + std::dot(p.v1, x[xb + 4 + x_stride]); }
-			workgroup if columns > 2 { s2 += std::dot(p.v0, x[xb + 2 * x_stride]) + std::dot(p.v1, x[xb + 4 + 2 * x_stride]); }
-			workgroup if columns > 3 { s3 += std::dot(p.v0, x[xb + 3 * x_stride]) + std::dot(p.v1, x[xb + 4 + 3 * x_stride]); }
-			workgroup if columns > 4 { s4 += std::dot(p.v0, x[xb + 4 * x_stride]) + std::dot(p.v1, x[xb + 4 + 4 * x_stride]); }
+			if columns > 1 { s1 += std::dot(p.v0, x[xb + x_stride]) + std::dot(p.v1, x[xb + 4 + x_stride]); }
+			if columns > 2 { s2 += std::dot(p.v0, x[xb + 2 * x_stride]) + std::dot(p.v1, x[xb + 4 + 2 * x_stride]); }
+			if columns > 3 { s3 += std::dot(p.v0, x[xb + 3 * x_stride]) + std::dot(p.v1, x[xb + 4 + 3 * x_stride]); }
+			if columns > 4 { s4 += std::dot(p.v0, x[xb + 4 * x_stride]) + std::dot(p.v1, x[xb + 4 + 4 * x_stride]); }
 		} else {
 			const if COLS > 1 { s1 += std::dot(p.v0, x[xb + x_stride]) + std::dot(p.v1, x[xb + 4 + x_stride]); }
 			const if COLS > 2 { s2 += std::dot(p.v0, x[xb + 2 * x_stride]) + std::dot(p.v1, x[xb + 4 + 2 * x_stride]); }
@@ -1231,10 +1231,10 @@ fn eval_iq4_xs_row(
 	let c3 = acc.c3;
 	let c4 = acc.c4;
 	const if COLS == 0 {
-		workgroup if columns > 1 { c1 = std::fma(scale, s1, c1); }
-		workgroup if columns > 2 { c2 = std::fma(scale, s2, c2); }
-		workgroup if columns > 3 { c3 = std::fma(scale, s3, c3); }
-		workgroup if columns > 4 { c4 = std::fma(scale, s4, c4); }
+		if columns > 1 { c1 = std::fma(scale, s1, c1); }
+		if columns > 2 { c2 = std::fma(scale, s2, c2); }
+		if columns > 3 { c3 = std::fma(scale, s3, c3); }
+		if columns > 4 { c4 = std::fma(scale, s4, c4); }
 	} else {
 		const if COLS > 1 { c1 = std::fma(scale, s1, c1); }
 		const if COLS > 2 { c2 = std::fma(scale, s2, c2); }

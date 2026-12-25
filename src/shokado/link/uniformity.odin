@@ -37,7 +37,7 @@ analyze_function_uniformity :: proc(
 	writes := collect_global_writes(mod, reached[:], scratch)
 
 	state := uniformity_state_init(mod, function, cfg, writes, scratch)
-	seed_entry_params(mod, function, state.values, state.dispatch_varying)
+	seed_entry_params(mod, function, state.values, state.dispatch_varying, .Compute)
 	uniformity_solve(&state, nil, nil)
 
 	values := make([]ir.Uniformity, len(state.values), allocator)
@@ -47,18 +47,21 @@ analyze_function_uniformity :: proc(
 	return Uniformity_Result{values = values, control = control}
 }
 
-// check_uniformity analyzes all compute functions reachable from entry and
-// emits an error diagnostic for every reachable workgroup barrier executed
-// under non-workgroup-uniform control flow.
+// check_uniformity analyzes all functions reachable from entry across all
+// shader stages and emits an error diagnostic for every reachable scope-requiring
+// operation (barriers, subgroup/quad shuffles/rotates/broadcasts, derivatives,
+// implicit-LOD sampling) executed under insufficiently uniform control flow.
 check_uniformity :: proc(
 	mod: ^ir.Module,
 	entry: ir.Func_Id,
 	diags: ^ir.Diagnostics = nil,
 ) -> bool {
 	if mod == nil { return true }
+	stage := ir.Stage.Compute
 	for point in mod.entry_points {
-		if point.function == entry && point.stage != .Compute {
-			return true
+		if point.function == entry {
+			stage = point.stage
+			break
 		}
 	}
 	arena: mem.Dynamic_Arena
@@ -80,10 +83,11 @@ check_uniformity :: proc(
 		func_index[item.function] = idx
 		cfg := opt_cfg(item.function, scratch)
 		states[idx] = uniformity_state_init(mod, item.function, cfg, writes, scratch)
+		states[idx].stage = stage
 	}
 
 	// Seed the root entry point's parameters from its declared context uniformities.
-	seed_entry_params(mod, reached[0].function, states[0].values, states[0].dispatch_varying)
+	seed_entry_params(mod, reached[0].function, states[0].values, states[0].dispatch_varying, stage)
 
 	// Interprocedural fixed-point propagation over the reachable call graph.
 	for outer_changed := true; outer_changed; {
@@ -142,24 +146,50 @@ check_uniformity :: proc(
 		}
 	}
 
-	// Verify every reachable workgroup barrier executes under workgroup-uniform control flow.
+	// Verify every reachable scope-requiring instruction executes under
+	// sufficiently uniform control flow, and every explicit region scope is
+	// proven by its condition uniformity.
 	valid_all := true
 	for &state in states {
 		for block_id in state.cfg.order {
 			block := ir.block_get(state.function, block_id)
+			term := ir.inst_get(state.function, block.terminator)
+			if term != nil {
+				scope := block.region.scope
+				if (scope == .Workgroup || scope == .Subgroup) &&
+				   (term.op == .IF || term.op == .IF_CONST || term.op == .LOOP_CONST) {
+					if operands, term_ok := ir.inst_operands(state.function, term^); term_ok {
+						cond_u: ir.Uniformity
+						for arg in operands {
+							cond_u = max(cond_u, uniformity_operand(arg, state.values))
+						}
+						if cond_u > scope {
+							valid_all = false
+							msg := fmt.tprintf(
+								"branch condition is %s-divergent (declared scope requires %s-uniform control flow)",
+								uniformity_name(cond_u),
+								uniformity_name(scope),
+							)
+							_ = link_error(mod, diags, term.span, msg)
+						}
+					}
+				}
+			}
 			for inst_id in block.instructions {
 				inst := ir.inst_get(state.function, inst_id)
-				if inst == nil || inst.op != .BARRIER { continue }
+				if inst == nil { continue }
 				operands, operands_ok := ir.inst_operands(state.function, inst^)
-				if !operands_ok || len(operands) < 1 { continue }
-				exec_scope, scope_ok := operands[0].(ir.Execution_Scope)
-				if !scope_ok || exec_scope != .Workgroup { continue }
+				if !operands_ok { continue }
+				req_scope, label, needs_check := uniformity_required_scope(inst, operands)
+				if !needs_check { continue }
 				ctrl := state.control[block_id]
-				if ctrl > .Workgroup {
+				if ctrl > req_scope {
 					valid_all = false
 					msg := fmt.tprintf(
-						"workgroup barrier executes under %s-divergent control flow (requires workgroup-uniform control flow)",
+						"%s executes under %s-divergent control flow (requires %s-uniform control flow)",
+						label,
 						uniformity_name(ctrl),
+						uniformity_name(req_scope),
 					)
 					_ = link_error(mod, diags, inst.span, msg)
 				}
@@ -167,6 +197,30 @@ check_uniformity :: proc(
 		}
 	}
 	return valid_all
+}
+
+@(private)
+uniformity_required_scope :: proc(inst: ^ir.Inst, operands: []ir.Operand) -> (scope: ir.Uniformity, label: string, ok: bool) {
+	info := ir.op_info(inst.op)
+	if inst.op == .BARRIER {
+		if len(operands) < 1 { return .Thread, "", false }
+		exec_scope, scope_ok := operands[0].(ir.Execution_Scope)
+		if !scope_ok { return .Thread, "", false }
+		#partial switch exec_scope {
+		case .Workgroup: return .Workgroup, "workgroup barrier", true
+		case .Subgroup:  return .Subgroup, "subgroup barrier", true
+		case .Device:    return .Const, "device barrier", true
+		}
+		return .Thread, "", false
+	}
+	scope = info.scope
+	if .Derivative in info.effects {
+		scope = min(scope, .Subgroup)
+	}
+	if scope < .Thread {
+		return scope, info.name, true
+	}
+	return .Thread, "", false
 }
 
 @(private)
@@ -196,6 +250,7 @@ Uniformity_State :: struct {
 	control:          []ir.Uniformity,
 	entry_control:    []ir.Uniformity,
 	slots:            []ir.Uniformity,
+	stage:            ir.Stage,
 }
 
 @(private)
@@ -503,7 +558,7 @@ uniformity_instruction :: proc(
 		if len(operands) != 0 {
 			if kind, ok := operands[0].(ir.Context_Kind); ok && kind <= max(ir.Context_Kind) {
 				// In Vulkan compute pipelines, SubgroupSize is uniform across the workgroup.
-				if kind == .Simdgroup_Size { return .Workgroup, false }
+				if kind == .Simdgroup_Size && state.stage == .Compute { return .Workgroup, false }
 				cu := ir.context_info(kind).uniformity
 				return cu, kind == .Workgroup_Id || cu > .Workgroup
 			}
@@ -941,7 +996,7 @@ uniformity_operand :: proc(operand: ir.Operand, values: []ir.Uniformity) -> ir.U
 }
 
 @(private)
-seed_entry_params :: proc(mod: ^ir.Module, function: ^ir.Function, values: []ir.Uniformity, dispatch_varying: []bool) {
+seed_entry_params :: proc(mod: ^ir.Module, function: ^ir.Function, values: []ir.Uniformity, dispatch_varying: []bool, stage: ir.Stage) {
 	entry_block := ir.block_get(function, function.entry)
 	if entry_block == nil { return }
 	sig, has_sig := ir.type_get(&mod.types, function.signature).(ir.Signature)
@@ -951,7 +1006,7 @@ seed_entry_params :: proc(mod: ^ir.Module, function: ^ir.Function, values: []ir.
 		if has_sig && index < len(sig.contexts) {
 			kind := sig.contexts[index].kind
 			// In Vulkan compute pipelines, SubgroupSize is uniform across the workgroup.
-			if kind == .Simdgroup_Size {
+			if kind == .Simdgroup_Size && stage == .Compute {
 				u = .Workgroup
 				dv = false
 			} else if kind == .Workgroup_Id {
