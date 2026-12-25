@@ -2,16 +2,26 @@ package vk
 
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "core:testing"
 import "../cpu"
 import "../quant"
+import "../tensor"
 
 QWEN4_GEMM_Q8_0_ROWS_PER_GROUP :: 128
 QWEN4_GEMM_Q8_0_TOKENS_PER_GROUP :: 64
 QWEN4_GEMM_Q8_0_WARMUP_DISPATCHES :: 8
 QWEN4_GEMM_Q8_0_BENCH_DISPATCHES :: 8
 QWEN4_GEMM_Q8_0_BENCH_PASSES :: 3
+
+// gemm_reference_pool_init threads the CPU reference products, which dominate
+// the GEMM parity tests. Pooled mat_mul output is identical to the inline one
+// (cpu.mat_mul_threaded_matches_inline).
+gemm_reference_pool_init :: proc(t: ^testing.T, pool: ^tensor.Thread_Pool) {
+	err := tensor.thread_pool_init(pool, clamp(os.get_processor_core_count(), 1, 16))
+	testing.expect_value(t, err, tensor.Pool_Error.None)
+}
 
 qwen4_gemm_q8_0_dispatch :: proc(
 	command: ^Command,
@@ -209,6 +219,9 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
 
+	pool: tensor.Thread_Pool
+	gemm_reference_pool_init(t, &pool)
+	defer tensor.thread_pool_destroy(&pool)
 	shapes := [3]struct{ rows, cols: int }{
 		{4096, 2048},
 		{2048, 4096},
@@ -241,7 +254,7 @@ qwen4_gemm_q8_0_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 				delete(blocks)
 				return
 			}
-			cpu.mat_mul(want, weight, x, tokens, &scratch)
+			cpu.mat_mul(want, weight, x, tokens, &scratch, &pool)
 			cpu.scratch_destroy(&scratch)
 			qwen4_gemm_q8_0_case(
 				t,

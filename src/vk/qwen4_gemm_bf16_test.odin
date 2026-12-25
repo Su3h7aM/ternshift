@@ -6,6 +6,7 @@ import "core:slice"
 import "core:testing"
 import "../cpu"
 import "../quant"
+import "../tensor"
 
 QWEN4_GEMM_BF16_ROWS_PER_GROUP :: 128
 QWEN4_GEMM_BF16_TOKENS_PER_GROUP :: 64
@@ -175,6 +176,9 @@ qwen4_gemm_bf16_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+	pool: tensor.Thread_Pool
+	gemm_reference_pool_init(t, &pool)
+	defer tensor.thread_pool_destroy(&pool)
 	shapes := [3]struct{ rows, cols: int }{{4096, 2048}, {2048, 4096}, {513, 2048}}
 	token_counts := [4]int{1, 4, 17, 128}
 	for shape in shapes {
@@ -197,7 +201,7 @@ qwen4_gemm_bf16_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 				delete(want)
 				return
 			}
-			cpu.mat_mul(want, weight, x, tokens, &scratch)
+			cpu.mat_mul(want, weight, x, tokens, &scratch, &pool)
 			cpu.scratch_destroy(&scratch)
 			qwen4_gemm_bf16_case(t, &ctx, &pipeline, weight_bytes, x, want, shape.rows, shape.cols, tokens)
 			delete(want)
