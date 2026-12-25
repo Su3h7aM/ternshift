@@ -1854,7 +1854,7 @@ qwen4_mtp_vk_upload :: proc(
 	mtp_upload_view(state, &b.sh_down, block.ffn_down_shexp)
 	if options.shared_output != nil {
 		expected := mtp_gpu_view_bytes(weights.output) + QWEN4_MTP_VK_WEIGHT_TAIL_BYTES
-		if options.shared_output.size < expected {
+		if options.shared_output.handle == 0 || options.shared_output.size < expected {
 			return .Unsupported_Weights
 		}
 		b.output = options.shared_output^
@@ -2179,6 +2179,16 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 	if needed > state.max_seq {
 		return .Position_Overflow
 	}
+	if state.submit.in_flight {
+		if err := vk.cmd_wait_reuse(&state.ctx, &state.submit); err != .None {
+			return qwen4_mtp_vk_fail(state, err)
+		}
+	}
+	if state.submit_post.in_flight {
+		if err := vk.cmd_wait_reuse(&state.ctx, &state.submit_post); err != .None {
+			return qwen4_mtp_vk_fail(state, err)
+		}
+	}
 	executor := state.owner_executor
 	if executor != nil {
 		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None {
@@ -2212,6 +2222,11 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 		known = true
 	}
 	capacity := qwen4_vk_hybrid_kv_grow_rows(old_capacity, needed, state.max_seq, qwen4_mtp_vk_cache_row_bytes(d), free_bytes, known)
+	if capacity < needed || capacity <= old_capacity {
+		state.err = .Out_Of_Memory
+		return .Out_Of_Memory
+	}
+	state.err = .None
 	old_bytes := qwen4_mtp_vk_cache_bytes_for(d, old_capacity)
 	new_bytes := qwen4_mtp_vk_cache_bytes_for(d, capacity)
 	delta := new_bytes > old_bytes ? new_bytes - old_bytes : 0
@@ -2275,6 +2290,21 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 		}
 		restore_executor_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return state.err
+	}
+	// Clear pool/list buffers before copying the live prefix so unread tail
+	// slots never contain stale device memory.
+	for buffer in ([3]^vk.Buffer{&new_pool, &new_scores, &new_list}) {
+		if err := vk.zero_buffer(&state.ctx, buffer); err != .None {
+			state.vk_error = err
+			state.err = .Vulkan
+			for cand in ([6]^vk.Buffer{&new_k, &new_v, &new_idx, &new_pool, &new_scores, &new_list}) {
+				if cand.handle != 0 {
+					mtp_forget(state, cand)
+				}
+			}
+			restore_executor_on_fail(executor, shrunk, prev_kv_ssm_bytes)
+			return state.err
+		}
 	}
 	filled := min(state.pos, state.capacity)
 	kv_elems := u64(filled*d.kv_dim*size_of(f32))
@@ -2440,6 +2470,12 @@ mtp_bind_set :: proc(state: ^Qwen4_Mtp_Vk_State, pipe: ^vk.Compute_Pipeline, bin
 	if len(binds) != pipe.bindings || len(binds) > QWEN4_MTP_VK_MAX_BINDINGS {
 		state.err = .Invalid_Argument
 		return 0
+	}
+	for bind in binds {
+		if bind.buffer == 0 || bind.range == 0 {
+			state.err = .Invalid_Argument
+			return 0
+		}
 	}
 	for &entry in state.sets {
 		if entry.pipe == pipe && entry.count == len(binds) && mem.compare_ptrs(&entry.binds[0], &binds[0], len(binds)*size_of(Qwen4_Mtp_Vk_Bind)) == 0 {
@@ -2739,15 +2775,49 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}
-	// A long prompt can outgrow the initial caches: grow (with the device
-	// idle) before validating the write range.
-	if grow_err := mtp_prefill_grow(state, start_pos+len(next_tokens)); grow_err != .None {
-		return grow_err
+	dims := state.dims
+	// A long prompt can outgrow the initial caches. `mtp_prefill_grow` calls
+	// `qwen4_mtp_vk_ensure_capacity`, which destroys `executor.batch` and frees
+	// `h_buf`'s backing VkBuffer, so copy the live residual rows to host memory
+	// first and delegate to `qwen4_mtp_vk_append_kv_host` instead of binding a
+	// destroyed buffer.
+	if start_pos+len(next_tokens) > state.capacity {
+		h_row_bytes := u64(dims.hidden) * size_of(f32)
+		if h_buf == nil || h_buf.handle == 0 || h_row_base < 0 ||
+		   start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.max_seq {
+			return .Invalid_Argument
+		}
+		if u64(h_row_base) > h_buf.size/h_row_bytes ||
+		   u64(len(next_tokens)) > h_buf.size/h_row_bytes - u64(h_row_base) {
+			return .Invalid_Argument
+		}
+		stage_rows := min(len(next_tokens), QWEN4_MTP_KV_PREFILL_ROWS)
+		stage, stage_err := vk.create_buffer(&state.ctx, u64(stage_rows)*h_row_bytes, .Readback)
+		if stage_err != .None {
+			return qwen4_mtp_vk_fail(state, stage_err)
+		}
+		defer vk.destroy_buffer(&state.ctx, &stage)
+		host_rows, alloc_err := make([]f32, len(next_tokens)*dims.hidden, state.allocator)
+		if alloc_err != nil {
+			return .Out_Of_Memory
+		}
+		defer delete(host_rows, state.allocator)
+		for copied := 0; copied < len(next_tokens); {
+			take := min(stage_rows, len(next_tokens)-copied)
+			copy_bytes := u64(take) * h_row_bytes
+			src_off := u64(h_row_base+copied) * h_row_bytes
+			if err := vk.copy_buffer(&state.ctx, &stage, h_buf, copy_bytes, 0, src_off); err != .None {
+				return qwen4_mtp_vk_fail(state, err)
+			}
+			mem.copy(&host_rows[copied*dims.hidden], stage.mapped, int(copy_bytes))
+			copied += take
+		}
+		return qwen4_mtp_vk_append_kv_host(state, host_rows, next_tokens, token_embd, start_pos)
 	}
-	if h_buf == nil || start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.capacity {
+	if h_buf == nil || h_buf.handle == 0 || h_row_base < 0 ||
+	   start_pos != state.pos || start_pos < 0 || start_pos+len(next_tokens) > state.capacity {
 		return .Invalid_Argument
 	}
-	dims := state.dims
 	gpu := &state.gpu
 	embed_stride := dims.width
 	row_work := u64(dims.hidden) * u64(dims.width)

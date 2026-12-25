@@ -430,6 +430,7 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 	state.queue = make([dynamic]^Serve_Job)
 	state.checkpoint.tokens = make([dynamic]i32, 0, session.ctx)
 	state.checkpoint.logits = make([dynamic]f32)
+	state.checkpoint.res_hc = make([dynamic]f32)
 	state.tag_text = make(map[i32]string)
 	for tag in SERVE_OUTPUT_TAGS {
 		if id, found := session.tokenizer.special_ids[tag]; found {
@@ -483,6 +484,10 @@ serve_handle :: proc(handler: ^http.Handler, request: ^http.Request, response: ^
 		return
 	}
 	if path == "/health" || path == "/v1/health" {
+		if failure := session_submission_failure(state.session); failure != "" {
+			serve_respond_error(response, .Service_Unavailable, failure, "server_error")
+			return
+		}
 		serve_respond_json(response, .OK, `{"status":"ok"}`)
 		return
 	}
@@ -1648,6 +1653,12 @@ serve_spec_head_ahead :: proc(spec_fed: int) -> bool {
 // then continues on the plain path.
 @(private)
 serve_spec_begin :: proc(session: ^Session, prompt: []i32, first_token: i32) -> bool {
+	if session_submission_failure(session) != "" {
+		if session.spec != nil {
+			model.qwen4_vk_spec_reset(session.spec)
+		}
+		return false
+	}
 	if session.spec != nil {
 		return model.qwen4_vk_spec_begin(session.spec, prompt, first_token) == .None
 	}
@@ -1679,6 +1690,12 @@ serve_spec_round :: proc(
 	sampler: ^model.Sampler = nil,
 	history: []i32 = nil,
 ) -> (written: int, ok: bool) {
+	if session_submission_failure(session) != "" {
+		if session.spec != nil {
+			model.qwen4_vk_spec_reset(session.spec)
+		}
+		return 0, false
+	}
 	if session.spec != nil {
 		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
 		if !on_gpu {
@@ -1729,6 +1746,12 @@ serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: string) {
 	position := len(history)
 	started := time.tick_now()
 	defer fmt.eprintfln("ternshift: speculative round failed, replay prefix=%d elapsed=%.1f ms result=%v", position, seconds_since(started)*1000, err)
+	if failure := session_submission_failure(session); failure != "" {
+		if session.spec != nil {
+			model.qwen4_vk_spec_reset(session.spec)
+		}
+		return failure
+	}
 	if session.spec != nil {
 		engine, on_gpu := session.engine.(^Qwen4_Vk_Engine)
 		if !on_gpu {
@@ -1953,7 +1976,7 @@ serve_qwen4_prefill :: proc(
 			if !ok {
 				err = .Non_Finite_Logits
 			}
-		} else if len(part) == 1 {
+		} else if len(part) == 1 && (engine.exec.mtp_prefill == nil || !model.qwen4_vk_hybrid_mtp_aligned(engine.exec.mtp_prefill, &engine.state)) {
 			logits, err = model.qwen4_vk_hybrid_forward_tokens(
 				&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, part, start+offset, last,
 			)
@@ -2125,6 +2148,9 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 		}
 	}
 	if start == 0 {
+		if session.spec != nil {
+			model.qwen4_vk_spec_reset(session.spec)
+		}
 		if err = serve_reset(session); err != "" {
 			return
 		}
@@ -2536,6 +2562,7 @@ Serve_Checkpoint :: struct {
 	valid:  bool,
 	tokens: [dynamic]i32,
 	logits: [dynamic]f32,
+	res_hc: [dynamic]f32,
 }
 
 @(private)
@@ -2559,6 +2586,7 @@ serve_checkpoint_destroy :: proc(checkpoint: ^Serve_Checkpoint) {
 	}
 	delete(checkpoint.tokens)
 	delete(checkpoint.logits)
+	delete(checkpoint.res_hc)
 }
 
 // serve_checkpoint_usable reports whether `prompt` starts with the
@@ -2582,6 +2610,12 @@ serve_checkpoint_save :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session, 
 	append(&checkpoint.tokens, ..prompt)
 	resize(&checkpoint.logits, len(logits))
 	copy(checkpoint.logits[:], logits)
+	if len(engine.state.res_hc) > 0 {
+		resize(&checkpoint.res_hc, len(engine.state.res_hc))
+		copy(checkpoint.res_hc[:], engine.state.res_hc)
+	} else {
+		clear(&checkpoint.res_hc)
+	}
 	checkpoint.valid = true
 }
 
@@ -2597,6 +2631,9 @@ serve_checkpoint_restore :: proc(checkpoint: ^Serve_Checkpoint, session: ^Sessio
 	if err != .None {
 		checkpoint.valid = false
 		return false
+	}
+	if len(checkpoint.res_hc) == len(engine.state.res_hc) {
+		copy(engine.state.res_hc, checkpoint.res_hc[:])
 	}
 	if session.spec != nil &&
 	   !model.qwen4_vk_spec_align_mtp_prefill(session.spec, max(checkpoint.snap.pos-1, 0)) {

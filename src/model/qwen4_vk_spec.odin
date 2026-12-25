@@ -1414,8 +1414,10 @@ qwen4_vk_spec_round :: proc(
 	}
 	executor := spec.executor
 	// Grow the drafter's physical caches to fit the configured draft depth
-	// before any draft touches them; the copy needs an idle device.
-	need_mtp_cap := pos + max(spec.max_draft_mtp, 1)
+	// before any draft touches them; the copy needs an idle device. Clamp to
+	// `spec.mtp.max_seq` so the final tokens before the ceiling do not trip
+	// `Position_Overflow` when fewer than `max_draft_mtp` drafts remain.
+	need_mtp_cap := min(pos + max(spec.max_draft_mtp, 1), spec.mtp.max_seq)
 	if spec.mtp_ready && spec.mtp.capacity < need_mtp_cap {
 		if drain_err := qwen4_vk_hybrid_wait_pending(executor); drain_err != .None {
 			spec.last_hybrid_err = drain_err
@@ -1565,6 +1567,10 @@ qwen4_vk_spec_round :: proc(
 	if sampling {
 		target_logits := verify.logits
 		if executor.trunk_enabled {
+			if executor.batch == nil || executor.batch.logits_b.mapped == nil {
+				spec.last_hybrid_err = .Invalid_Argument
+				return 0, .Hybrid
+			}
 			target_logits = slice.from_ptr((^f32)(executor.batch.logits_b.mapped), len(inputs)*spec.vocab)
 		}
 		if source == .Mtp {
@@ -1623,10 +1629,29 @@ qwen4_vk_spec_round :: proc(
 				spec.last_mtp_err = .Invalid_Argument
 				return 0, .Mtp
 			}
-			if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil {
-				rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
-				for j in 0 ..< commit_inputs-1 {
-					qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
+			if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil && executor.batch.res_read_b.mapped != nil {
+				// Copy the needed residual rows out before queueing catch-up:
+				// a catch-up flush may grow MTP caches and destroy `executor.batch`,
+				// which would unmap `res_read_b.mapped` mid-loop.
+				if spec.catchup_count+(commit_inputs-1) >= QWEN4_MTP_KV_BATCH_MAX && spec.catchup_count > 0 {
+					flush_err := qwen4_mtp_vk_append_kv_host(
+						&spec.mtp,
+						spec.catchup_h[:spec.catchup_count*spec.hidden],
+						spec.catchup_tokens[:spec.catchup_count],
+						spec.executor.weights.token_embd,
+						spec.mtp.pos,
+					)
+					if flush_err != .None {
+						spec.last_mtp_err = flush_err
+						return 0, .Mtp
+					}
+					spec.catchup_count = 0
+				}
+				if executor.batch != nil && executor.batch.res_read_b.mapped != nil {
+					rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
+					for j in 0 ..< commit_inputs-1 {
+						qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
+					}
 				}
 			}
 		} else {
@@ -1638,10 +1663,26 @@ qwen4_vk_spec_round :: proc(
 		}
 	} else if source == .Ngram && mtp_live && spec.mtp.gpu.active > 0 && spec.seed_valid {
 		qwen4_vk_spec_queue_catchup(spec, spec.h_seed, inputs[0]) or_return
-		if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil {
-			rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
-			for j in 0 ..< commit_inputs-1 {
-				qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
+		if commit_inputs > 1 && executor.trunk_enabled && executor.batch != nil && executor.batch.res_read_b.mapped != nil {
+			if spec.catchup_count+(commit_inputs-1) >= QWEN4_MTP_KV_BATCH_MAX && spec.catchup_count > 0 {
+				flush_err := qwen4_mtp_vk_append_kv_host(
+					&spec.mtp,
+					spec.catchup_h[:spec.catchup_count*spec.hidden],
+					spec.catchup_tokens[:spec.catchup_count],
+					spec.executor.weights.token_embd,
+					spec.mtp.pos,
+				)
+				if flush_err != .None {
+					spec.last_mtp_err = flush_err
+					return 0, .Mtp
+				}
+				spec.catchup_count = 0
+			}
+			if executor.batch != nil && executor.batch.res_read_b.mapped != nil {
+				rows := slice.from_ptr((^f32)(executor.batch.res_read_b.mapped), len(inputs)*spec.hidden)
+				for j in 0 ..< commit_inputs-1 {
+					qwen4_vk_spec_queue_catchup(spec, rows[j*spec.hidden:][:spec.hidden], inputs[j+1]) or_return
+				}
 			}
 		}
 	}

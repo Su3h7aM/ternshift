@@ -59,16 +59,49 @@ qwen4_prefetch_begin :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 }
 
 @(private)
+qwen4_prefetch_reset :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	state := &executor.router_prefetch
+	state.ticket = 0
+	state.published = false
+	state.matched = false
+	state.hit = false
+	state.target = 0
+	state.expert = 0
+	state.spare_plus_one = 0
+	state.attempts = 0
+	state.cost_ns = 0
+	state.first = len(executor.decode_graph.layers)
+}
+
+@(private)
 qwen4_prefetch_completed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 	state := &executor.router_prefetch
 	ring := &executor.promotion_ring
 	manager := &executor.residency
 	spare := state.spare_plus_one
-	return state.enabled && !executor.freeze_promotions &&
-	       state.ticket != 0 && state.ticket == ring.submitted && state.ticket == ring.retired &&
-	       spare == manager.spare_plus_one && spare > 0 && spare <= manager.total_slabs &&
-	       spare <= len(manager.slabs) && !manager.slabs[spare-1].occupant &&
-	       manager.slab_for_expert[state.target*manager.expert_count+state.expert] == -1
+	if !state.enabled || executor.freeze_promotions ||
+	   state.ticket == 0 || state.ticket != ring.submitted || state.ticket != ring.retired ||
+	   spare != manager.spare_plus_one || spare <= 0 || spare > manager.total_slabs ||
+	   spare > len(manager.slabs) || manager.slabs[spare-1].occupant {
+		return false
+	}
+	if state.target < 0 || state.expert < 0 || state.expert >= manager.expert_count {
+		return false
+	}
+	index := state.target*manager.expert_count + state.expert
+	if index < 0 || index >= len(manager.slab_for_expert) || manager.slab_for_expert[index] != -1 {
+		return false
+	}
+	if len(executor.slabs) > 0 {
+		if spare > len(executor.slabs) {
+			return false
+		}
+		chunk := executor.slabs[spare-1].chunk
+		if chunk < 0 || chunk >= len(executor.slab_pool) {
+			return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -135,10 +168,16 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	}
 	manager := &executor.residency
 	if len(manager.pools) > 0 {
+		if target >= len(manager.layer_pools) {
+			return .None
+		}
 		pool := manager.layer_pools[target]
 		if manager.spare_plus_one <= pool.first || manager.spare_plus_one > pool.first+pool.count {
 			return .None
 		}
+	}
+	if target >= len(executor.router_quantized) {
+		return .None
 	}
 	layer := &executor.decode_graph.layers[target]
 	if executor.decode_tokens < layer.prefetch_retry {
@@ -173,7 +212,14 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 		layer.prefetch_retry = executor.decode_tokens+u64(len(executor.decode_graph.layers))
 		return .None
 	}
-	if executor.residency.slabs[executor.residency.spare_plus_one-1].occupant {
+	spare := executor.residency.spare_plus_one
+	if spare <= 0 || spare > executor.residency.total_slabs ||
+	   spare > len(executor.residency.slabs) || spare > len(executor.slabs) ||
+	   executor.residency.slabs[spare-1].occupant {
+		return .None
+	}
+	slab := &executor.slabs[spare-1]
+	if slab.chunk < 0 || slab.chunk >= len(executor.slab_pool) {
 		return .None
 	}
 	start = time.tick_now()
@@ -186,7 +232,6 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	if staging == nil || qwen4_vk_hybrid_stage_expert(executor, target, expert, staging) != .None {
 		return .None
 	}
-	slab := &executor.slabs[executor.residency.spare_plus_one-1]
 	bytes := qwen4_layer_slab(executor, target).slab_stride
 	if err := vk.transfer_ring_submit(
 		&executor.ctx, ring, &executor.slab_pool[slab.chunk], slab.offset, QWEN4_PREFETCH_TAG, target, bytes,
@@ -196,7 +241,7 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	state.target = target
 	state.expert = expert
 	state.ticket = ring.submitted
-	state.spare_plus_one = executor.residency.spare_plus_one
+	state.spare_plus_one = spare
 	state.stats.admitted += 1
 	state.stats.bytes += bytes
 	return .None
@@ -206,11 +251,11 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 qwen4_prefetch_publish :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
 	state := &executor.router_prefetch
 	qwen4_prefetch_poll(executor) or_return
-	if qwen4_prefetch_completed(executor) {
+	if qwen4_prefetch_completed(executor) && executor.decode_graph.residency.mapped != nil {
 		manager := &executor.residency
 		index := state.target*manager.expert_count + state.expert
 		placement := slice.from_ptr((^i32)(executor.decode_graph.residency.mapped), len(manager.slab_for_expert))
-		if placement[index] == -1 {
+		if index >= 0 && index < len(placement) && placement[index] == -1 {
 			placement[index] = i32(manager.spare_plus_one-1+qwen4_slab_bias(manager, state.target))
 			state.published = true
 			state.stats.published += 1
@@ -235,6 +280,9 @@ qwen4_prefetch_score :: proc(state: ^Qwen4_Router_Prefetch, ids: []u32) {
 @(private)
 qwen4_prefetch_feedback :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	state := &executor.router_prefetch
+	if state.target < 0 || state.target >= len(executor.decode_graph.layers) {
+		return
+	}
 	layer := &executor.decode_graph.layers[state.target]
 	saved := state.hit ? residency_cpu_cost(&executor.residency, state.target) : 0
 	layer.prefetch_credit_ns = layer.prefetch_credit_ns*0.75 + saved-f64(state.cost_ns)

@@ -8,6 +8,7 @@ import "core:slice"
 import "core:testing"
 import modeldir "../modeldir"
 import "core:time"
+import "vendor:vulkan"
 import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
@@ -466,7 +467,7 @@ test_qwen4_mtp_vk_descriptor_cache_limit_error :: proc(t: ^testing.T) {
 		append(&state.sets, Qwen4_Mtp_Vk_Set{})
 	}
 	pipe := vk.Compute_Pipeline{bindings = 1}
-	binds := [1]Qwen4_Mtp_Vk_Bind{}
+	binds := [1]Qwen4_Mtp_Vk_Bind{{buffer = vulkan.Buffer(1), range = 16}}
 	_ = mtp_bind_set(&state, &pipe, binds[:])
 	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.Descriptor_Cache_Full)
 	testing.expect_value(t, state.vk_error, vk.Vk_Error.None)
@@ -1957,4 +1958,24 @@ test_qwen4_mtp_shared_reserve_tight_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, dims_err, Qwen4_Mtp_Vk_Error.None)
 	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(b), 64, 0)
 	testing.expect(t, full_reserve - tight_reserve > bank.bytes)
+}
+
+@(test)
+test_qwen4_mtp_bind_set_rejects_null_and_zero_range :: proc(t: ^testing.T) {
+	pipe := vk.Compute_Pipeline{bindings = 1}
+	state: Qwen4_Mtp_Vk_State
+	null_bind := [1]Qwen4_Mtp_Vk_Bind{{buffer = 0, offset = 0, range = 16}}
+	testing.expect_value(t, mtp_bind_set(&state, &pipe, null_bind[:]), vulkan.DescriptorSet(0))
+	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
+
+	state = {}
+	zero_range := [1]Qwen4_Mtp_Vk_Bind{{buffer = vulkan.Buffer(1), offset = 0, range = 0}}
+	testing.expect_value(t, mtp_bind_set(&state, &pipe, zero_range[:]), vulkan.DescriptorSet(0))
+	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
+
+	// Growth path in prefill_kv_gpu must reject null/destroyed h_buf without touching GPU.
+	grow_state := Qwen4_Mtp_Vk_State{ready = true, dims = {hidden = 4}, gpu = {active = 1}, capacity = 4, max_seq = 16, pos = 2}
+	zero_buf: vk.Buffer
+	tokens := [3]i32{1, 2, 3}
+	testing.expect_value(t, qwen4_mtp_vk_prefill_kv_gpu(&grow_state, &zero_buf, 0, tokens[:], {}, 2), Qwen4_Mtp_Vk_Error.Invalid_Argument)
 }

@@ -4,6 +4,7 @@ import "core:mem"
 import "core:testing"
 import "vendor:vulkan"
 import cpu "../cpu"
+import vk "../vk"
 
 @(test)
 test_qwen4_prefetch_next_router :: proc(t: ^testing.T) {
@@ -416,4 +417,41 @@ test_qwen4_prefetch_late_spare_guard :: proc(t: ^testing.T) {
 	manager.spare_plus_one = 3
 	qwen4_prefetch_commit(&executor)
 	testing.expect_value(t, manager.promotions, u64(0))
+}
+
+@(test)
+test_qwen4_prefetch_shrink_and_oob_guards :: proc(t: ^testing.T) {
+	slabs: [2]Qwen4_Vk_Hybrid_Slab
+	slabs[0] = {chunk = 0, offset = 0}
+	slabs[1] = {chunk = 1, offset = 0}
+	pool: [1]vk.Buffer
+	layers: [2]Qwen4_Vk_Decode_Layer
+	executor := Qwen4_Vk_Hybrid_Executor{
+		slabs = slabs[:],
+		slab_pool = pool[:],
+		decode_graph = {layers = layers[:]},
+		promotion_ring = {timeline = 1, submitted = 1, retired = 1},
+		router_prefetch = {enabled = true, ticket = 1, target = 1, expert = 1, spare_plus_one = 2, published = true, matched = true, hit = true},
+	}
+	manager := &executor.residency
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, 2, 2, 4)) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	manager.spare_plus_one = 2
+	// `slabs[1].chunk == 1` is past `len(slab_pool) == 1`, so completion must fail closed.
+	testing.expect(t, !qwen4_prefetch_completed(&executor))
+	// OOB target in feedback is a safe no-op.
+	executor.router_prefetch.target = 99
+	qwen4_prefetch_feedback(&executor)
+	// Publish with nil mapped pointer is a safe no-op.
+	executor.router_prefetch.target = 1
+	testing.expect_value(t, qwen4_prefetch_publish(&executor), Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, executor.router_prefetch.stats.published, u64(0))
+	// `qwen4_prefetch_reset` clears transient fields while preserving stats and enabled.
+	qwen4_prefetch_reset(&executor)
+	testing.expect(t, executor.router_prefetch.enabled)
+	testing.expect_value(t, executor.router_prefetch.ticket, u64(0))
+	testing.expect(t, !executor.router_prefetch.published && !executor.router_prefetch.matched && !executor.router_prefetch.hit)
+	testing.expect_value(t, executor.router_prefetch.spare_plus_one, 0)
 }

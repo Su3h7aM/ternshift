@@ -4087,6 +4087,9 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	if surviving_slabs < len(executor.slabs) {
 		executor.slabs = executor.slabs[:surviving_slabs]
 	}
+	if freed_chunks > 0 || surviving_slabs < keep_slabs {
+		qwen4_prefetch_reset(executor)
+	}
 	return freed_chunks, .None
 }
 
