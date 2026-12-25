@@ -353,7 +353,7 @@ qwen4_gpu_route_failure :: proc(
 		stage, layer, kind_name, pos, tokens, bad_count, len(ids), first_tok, first_slot,
 		ffn_bad, ffn_first_tok, ffn_first_dim, ffn_first_val,
 	)
-	qwen4_gpu_route_dump_stages(executor, stage, tokens)
+	qwen4_gpu_route_dump_stages(executor, stage, layer, tokens, first_tok)
 }
 
 @(private)
@@ -363,45 +363,50 @@ QWEN4_ROUTE_DIAG_READBACK_BYTES :: u64(256 << 10)
 qwen4_gpu_route_dump_stages :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	stage: string,
+	layer: int,
 	tokens: int,
+	first_bad_tok: int,
 ) {
 	ctx := &executor.ctx
-	if ctx.device == nil || ctx.wait_error != .None || executor.weights == nil || tokens <= 0 {
+	if ctx.device == nil || ctx.device_lost || ctx.wait_error != .None || vk.submission_status(ctx) != .None || executor.weights == nil || tokens <= 0 {
 		return
 	}
 	cfg := &executor.weights.cfg
 	width := max(cfg.embedding_length, 0)
 	hidden := max(cfg.hc_count, 1) * width
 	gdn_dim := max(cfg.ssm_time_step_rank, 0) * max(cfg.ssm_state_size, 0)
+	moe_row := max(cfg.expert_used_count, 1) * width
 
 	Stage_Check :: struct {
 		name:      string,
 		buffer:    ^vk.Buffer,
 		max_elems: int,
+		row_elems: int,
+		per_token: bool,
 	}
 	checks: [7]Stage_Check
 	check_count := 0
 	if stage != "decode_graph" && executor.batch != nil {
 		batch := executor.batch
 		checks = {
-			{"res_hc", &batch.res_b, tokens * hidden},
-			{"attn_mixed", &batch.attn_mixed_b, tokens * width},
-			{"gdn_out", &batch.gdn_out_b, tokens * gdn_dim},
-			{"layer_out", &batch.layer_out_b, tokens * width},
-			{"buffers.output", &executor.buffers.output, width},
-			{"batch.moe_out_b", &batch.moe_out_b, tokens * max(cfg.expert_used_count, 1) * width},
-			{"ffn_mixed", &batch.ffn_mixed_b, tokens * width},
+			{"res_hc", &batch.res_b, tokens * hidden, hidden, true},
+			{"attn_mixed", &batch.attn_mixed_b, tokens * width, width, true},
+			{"gdn_out", &batch.gdn_out_b, tokens * gdn_dim, gdn_dim, true},
+			{"layer_out", &batch.layer_out_b, tokens * width, width, true},
+			{"buffers.output", &executor.buffers.output, width, width, false},
+			{"batch.moe_out_b", &batch.moe_out_b, tokens * moe_row, moe_row, true},
+			{"ffn_mixed", &batch.ffn_mixed_b, tokens * width, width, true},
 		}
 		check_count = 7
 	} else {
 		tb := &executor.trunk_buffers
 		checks = {
-			{"res_hc", &tb.res_hc, tokens * hidden},
-			{"attn_mixed", &tb.attn_mixed, tokens * width},
-			{"gdn_out", &tb.gdn_out, tokens * gdn_dim},
-			{"layer_out", &tb.layer_out, tokens * width},
-			{"buffers.output", &executor.buffers.output, tokens * width},
-			{"ffn_mixed", &tb.ffn_mixed, tokens * width},
+			{"res_hc", &tb.res_hc, tokens * hidden, hidden, true},
+			{"attn_mixed", &tb.attn_mixed, tokens * width, width, true},
+			{"gdn_out", &tb.gdn_out, tokens * gdn_dim, gdn_dim, true},
+			{"layer_out", &tb.layer_out, tokens * width, width, true},
+			{"buffers.output", &executor.buffers.output, tokens * width, width, true},
+			{"ffn_mixed", &tb.ffn_mixed, tokens * width, width, true},
 			{},
 		}
 		check_count = 6
@@ -409,55 +414,152 @@ qwen4_gpu_route_dump_stages :: proc(
 
 	readback, rb_err := vk.create_buffer(ctx, QWEN4_ROUTE_DIAG_READBACK_BYTES, .Readback, {.TRANSFER_DST})
 	if rb_err != .None {
-		vk.trace_logf(ctx, "  route_diag readback alloc failed: %v", rb_err)
+		vk.trace_logf(ctx, "  postmortem_stages readback alloc failed: %v", rb_err)
 		return
 	}
 	defer vk.destroy_buffer(ctx, &readback)
 
-	first_producer := ""
+	Seen_Buffer :: struct {
+		handle: vulkan.Buffer,
+		base:   u64,
+		name:   string,
+	}
+	seen: [7]Seen_Buffer
+	seen_count := 0
+	bad_stages := 0
 	for item in checks[:check_count] {
+		if ctx.device_lost || ctx.wait_error != .None || vk.submission_status(ctx) != .None {
+			vk.trace_logf(ctx, "  postmortem_stages aborted (device_lost=%v wait_error=%v)", ctx.device_lost, vk.submission_status(ctx))
+			return
+		}
 		buf := item.buffer
 		if buf == nil || buf.handle == 0 || buf.size < size_of(f32) {
-			vk.trace_logf(ctx, "  route_diag stage=%s unavailable", item.name)
+			vk.trace_logf(ctx, "  postmortem_stages stage=%s unavailable", item.name)
 			continue
 		}
-		limit_bytes := readback.size
-		if item.max_elems > 0 {
-			limit_bytes = min(limit_bytes, u64(item.max_elems) * size_of(f32))
+		alias_of := ""
+		for prev in seen[:seen_count] {
+			if buf.handle == prev.handle && buf.base == prev.base {
+				alias_of = prev.name
+				break
+			}
 		}
-		check_bytes := min(buf.size, limit_bytes)
+		if alias_of != "" {
+			vk.trace_logf(ctx, "  postmortem_stages stage=%s aliases=%s (skipped duplicate)", item.name, alias_of)
+			continue
+		}
+		seen[seen_count] = {buf.handle, buf.base, item.name}
+		seen_count += 1
+
+		end_byte := buf.size
+		if item.max_elems > 0 {
+			end_byte = min(end_byte, u64(item.max_elems) * size_of(f32))
+		}
+		end_byte -= end_byte % size_of(f32)
+		if end_byte == 0 {
+			vk.trace_logf(ctx, "  postmortem_stages stage=%s skipped (0 bytes)", item.name)
+			continue
+		}
+		start_byte: u64 = 0
+		if first_bad_tok > 0 && item.per_token && item.row_elems > 0 {
+			desired := u64(first_bad_tok) * u64(item.row_elems) * size_of(f32)
+			if desired >= end_byte {
+				window := min(end_byte, readback.size)
+				start_byte = end_byte - window
+			} else {
+				start_byte = desired
+			}
+			start_byte -= start_byte % size_of(f32)
+		}
+		check_bytes := min(end_byte - start_byte, readback.size)
 		check_bytes -= check_bytes % size_of(f32)
 		if check_bytes == 0 {
-			vk.trace_logf(ctx, "  route_diag stage=%s skipped (0 bytes)", item.name)
+			vk.trace_logf(ctx, "  postmortem_stages stage=%s skipped (0 bytes)", item.name)
 			continue
 		}
-		if copy_err := qwen4_read_gdn_layer(ctx, buf, &readback, 0, check_bytes); copy_err != .None {
-			vk.trace_logf(ctx, "  route_diag stage=%s readback failed: %v", item.name, copy_err)
+		if copy_err := qwen4_read_gdn_layer(ctx, buf, &readback, start_byte, check_bytes); copy_err != .None {
+			vk.trace_logf(ctx, "  postmortem_stages stage=%s readback failed: %v", item.name, copy_err)
 			return
 		}
 		values := slice.from_ptr((^f32)(readback.mapped), int(check_bytes / size_of(f32)))
+		start_elem := int(start_byte / size_of(f32))
 		total_elems := buf.size / size_of(f32)
 		if index := qwen4_first_nonfinite(values); index >= 0 {
 			val := values[index]
 			bits := transmute(u32)val
-			if first_producer == "" {
-				first_producer = item.name
-			}
+			bad_stages += 1
 			vk.trace_logf(
 				ctx,
-				"  route_diag stage=%s first_bad_index=%d val=%v bits=0x%08x (scanned %d/%d floats)",
-				item.name, index, val, bits, len(values), total_elems,
+				"  postmortem_stages stage=%s first_bad_index=%d val=%v bits=0x%08x (scanned [%d..%d)/%d floats)",
+				item.name, start_elem + index, val, bits, start_elem, start_elem + len(values), total_elems,
 			)
 		} else {
 			vk.trace_logf(
 				ctx,
-				"  route_diag stage=%s finite (scanned %d/%d floats)",
-				item.name, len(values), total_elems,
+				"  postmortem_stages stage=%s finite (scanned [%d..%d)/%d floats)",
+				item.name, start_elem, start_elem + len(values), total_elems,
 			)
 		}
 	}
-	if first_producer != "" {
-		vk.trace_logf(ctx, "  route_diag first_nonfinite_stage=%s", first_producer)
+
+	if layer >= 0 && layer < len(executor.weights.blocks) && layer < len(executor.layers) &&
+		executor.weights.blocks[layer].kind == .Recurrent {
+		bind := &executor.trunk_bind
+		rec_size := u64(cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size) * size_of(f32)
+		conv_size := u64((cfg.ssm_conv_kernel - 1) * 2 * cfg.ssm_inner_size) * size_of(f32)
+		rec_slot := executor.layers[layer].rec_slot
+		states := [?]struct {
+			name:   string,
+			buffer: ^vk.Buffer,
+			stride: u64,
+			size:   u64,
+		}{
+			{"bind.recurrent", &bind.recurrent, rec_size, rec_size},
+			{"bind.conv", &bind.conv, bind.conv_stride, conv_size},
+		}
+		state_loop: for state in states {
+			if ctx.device_lost || ctx.wait_error != .None || vk.submission_status(ctx) != .None {
+				vk.trace_logf(ctx, "  postmortem_stages aborted (device_lost=%v wait_error=%v)", ctx.device_lost, vk.submission_status(ctx))
+				return
+			}
+			offset, ok := qwen4_diagnostic_offset(state.buffer.size, state.stride, state.size, rec_slot)
+			if state.buffer.handle == 0 || !ok {
+				vk.trace_logf(ctx, "  postmortem_stages state=%s layer=%d unavailable", state.name, layer)
+				continue
+			}
+			for chunk_off: u64 = 0; chunk_off < state.size; chunk_off += readback.size {
+				if ctx.device_lost || ctx.wait_error != .None || vk.submission_status(ctx) != .None {
+					vk.trace_logf(ctx, "  postmortem_stages aborted (device_lost=%v wait_error=%v)", ctx.device_lost, vk.submission_status(ctx))
+					return
+				}
+				chunk_bytes := min(state.size - chunk_off, readback.size)
+				chunk_bytes -= chunk_bytes % size_of(f32)
+				if chunk_bytes == 0 {
+					break
+				}
+				if copy_err := qwen4_read_gdn_layer(ctx, state.buffer, &readback, offset + chunk_off, chunk_bytes); copy_err != .None {
+					vk.trace_logf(ctx, "  postmortem_stages state=%s layer=%d readback failed: %v", state.name, layer, copy_err)
+					return
+				}
+				values := slice.from_ptr((^f32)(readback.mapped), int(chunk_bytes / size_of(f32)))
+				if index := qwen4_first_nonfinite(values); index >= 0 {
+					abs_index := int(chunk_off / size_of(f32)) + index
+					val := values[index]
+					bits := transmute(u32)val
+					bad_stages += 1
+					vk.trace_logf(
+						ctx,
+						"  postmortem_stages state=%s layer=%d first_bad_index=%d val=%v bits=0x%08x (slice_floats=%d)",
+						state.name, layer, abs_index, val, bits, state.size / size_of(f32),
+					)
+					continue state_loop
+				}
+			}
+			vk.trace_logf(ctx, "  postmortem_stages state=%s layer=%d finite (%d floats)", state.name, layer, state.size / size_of(f32))
+		}
+	}
+	if bad_stages > 0 {
+		vk.trace_logf(ctx, "  postmortem_stages nonfinite_count=%d (post-mortem snapshot; buffers may be reused/aliased)", bad_stages)
 	}
 }
 

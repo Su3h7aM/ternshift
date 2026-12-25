@@ -116,7 +116,7 @@ fn stage(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let scale = norm_core::rms_scale(reduce::sum_64(sq, lane, &reduction), width, pc.eps);
 		let stream_scale = 1.0 / (streams as f32);
 		for let ch: u32 = lane; ch < width; ch += 64 {
-			let value = cs.residual[base + ch] * scale;
+			let value = scale > 0.0 ? cs.residual[base + ch] * scale : 0.0;
 			let weight = cs.norm_weight[weights_base + ch];
 			cs.normed[base + ch] = value * weight;
 			if op == 8 {
@@ -235,12 +235,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				subgroups::wg_barrier();
 			}
 			let wsq = red_vec4[0];
-			let wf = width as f32;
 			inv_rms = f32x4 {
-				std::inverse_sqrt(wsq.x / wf + cs.pc.eps),
-				std::inverse_sqrt(wsq.y / wf + cs.pc.eps),
-				std::inverse_sqrt(wsq.z / wf + cs.pc.eps),
-				std::inverse_sqrt(wsq.w / wf + cs.pc.eps),
+				norm_core::rms_scale(wsq.x, width, cs.pc.eps),
+				norm_core::rms_scale(wsq.y, width, cs.pc.eps),
+				norm_core::rms_scale(wsq.z, width, cs.pc.eps),
+				norm_core::rms_scale(wsq.w, width, cs.pc.eps),
 			};
 		} else {
 			let wsq = std::simdgroup_add(sum_sq, .Reduce);
@@ -261,12 +260,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				t2 += wave_sums[2 * 32 + w];
 				t3 += wave_sums[3 * 32 + w];
 			}
-			let wf = width as f32;
 			inv_rms = f32x4 {
-				std::inverse_sqrt(t0 / wf + cs.pc.eps),
-				std::inverse_sqrt(t1 / wf + cs.pc.eps),
-				std::inverse_sqrt(t2 / wf + cs.pc.eps),
-				std::inverse_sqrt(t3 / wf + cs.pc.eps),
+				norm_core::rms_scale(t0, width, cs.pc.eps),
+				norm_core::rms_scale(t1, width, cs.pc.eps),
+				norm_core::rms_scale(t2, width, cs.pc.eps),
+				norm_core::rms_scale(t3, width, cs.pc.eps),
 			};
 		}
 
@@ -277,7 +275,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			if s == 0 { ir = inv_rms.x; }
 			else if s == 1 { ir = inv_rms.y; }
 			else if s == 2 { ir = inv_rms.z; }
-			cs.normed[fi] = cs.residual[fi] * ir * cs.norm_weight[idx];
+			let n = ir > 0.0 ? cs.residual[fi] * ir : 0.0;
+			cs.normed[fi] = n * cs.norm_weight[idx];
 		}
 		buf_wg_barrier();
 

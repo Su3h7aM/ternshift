@@ -63,10 +63,11 @@ fn load_state4(
 }
 
 fn store_state4(dst: &storage [array; _]f32, head_base: u32, row: u32, col: u32, s: f32x4) {
-	dst[head_base + (row + 0) * HEAD_DIM + col] = s.x;
-	dst[head_base + (row + 1) * HEAD_DIM + col] = s.y;
-	dst[head_base + (row + 2) * HEAD_DIM + col] = s.z;
-	dst[head_base + (row + 3) * HEAD_DIM + col] = s.w;
+	let clean = gdn_core::finite_or_zero4(s);
+	dst[head_base + (row + 0) * HEAD_DIM + col] = clean.x;
+	dst[head_base + (row + 1) * HEAD_DIM + col] = clean.y;
+	dst[head_base + (row + 2) * HEAD_DIM + col] = clean.z;
+	dst[head_base + (row + 3) * HEAD_DIM + col] = clean.w;
 }
 
 fn load_sh4(sh: &workgroup [array; 256]f32, base: u32) -> f32x4 {
@@ -131,23 +132,23 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				h0_0 = h1_0; h1_0 = h2_0; h2_0 = r0;
 				h0_1 = h1_1; h1_1 = h2_1; h2_1 = r1;
 				if t == 0 && snap_conv {
-					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = h0_0;
-					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = h1_0;
-					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = h2_0;
-					cs.snapshot[conv_snap_base + 0 * conv_channels + ch1] = h0_1;
-					cs.snapshot[conv_snap_base + 1 * conv_channels + ch1] = h1_1;
-					cs.snapshot[conv_snap_base + 2 * conv_channels + ch1] = h2_1;
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = gdn_core::finite_or_zero(h0_0);
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = gdn_core::finite_or_zero(h1_0);
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = gdn_core::finite_or_zero(h2_0);
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch1] = gdn_core::finite_or_zero(h0_1);
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch1] = gdn_core::finite_or_zero(h1_1);
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch1] = gdn_core::finite_or_zero(h2_1);
 				}
 				let scale = gdn_core::safe_l2_scale(subgroups::sum_row_64(a0 * a0 + a1 * a1, d, lane, lwave, &pred_sh), cs.pc.eps);
 				cs.conv_input[row_in + ch0] = scale > 0.0 ? a0 * scale : 0.0;
 				cs.conv_input[row_in + ch1] = scale > 0.0 ? a1 * scale : 0.0;
 			}
-			cs.conv_state[0 * conv_channels + ch0] = h0_0;
-			cs.conv_state[1 * conv_channels + ch0] = h1_0;
-			cs.conv_state[2 * conv_channels + ch0] = h2_0;
-			cs.conv_state[0 * conv_channels + ch1] = h0_1;
-			cs.conv_state[1 * conv_channels + ch1] = h1_1;
-			cs.conv_state[2 * conv_channels + ch1] = h2_1;
+			cs.conv_state[0 * conv_channels + ch0] = gdn_core::finite_or_zero(h0_0);
+			cs.conv_state[1 * conv_channels + ch0] = gdn_core::finite_or_zero(h1_0);
+			cs.conv_state[2 * conv_channels + ch0] = gdn_core::finite_or_zero(h2_0);
+			cs.conv_state[0 * conv_channels + ch1] = gdn_core::finite_or_zero(h0_1);
+			cs.conv_state[1 * conv_channels + ch1] = gdn_core::finite_or_zero(h1_1);
+			cs.conv_state[2 * conv_channels + ch1] = gdn_core::finite_or_zero(h2_1);
 		} else if wgid < cs.pc.n_qk_heads + cs.pc.n_v_heads {
 			let vh = wgid - cs.pc.n_qk_heads;
 			let ch0 = v_base + vh * HEAD_DIM + d;
@@ -157,19 +158,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let w = f32x4 { cs.conv_weight[ch0 * 4 + 0], cs.conv_weight[ch0 * 4 + 1], cs.conv_weight[ch0 * 4 + 2], cs.conv_weight[ch0 * 4 + 3] };
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let row_in = (win_start + t) * input_channels;
-				let raw = cs.conv_input[row_in + ch0];
-				let act = norm_core::silu(norm_core::conv4(f32x4 { h0, h1, h2, raw }, w));
+				let raw = gdn_core::finite_or_zero(cs.conv_input[row_in + ch0]);
+				let act = gdn_core::finite_or_zero(norm_core::silu(norm_core::conv4(f32x4 { h0, h1, h2, raw }, w)));
 				h0 = h1; h1 = h2; h2 = raw;
 				if t == 0 && snap_conv {
-					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = h0;
-					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = h1;
-					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = h2;
+					cs.snapshot[conv_snap_base + 0 * conv_channels + ch0] = gdn_core::finite_or_zero(h0);
+					cs.snapshot[conv_snap_base + 1 * conv_channels + ch0] = gdn_core::finite_or_zero(h1);
+					cs.snapshot[conv_snap_base + 2 * conv_channels + ch0] = gdn_core::finite_or_zero(h2);
 				}
 				cs.conv_input[row_in + ch0] = act;
 			}
-			cs.conv_state[0 * conv_channels + ch0] = h0;
-			cs.conv_state[1 * conv_channels + ch0] = h1;
-			cs.conv_state[2 * conv_channels + ch0] = h2;
+			cs.conv_state[0 * conv_channels + ch0] = gdn_core::finite_or_zero(h0);
+			cs.conv_state[1 * conv_channels + ch0] = gdn_core::finite_or_zero(h1);
+			cs.conv_state[2 * conv_channels + ch0] = gdn_core::finite_or_zero(h2);
 		}
 		return;
 	}
@@ -230,7 +231,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				alpha_next = cs.beta_alpha[gate_in + cs.pc.n_v_heads];
 			}
 
-			let beta = norm_core::sigmoid(beta_raw);
+			let beta = gdn_core::safe_sigmoid(beta_raw);
 			let decay = gdn_core::gdn_decay(a_log, alpha_raw + bias);
 			s0 = s0 * decay; s1 = s1 * decay; s2 = s2 * decay; s3 = s3 * decay;
 			s4 = s4 * decay; s5 = s5 * decay; s6 = s6 * decay; s7 = s7 * decay;
@@ -261,7 +262,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				full_pred = pred_sh[0 * 32 + col_in_tile] + pred_sh[1 * 32 + col_in_tile]
 					+ pred_sh[2 * 32 + col_in_tile] + pred_sh[3 * 32 + col_in_tile];
 			}
-			let delta = (v_val - full_pred) * beta;
+			let delta = gdn_core::finite_or_zero((v_val - full_pred) * beta);
 			let dv = f32x4 { delta, delta, delta, delta };
 
 			s0 = std::fma(load_sh4(&k_sh, k_base + 0), dv, s0);
@@ -341,7 +342,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let index = vh * HEAD_DIM + d;
 			let value = cs.output_data[index];
 			let inv = norm_core::rms_scale(reduce::sum_128(value * value, d, &pred_sh), HEAD_DIM, cs.pc.eps);
-			cs.output_data[index] = inv > 0.0 ? value * inv * cs.norm_weight[d] * norm_core::sigmoid(cs.conv_input[z_base + index]) : 0.0;
+			cs.output_data[index] = inv > 0.0 ? value * inv * cs.norm_weight[d] * gdn_core::safe_sigmoid(cs.conv_input[z_base + index]) : 0.0;
 			return;
 		}
 		let t = wg.id.y * 2 + lwave;
@@ -355,8 +356,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, d, lane, lwave, &pred_sh), HEAD_DIM, cs.pc.eps);
 		thread if t < tokens {
 			let z_idx = t * input_channels + z_base + vh * HEAD_DIM;
-			cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(cs.conv_input[z_idx + lane]) : 0.0;
-			cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(cs.conv_input[z_idx + lane + 64]) : 0.0;
+			cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * gdn_core::safe_sigmoid(cs.conv_input[z_idx + lane]) : 0.0;
+			cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * gdn_core::safe_sigmoid(cs.conv_input[z_idx + lane + 64]) : 0.0;
 		}
 	}
 }

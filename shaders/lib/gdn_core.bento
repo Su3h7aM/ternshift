@@ -26,3 +26,20 @@ export fn safe_l2_scale(sq: f32, eps: f32) -> f32 {
 	let denom = sq + eps;
 	return (denom > 0.0 && denom <= 3.4e38) ? std::inverse_sqrt(denom) : 0.0;
 }
+
+export fn finite_or_zero(x: f32) -> f32 {
+	return (x == x && std::abs(x) <= 3.4e38) ? x : 0.0;
+}
+
+export fn finite_or_zero4(v: f32x4) -> f32x4 {
+	return f32x4 {
+		finite_or_zero(v.x),
+		finite_or_zero(v.y),
+		finite_or_zero(v.z),
+		finite_or_zero(v.w),
+	};
+}
+
+export fn safe_sigmoid(z: f32) -> f32 {
+	return z == z ? norm_core::sigmoid(z) : 0.0;
+}

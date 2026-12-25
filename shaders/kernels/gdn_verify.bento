@@ -47,13 +47,18 @@ fn convolve_gate(
 	channel: u32,
 	stride: u32,
 ) -> f32 {
-	let samples = f32x4 { state[channel], state[stride + channel], state[2 * stride + channel], input[index] };
+	let samples = f32x4 {
+		gdn_core::finite_or_zero(state[channel]),
+		gdn_core::finite_or_zero(state[stride + channel]),
+		gdn_core::finite_or_zero(state[2 * stride + channel]),
+		gdn_core::finite_or_zero(input[index]),
+	};
 	let offset = channel * 4;
 	let weight = f32x4 { weights[offset], weights[offset + 1], weights[offset + 2], weights[offset + 3] };
 	state[channel] = samples.y;
 	state[stride + channel] = samples.z;
 	state[2 * stride + channel] = samples.w;
-	return norm_core::silu(norm_core::conv4(samples, weight));
+	return gdn_core::finite_or_zero(norm_core::silu(norm_core::conv4(samples, weight)));
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -136,8 +141,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	for let slot: u32 = 0; slot < 2; slot += 1 {
 		let d = lane + slot * WAVE_WIDTH;
 		for let tap: u32 = 0; tap < 3; tap += 1 {
-			cs.conv_state[tap * conv_channels + q_base + d] = q_hist[slot * 3 + tap];
-			cs.conv_state[tap * conv_channels + k_base + d] = k_hist[slot * 3 + tap];
+			cs.conv_state[tap * conv_channels + q_base + d] = gdn_core::finite_or_zero(q_hist[slot * 3 + tap]);
+			cs.conv_state[tap * conv_channels + k_base + d] = gdn_core::finite_or_zero(k_hist[slot * 3 + tap]);
 		}
 	}
 	subgroups::wg_barrier();
@@ -161,11 +166,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let d = lane + slot * WAVE_WIDTH;
 				let hbase = slot * 3;
 				let vc = v_ch_base + d;
-				let raw = cs.conv_input[(cs.pc.window_start + t) * input_channels + vc];
+				let raw = gdn_core::finite_or_zero(cs.conv_input[(cs.pc.window_start + t) * input_channels + vc]);
 				let acc = std::fma(raw, cs.conv_weight[vc * 4 + 3],
 					std::fma(q_hist[hbase + 2], cs.conv_weight[vc * 4 + 2],
 						std::fma(q_hist[hbase + 1], cs.conv_weight[vc * 4 + 1], q_hist[hbase + 0] * cs.conv_weight[vc * 4 + 0])));
-				vo_buf[t * HEAD_DIM + d] = norm_core::silu(acc);
+				vo_buf[t * HEAD_DIM + d] = gdn_core::finite_or_zero(norm_core::silu(acc));
 				let z_index = (cs.pc.window_start + t) * input_channels + z_ch_base + d;
 				const if VerifySpec.ConvolvedGate {
 					z_buf[t * HEAD_DIM + d] = convolve_gate(&cs.conv_input, &cs.conv_state, &cs.conv_weight,
@@ -181,7 +186,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		for let slot: u32 = 0; slot < 2; slot += 1 {
 			let d = lane + slot * WAVE_WIDTH;
 			for let tap: u32 = 0; tap < 3; tap += 1 {
-				cs.conv_state[tap * conv_channels + v_ch_base + d] = q_hist[slot * 3 + tap];
+				cs.conv_state[tap * conv_channels + v_ch_base + d] = gdn_core::finite_or_zero(q_hist[slot * 3 + tap]);
 			}
 		}
 
@@ -202,7 +207,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			for let t: u32 = 0; t < tokens; t += 1 {
 				let gate_idx = (cs.pc.window_start + t) * 2 * cs.pc.n_v_heads + vh;
-				let beta = norm_core::sigmoid(cs.beta_alpha[gate_idx]);
+				let beta = gdn_core::safe_sigmoid(cs.beta_alpha[gate_idx]);
 				let decay = gdn_core::gdn_decay(cs.ssm_a[vh], cs.beta_alpha[gate_idx + cs.pc.n_v_heads] + cs.dt_bias[vh]);
 				let pred: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
@@ -214,7 +219,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					}
 					pred = std::fma(previous * decay, k_buf[t * HEAD_DIM + i], pred);
 				}
-				let delta = (vo_buf[t * HEAD_DIM + col] - pred) * beta;
+				let delta = gdn_core::finite_or_zero((vo_buf[t * HEAD_DIM + col] - pred) * beta);
 				let out_v: f32 = 0.0;
 				for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 					let updated: f32 = 0.0;
@@ -231,9 +236,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			for let i: u32 = 0; i < HEAD_DIM; i += 1 {
 				const if subgroups::SubgroupSpec.Mode == .Native {
-					cs.recurrent_state[head_base + i * HEAD_DIM + col] = state_tile[i * WAVE_WIDTH + lane];
+					cs.recurrent_state[head_base + i * HEAD_DIM + col] = gdn_core::finite_or_zero(state_tile[i * WAVE_WIDTH + lane]);
 				} else {
-					cs.recurrent_state[head_base + i * HEAD_DIM + col] = state_column[i];
+					cs.recurrent_state[head_base + i * HEAD_DIM + col] = gdn_core::finite_or_zero(state_column[i]);
 				}
 			}
 		}
@@ -244,8 +249,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let o1 = vo_buf[t * HEAD_DIM + lane + 64];
 				let inv_rms = norm_core::rms_scale(subgroups::sum_row_64(o0 * o0 + o1 * o1, lane, lane, 0, &red), HEAD_DIM, cs.pc.eps);
 				let out_base = (cs.pc.window_start + t) * cs.pc.n_v_heads * HEAD_DIM + vh * HEAD_DIM;
-				cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane]) : 0.0;
-				cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * norm_core::sigmoid(z_buf[t * HEAD_DIM + lane + 64]) : 0.0;
+				cs.output_data[out_base + lane] = inv_rms > 0.0 ? o0 * inv_rms * cs.norm_weight[lane] * gdn_core::safe_sigmoid(z_buf[t * HEAD_DIM + lane]) : 0.0;
+				cs.output_data[out_base + lane + 64] = inv_rms > 0.0 ? o1 * inv_rms * cs.norm_weight[lane + 64] * gdn_core::safe_sigmoid(z_buf[t * HEAD_DIM + lane + 64]) : 0.0;
 			}
 		}
 	}
