@@ -2,6 +2,7 @@ package vk
 
 import "base:intrinsics"
 import "core:fmt"
+import "core:os"
 import "core:time"
 import "vendor:vulkan"
 
@@ -208,13 +209,19 @@ cmd_dispatch :: proc(
 		metrics_dispatch_start(command, slot, read_bytes)
 	}
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
-	if command.ctx != nil && submission_owner(command.ctx).gpu_trace {
-		command.trace_dispatches += 1
-		command.trace_workgroups += u64(group_count_x) * u64(group_count_y) * u64(group_count_z)
-		if command.trace_first_pipeline == "" {
-			command.trace_first_pipeline = command.profile_name
+	if command.ctx != nil {
+		owner := submission_owner(command.ctx)
+		if owner.gpu_trace {
+			command.trace_dispatches += 1
+			command.trace_workgroups += u64(group_count_x) * u64(group_count_y) * u64(group_count_z)
+			if command.trace_first_pipeline == "" {
+				command.trace_first_pipeline = command.profile_name
+			}
+			command.trace_last_pipeline = command.profile_name
 		}
-		command.trace_last_pipeline = command.profile_name
+		if owner.gpu_sync_dispatches && command.conditional_depth == 0 {
+			cmd_barrier_compute(command)
+		}
 	}
 	if slot != nil {
 		metrics_dispatch_end(command, slot)
@@ -230,13 +237,19 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 		metrics_dispatch_start(command, slot, 0)
 	}
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
-	if command.ctx != nil && submission_owner(command.ctx).gpu_trace {
-		command.trace_dispatches += 1
-		command.trace_indirect_count += 1
-		if command.trace_first_pipeline == "" {
-			command.trace_first_pipeline = command.profile_name
+	if command.ctx != nil {
+		owner := submission_owner(command.ctx)
+		if owner.gpu_trace {
+			command.trace_dispatches += 1
+			command.trace_indirect_count += 1
+			if command.trace_first_pipeline == "" {
+				command.trace_first_pipeline = command.profile_name
+			}
+			command.trace_last_pipeline = command.profile_name
 		}
-		command.trace_last_pipeline = command.profile_name
+		if owner.gpu_sync_dispatches && command.conditional_depth == 0 {
+			cmd_barrier_compute(command)
+		}
 	}
 	if slot != nil {
 		metrics_dispatch_end(command, slot)
@@ -1302,12 +1315,29 @@ log_submission_failure :: proc(
 			)
 		}
 	}
-	fmt.eprintfln(
+	trace_logf(
+		owner,
 		"Vulkan %s wait failed (%v), profile=%s%s%s, last GPU submission %.3f ms (watchdog %.1f ms)%s",
 		label, result, profile, phase_str, layer_str,
 		f64(owner.last_submission_ns)/1e6, f64(policy.watchdog_ns)/1e6, vram_str,
 	)
 	trace_dump_recent(owner)
+}
+
+// trace_logf writes one line to stderr and, when TERNSHIFT_TRACE_FILE is open
+// on `ctx`, appends and flushes it to disk so diagnostics survive GPU resets
+// or hard reboots.
+trace_logf :: proc(ctx: ^Compute_Context, format: string, args: ..any) {
+	line := fmt.tprintf(format, ..args)
+	fmt.eprintln(line)
+	if ctx == nil {
+		return
+	}
+	owner := submission_owner(ctx)
+	if owner.trace_file != nil {
+		fmt.fprintln(owner.trace_file, line)
+		_ = os.flush(owner.trace_file)
+	}
 }
 
 @(private)
@@ -1366,7 +1396,7 @@ trace_dump_recent :: proc(owner: ^Compute_Context) {
 	total := owner.trace_seq
 	count := min(total, u64(SUBMIT_TRACE_CAPACITY))
 	start := total - count + 1
-	fmt.eprintfln("Vulkan GPU flight recorder (last %d of %d submissions):", count, total)
+	trace_logf(owner, "Vulkan GPU flight recorder (last %d of %d submissions):", count, total)
 	for seq in start ..= total {
 		entry := &owner.trace_ring[int((seq - 1) % SUBMIT_TRACE_CAPACITY)]
 		if entry.seq != seq {
@@ -1386,14 +1416,15 @@ trace_dump_recent :: proc(owner: ^Compute_Context) {
 			state_str = fmt.bprintf(state_buf[:], "IN-FLIGHT %.2f ms", age_ms)
 		}
 		if entry.dispatches > 0 {
-			fmt.eprintfln(
+			trace_logf(
+				owner,
 				"  #%d [%s] %s%s dispatches=%d indirect=%d wg=%d first=%s last=%s",
 				entry.seq, state_str, entry.label, layer_str,
 				entry.dispatches, entry.indirect_count, entry.workgroups,
 				entry.first_pipeline, entry.last_pipeline,
 			)
 		} else {
-			fmt.eprintfln("  #%d [%s] %s%s", entry.seq, state_str, entry.label, layer_str)
+			trace_logf(owner, "  #%d [%s] %s%s", entry.seq, state_str, entry.label, layer_str)
 		}
 	}
 }

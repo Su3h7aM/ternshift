@@ -290,7 +290,8 @@ qwen4_host_route_failure :: proc(
 			bad += 1
 		}
 	}
-	fmt.eprintfln(
+	vk.trace_logf(
+		&executor.ctx,
 		"ternshift: host route non-finite phase=%s layer=%d(%s) tokens=%d ffn_nonfinite=%d (first_tok=%d dim=%d val=%v)",
 		phase, layer, kind_name, tokens, bad, first_tok, first_dim, first_val,
 	)
@@ -346,7 +347,8 @@ qwen4_gpu_route_failure :: proc(
 			}
 		}
 	}
-	fmt.eprintfln(
+	vk.trace_logf(
+		&executor.ctx,
 		"ternshift: gpu route non-finite stage=%s layer=%d(%s) pos=%d tokens=%d bad_slots=%d/%d first=(tok=%d slot=%d) ffn_nonfinite=%d (first_tok=%d dim=%d val=%v)",
 		stage, layer, kind_name, pos, tokens, bad_count, len(ids), first_tok, first_slot,
 		ffn_bad, ffn_first_tok, ffn_first_dim, ffn_first_val,

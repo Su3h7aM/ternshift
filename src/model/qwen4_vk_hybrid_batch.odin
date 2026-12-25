@@ -7071,7 +7071,8 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
 		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
 		if executor.ctx.gpu_trace {
-			fmt.eprintfln(
+			vk.trace_logf(
+				&executor.ctx,
 				"ternshift: [gpu-trace] prefill chunk pos=%d..%d (%d tok) submits=%d gpu=%.1f ms max_submit=%.2f ms budget_work=%d",
 				start_pos+offset, start_pos+offset+count, count,
 				timing.submissions, f64(timing.gpu_ns)/1e6, f64(timing.max_gpu_ns)/1e6, budget.work,
