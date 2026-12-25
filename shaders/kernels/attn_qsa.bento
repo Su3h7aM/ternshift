@@ -426,8 +426,12 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let visible = pos + 1;
 	let kv_dim = cs.pc.n_head_kv * cs.pc.head_dim;
 	let q_count = cs.pc.n_head * cs.pc.head_dim;
-	let pool_count_total = cs.pc.seq_len / cs.pc.kpool;
-	let pool_count_t = visible / cs.pc.kpool;
+	let pool_count_total: u32 = 0;
+	let pool_count_t: u32 = 0;
+	if cs.pc.kpool > 0 {
+		pool_count_total = cs.pc.seq_len / cs.pc.kpool;
+		pool_count_t = visible / cs.pc.kpool;
+	}
 
 	workgroup if op == 0 {
 		let slot = wg.id.x;
@@ -490,7 +494,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			}
 			return;
 		}
-		workgroup if token != 0 {
+		workgroup if token != 0 || cs.pc.kpool == 0 {
 			return;
 		}
 		let first_pool = cs.pc.pos_offset / cs.pc.kpool;
@@ -691,7 +695,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
-		let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
+		let pool_cap: u32 = 0;
+		if cs.pc.kpool > 0 {
+			pool_cap = cs.pc.top_k / cs.pc.kpool;
+		}
+		let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), pool_cap);
 		let score_base = token * pool_count_total;
 		let cutoff = pool_score_cutoff(&cs.qsa_scratch, &rank_tile, &group_counts, lane, score_base, pool_count_t, select_count);
 		let above_cutoff: u32 = 0;
@@ -719,7 +727,11 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
 		let sorted_base = cs.pc.token_count * pool_count_total + wg.id.y * (row_tiles * QSA_RANK_TILE + 2);
 		let state_base = sorted_base + row_tiles * QSA_RANK_TILE;
-		let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
+		let pool_cap: u32 = 0;
+		if cs.pc.kpool > 0 {
+			pool_cap = cs.pc.top_k / cs.pc.kpool;
+		}
+		let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), pool_cap);
 		workgroup if op == 7 {
 			sort_pool_tile(&cs.qsa_scratch, &rank_tile, lane, tile * QSA_RANK_TILE, pool_count_t, score_base, sorted_base);
 			return;
@@ -1113,7 +1125,10 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 
 	let lane = wg.thread.id.x;
 	let kv_dim = cs.pc.n_head_kv * cs.pc.head_dim;
-	let pool_count = cs.pc.seq_len / cs.pc.kpool;
+	let pool_count: u32 = 0;
+	if cs.pc.kpool > 0 {
+		pool_count = cs.pc.seq_len / cs.pc.kpool;
+	}
 
 	workgroup if cs.pc.operation == 0 {
 		let slot = wg.id.x;
@@ -1237,7 +1252,11 @@ fn mask_attention(cs: MaskBindings) with (wg: std::WorkGroup, simd: std::SimdGro
 				for let p: u32 = 0; p < pool_count; p += 1 {
 					cs.token_mask[cs.pc.seq_len + p] = 0;
 				}
-				let select_count = std::min(std::min(pool_count, cs.pc.pool_top_k), cs.pc.top_k / cs.pc.kpool);
+				let pool_cap: u32 = 0;
+				if cs.pc.kpool > 0 {
+					pool_cap = cs.pc.top_k / cs.pc.kpool;
+				}
+				let select_count = std::min(std::min(pool_count, cs.pc.pool_top_k), pool_cap);
 				let neg_inf = -std::uint_bits_to_float(0x7f800000);
 				for let sel: u32 = 0; sel < select_count; sel += 1 {
 					let best_pool = pool_count;
