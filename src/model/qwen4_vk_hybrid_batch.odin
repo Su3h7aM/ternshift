@@ -1377,7 +1377,7 @@ qwen4_vk_hybrid_batch_specs :: proc(
 		{&batch.ones_b, host, low*max_tok},
 		{&batch.combine_routes_b, host, max_tok*cfg.expert_used_count*2},
 		{&batch.combine_shared_b, shared_kind, max_tok*width},
-		{&batch.row_ids_b, .Device_Mapped, route_elems+max_tok},
+		{&batch.row_ids_b, .Host_Visible, route_elems+max_tok},
 		{}, {}, {}, {},
 	}
 	if gpu_router {
@@ -4728,13 +4728,19 @@ qwen4_vk_hybrid_batch_record_shared_down :: proc(
 qwen4_vk_hybrid_batch_wait_experts :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
-) -> Qwen4_Vk_Hybrid_Error {
+) -> (result: Qwen4_Vk_Hybrid_Error) {
 	for &slot in batch.expert_submits {
 		if err := vk.cmd_wait_reuse(&executor.ctx, &slot); err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, err)
+			if result == .None {
+				result = qwen4_vk_hybrid_vk_failure(executor, err)
+			}
 		}
 	}
-	return .None
+	if result != .None && batch.offload_stream.transfer_timeline != 0 &&
+	   (batch.offload_stream.submitted > 0 || batch.offload_stream.compute_submitted > 0) {
+		_ = qwen4_vk_hybrid_batch_drain_offload_stream(executor, batch)
+	}
+	return result
 }
 
 @(private)
@@ -6926,6 +6932,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		if executor.mtp_prefill != nil {
 			qwen4_mtp_vk_reset(executor.mtp_prefill)
 		}
+	}
+	if drain_err := qwen4_vk_hybrid_drain_promotions(executor); drain_err != .None {
+		return nil, drain_err
 	}
 	if bind_err := qwen4_vk_hybrid_bind_trunk(executor, state, start_pos == 0); bind_err != .None {
 		return nil, bind_err

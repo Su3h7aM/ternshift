@@ -1132,7 +1132,9 @@ serve_worker :: proc(state: ^Serve_State) {
 			job = pop_front(&state.queue)
 		}
 		if job.kind == .Realtime {
+			saved_allocator := context.allocator
 			context.allocator = job.allocator
+			defer context.allocator = saved_allocator
 			if http.server_closing(&state.server) {
 				if job.realtime != nil {
 					realtime_release(job.realtime)

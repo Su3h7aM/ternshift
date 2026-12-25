@@ -542,7 +542,7 @@ queue_submit_batch :: proc(
 ) -> vulkan.Result {
 	acquire := &ctx.transfer_acquire
 	if queue == ctx.queue && acquire.semaphore != 0 {
-		stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER}
+		stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER, .DRAW_INDIRECT}
 		timeline := vulkan.TimelineSemaphoreSubmitInfo {
 			sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
 			waitSemaphoreValueCount = 1,

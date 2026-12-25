@@ -246,8 +246,8 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 cmd_barrier_compute_to_indirect :: proc(command: ^Command) {
 	barrier := vulkan.MemoryBarrier {
 		sType = .MEMORY_BARRIER,
-		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
-		dstAccessMask = {.INDIRECT_COMMAND_READ, .SHADER_READ},
+		srcAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_WRITE},
+		dstAccessMask = {.INDIRECT_COMMAND_READ, .SHADER_READ, .SHADER_WRITE},
 	}
 	vulkan.CmdPipelineBarrier(
 		command.buffer, {.COMPUTE_SHADER, .TRANSFER}, {.DRAW_INDIRECT, .COMPUTE_SHADER},
@@ -334,7 +334,7 @@ cmd_barrier_compute_buffers :: proc(command: ^Command, buffers: []^Buffer) {
 cmd_barrier_compute_to_indirect_buffers :: proc(command: ^Command, buffers: []^Buffer) {
 	cmd_barrier_buffers(
 		command, buffers,
-		{.SHADER_WRITE, .TRANSFER_WRITE}, {.INDIRECT_COMMAND_READ, .SHADER_READ},
+		{.SHADER_READ, .SHADER_WRITE, .TRANSFER_WRITE}, {.INDIRECT_COMMAND_READ, .SHADER_READ, .SHADER_WRITE},
 		{.COMPUTE_SHADER, .TRANSFER}, {.DRAW_INDIRECT, .COMPUTE_SHADER},
 	)
 }
@@ -931,7 +931,7 @@ cmd_submit_reuse_sync :: proc(
 	wait_val := wait_value
 	signal_sem := signal_semaphore
 	signal_val := signal_value
-	wait_stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER}
+	wait_stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER, .DRAW_INDIRECT}
 	timeline := vulkan.TimelineSemaphoreSubmitInfo {
 		sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
 		waitSemaphoreValueCount = wait_sem != 0 ? 1 : 0,

@@ -9047,10 +9047,15 @@ qwen4_vk_hybrid_barrier_compute_buffers :: proc(command: ^vk.Command, buffers: [
 qwen4_vk_hybrid_barrier_all :: proc(command: ^vk.Command) {
 	barrier := vulkan.MemoryBarrier{
 		sType         = .MEMORY_BARRIER,
-		srcAccessMask = {.TRANSFER_WRITE, .SHADER_READ, .SHADER_WRITE},
-		dstAccessMask = {.SHADER_READ, .SHADER_WRITE},
+		srcAccessMask = {.HOST_WRITE, .TRANSFER_WRITE, .SHADER_READ, .SHADER_WRITE},
+		dstAccessMask = {.INDIRECT_COMMAND_READ, .SHADER_READ, .SHADER_WRITE},
 	}
-	vulkan.CmdPipelineBarrier(command.buffer, {.TRANSFER, .COMPUTE_SHADER}, {.COMPUTE_SHADER}, {}, 1, &barrier, 0, nil, 0, nil)
+	vulkan.CmdPipelineBarrier(
+		command.buffer,
+		{.HOST, .TRANSFER, .COMPUTE_SHADER},
+		{.DRAW_INDIRECT, .COMPUTE_SHADER},
+		{}, 1, &barrier, 0, nil, 0, nil,
+	)
 }
 
 @(private)

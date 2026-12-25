@@ -257,7 +257,7 @@ qwen4_vk_decode_graph_init :: proc(
 	}
 	graph.ready = semaphore
 	qwen4_vk_hybrid_create_buffer(
-		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Device_Mapped,
+		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Host_Visible,
 	) or_return
 	qwen4_vk_hybrid_create_buffer(
 		executor, &graph.route_readback, u64(len(layers)*(2+3*cfg.expert_used_count))*size_of(u32), .Readback,
@@ -771,11 +771,10 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	defer vk.cmd_abandon_reuse(&command)
-	// The route's planner wrote the indirect args and the expert table, and
-	// its copy (or direct trunk write) published the expert input; all three
-	// feed this buffer's first dispatches.
-	expert_in := &executor.trunk_buffers.ffn_mixed if executor.decode_graph.direct_ffn_mixed else &executor.buffers.input
-	vk.cmd_barrier_compute_to_indirect_buffers(&command, {&executor.decode_graph.indirect, &executor.buffers.batched_table, expert_in})
+	// Full barrier orders prior reads/writes on indirect args, expert table,
+	// expert input, and all expert scratch/output buffers (WAR + WAW) before
+	// this buffer's indirect dispatches, including when `direct_ffn_mixed` is on.
+	vk.cmd_barrier_compute_to_indirect(&command)
 	// The route buffer's barrier already made `layer_ready[layer]` visible.
 	if executor.decode_graph.predicated {
 		vk.cmd_begin_conditional(&command, &executor.decode_graph.layer_ready, u64(layer)*size_of(u32))

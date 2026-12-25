@@ -376,6 +376,7 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		copy(device_residual[pos][:], fixture.state.res_hc)
 	}
 	testing.expect_value(t, executor.decode_graph.predicated, !per_layer)
+	testing.expect(t, executor.decode_graph.direct_ffn_mixed, "fixture must exercise direct_ffn_mixed barrier path")
 	if per_layer {
 		testing.expect_value(t, executor.decode_graph.ready_value, u64(len(tokens)*len(fixture.weights.blocks)))
 	} else {
