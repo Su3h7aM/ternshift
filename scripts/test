@@ -6,9 +6,10 @@
 #USAGE flag "--list" help="print the selected packages and tests without running them"
 #USAGE flag "--asan" help="run under AddressSanitizer"
 #USAGE flag "--models" help="also run the integration tests that load real models (needs TERNSHIFT_MODEL_DIR); built with -o:speed"
+#USAGE flag "--no-gpu-check" help="skip the GPU health preflight check (useful for CPU-only --filter runs)"
 #USAGE arg "[package]..." help="packages under src/ (http, vk, model, ...), or cli for src itself"
 set -euo pipefail
-asan=0 models=0 changed=0 list=0 base=main filter=
+asan=0 models=0 changed=0 list=0 no_gpu_check=0 base=main filter=
 scopes=()
 while (($#)); do
 	case "$1" in
@@ -16,13 +17,14 @@ while (($#)); do
 	--models) models=1 ;;
 	--changed) changed=1 ;;
 	--list) list=1 ;;
+	--no-gpu-check) no_gpu_check=1 ;;
 	--base) base=${2:?--base needs a git ref}; shift ;;
 	--base=*) base=${1#*=} ;;
 	--filter) filter=${2:?--filter needs text}; shift ;;
 	--filter=*) filter=${1#*=} ;;
 	-h | --help)
 		cat <<'USAGE'
-usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--list] [--asan] [--models]
+usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--list] [--asan] [--models] [--no-gpu-check]
   (default)      every package: CPU kernels, parsers, Vulkan tests on any Vulkan device
                  (a software ICD such as lavapipe works); no model files needed.
   package...     only these packages, named by their path under src/: http, chat, vk, model,
@@ -38,6 +40,8 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
                  on the GPU. Needs TERNSHIFT_MODEL_DIR. The suite is compiled with
                  -o:speed -microarch:native (bounds checks stay on) because debug inference
                  is far too slow; with --asan it stays -debug.
+  --no-gpu-check skip the GPU health preflight check (also TERNSHIFT_SKIP_GPU_CHECK=1);
+                 useful for CPU-only --filter runs in GPU packages.
 Tests run with ODIN_TEST_THREADS=1. Packages build and run in parallel (serially with
 --models); GPU packages always run one at a time. Logs: build/tests/.
 USAGE
@@ -211,6 +215,12 @@ for package in "${packages[@]}"; do
 	case " src/vk src src/model " in *" $package "*) continue ;; esac
 	cpu_packages+=("$package")
 done
+if ((${#gpu_packages[@]} && !no_gpu_check)) && [ "${TERNSHIFT_SKIP_GPU_CHECK:-0}" != 1 ]; then
+	if ! scripts/lib/gpu-health.sh; then
+		echo "test: GPU health check failed; pass --no-gpu-check or set TERNSHIFT_SKIP_GPU_CHECK=1 for CPU-only --filter runs" >&2
+		exit 1
+	fi
+fi
 for package in "${packages[@]}"; do
 	case "$vk_dependents" in
 	*" $package "*)

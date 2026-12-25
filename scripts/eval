@@ -280,6 +280,7 @@ case "$ACCURACY" in exact | fast) ;; *) die "--accuracy must be exact or fast" ;
 case "$LLAMA_CPU_MOE" in '' | *[!0-9]*) die "--llama-cpu-moe requires a nonnegative layer count and --engine llamacpp" ;; esac
 { [ "$LLAMA_CPU_MOE" -eq 0 ] || [ "$ENGINE" = llamacpp ]; } || die "--llama-cpu-moe requires a nonnegative layer count and --engine llamacpp"
 { [ "$QUICK" = false ] || [ "$NEEDLE" = false ]; } || die "--needle-32k requires the full suite"
+"$LIB/gpu-health.sh" || exit 1
 abspath() { (cd "$(dirname "$1")" && printf '%s/%s\n' "$(pwd)" "$(basename "$1")"); }
 MODEL=$(abspath "$MODEL")
 [ -z "$NGRAM" ] || NGRAM=$(abspath "$NGRAM")
