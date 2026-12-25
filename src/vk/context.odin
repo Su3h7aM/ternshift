@@ -234,10 +234,10 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
 	ctx.gpu_sync_submits = sync_ok && sync_env == "1"
 	sync_prefill_env, sync_prefill_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_PREFILL", context.temp_allocator)
-	ctx.gpu_sync_prefill = sync_prefill_ok && sync_prefill_env == "1"
+	ctx.gpu_sync_prefill = !(sync_prefill_ok && sync_prefill_env == "0")
 	sync_disp_env, sync_disp_ok := os.lookup_env("TERNSHIFT_VK_SYNC_DISPATCHES", context.temp_allocator)
 	ctx.gpu_sync_dispatches = sync_disp_ok && sync_disp_env == "1"
-	if ctx.gpu_sync_submits || ctx.gpu_sync_prefill {
+	if ctx.gpu_sync_submits {
 		ctx.gpu_trace = true
 	}
 	if trace_path, path_ok := os.lookup_env("TERNSHIFT_TRACE_FILE", context.temp_allocator); path_ok && len(trace_path) > 0 {

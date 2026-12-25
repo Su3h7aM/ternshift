@@ -7086,7 +7086,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			vk.trace_logf(
 				&executor.ctx,
 				"ternshift: [gpu-trace] prefill chunk pos=%d..%d (%d tok) submits=%d gpu=%.1f ms max_submit=%.2f ms budget_work=%d",
-				start_pos+offset, start_pos+offset+count, count,
+				start_pos+offset-count, start_pos+offset, count,
 				timing.submissions, f64(timing.gpu_ns)/1e6, f64(timing.max_gpu_ns)/1e6, budget.work,
 			)
 		}
