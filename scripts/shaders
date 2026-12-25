@@ -45,7 +45,7 @@ fi
 echo "Shaders: $version ($OUT_DIR)"
 stamp="$OUT_DIR/.stamp"
 if [[ -f $stamp && $(<"$stamp") == "$version" ]] &&
-   [[ -z $(find shaders scripts/shaders scripts/lib/shaders "$BENTO" src/shokado src/vk/{shader_cache,bento_compiler}.odin build/shaders/sbc/std.sbc -newer "$stamp" -print -quit) ]]; then
+   [[ -z $(find shaders scripts/shaders scripts/lib/shaders "$BENTO" src/shokado src/vk/{shader_cache,bento_compiler}.odin build/shaders/sbc/std.sbc ! -name '*_test.odin' -newer "$stamp" -print -quit) ]]; then
   exit 0
 fi
 mkdir -p "$SBC_DIR" "$OUT_DIR"
@@ -53,7 +53,7 @@ if [[ $version == runtime ]]; then
   bundle="$OUT_DIR/bundle"
   mkdir -p "$bundle"
   rm -f -- "$bundle"/*.recipe "$bundle"/*.sbc
-  compiler_hash=$({ find src/shokado -name '*.odin' | sort; echo src/vk/shader_cache.odin; echo src/vk/bento_compiler.odin; } | xargs sha256sum | sha256sum | cut -d' ' -f1)
+  compiler_hash=$({ find src/shokado -name '*.odin' ! -name '*_test.odin' | sort; echo src/vk/shader_cache.odin; echo src/vk/bento_compiler.odin; } | xargs sha256sum | sha256sum | cut -d' ' -f1)
 fi
 rm -f -- "$stamp"
 if [[ $SBC_DIR != build/shaders/sbc ]]; then cp build/shaders/sbc/std.sbc "$SBC_DIR/std.sbc"; fi

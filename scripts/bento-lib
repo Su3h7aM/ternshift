@@ -9,7 +9,14 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 cd "$(dirname "$0")/.."
 mkdir -p build/shaders/sbc
-if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado third_party/shokado/std.bento -newer build/bento-compile \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
-	odin build src/shokado/cli -out:build/bento-compile -o:speed
+if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado third_party/shokado/std.bento -newer build/bento-compile ! -name '*_test.odin' \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
+	# Thin LTO spreads code generation over all cores; it needs lld.
+	lto=
+	if command -v ld.lld >/dev/null; then lto=-lto:thin; fi
+	# shellcheck disable=SC2086
+	odin build src/shokado/cli -out:build/bento-compile -o:speed $lto
 fi
-./build/bento-compile --compile-sbc -o build/shaders/sbc/std.sbc third_party/shokado/std.bento
+# Replace std.sbc only when it changes: scripts/shaders compares its timestamp.
+std=build/shaders/sbc/std.sbc
+./build/bento-compile --compile-sbc -o "$std.new" third_party/shokado/std.bento
+if cmp -s "$std.new" "$std"; then rm -f -- "$std.new"; else mv -f -- "$std.new" "$std"; fi
