@@ -260,6 +260,43 @@ qwen4_vk_verify_failure :: proc(
 }
 
 @(private)
+qwen4_host_route_failure :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer: int,
+	tokens: int,
+	mixed: []f32,
+	phase: string,
+) {
+	if executor == nil || executor.weights == nil {
+		return
+	}
+	cfg := &executor.weights.cfg
+	width := max(cfg.embedding_length, 1)
+	kind_name := "unknown"
+	if layer >= 0 && layer < len(executor.weights.blocks) {
+		kind_name = executor.weights.blocks[layer].kind == .Recurrent ? "GDN" : "QSA"
+	}
+	bad := 0
+	first_tok := -1
+	first_dim := -1
+	first_val: f32 = 0
+	for v, idx in mixed {
+		if math.is_nan(v) || math.is_inf(v) {
+			if first_tok < 0 {
+				first_tok = idx / width
+				first_dim = idx % width
+				first_val = v
+			}
+			bad += 1
+		}
+	}
+	fmt.eprintfln(
+		"ternshift: host route non-finite phase=%s layer=%d(%s) tokens=%d ffn_nonfinite=%d (first_tok=%d dim=%d val=%v)",
+		phase, layer, kind_name, tokens, bad, first_tok, first_dim, first_val,
+	)
+}
+
+@(private)
 qwen4_gpu_route_failure :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	stage: string,

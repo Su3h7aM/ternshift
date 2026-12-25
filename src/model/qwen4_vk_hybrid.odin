@@ -1778,6 +1778,9 @@ qwen4_vk_hybrid_route_host :: proc(
 			if router == nil || router.dim != gate.cols || router.n_experts != gate.rows ||
 			   !qwen4_router_finite(mixed[:tokens*gate.cols], &non_finite) ||
 			   !qwen4_router_cpu_quantized_project(router, mixed, tokens, logits_slice, router_scratch, pool) {
+				if non_finite {
+					qwen4_host_route_failure(executor, layer, tokens, mixed[:tokens*gate.cols], "q8_0_host_input")
+				}
 				return .Non_Finite_Logits if non_finite else .Unsupported_Weights
 			}
 		} else {
@@ -1788,6 +1791,9 @@ qwen4_vk_hybrid_route_host :: proc(
 			if gate.dtype == .F32 && !qwen4_vk_lora_router_active(&executor.lora, layer) {
 				gate_w, ok := tensor_view_f32(gate)
 				if !ok || !qwen4_router_cpu_route_batch(gate_w, mixed, tokens, gate.cols, gate.rows, top, ids, weights, logits_slice, pool, &non_finite) {
+					if non_finite {
+						qwen4_host_route_failure(executor, layer, tokens, mixed[:tokens*gate.cols], "f32_host_route")
+					}
 					return .Non_Finite_Logits if non_finite else .Unsupported_Weights
 				}
 				return .None
@@ -1801,6 +1807,9 @@ qwen4_vk_hybrid_route_host :: proc(
 		}
 	}
 	if !qwen4_router_cpu_select_batch(logits_slice, ids, weights, tokens, gate.rows, top, pool, &non_finite) {
+		if non_finite {
+			qwen4_host_route_failure(executor, layer, tokens, mixed[:tokens*gate.cols], "host_select")
+		}
 		return .Non_Finite_Logits if non_finite else .Unsupported_Weights
 	}
 	return .None
