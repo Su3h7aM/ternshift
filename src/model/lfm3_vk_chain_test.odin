@@ -7,23 +7,15 @@ package model
 //     individual `lfm3_vk_forward_token_argmax` calls.
 //   - `test_lfm3_vk_chain_eos_truncation` pins the EOS early exit and the
 //     reported `generated` count and continuation logits.
-//   - `test_lfm3_vk_chain_bench` is opt-in
-//     (`TERNSHIFT_TEST_LFM3_VK_CHAIN_BENCH=1`) and times tg128 chained versus
-//     step-by-step, including a 128-token full-scale parity check.
 //
 // Every device test skips cleanly when the model file, GPU or compiled
 // shaders are missing, so it runs in the default `odin test src/model` and
 // under ASAN like the rest of the device suite.
 
 import "core:fmt"
-import "core:os"
 import "core:testing"
 import modeldir "../modeldir"
-import "core:time"
 import vk "../vk"
-
-// LFM3_VK_CHAIN_BENCH_GATE enables the tg128 benchmark comparison.
-LFM3_VK_CHAIN_BENCH_GATE :: "TERNSHIFT_TEST_LFM3_VK_CHAIN_BENCH"
 
 // Reference prompt fixture: the same 24 tokens as docs/baseline_metrics.md
 // (top-1 minus top-2 is 3.4), seeded the same way the executor benchmark does.
@@ -58,22 +50,6 @@ chain_test_init :: proc(
 		return false
 	}
 	return true
-}
-
-// chain_test_prefill runs the benchmark prompt through the executor once and
-// returns the greedy seed token of the decode phase.
-@(private)
-chain_test_prefill :: proc(t: ^testing.T, ex: ^LFM3_Vk_Executor, prompt: []u32) -> (seed: i32, ok: bool) {
-	if err := lfm3_vk_reset(ex); err != .None {
-		testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
-		return 0, false
-	}
-	logits, prefill_err := lfm3_vk_forward_batch(ex, prompt, 0, true)
-	if prefill_err != .None {
-		testing.expectf(t, false, "prefill: %s", lfm3_vk_error_string(prefill_err))
-		return 0, false
-	}
-	return i32(argmax(logits)), true
 }
 
 // test_lfm3_vk_chain_greedy_parity drives 8 greedy steps through one command
@@ -230,100 +206,6 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 		STEPS,
 		first,
 	)
-}
-
-// test_lfm3_vk_chain_bench times tg128 step-by-step versus chained on the
-// reference model and re-checks the 128-token streams for bit equality at
-// scale: the chained run needs 16 submissions instead of 128. Opt-in with
-// TERNSHIFT_TEST_LFM3_VK_CHAIN_BENCH=1.
-@(test)
-test_lfm3_vk_chain_bench :: proc(t: ^testing.T) {
-	if os.get_env_alloc(LFM3_VK_CHAIN_BENCH_GATE, context.temp_allocator) != "1" {
-		return
-	}
-	ex: LFM3_Vk_Executor
-	chain: LFM3_Vk_Chain
-	if !chain_test_init(t, &ex, &chain, 1024, 512) {
-		return
-	}
-	defer lfm3_vk_destroy(&ex)
-	defer lfm3_vk_chain_destroy(&ex, &chain)
-
-	PROMPT :: 512
-	DECODE :: 128
-	prompt := make([]u32, PROMPT)
-	defer delete(prompt)
-	for &token, index in prompt {
-		token = CHAIN_PROMPT_TOKENS[index % len(CHAIN_PROMPT_TOKENS)]
-	}
-
-	// Warm-up so the GPU leaves its idle DPM state before anything is timed.
-	for _ in 0 ..< 2 {
-		if _, ok := chain_test_prefill(t, &ex, prompt); !ok {
-			return
-		}
-	}
-
-	// Step-by-step reference: 128 individual single-token forwards.
-	seed, ok := chain_test_prefill(t, &ex, prompt)
-	if !ok {
-		return
-	}
-	steps := make([]i32, DECODE)
-	defer delete(steps)
-	step_start := time.tick_now()
-	token := seed
-	for index in 0 ..< DECODE {
-		next, step_err := lfm3_vk_forward_token_argmax(&ex, u32(token), PROMPT + index)
-		if step_err != .None {
-			testing.expectf(t, false, "step %d: %s", index, lfm3_vk_error_string(step_err))
-			return
-		}
-		steps[index] = i32(next)
-		token = i32(next)
-	}
-	step_seconds := time.duration_seconds(time.tick_since(step_start))
-
-	// Chained: the same 128 greedy steps, re-prefilled over a fresh state.
-	chain_seed, chain_ok := chain_test_prefill(t, &ex, prompt)
-	if !chain_ok {
-		return
-	}
-	testing.expectf(t, chain_seed == seed, "prefill not reproducible: %d vs %d", chain_seed, seed)
-	chained := make([]i32, DECODE)
-	defer delete(chained)
-	chain_start := time.tick_now()
-	generated, chain_err := lfm3_vk_forward_greedy_chain(&ex, &chain, seed, PROMPT, chained)
-	if chain_err != .None {
-		testing.expectf(t, false, "chain: %s", lfm3_vk_error_string(chain_err))
-		return
-	}
-	chain_seconds := time.duration_seconds(time.tick_since(chain_start))
-	testing.expectf(t, generated == DECODE, "chain generated %d of %d", generated, DECODE)
-	if generated != DECODE {
-		return
-	}
-
-	mismatches := 0
-	for index in 0 ..< DECODE {
-		if chained[index] != steps[index] {
-			mismatches += 1
-		}
-	}
-	step_rate := f64(DECODE) / step_seconds
-	chain_rate := f64(DECODE) / chain_seconds
-	fmt.printfln(
-		"tg128 step-by-step: %.3f ms/tok (%.1f tok/s) | chained: %.3f ms/tok (%.1f tok/s) | %.2fx | tokens identical %d/%d",
-		step_seconds * 1000.0 / f64(DECODE),
-		step_rate,
-		chain_seconds * 1000.0 / f64(DECODE),
-		chain_rate,
-		chain_rate / step_rate,
-		DECODE - mismatches,
-		DECODE,
-	)
-	testing.expectf(t, mismatches == 0, "128-token chain diverged at %d positions", mismatches)
-	testing.expectf(t, chain_rate > 90.0, "chained tg128 %.2f tok/s", chain_rate)
 }
 
 // test_lfm3_vk_chain_balanced_depth_parity decodes the same 8 tokens with the

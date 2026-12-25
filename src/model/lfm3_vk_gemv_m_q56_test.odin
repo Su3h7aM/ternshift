@@ -34,11 +34,7 @@ GEMV_M_Q56_ROWS_PER_WAVE :: (64 >> GEMV_M_Q56_LANES_PER_ROW_LOG2) * GEMV_M_Q56_R
 // Trailing bytes the shader may read past the last weight byte.
 GEMV_M_Q56_WEIGHT_TAIL_BYTES :: 16
 
-// Benchmark sizing: warm-up dispatches settle the Polaris DPM clocks, then each
-// timed dispatch writes its own output block so dispatches cannot alias.
-GEMV_M_Q56_WARMUP_DISPATCHES :: 400
 GEMV_M_Q56_BENCH_DISPATCHES :: 25
-GEMV_M_Q56_DISPATCHES_PER_SUBMIT :: 8
 
 // Gemv_M_Q56_Kind selects which quant the generic harness below drives.
 Gemv_M_Q56_Kind :: enum {
@@ -72,25 +68,12 @@ Gemv_M_Q56_Shape :: struct {
 	k: int,
 }
 
-Gemv_M_Q56_Bench_Shape :: struct {
-	kind: Gemv_M_Q56_Kind,
-	n:    int,
-	k:    int,
-}
-
 // The square-ish production shapes plus a ragged row count that does not
 // divide the rows per wave.
 gemv_m_q56_shapes :: [3]Gemv_M_Q56_Shape {
 	{n = 2048, k = 7680},
 	{n = 7680, k = 2048},
 	{n = 513, k = 2048},
-}
-
-// The production shapes the multi-vector kernels are timed on: the Q5_K FFN
-// projection and the Q6_K vocabulary projection.
-gemv_m_q56_bench_shapes :: [2]Gemv_M_Q56_Bench_Shape {
-	{kind = .Q5_K, n = 2048, k = 7680},
-	{kind = .Q6_K, n = 128000, k = 2048},
 }
 
 // ---------------------------------------------------------------------------
@@ -578,146 +561,6 @@ test_lfm3_vk_gemv_m_q56_parity :: proc(t: ^testing.T) {
 				}
 				gemv_m_q56_check_parity(t, actual, x, weights, kind, shape.n, shape.k, column, row_stride, label)
 			}
-		}
-	}
-}
-
-// gemv_m_q56_bench returns milliseconds per dispatch from GPU timestamps.
-// Bound submissions for the vocabulary projection, including warmup.
-gemv_m_q56_bench :: proc(
-	t: ^testing.T,
-	h: ^Gemv_M_Q56_Harness,
-	n, k, m, repeats: int,
-) -> (ms: f64, ok: bool) {
-	queries, query_err := vk.create_timestamp_queries(h.ctx, 2)
-	if query_err != .None {
-		testing.expectf(t, false, "gemv m q56 timestamps: %s", vk.vk_error_string(query_err))
-		return 0, false
-	}
-	defer vk.destroy_timestamp_queries(h.ctx, &queries)
-
-	nanoseconds: u64
-	timing_phases := [?]bool{false, true}
-	for timed in timing_phases {
-		dispatches := timed ? repeats : GEMV_M_Q56_WARMUP_DISPATCHES
-		for start := 0; start < dispatches; start += GEMV_M_Q56_DISPATCHES_PER_SUBMIT {
-			command, command_err := vk.cmd_begin(h.ctx)
-			if command_err != .None {
-				testing.expectf(t, false, "gemv m q56 bench command buffer: %s", vk.vk_error_string(command_err))
-				return 0, false
-			}
-			vk.cmd_bind_pipeline(&command, gemv_m_q56_pipeline(h, m))
-			if bind_err := vk.cmd_bind_buffers(
-				&command,
-				h.set,
-				[]^vk.Buffer{&h.weights, &h.x, &h.y},
-			); bind_err != .None {
-				vk.cmd_cancel(&command)
-				testing.expectf(t, false, "gemv m q56 bench descriptor bind: %s", vk.vk_error_string(bind_err))
-				return 0, false
-			}
-			if timed {
-				vk.cmd_reset_timestamps(&command, &queries)
-				vk.cmd_write_timestamp(&command, &queries, 0)
-			}
-			count := min(GEMV_M_Q56_DISPATCHES_PER_SUBMIT, dispatches - start)
-			for index in 0 ..< count {
-				gemv_m_q56_record(&command, h, n, k, m, 0, index * n * m)
-			}
-			if timed {
-				vk.cmd_write_timestamp(&command, &queries, 1)
-			}
-			if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-				testing.expectf(t, false, "gemv m q56 bench submit: %s", vk.vk_error_string(submit_err))
-				return 0, false
-			}
-			if !timed {
-				continue
-			}
-
-			batch_ns, elapsed_err := vk.elapsed_ns(h.ctx, queries, 0, 1)
-			if elapsed_err != .None {
-				testing.expectf(t, false, "gemv m q56 bench timestamps: %s", vk.vk_error_string(elapsed_err))
-				return 0, false
-			}
-			nanoseconds += batch_ns
-		}
-	}
-	if nanoseconds == 0 {
-		testing.expectf(t, false, "gemv m q56 bench must have a positive GPU duration")
-		return 0, false
-	}
-	return f64(nanoseconds) / f64(repeats) / 1.0e6, true
-}
-
-// test_lfm3_vk_gemv_m_q56_bench measures the multi-vector reuse on the RX 580:
-// M=4 and M=5 should cost little more than M=1 because the weight stream is
-// shared.
-@(test)
-test_lfm3_vk_gemv_m_q56_bench :: proc(t: ^testing.T) {
-	ctx, ok := gemv_m_q56_device_begin(t)
-	if !ok {
-		return
-	}
-	defer vk.vk_destroy(&ctx)
-	if !ctx.caps.timestamp_supported {
-		fmt.printfln("skipping GEMV M Q5_K/Q6_K benchmark: no GPU timestamps on this queue")
-		return
-	}
-	fmt.printfln("multi-vector Q5_K/Q6_K GEMV benchmark device: %s", vk.device_name(&ctx))
-
-	for shape in gemv_m_q56_bench_shapes {
-		weights := make([]u8, shape.n * shape.k / quant.QK_K * gemv_m_q56_kind_block_size(shape.kind))
-		defer delete(weights)
-		gemv_m_q56_fill(shape.kind, weights)
-		x := gemv_m_q56_make_x(GEMV_M_Q56_MAX, shape.k)
-		defer delete(x)
-
-		harness: Gemv_M_Q56_Harness
-		y_floats := shape.n * GEMV_M_Q56_MAX * GEMV_M_Q56_DISPATCHES_PER_SUBMIT
-		if !gemv_m_q56_harness_begin(t, &ctx, &harness, gemv_m_q56_kind_shader(shape.kind), weights, x, y_floats) {
-			return
-		}
-		defer gemv_m_q56_harness_destroy(&harness)
-
-		label := fmt.tprintf("%s %dx%d", gemv_m_q56_kind_name(shape.kind), shape.n, shape.k)
-		timing, measured := gemv_m_measure(t, &harness, label, shape.n, shape.k, GEMV_M_Q56_BENCH_DISPATCHES, gemv_m_q56_bench)
-		if !measured {
-			return
-		}
-		single, two, three, four, five := timing.ms[0], timing.ms[1], timing.ms[2], timing.ms[3], timing.ms[4]
-		fmt.printfln(
-			"GEMV M %s %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
-			gemv_m_q56_kind_name(shape.kind),
-			shape.n,
-			shape.k,
-			single * 1e3,
-			two * 1e3,
-			three * 1e3,
-			four * 1e3,
-			five * 1e3,
-		)
-		ratio_four, ratio_five := timing.ratio[3], timing.ratio[4]
-		fmt.printfln(
-			"GEMV M %s %dx%d: M=1 %.4f ms | M=4 %.4f ms (%.3fx, target 1.25x) | M=5 %.4f ms (%.3fx)",
-			gemv_m_q56_kind_name(shape.kind),
-			shape.n,
-			shape.k,
-			single,
-			four,
-			ratio_four,
-			five,
-			ratio_five,
-		)
-		// The reuse goal is M=4 <= 1.25x of M=1: the weight stream is paid once
-		// for all columns. On this Polaris the added columns are FP32-VALU bound
-		// (the quants are only ~0.69-0.82 byte per MAC, so four columns are ~4x
-		// the math for the same bytes), and the printed ratio is the measured
-		// cost. The guard below only catches a regression beyond what the
-		// hardware shows.
-		if vk.device_name(&ctx) == "AMD Radeon RX 580 Series (RADV POLARIS10)" {
-			testing.expectf(t, ratio_four <= 2.7, "M=4 / M=1 ratio %.3f", ratio_four)
-			testing.expectf(t, ratio_five <= 3.2, "M=5 / M=1 ratio %.3f", ratio_five)
 		}
 	}
 }

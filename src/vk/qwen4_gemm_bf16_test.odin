@@ -10,9 +10,6 @@ import "../tensor"
 
 QWEN4_GEMM_BF16_ROWS_PER_GROUP :: 128
 QWEN4_GEMM_BF16_TOKENS_PER_GROUP :: 64
-QWEN4_GEMM_BF16_WARMUP_DISPATCHES :: 8
-QWEN4_GEMM_BF16_BENCH_DISPATCHES :: 8
-QWEN4_GEMM_BF16_BENCH_PASSES :: 3
 
 qwen4_gemm_bf16_dispatch :: proc(command: ^Command, pipeline: ^Compute_Pipeline, rows, cols, tokens: int) {
 	params := Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
@@ -82,87 +79,6 @@ qwen4_gemm_bf16_case :: proc(
 	testing.expectf(t, max_rel_error <= 1e-4, "BF16 GEMM %dx%d T=%d max_rel_err=%v at %d", rows, cols, tokens, max_rel_error, worst)
 }
 
-qwen4_gemm_bf16_benchmark :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Qwen4_Test_Pipeline,
-	weights: []u8,
-	rows, cols, tokens: int,
-) {
-	weight_buffer, weight_ok := qwen4_upload_raw(t, ctx, weights, GEMV_WEIGHT_TAIL_BYTES)
-	if !weight_ok {
-		return
-	}
-	defer destroy_buffer(ctx, &weight_buffer)
-	x := make([]f32, tokens*cols)
-	defer delete(x)
-	qwen4_fill_activations(x)
-	x_buffer, x_ok := qwen4_upload_f32(t, ctx, x)
-	if !x_ok {
-		return
-	}
-	defer destroy_buffer(ctx, &x_buffer)
-	y_buffer, y_ok := qwen4_buffer_create(t, ctx, u64(tokens*rows*size_of(f32)), .Device_Local)
-	if !y_ok {
-		return
-	}
-	defer destroy_buffer(ctx, &y_buffer)
-	queries, query_err := create_timestamp_queries(ctx, u32(2*QWEN4_GEMM_BF16_BENCH_PASSES))
-	if query_err != .None {
-		testing.expectf(t, false, "BF16 GEMM timestamp pool: %s", vk_error_string(query_err))
-		return
-	}
-	defer destroy_timestamp_queries(ctx, &queries)
-	if !queries.valid {
-		fmt.printfln("BF16 GEMM %dx%d T=%d: timestamps unavailable", rows, cols, tokens)
-		return
-	}
-	command, command_err := cmd_begin(ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "BF16 GEMM benchmark cmd_begin: %s", vk_error_string(command_err))
-		return
-	}
-	cmd_reset_timestamps(&command, &queries)
-	cmd_bind_pipeline(&command, &pipeline.pipeline)
-	if bind_err := cmd_bind_buffers(&command, pipeline.set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "BF16 GEMM benchmark bind: %s", vk_error_string(bind_err))
-		return
-	}
-	for _ in 0..<QWEN4_GEMM_BF16_WARMUP_DISPATCHES {
-		qwen4_gemm_bf16_dispatch(&command, &pipeline.pipeline, rows, cols, tokens)
-	}
-	for pass in 0..<QWEN4_GEMM_BF16_BENCH_PASSES {
-		cmd_write_timestamp(&command, &queries, u32(2*pass))
-		for _ in 0..<QWEN4_GEMM_BF16_BENCH_DISPATCHES {
-			qwen4_gemm_bf16_dispatch(&command, &pipeline.pipeline, rows, cols, tokens)
-		}
-		cmd_write_timestamp(&command, &queries, u32(2*pass+1))
-	}
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "BF16 GEMM benchmark submit: %s", vk_error_string(submit_err))
-		return
-	}
-	best_ns := u64(0)
-	for pass in 0..<QWEN4_GEMM_BF16_BENCH_PASSES {
-		elapsed, elapsed_err := elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass+1))
-		if elapsed_err != .None {
-			testing.expectf(t, false, "BF16 GEMM timestamp read: %s", vk_error_string(elapsed_err))
-			return
-		}
-		if elapsed > 0 && (best_ns == 0 || elapsed < best_ns) {
-			best_ns = elapsed
-		}
-	}
-	testing.expectf(t, best_ns > 0, "BF16 GEMM %dx%d T=%d needs positive GPU duration", rows, cols, tokens)
-	if best_ns == 0 {
-		return
-	}
-	ms := f64(best_ns) / f64(QWEN4_GEMM_BF16_BENCH_DISPATCHES) / 1.0e6
-	tflops := 2.0 * f64(rows) * f64(cols) * f64(tokens) * f64(QWEN4_GEMM_BF16_BENCH_DISPATCHES) / (f64(best_ns) * 1000.0)
-	fmt.printfln("BF16 GEMM %dx%d T=%d: %.3f ms, %.3f TFLOP/s", rows, cols, tokens, ms, tflops)
-}
-
 @(test)
 qwen4_gemm_bf16_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -208,33 +124,6 @@ qwen4_gemm_bf16_matches_cpu_for_prefill_tails :: proc(t: ^testing.T) {
 			delete(x)
 		}
 		delete(decoded)
-		delete(bf16)
-	}
-}
-
-@(test)
-qwen4_gemm_bf16_timestamp_benchmark :: proc(t: ^testing.T) {
-	ctx: Compute_Context
-	if err := vk_init(&ctx); err != .None {
-		fmt.printfln("skipping BF16 GEMM benchmark: %s", vk_error_string(err))
-		return
-	}
-	defer vk_destroy(&ctx)
-	fmt.printfln("BF16 GEMM benchmark device: %s", device_name(&ctx))
-	pipeline, ok := qwen4_pipeline_create(t, &ctx, "gemm_bf16.spv", 3, u32(size_of(Gemm_Params)))
-	if !ok {
-		return
-	}
-	defer qwen4_pipeline_destroy(&ctx, &pipeline)
-	shapes := [2]struct{ rows, cols: int }{{4096, 2048}, {2048, 4096}}
-	benchmark_tokens := [3]int{4, 128, 512}
-	for shape in shapes {
-		bf16 := make([]u16, shape.rows*shape.cols)
-		qwen4_fill_bf16_weights(bf16)
-		weight_bytes := slice.to_bytes(bf16)
-		for tokens in benchmark_tokens {
-			qwen4_gemm_bf16_benchmark(t, &ctx, &pipeline, weight_bytes, shape.rows, shape.cols, tokens)
-		}
 		delete(bf16)
 	}
 }

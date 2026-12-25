@@ -1,10 +1,8 @@
 package cpu
 
-import "core:fmt"
 import "core:math"
 import "core:slice"
 import "core:testing"
-import "core:time"
 import "../tensor"
 
 // Naive causal/SWA attention oracle over a sequence starting at position 0.
@@ -354,77 +352,6 @@ max_abs_error :: proc(got, want: []f32) -> f32 {
 expect_max_abs_error :: proc(t: ^testing.T, got, want: []f32, tol: f32, label: string) {
 	err := max_abs_error(got, want)
 	testing.expectf(t, err <= tol, "%s: max_abs_err %v > %v", label, err, tol)
-}
-
-// Times the prefill of an LFM3-shaped attention layer stack: every layer owns
-// its own KV cache, as in the model, and the best of several passes is kept.
-// Skipped in `-debug` builds, where the timings say nothing about the kernel.
-@(private)
-bench_attention_prefill_layers :: proc(t: ^testing.T, dtype: tensor.DType) {
-	n_tokens :: 512
-	n_layers :: 11
-	cfg := attention_config(n_head = 32, n_head_kv = 8, head_dim = 64)
-	kv_dim := cfg.n_head_kv*cfg.head_dim
-	q_dim := cfg.n_head*cfg.head_dim
-
-	q := make([]f32, n_tokens*q_dim)
-	defer delete(q)
-	k := make([]f32, n_tokens*kv_dim)
-	defer delete(k)
-	v := make([]f32, n_tokens*kv_dim)
-	defer delete(v)
-	out := make([]f32, n_tokens*q_dim)
-	defer delete(out)
-	fill_random(q, 401)
-	fill_random(k, 403)
-	fill_random(v, 405)
-
-	caches := make([]KV_Cache, n_layers)
-	defer delete(caches)
-	for layer in 0..<n_layers {
-		err := kv_cache_init(&caches[layer], n_tokens, cfg.n_head_kv, cfg.head_dim, dtype)
-		testing.expect_value(t, err, nil)
-	}
-	defer for &cache in caches {
-		kv_cache_destroy(&cache)
-	}
-
-	pool: tensor.Thread_Pool
-	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
-	defer tensor.thread_pool_destroy(&pool)
-
-	// One untimed pass warms the pool and faults in the caches.
-	for layer in 0..<n_layers {
-		gqa_attention_prefill(out, q, k, v, &caches[layer], 0, n_tokens, cfg, &pool)
-	}
-
-	best := time.Duration(max(time.Duration))
-	for _ in 0..<5 {
-		start := time.tick_now()
-		for layer in 0..<n_layers {
-			gqa_attention_prefill(out, q, k, v, &caches[layer], 0, n_tokens, cfg, &pool)
-		}
-		best = min(best, time.tick_since(start))
-	}
-	fmt.printfln(
-		"gqa_attention_prefill %v: %d layers T=%d n_head=%d n_head_kv=%d head_dim=%d: %.2f ms",
-		dtype,
-		n_layers,
-		n_tokens,
-		cfg.n_head,
-		cfg.n_head_kv,
-		cfg.head_dim,
-		time.duration_seconds(best)*1e3,
-	)
-}
-
-@(test)
-gqa_attention_prefill_lfm3_layers_throughput :: proc(t: ^testing.T) {
-	if ODIN_DEBUG {
-		return
-	}
-	bench_attention_prefill_layers(t, .F32)
-	bench_attention_prefill_layers(t, .F16)
 }
 
 // Prefill over a whole group must match the naive oracle in absolute terms, and

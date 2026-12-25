@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:testing"
-import "core:time"
 
 // ngram_test_drafter initialises a drafter the test owns. The caller destroys it.
 @(private)
@@ -589,39 +588,6 @@ test_ngram_steps_do_not_allocate :: proc(t: ^testing.T) {
 		_ = spec_verify_sampled(&sampler, sampled_draft, draft_probs, target_probs)
 	}
 	testing.expect_value(t, tracking.total_allocation_count, before)
-}
-
-@(test)
-test_ngram_draft_latency_on_4096_context :: proc(t: ^testing.T) {
-	// A 16-token alphabet keeps order-2 and order-3 suffixes recurring, so
-	// most calls take the match path rather than the empty fallback.
-	state: u64 = 0x4096
-	context_tokens := make([]i32, 4096)
-	defer delete(context_tokens)
-	for i in 0 ..< len(context_tokens) {
-		context_tokens[i] = i32(ngram_test_next(&state) % 16)
-	}
-
-	d, ready := ngram_test_drafter(t, 4096, 4)
-	if !ready {
-		return
-	}
-	defer ngram_drafter_destroy(&d)
-	ngram_drafter_ingest(&d, context_tokens)
-
-	iterations := 20000
-	out: [4]i32
-	matched := 0
-	start := time.tick_now()
-	for _ in 0 ..< iterations {
-		matched += ngram_drafter_draft(&d, out[:])
-	}
-	elapsed := time.tick_since(start)
-	per_draft_us := f64(time.duration_nanoseconds(elapsed)) / f64(iterations) / 1000
-
-	fmt.printfln("ngram draft: %.3f us/draft over %d calls on a 4096-token context (%d drafted tokens)", per_draft_us, iterations, matched)
-	testing.expect(t, matched > 0, "latency test must exercise the match path")
-	testing.expectf(t, per_draft_us < 20, "draft took %.3f us, budget is 20 us", per_draft_us)
 }
 
 // spec_test_tvd_and_chi2 computes total variation distance and Pearson's

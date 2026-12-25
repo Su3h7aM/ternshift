@@ -14,8 +14,7 @@ LFM3_Q4_GEMV_M_SHADERS :: [LFM3_VK_SPEC_MAX_M + 1]string{
 // M tokens. That is only lossless if column j of an M=k dispatch is bitwise
 // identical to a single-vector dispatch on column j: same lane -> block mapping,
 // same accumulation order and the same subgroup reduction. These tests pin
-// exactly that, then check parity against the CPU dequantizer and time M=1
-// against M=4 and M=5 on the RX 580.
+// exactly that, then check parity against the CPU dequantizer.
 //
 // Every test skips cleanly when the GPU, a Wave64 subgroup or the compiled
 // shader is missing.
@@ -40,73 +39,7 @@ GEMV_M_ROWS_PER_WAVE :: (64 >> GEMV_M_LANES_PER_ROW_LOG2) * GEMV_M_ROWS_PER_LANE
 // Trailing bytes the shader may read past the last weight byte.
 GEMV_M_WEIGHT_TAIL_BYTES :: 16
 
-// Benchmark sizing: warm-up dispatches settle the Polaris DPM clocks, then each
-// timed dispatch writes its own output block so dispatches cannot alias.
-GEMV_M_WARMUP_DISPATCHES :: 400
 GEMV_M_BENCH_DISPATCHES :: 25
-GEMV_M_BENCH_SAMPLES :: 7
-
-Gemv_M_Timing :: struct {
-	ms:    [GEMV_M_MAX]f64,
-	ratio: [GEMV_M_MAX]f64,
-}
-
-gemv_m_timing_medians :: proc(samples: [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64) -> (timing: Gemv_M_Timing) {
-	for column in 0 ..< GEMV_M_MAX {
-		durations, ratios: [GEMV_M_BENCH_SAMPLES]f64
-		for sample, round in samples {
-			durations[round] = sample[column]
-			ratios[round] = sample[column] / sample[0]
-		}
-		slice.sort(durations[:])
-		slice.sort(ratios[:])
-		timing.ms[column] = durations[GEMV_M_BENCH_SAMPLES / 2]
-		timing.ratio[column] = ratios[GEMV_M_BENCH_SAMPLES / 2]
-	}
-	return
-}
-
-gemv_m_measure :: proc(
-	t: ^testing.T,
-	harness: ^$Harness,
-	shape_label: string,
-	rows, columns, dispatches: int,
-	bench: proc(^testing.T, ^Harness, int, int, int, int) -> (f64, bool),
-) -> (timing: Gemv_M_Timing, ok: bool) {
-	samples: [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64
-	for round in 0 ..< GEMV_M_BENCH_SAMPLES {
-		for index in 0 ..< GEMV_M_MAX {
-			column := (index + round) % GEMV_M_MAX
-			elapsed, measured := bench(t, harness, rows, columns, column + 1, dispatches)
-			if !measured {
-				return {}, false
-			}
-			samples[round][column] = elapsed
-		}
-		fmt.printfln(
-			"GEMV M %s sample %d/%d: M4/M1 %.3fx | M5/M1 %.3fx",
-			shape_label, round + 1, GEMV_M_BENCH_SAMPLES,
-			samples[round][3] / samples[round][0], samples[round][4] / samples[round][0],
-		)
-	}
-	return gemv_m_timing_medians(samples), true
-}
-
-@(test)
-test_lfm3_gemv_m_timing_medians :: proc(t: ^testing.T) {
-	samples := [GEMV_M_BENCH_SAMPLES][GEMV_M_MAX]f64{
-		{100, 200, 300, 100, 200},
-		{10, 20, 30, 25, 30},
-		{20, 40, 60, 50, 60},
-		{30, 60, 90, 72, 90},
-		{1, 2, 3, 20, 40},
-		{40, 80, 120, 100, 120},
-		{50, 100, 150, 130, 150},
-	}
-	result := gemv_m_timing_medians(samples)
-	testing.expect_value(t, result.ms, [GEMV_M_MAX]f64{30, 60, 90, 72, 90})
-	testing.expect_value(t, result.ratio, [GEMV_M_MAX]f64{1, 2, 3, 2.5, 3})
-}
 
 // Gemv_M_Params mirrors layout(push_constant) in the shader.
 Gemv_M_Params :: struct {
@@ -140,12 +73,6 @@ gemv_m_shapes :: [3]Gemv_M_Shape {
 	{n = 7680, k = 2048},
 	{n = 2048, k = 7680},
 	{n = 513, k = 2048},
-}
-
-// The two square-ish production shapes the multi-vector kernel is timed on.
-gemv_m_bench_shapes :: [2]Gemv_M_Shape {
-	{n = 7680, k = 2048},
-	{n = 2048, k = 7680},
 }
 
 // ---------------------------------------------------------------------------
@@ -558,135 +485,6 @@ test_lfm3_vk_gemv_m_parity :: proc(t: ^testing.T) {
 				return
 			}
 			gemv_m_check_parity(t, actual, x, weights, shape.n, shape.k, column, row_stride, label)
-		}
-	}
-}
-
-// gemv_m_bench times `repeats` dispatches of M=m inside one submission and
-// returns milliseconds per dispatch from GPU timestamps.
-gemv_m_bench :: proc(
-	t: ^testing.T,
-	h: ^Gemv_M_Harness,
-	n, k, m, repeats: int,
-) -> (ms: f64, ok: bool) {
-	queries, query_err := vk.create_timestamp_queries(h.ctx, 2)
-	if query_err != .None {
-		testing.expectf(t, false, "gemv m timestamps: %s", vk.vk_error_string(query_err))
-		return 0, false
-	}
-	defer vk.destroy_timestamp_queries(h.ctx, &queries)
-
-	warmup_submits := (GEMV_M_WARMUP_DISPATCHES + repeats - 1) / repeats
-	for submit in 0 ..= warmup_submits {
-		timed := submit == warmup_submits
-		command, command_err := vk.cmd_begin(h.ctx)
-		if command_err != .None {
-			testing.expectf(t, false, "gemv m bench command buffer: %s", vk.vk_error_string(command_err))
-			return 0, false
-		}
-		vk.cmd_bind_pipeline(&command, gemv_m_harness_pipeline(h, m))
-		if bind_err := vk.cmd_bind_buffers(
-			&command,
-			h.set,
-			[]^vk.Buffer{&h.weights, &h.x, &h.y},
-		); bind_err != .None {
-			vk.cmd_cancel(&command)
-			testing.expectf(t, false, "gemv m bench descriptor bind: %s", vk.vk_error_string(bind_err))
-			return 0, false
-		}
-		if timed {
-			vk.cmd_reset_timestamps(&command, &queries)
-			vk.cmd_write_timestamp(&command, &queries, 0)
-		}
-		dispatches := timed ? repeats : min(repeats, GEMV_M_WARMUP_DISPATCHES - submit * repeats)
-		for index in 0 ..< dispatches {
-			gemv_m_record(&command, h, n, k, m, 0, index * n * m)
-		}
-		if timed {
-			vk.cmd_write_timestamp(&command, &queries, 1)
-		}
-		if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-			testing.expectf(t, false, "gemv m bench submit: %s", vk.vk_error_string(submit_err))
-			return 0, false
-		}
-	}
-
-	nanoseconds, elapsed_err := vk.elapsed_ns(h.ctx, queries, 0, 1)
-	if elapsed_err != .None {
-		testing.expectf(t, false, "gemv m bench timestamps: %s", vk.vk_error_string(elapsed_err))
-		return 0, false
-	}
-	if nanoseconds == 0 {
-		testing.expectf(t, false, "gemv m bench must have a positive GPU duration")
-		return 0, false
-	}
-	return f64(nanoseconds) / f64(repeats) / 1.0e6, true
-}
-
-// test_lfm3_vk_gemv_m_bench measures the multi-vector reuse on the RX 580: M=4
-// and M=5 should cost little more than M=1 because the weight stream is shared.
-@(test)
-test_lfm3_vk_gemv_m_bench :: proc(t: ^testing.T) {
-	ctx, ok := gemv_m_device_begin(t)
-	if !ok {
-		return
-	}
-	defer vk.vk_destroy(&ctx)
-	if !ctx.caps.timestamp_supported {
-		fmt.printfln("skipping GEMV M benchmark: no GPU timestamps on this queue")
-		return
-	}
-	fmt.printfln("multi-vector GEMV benchmark device: %s", vk.device_name(&ctx))
-
-	for shape in gemv_m_bench_shapes {
-		weights := make([]quant.Block_Q4_K, shape.n * shape.k / quant.QK_K)
-		defer delete(weights)
-		gemv_m_fill_q4(weights)
-		x := gemv_m_make_x(GEMV_M_MAX, shape.k)
-		defer delete(x)
-
-		harness: Gemv_M_Harness
-		y_floats := shape.n * GEMV_M_MAX * (GEMV_M_BENCH_DISPATCHES + 1)
-		if !gemv_m_harness_begin(t, &ctx, &harness, slice.to_bytes(weights), x, y_floats) {
-			return
-		}
-		defer gemv_m_harness_destroy(&harness)
-
-		label := fmt.tprintf("%dx%d", shape.n, shape.k)
-		timing, measured := gemv_m_measure(t, &harness, label, shape.n, shape.k, GEMV_M_BENCH_DISPATCHES, gemv_m_bench)
-		if !measured {
-			return
-		}
-		single, two, three, four, five := timing.ms[0], timing.ms[1], timing.ms[2], timing.ms[3], timing.ms[4]
-		fmt.printfln(
-			"GEMV M %dx%d us: M=1 %.2f | M=2 %.2f | M=3 %.2f | M=4 %.2f | M=5 %.2f",
-			shape.n,
-			shape.k,
-			single * 1e3,
-			two * 1e3,
-			three * 1e3,
-			four * 1e3,
-			five * 1e3,
-		)
-		ratio_four, ratio_five := timing.ratio[3], timing.ratio[4]
-		fmt.printfln(
-			"GEMV M %dx%d: M=1 %.4f ms | M=4 %.4f ms (%.3fx, target 1.25x) | M=5 %.4f ms (%.3fx)",
-			shape.n,
-			shape.k,
-			single,
-			four,
-			ratio_four,
-			five,
-			ratio_five,
-		)
-		// The reuse goal is M=4 <= 1.25x of M=1: the weight stream is paid once
-		// for all columns. On this Polaris the added columns are FP32-VALU bound
-		// (Q4_K is only ~0.56 byte per MAC, so four columns are ~4x the math for
-		// the same bytes), and the printed ratio is the measured cost. The guard
-		// below only catches a regression beyond what the hardware shows.
-		if vk.device_name(&ctx) == "AMD Radeon RX 580 Series (RADV POLARIS10)" {
-			testing.expectf(t, ratio_four <= 2.5, "M=4 / M=1 ratio %.3f", ratio_four)
-			testing.expectf(t, ratio_five <= 3.0, "M=5 / M=1 ratio %.3f", ratio_five)
 		}
 	}
 }

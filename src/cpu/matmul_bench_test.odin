@@ -1,10 +1,8 @@
 package cpu
 
-import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:testing"
-import "core:time"
 import "../quant"
 import "../tensor"
 
@@ -354,95 +352,6 @@ tiled_matmul_allocates_nothing :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Timed cases
 // ---------------------------------------------------------------------------
-
-@(private)
-Bench_Case :: struct {
-	name:   string,
-	dtype:  tensor.DType,
-	rows:   int,
-	cols:   int,
-	tokens: int,
-	iters:  int,
-}
-
-@(private)
-run_bench_cases :: proc(t: ^testing.T, cases: []Bench_Case) {
-	pool: tensor.Thread_Pool
-	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
-	defer tensor.thread_pool_destroy(&pool)
-
-	fmt.printfln(
-		"%-10s %6s %6s %7s %8s %9s %9s %9s",
-		"dtype",
-		"rows",
-		"tokens",
-		"iters",
-		"ms",
-		"GB/s",
-		"GFLOP/s",
-		"weight_MiB",
-	)
-	for c in cases {
-		weight := make_bench_weight(c.dtype, c.rows, c.cols)
-		scratch: Scratch
-		testing.expect_value(t, scratch_init(&scratch, c.cols, c.tokens), nil)
-		x := make([]f32, c.tokens*c.cols)
-		dst := make([]f32, c.tokens*c.rows)
-		fill_random(x, 331)
-
-		// One untimed pass warms the pool and pulls the weight into L3.
-		mat_mul(dst, weight, x, c.tokens, &scratch, &pool)
-
-		best := time.Duration(max(time.Duration))
-		for _ in 0..<c.iters {
-			start := time.tick_now()
-			mat_mul(dst, weight, x, c.tokens, &scratch, &pool)
-			elapsed := time.tick_since(start)
-			best = min(best, elapsed)
-		}
-
-		seconds := time.duration_seconds(best)
-		weight_bytes := f64(c.rows)*f64(tensor.dtype_byte_size(c.dtype, c.cols))
-		flops := 2.0*f64(c.rows)*f64(c.cols)*f64(c.tokens)
-		fmt.printfln(
-			"%-10s %6d %6d %7d %8.3f %9.2f %9.2f %9.1f",
-			tensor.dtype_name(c.dtype),
-			c.rows,
-			c.tokens,
-			c.iters,
-			seconds*1e3,
-			weight_bytes/seconds/1e9,
-			flops/seconds/1e9,
-			weight_bytes/(1 << 20),
-		)
-
-		delete(dst)
-		delete(x)
-		scratch_destroy(&scratch)
-		delete(weight.data)
-	}
-}
-
-@(test)
-quantized_matmul_throughput :: proc(t: ^testing.T) {
-	if ODIN_DEBUG {
-		// Timings from an unoptimized build say nothing; the same shapes run
-		// under `-o:speed -microarch:native`.
-		return
-	}
-	cases := []Bench_Case {
-		{"q4_k", .Q4_K, 7680, 2048, 1, 30},
-		{"q4_k", .Q4_K, 7680, 2048, 512, 5},
-		{"q5_k", .Q5_K, 2048, 7680, 1, 30},
-		{"q5_k", .Q5_K, 2048, 7680, 512, 5},
-		{"q6_k", .Q6_K, 128000, 2048, 1, 5},
-		{"iq4_xs", .IQ4_XS, 512, 2048, 1, 200},
-		{"iq4_xs", .IQ4_XS, 512, 2048, 64, 50},
-		{"q8_0", .Q8_0, 4096, 2048, 1, 30},
-	}
-	fmt.printfln("--- 8 threads, weight bytes streamed once per token tile ---")
-	run_bench_cases(t, cases)
-}
 
 // The pool path only runs above the dispatch threshold, so the odd-row and
 // odd-token tails are exercised on a matrix large enough to spread over the

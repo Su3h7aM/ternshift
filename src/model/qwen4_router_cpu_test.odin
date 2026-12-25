@@ -5,7 +5,6 @@ import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:testing"
-import "core:time"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
@@ -618,67 +617,5 @@ test_qwen4_router_cpu_quantized_validation :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(ids[:top_k], []i32{0, 1, 2, 3, 4, 5, 6, 7}))
 	for weight in weights[:top_k] {
 		testing.expect_value(t, weight, f32(1) / top_k)
-	}
-}
-
-@(test)
-test_qwen4_router_cpu_bench :: proc(t: ^testing.T) {
-	if ODIN_DEBUG {
-		// Timings from an unoptimized build say nothing; the same shapes run
-		// under `-o:speed -microarch:native -no-bounds-check`.
-		return
-	}
-	dim :: 2048
-	n_experts :: 256
-	top_k :: 8
-	max_tokens :: 128
-
-	gate_w := make([]f32, n_experts * dim)
-	defer delete(gate_w)
-	qwen4_router_cpu_test_fill(gate_w, 7)
-	x_batch := make([]f32, max_tokens * dim)
-	defer delete(x_batch)
-	qwen4_router_cpu_test_fill(x_batch, 8)
-	logits_scratch := make([]f32, max_tokens * n_experts)
-	defer delete(logits_scratch)
-	out_ids := make([]i32, max_tokens * top_k)
-	defer delete(out_ids)
-	out_weights := make([]f32, max_tokens * top_k)
-	defer delete(out_weights)
-
-	pool: tensor.Thread_Pool
-	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
-	defer tensor.thread_pool_destroy(&pool)
-
-	cases := []struct {
-		tokens: int,
-		iters: int,
-	}{
-		{1, 200},
-		{4, 200},
-		{128, 30},
-	}
-	for c in cases {
-		// One untimed pass warms the pool and pulls the gate into cache.
-		qwen4_router_cpu_route_batch(
-			gate_w, x_batch, c.tokens, dim, n_experts, top_k,
-			out_ids, out_weights, logits_scratch, &pool,
-		)
-		best := time.Duration(max(time.Duration))
-		ok := true
-		for _ in 0..<c.iters {
-			start := time.tick_now()
-			ok = qwen4_router_cpu_route_batch(
-				gate_w, x_batch, c.tokens, dim, n_experts, top_k,
-				out_ids, out_weights, logits_scratch, &pool,
-			)
-			best = min(best, time.tick_since(start))
-		}
-		testing.expectf(t, ok, "M=%d: bench route failed", c.tokens)
-		microseconds := time.duration_seconds(best) * 1e6
-		fmt.printfln(
-			"qwen4_router_cpu bench M=%d %.2f us/layer %.3f ms/40-layers iters=%d first_id=%d",
-			c.tokens, microseconds, microseconds * 40 / 1e3, c.iters, out_ids[0],
-		)
 	}
 }

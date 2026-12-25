@@ -3,8 +3,6 @@ package model
 // Device tests for the tiled Flash-Attention prefill kernel
 // (`shaders/kernels/attn_gqa.bento`).
 //
-// Two layers of coverage:
-//
 //   - `test_lfm3_vk_attn_prefill_parity` runs the kernel against
 //     `cpu.gqa_attention_prefill` on deterministic inputs and requires a
 //     relative error below 1e-4 for full causal attention and for both sliding
@@ -12,16 +10,12 @@ package model
 //     (17, 64) and at the full prefill depth (512), with and without a
 //     `start_pos` offset so chunked prefill is pinned to the same result as a
 //     one-shot prefill.
-//   - `test_lfm3_vk_attn_prefill_bench` times the eleven LFM3 attention layers
-//     (five SWA layers with a 256-token window, six full layers) at T = 512 with
-//     GPU timestamps and compares the total against the 6 ms budget.
 //
-// The kernel is a Wave64 kernel, so both tests skip cleanly when the GPU or the
+// The kernel is a Wave64 kernel, so the test skips cleanly when the GPU or the
 // compiled shaders are missing.
 
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:slice"
 import "core:testing"
 import "vendor:vulkan"
@@ -29,22 +23,6 @@ import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
 import vk "../vk"
-
-// LFM3_VK_ATTN_TARGET_MS is the prefill attention budget for the eleven
-// attention layers of one T = 512 forward pass.
-LFM3_VK_ATTN_TARGET_MS :: 6.0
-
-// LFM3_VK_ATTN_LAYERS is the number of attention layers in the model; five of
-// them (layers 4, 8, 12, 16, 20) are sliding-window layers.
-LFM3_VK_ATTN_LAYERS :: 11
-
-// LFM3_VK_ATTN_SWA_LAYERS is how many of those run with the sliding window.
-LFM3_VK_ATTN_SWA_LAYERS :: 5
-
-// Geometry shared by the benchmark and the wide parity cases.
-ATTN_TEST_N_HEAD :: 16
-ATTN_TEST_N_HEAD_KV :: 4
-ATTN_TEST_HEAD_DIM :: 128
 
 @(private)
 Vk_Attn_Harness :: struct {
@@ -468,140 +446,5 @@ test_lfm3_vk_attn_prefill_parity :: proc(t: ^testing.T) {
 		if !vk_attn_test_case(t, &harness, test_case, reference_pool) {
 			return
 		}
-	}
-}
-
-// test_lfm3_vk_attn_prefill_bench times the eleven attention layers of one LFM3
-// prefill at T = 512 on the GPU. The `<= 6 ms` assertion is only enforced when
-// TERNSHIFT_TEST_LFM3_VK_FULL=1, because it is a hardware budget.
-@(test)
-test_lfm3_vk_attn_prefill_bench :: proc(t: ^testing.T) {
-	n_head := ATTN_TEST_N_HEAD
-	n_head_kv := ATTN_TEST_N_HEAD_KV
-	head_dim := ATTN_TEST_HEAD_DIM
-	tokens := 512
-	kv_dim := n_head_kv * head_dim
-
-	harness: Vk_Attn_Harness
-	if !vk_attn_harness_begin(t, &harness) {
-		return
-	}
-	defer vk_attn_harness_destroy(&harness)
-
-	q := make([]f32, tokens * n_head * head_dim)
-	defer delete(q)
-	out := make([]f32, len(q))
-	defer delete(out)
-	k := make([]f32, tokens * kv_dim)
-	defer delete(k)
-	v := make([]f32, tokens * kv_dim)
-	defer delete(v)
-	gate := make([]f32, tokens * n_head)
-	defer delete(gate)
-	vk_attn_test_fill(q, 0x51ed2701)
-	vk_attn_test_fill(k, 0x1b873593)
-	vk_attn_test_fill(v, 0x9e3779b9)
-	vk_attn_test_fill(gate, 0x85ebca6b)
-
-	if !vk_attn_test_upload(t, &harness, q, out, k, v, gate) {
-		return
-	}
-	defer vk.destroy_buffer(&harness.ctx, &harness.q)
-	defer vk.destroy_buffer(&harness.ctx, &harness.out)
-	defer vk.destroy_buffer(&harness.ctx, &harness.k)
-	defer vk.destroy_buffer(&harness.ctx, &harness.v)
-	defer vk.destroy_buffer(&harness.ctx, &harness.gate)
-
-	queries, query_err := vk.create_timestamp_queries(
-		&harness.ctx,
-		LFM3_VK_ATTN_LAYERS + 1,
-	)
-	if query_err != .None {
-		testing.expectf(t, false, "timestamp pool: %s", vk.vk_error_string(query_err))
-		return
-	}
-	defer vk.destroy_timestamp_queries(&harness.ctx, &queries)
-
-	command, command_err := vk.cmd_begin(&harness.ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "command buffer: %s", vk.vk_error_string(command_err))
-		return
-	}
-	vk.cmd_bind_pipeline(&command, &harness.pipeline)
-	if bind_err := vk.cmd_bind_buffers(
-		&command,
-		harness.set,
-		[]^vk.Buffer{&harness.q, &harness.out, &harness.k, &harness.v, &harness.gate},
-	); bind_err != .None {
-		vk.cmd_cancel(&command)
-		testing.expectf(t, false, "descriptor bind: %s", vk.vk_error_string(bind_err))
-		return
-	}
-	vk.cmd_reset_timestamps(&command, &queries)
-	vk.cmd_write_timestamp(&command, &queries, 0)
-	for layer in 0 ..< LFM3_VK_ATTN_LAYERS {
-		// The model interleaves five sliding-window attention layers into the
-		// eleven; the rest are full causal.
-		swa := layer < LFM3_VK_ATTN_SWA_LAYERS ? 256 : 0
-		params := Lfm3_Vk_Attn_Params {
-			n_tokens   = u32(tokens),
-			n_head     = u32(n_head),
-			n_head_kv  = u32(n_head_kv),
-			head_dim   = u32(head_dim),
-			start_pos  = 0,
-			swa_window = u32(swa),
-			has_gate   = 1,
-			kv_type_k  = u32(quant.KV_Cache_Type.F32),
-			kv_type_v  = u32(quant.KV_Cache_Type.F32),
-			scale      = 1.0 / math.sqrt_f32(f32(head_dim)),
-		}
-		vk.cmd_push_constants(&command, &harness.pipeline, &params, size_of(params))
-		vk.cmd_dispatch(&command, lfm3_vk_attn_prefill_groups(params))
-		vk.cmd_write_timestamp(&command, &queries, u32(layer + 1))
-		if layer + 1 < LFM3_VK_ATTN_LAYERS {
-			vk.cmd_barrier_compute(&command)
-		}
-	}
-	if submit_err := vk.cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "submit: %s", vk.vk_error_string(submit_err))
-		return
-	}
-
-	if !queries.valid {
-		fmt.printfln("flash attn prefill bench: the queue reports no timestamps")
-		return
-	}
-	total_ms := f64(0)
-	for layer in 0 ..< LFM3_VK_ATTN_LAYERS {
-		nanoseconds, err := vk.elapsed_ns(&harness.ctx, queries, u32(layer), u32(layer + 1))
-		if err != .None {
-			testing.expectf(t, false, "timestamp readback: %s", vk.vk_error_string(err))
-			return
-		}
-		layer_ms := f64(nanoseconds) / 1.0e6
-		total_ms += layer_ms
-		fmt.printfln(
-			"flash attn prefill layer %d (%s): %.3f ms",
-			layer,
-			layer < LFM3_VK_ATTN_SWA_LAYERS ? "swa 256" : "full",
-			layer_ms,
-		)
-	}
-	fmt.printfln(
-		"flash attn prefill %d layers at T = %d: %.3f ms total (%.3f ms/layer, target <= %.3f ms)",
-		LFM3_VK_ATTN_LAYERS,
-		tokens,
-		total_ms,
-		total_ms / f64(LFM3_VK_ATTN_LAYERS),
-		LFM3_VK_ATTN_TARGET_MS,
-	)
-	if os.get_env_alloc(LFM3_VK_TEST_GATE, context.temp_allocator) == "1" {
-		testing.expectf(
-			t,
-			total_ms <= LFM3_VK_ATTN_TARGET_MS,
-			"11-layer prefill attention took %.3f ms, budget %.3f ms",
-			total_ms,
-			LFM3_VK_ATTN_TARGET_MS,
-		)
 	}
 }

@@ -1,11 +1,9 @@
 package model
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:testing"
-import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
@@ -1423,103 +1421,6 @@ qwen4_moe_cpu_warm_bitset_tracks_experts :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Timed case
 // ---------------------------------------------------------------------------
-
-@(test)
-qwen4_moe_cpu_streaming_throughput :: proc(t: ^testing.T) {
-	if ODIN_DEBUG {
-		// A stream rate from an unoptimized build says nothing; the same shape
-		// runs under `-o:speed -microarch:native -no-bounds-check`.
-		return
-	}
-	dim :: 2048
-	ff :: 512
-	layers :: 40
-	experts :: 8
-	misses :: #config(TERNSHIFT_MOE_CPU_BENCH_MISSES, 6)
-	iterations :: #config(TERNSHIFT_MOE_CPU_BENCH_ITERATIONS, 15)
-	#assert(misses > 0 && misses <= experts && iterations > 0)
-
-	fixture: Moe_Cpu_Fixture
-	if !moe_cpu_fixture_init(&fixture, layers, experts, dim, ff, .Q4_K, .Q5_K) {
-		testing.expect(t, false, "benchmark fixture build failed")
-		return
-	}
-	defer moe_cpu_fixture_destroy(&fixture)
-
-	workspace: Qwen4_Moe_Cpu_Scratch
-	if !qwen4_moe_cpu_scratch_init(&workspace, dim, ff, misses, 1, 8) {
-		testing.expect(t, false, "benchmark workspace init failed")
-		return
-	}
-	defer qwen4_moe_cpu_scratch_destroy(&workspace)
-
-	pool: tensor.Thread_Pool
-	testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None)
-	defer tensor.thread_pool_destroy(&pool)
-
-	ids := [experts]int{0, 1, 2, 3, 4, 5, 6, 7}
-	weights := [experts]f32{0.24, 0.19, 0.17, 0.15, 0.13, 0.12, 0.08, 0.06}
-	refs := moe_cpu_make_refs(ids[:], weights[:], misses)
-	x := make([]f32, dim)
-	defer delete(x)
-	out := make([]f32, dim)
-	defer delete(out)
-	moe_cpu_fill_input(x, 0x51CE_0005)
-
-	stream_bytes := f64(layers*misses)*f64(2*ff*tensor.dtype_byte_size(.Q4_K, dim)+dim*tensor.dtype_byte_size(.Q5_K, ff))
-
-	// One untimed token warms every layer's experts, which is the steady state
-	// the bitset exists for: the timed passes issue no readahead syscall.
-	qwen4_moe_cpu_clear(out)
-	for layer in 0..<layers {
-		testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[layer], layer, x, refs[:misses], out, &pool))
-	}
-	accumulated := false
-	for value in out[:64] {
-		if value != 0 {
-			accumulated = true
-		}
-	}
-	testing.expectf(t, accumulated, "the warm pass produced an empty accumulation")
-
-	best := time.Duration(max(time.Duration))
-	for _ in 0..<iterations {
-		// `out` only accumulates, so reset it between passes. This runs outside
-		// the timer: it is bookkeeping, not part of the measured stream.
-		qwen4_moe_cpu_clear(out)
-		start := time.tick_now()
-		for layer in 0..<layers {
-			testing.expect(t, qwen4_moe_cpu_run_decode(&workspace, &fixture.blocks[layer], layer, x, refs[:misses], out, &pool))
-		}
-		best = min(best, time.tick_since(start))
-	}
-
-	seconds := time.duration_seconds(best)
-	fmt.printfln(
-		"--- 8 threads, %d layers x %d missed Q4_K/Q5_K experts, %.1f MiB streamed ---",
-		layers,
-		misses,
-		stream_bytes/(1 << 20),
-	)
-	fmt.printfln(
-		"%-10s %6s %8s %9s %10s %9s",
-		"dtype",
-		"misses",
-		"iters",
-		"ms/token",
-		"GB/s",
-		"MiB/token",
-	)
-	fmt.printfln(
-		"%-10s %6d %8d %9.3f %10.2f %9.1f",
-		"q4_k/q5_k",
-		misses,
-		iterations,
-		seconds*1e3,
-		stream_bytes/seconds/1e9,
-		stream_bytes/(1 << 20),
-	)
-}
 
 @(test)
 qwen4_moe_cpu_buckets_dominant_and_three_on_four :: proc(t: ^testing.T) {

@@ -1,6 +1,6 @@
 package vk
 
-// Parity and benchmark tests for the batched Wave64 PLE shader
+// Parity tests for the batched Wave64 PLE shader
 // (shaders/qwen4_ple_batch.comp): T causal tokens through
 // cpu.qwen4_ple_gate_values plus cpu.qwen4_ple_finish run sequentially
 // token-by-token is the reference. The batch shader must reproduce it
@@ -27,8 +27,6 @@ Qwen4_PLE_Batch_Params :: struct #packed {
 #assert(size_of(Qwen4_PLE_Batch_Params) == 32)
 
 QWEN4_PLE_BATCH_TOLERANCE :: f32(1.0e-5)
-QWEN4_PLE_BATCH_PASSES :: 3
-QWEN4_PLE_BATCH_REPS :: 20
 QWEN4_PLE_BATCH_SENTINEL :: f32(777.0)
 
 qwen4_ple_batch_expect_close :: proc(t: ^testing.T, got, want: []f32, label: string) {
@@ -389,199 +387,6 @@ qwen4_ple_batch_run_case :: proc(
 	}
 }
 
-qwen4_ple_batch_benchmark :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Qwen4_Test_Pipeline,
-	tokens: int,
-	seed: u32,
-) -> f64 {
-	// Benchmark at the production width (2048); parity uses 128 above.
-	streams :: 4
-	width :: 2048
-	flat_width := streams * width
-	kernel_size :: 4
-	dilation :: 3
-	history := (kernel_size - 1) * dilation
-	eps :: f32(1e-5)
-
-	hidden := make([]f32, tokens*flat_width)
-	defer delete(hidden)
-	qwen4_fill_random(hidden, seed, 0.25)
-	query := make([]f32, tokens*flat_width)
-	defer delete(query)
-	qwen4_fill_random(query, seed+1, 0.25)
-	value := make([]f32, tokens*width)
-	defer delete(value)
-	qwen4_fill_random(value, seed+2, 0.2)
-	key_norm_weight := make([]f32, flat_width)
-	defer delete(key_norm_weight)
-	query_norm_weight := make([]f32, flat_width)
-	defer delete(query_norm_weight)
-	ple_norm_weight := make([]f32, flat_width)
-	defer delete(ple_norm_weight)
-	for i in 0..<flat_width {
-		key_norm_weight[i] = 0.9 + f32(i%7)*0.025
-		query_norm_weight[i] = 0.95 + f32(i%5)*0.02
-		ple_norm_weight[i] = 0.85 + f32(i%9)*0.03
-	}
-	conv_weight := make([]f32, flat_width*kernel_size)
-	defer delete(conv_weight)
-	qwen4_fill_random(conv_weight, seed+3, 0.05)
-	conv_state_initial := make([]f32, history*flat_width)
-	defer delete(conv_state_initial)
-	qwen4_fill_random(conv_state_initial, seed+4, 0.08)
-
-	hidden_buffer, hidden_ok := qwen4_upload_f32(t, ctx, hidden)
-	if !hidden_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &hidden_buffer)
-	query_buffer, query_ok := qwen4_upload_f32(t, ctx, query)
-	if !query_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &query_buffer)
-	value_buffer, value_ok := qwen4_upload_f32(t, ctx, value)
-	if !value_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &value_buffer)
-	key_norm_buffer, key_norm_ok := qwen4_upload_f32(t, ctx, key_norm_weight)
-	if !key_norm_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &key_norm_buffer)
-	query_norm_buffer, query_norm_ok := qwen4_upload_f32(t, ctx, query_norm_weight)
-	if !query_norm_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &query_norm_buffer)
-	zeros_gated := make([]f32, tokens*flat_width)
-	defer delete(zeros_gated)
-	gated_buffer, gated_ok := qwen4_upload_f32(t, ctx, zeros_gated)
-	if !gated_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &gated_buffer)
-	zeros_gates := make([]f32, tokens*streams)
-	defer delete(zeros_gates)
-	gates_buffer, gates_ok := qwen4_upload_f32(t, ctx, zeros_gates)
-	if !gates_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &gates_buffer)
-	ple_norm_buffer, ple_norm_ok := qwen4_upload_f32(t, ctx, ple_norm_weight)
-	if !ple_norm_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &ple_norm_buffer)
-	conv_weight_buffer, conv_weight_ok := qwen4_upload_f32(t, ctx, conv_weight)
-	if !conv_weight_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &conv_weight_buffer)
-	conv_state_buffer, conv_state_ok := qwen4_upload_f32(t, ctx, conv_state_initial)
-	if !conv_state_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &conv_state_buffer)
-	zeros_output := make([]f32, tokens*flat_width)
-	defer delete(zeros_output)
-	output_buffer, output_ok := qwen4_upload_f32(t, ctx, zeros_output)
-	if !output_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &output_buffer)
-	zeros_normalized := make([]f32, tokens*flat_width)
-	defer delete(zeros_normalized)
-	normalized_buffer, normalized_ok := qwen4_upload_f32(t, ctx, zeros_normalized)
-	if !normalized_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &normalized_buffer)
-	zeros_snapshot := make([]f32, history*flat_width)
-	defer delete(zeros_snapshot)
-	snapshot_buffer, snapshot_ok := qwen4_upload_f32(t, ctx, zeros_snapshot)
-	if !snapshot_ok {
-		return 0
-	}
-	defer destroy_buffer(ctx, &snapshot_buffer)
-
-	buffers := []^Buffer{
-		&hidden_buffer,
-		&query_buffer,
-		&value_buffer,
-		&key_norm_buffer,
-		&query_norm_buffer,
-		&gated_buffer,
-		&gates_buffer,
-		&ple_norm_buffer,
-		&conv_weight_buffer,
-		&conv_state_buffer,
-		&output_buffer,
-		&normalized_buffer,
-		&snapshot_buffer,
-	}
-	queries, query_err := create_timestamp_queries(ctx, u32(2*QWEN4_PLE_BATCH_PASSES))
-	if query_err != .None {
-		testing.expectf(t, false, "PLE batch timestamp pool: %s", vk_error_string(query_err))
-		return 0
-	}
-	defer destroy_timestamp_queries(ctx, &queries)
-
-	command, command_err := cmd_begin(ctx)
-	if command_err != .None {
-		testing.expectf(t, false, "PLE batch bench cmd_begin: %s", vk_error_string(command_err))
-		return 0
-	}
-	cmd_reset_timestamps(&command, &queries)
-	cmd_bind_pipeline(&command, &pipeline.pipeline)
-	if bind_err := cmd_bind_buffers(&command, pipeline.set, buffers); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "PLE batch bench bind: %s", vk_error_string(bind_err))
-		return 0
-	}
-	params := Qwen4_PLE_Batch_Params{
-		streams          = streams,
-		width            = width,
-		kernel_size      = kernel_size,
-		dilation         = dilation,
-		tokens           = u32(tokens),
-		snapshot_enabled = 1,
-		eps              = eps,
-	}
-	qwen4_ple_batch_record(&command, pipeline, &params, tokens)
-	for pass in 0..<QWEN4_PLE_BATCH_PASSES {
-		cmd_write_timestamp(&command, &queries, u32(2*pass))
-		for _ in 0..<QWEN4_PLE_BATCH_REPS {
-			qwen4_ple_batch_record(&command, pipeline, &params, tokens)
-		}
-		cmd_write_timestamp(&command, &queries, u32(2*pass + 1))
-	}
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "PLE batch bench submit: %s", vk_error_string(submit_err))
-		return 0
-	}
-	best_us: f64
-	for pass in 0..<QWEN4_PLE_BATCH_PASSES {
-		elapsed, elapsed_err := elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass+1))
-		if elapsed_err != .None {
-			testing.expectf(t, false, "PLE batch timestamp read: %s", vk_error_string(elapsed_err))
-			return 0
-		}
-		if elapsed > 0 {
-			per_batch_us := f64(elapsed) / f64(QWEN4_PLE_BATCH_REPS) / 1.0e3
-			if best_us == 0 || per_batch_us < best_us {
-				best_us = per_batch_us
-			}
-		}
-	}
-	testing.expect(t, best_us > 0, "PLE batch benchmark needs a positive GPU duration")
-	fmt.printfln("PLE batch T=%d: %v us (best of %d passes x %d reps)", tokens, best_us, QWEN4_PLE_BATCH_PASSES, QWEN4_PLE_BATCH_REPS)
-	return best_us
-}
-
 @(test)
 qwen4_ple_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -601,24 +406,4 @@ qwen4_ple_batch_matches_sequential_m1_on_rx580 :: proc(t: ^testing.T) {
 	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 64, 1, 0x8403)
 	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 4, 0, 0x8404)
 	qwen4_ple_batch_run_case(t, &ctx, &pipeline, 5, 2, 0x8405)
-}
-
-@(test)
-qwen4_ple_batch_benchmark_on_rx580 :: proc(t: ^testing.T) {
-	ctx: Compute_Context
-	if err := vk_init(&ctx); err != .None {
-		fmt.printfln("skipping Qwen4 PLE batch benchmark: %s", vk_error_string(err))
-		return
-	}
-	defer vk_destroy(&ctx)
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &ctx, "ple.spv", 13, u32(size_of(Qwen4_PLE_Batch_Params)))
-	if !pipeline_ok {
-		return
-	}
-	defer qwen4_pipeline_destroy(&ctx, &pipeline)
-	us1 := qwen4_ple_batch_benchmark(t, &ctx, &pipeline, 1, 0x8501)
-	us4 := qwen4_ple_batch_benchmark(t, &ctx, &pipeline, 4, 0x8502)
-	us128 := qwen4_ple_batch_benchmark(t, &ctx, &pipeline, 128, 0x8503)
-	fmt.printfln("PLE batch RX580: T=1 %v us, T=4 %v us, T=128 %v us", us1, us4, us128)
-	testing.expect(t, us1 > 0 && us4 > 0 && us128 > 0, "PLE batch benchmarks need positive durations")
 }
