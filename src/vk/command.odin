@@ -548,6 +548,7 @@ destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Res
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &resources.buffer)
 	}
 	if resources.fence != 0 {
+		trace_clear_fence(ctx, resources.fence)
 		vulkan.DestroyFence(ctx.device, resources.fence, nil)
 	}
 	resources^ = {}
@@ -663,7 +664,8 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 @(private)
 should_sync_submit :: proc(ctx: ^Compute_Context, phase: Submission_Phase) -> bool {
 	owner := submission_owner(ctx)
-	return owner.gpu_sync_submits || (owner.gpu_sync_prefill && (phase == .Split || phase == .Experts))
+	return owner.gpu_sync_submits ||
+		(owner.gpu_sync_prefill && (phase == .Split || phase == .Prefill_Dense || phase == .Prefill_Experts))
 }
 
 cmd_submit_reuse :: proc(
@@ -732,7 +734,7 @@ cmd_submit_reuse :: proc(
 		lead.trace_seq = trace_record_submit(
 			ctx, submission_phase_label(lead.phase), lead.phase, lead.layer,
 			lead.trace_dispatches, lead.trace_indirect_count, lead.trace_workgroups,
-			lead.trace_first_pipeline, lead.trace_last_pipeline, lead.fence,
+			lead.trace_first_pipeline, lead.trace_last_pipeline, resources.fence,
 		)
 	}
 	resources.trace_seq = trace_record_submit(
@@ -1071,6 +1073,20 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	return err
 }
 
+// cmd_mark_retired marks a command slot whose submission was retired by a
+// later fence on the same queue as no longer in flight, retiring its flight
+// recorder entry and metrics slot.
+cmd_mark_retired :: proc(ctx: ^Compute_Context, resources: ^Command_Resources, retire_metrics := true) {
+	if ctx == nil || resources == nil {
+		return
+	}
+	resources.in_flight = false
+	trace_retire_submit(ctx, resources.trace_seq)
+	if retire_metrics {
+		metrics_cmd_retire(ctx, resources.buffer)
+	}
+}
+
 // cmd_abandon_reuse ends a recording that will not be submitted so the buffer
 // stays reusable. It never frees the buffer.
 cmd_abandon_reuse :: proc(command: ^Command) {
@@ -1403,6 +1419,19 @@ trace_retire_submit :: proc(ctx: ^Compute_Context, seq: u64) {
 	if entry.seq == seq && !entry.retired {
 		entry.retired = true
 		entry.elapsed_ns = u64(max(time.duration_nanoseconds(time.tick_since(entry.submit_tick)), 0))
+	}
+}
+
+@(private)
+trace_clear_fence :: proc(ctx: ^Compute_Context, fence: vulkan.Fence) {
+	if ctx == nil || fence == 0 {
+		return
+	}
+	owner := submission_owner(ctx)
+	for &entry in owner.trace_ring {
+		if entry.fence == fence {
+			entry.fence = 0
+		}
 	}
 }
 

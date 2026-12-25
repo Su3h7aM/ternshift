@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:slice"
+import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -1064,6 +1065,35 @@ qwen4_vk_hybrid_batch_gemm_row_tile :: proc(dense64: bool) -> int {
 @(private)
 qwen4_vk_hybrid_batch_gemm_family :: proc(dense64: bool) -> string {
 	return dense64 ? "gemm64" : "gemm"
+}
+
+@(private)
+qwen4_vk_hybrid_batch_gemm_is_dense64_pipe :: proc(dense64: bool, profile_name: string) -> bool {
+	return dense64 && strings.has_prefix(profile_name, "gemm64_")
+}
+
+@(private)
+Qwen4_Vk_Hybrid_Gemm_Variant :: enum {
+	Base,
+	Small8,
+	Small16,
+}
+
+@(private)
+qwen4_vk_hybrid_batch_gemm_dispatch_plan :: proc(
+	rows, cols, tokens: int,
+	dense64: bool,
+	has_gemm8, has_gemm16: bool,
+) -> (variant: Qwen4_Vk_Hybrid_Gemm_Variant, groups_x, groups_y: u32) {
+	if cols%256 == 0 && tokens >= 6 && tokens <= 8 && has_gemm8 {
+		return .Small8, u32(qwen4_vk_hybrid_batch_ceil(rows, 64)), 1
+	}
+	if cols%256 == 0 && tokens >= 9 && tokens <= 32 && has_gemm16 {
+		return .Small16, u32(qwen4_vk_hybrid_batch_ceil(rows, 64)), u32(qwen4_vk_hybrid_batch_ceil(tokens, 16))
+	}
+	return .Base,
+		u32(qwen4_vk_hybrid_batch_ceil(rows, qwen4_vk_hybrid_batch_gemm_row_tile(dense64))),
+		u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS))
 }
 
 @(private)
@@ -2541,7 +2571,7 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	batch.combine_set = combine_set
 	batch.verify_experts.phase = .Experts
 	for &slot in batch.expert_submits {
-		slot.phase = .Experts
+		slot.phase = .Prefill_Experts
 	}
 	if executor.batched_experts {
 		batched_sets, sets_err := make([]Qwen4_Vk_Hybrid_Batched_Sets, len(executor.batched_sets), batch.allocator, loc)
@@ -2627,17 +2657,20 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	if rows <= 0 || cols <= 0 || tokens <= 0 || set == 0 {
 		return .Invalid_Argument
 	}
-	pipeline := &batch.gemm_pipes[int(kernel)]
-	groups_x := u32(qwen4_vk_hybrid_batch_ceil(rows, qwen4_vk_hybrid_batch_gemm_row_tile(batch.gemm_dense64)))
-	groups_y := u32(qwen4_vk_hybrid_batch_ceil(tokens, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS))
-	if cols%256 == 0 && tokens >= 6 && tokens <= 8 && batch.gemm8_pipes[int(kernel)].pipeline != 0 {
-		pipeline = &batch.gemm8_pipes[int(kernel)]
-		groups_x = u32(qwen4_vk_hybrid_batch_ceil(rows, 64))
-		groups_y = 1
-	} else if cols%256 == 0 && tokens >= 9 && tokens <= 32 && batch.gemm16_pipes[int(kernel)].pipeline != 0 {
-		pipeline = &batch.gemm16_pipes[int(kernel)]
-		groups_x = u32(qwen4_vk_hybrid_batch_ceil(rows, 64))
-		groups_y = u32(qwen4_vk_hybrid_batch_ceil(tokens, 16))
+	k := int(kernel)
+	use_dense64 := qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(batch.gemm_dense64, batch.gemm_pipes[k].profile_name)
+	variant, groups_x, groups_y := qwen4_vk_hybrid_batch_gemm_dispatch_plan(
+		rows, cols, tokens, use_dense64,
+		batch.gemm8_pipes[k].pipeline != 0,
+		batch.gemm16_pipes[k].pipeline != 0,
+	)
+	pipeline := &batch.gemm_pipes[k]
+	switch variant {
+	case .Base:
+	case .Small8:
+		pipeline = &batch.gemm8_pipes[k]
+	case .Small16:
+		pipeline = &batch.gemm16_pipes[k]
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
@@ -6693,7 +6726,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		dense_start := qwen4_vk_hybrid_tick(executor)
 		dense_slot := 0
 		split_layer := split_dense && !head && (executor.weights.blocks[layer].kind != .Recurrent || qwen4_vk_hybrid_batch_should_split_dense(batch, tokens_count, executor.ctx.low_priority))
-		batch.submit.phase = split_layer ? .Split : .Dense
+		batch.submit.phase = split_layer ? .Split : (mode == .Prefill ? .Prefill_Dense : .Dense)
 		command, command_err := vk.cmd_begin_reuse(&executor.ctx, qwen4_vk_hybrid_batch_dense_slot(batch, dense_slot))
 		if command_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, command_err)
@@ -6995,7 +7028,19 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		}
 	}
 	for offset := 0; offset < len(tokens); {
+		if executor.batch == nil {
+			if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state, borrowed = borrowed); ensure_err != .None {
+				return nil, ensure_err
+			}
+			chunk_tokens = min(max_chunk_tokens, executor.batch.max_tokens)
+			if all_logits != nil {
+				chunk_tokens = min(chunk_tokens, QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS)
+			}
+		}
 		batch := executor.batch
+		if scratch == nil {
+			work_scratch = &batch.scratch
+		}
 		score_rows := all_logits != nil
 		budget := &batch.prefill_budgets[int(score_rows)]
 		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
@@ -7025,7 +7070,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			sample.duration = {}
 			slot.timing = sample
 		}
-		defer {
+		defer if executor.batch == batch {
 			batch.submit.timing = nil
 			for &slot in batch.split_submits {
 				slot.timing = nil
@@ -7057,6 +7102,14 @@ qwen4_vk_hybrid_forward_batch :: proc(
 					return nil, .Mtp_Prefill
 				}
 			}
+		}
+		// `qwen4_mtp_vk_prefill_kv_gpu` can grow MTP KV capacity, which
+		// destroys and frees `executor.batch`. Avoid touching the freed
+		// `batch` / `budget` pointers.
+		if executor.batch != batch {
+			vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count)
+			offset += count
+			continue
 		}
 		vk.metrics_transfer_stream_retire(&executor.ctx, &batch.offload_stream)
 		offset += count

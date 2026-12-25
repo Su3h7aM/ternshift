@@ -312,4 +312,51 @@ test_qwen4_gemm_dense64_selection :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_matrix_shader(qwen4_vk_hybrid_batch_gemm_family(false), .Q8_0), "gemm_q8_0.spv")
 	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(true)), 32)
 	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(false)), 16)
+
+	testing.expect(t, qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm64_q8_0.spv"))
+	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm_q8_0.spv"))
+	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm8_q8_0.spv"))
+	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm16_q8_0.spv"))
+	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(false, "gemm64_q8_0.spv"))
+	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, ""))
+
+	variant, gx, gy := qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 2048, true, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(32))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 2048, false, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
+	testing.expect_value(t, gx, u32(16))
+	testing.expect_value(t, gy, u32(32))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, false, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small8)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(1))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, true, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small8)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(1))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 16, false, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small16)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(1))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 16, true, true, true)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small16)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(1))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, false, false, false)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
+	testing.expect_value(t, gx, u32(16))
+	testing.expect_value(t, gy, u32(1))
+
+	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, true, false, false)
+	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
+	testing.expect_value(t, gx, u32(32))
+	testing.expect_value(t, gy, u32(1))
 }

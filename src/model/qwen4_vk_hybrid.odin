@@ -1146,6 +1146,7 @@ qwen4_vk_hybrid_init :: proc(
 
 	built: Qwen4_Vk_Hybrid_Executor
 	built.allocator = allocator
+	built.shader_names = make([dynamic]string, 0, 0, allocator)
 	built.weights = weights
 	built.profile_enabled = options.profile
 	built.freeze_promotions = options.freeze_promotions
@@ -9003,6 +9004,13 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 		return .Submit_Failed
 	}
 	slot.in_flight = true
+	if ctx.gpu_sync_submits || (ctx.submission_owner != nil && ctx.submission_owner.gpu_sync_submits) {
+		if err := vk.wait_queued_work(ctx, vk.submission_phase_label(slot.phase), false, slot.layer); err != .None {
+			return err
+		}
+		slot.in_flight = false
+		vk.metrics_cmd_retire(ctx, slot.buffer)
+	}
 	return .None
 }
 

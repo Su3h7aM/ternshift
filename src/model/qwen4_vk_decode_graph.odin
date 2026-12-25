@@ -523,10 +523,9 @@ qwen4_vk_decode_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	for &layer in graph.layers[:graph.submitted] {
-		vk.metrics_cmd_retire(&executor.ctx, layer.route.buffer)
+		vk.cmd_mark_retired(&executor.ctx, &layer.route)
 		if layer.experts.in_flight {
-			layer.experts.in_flight = false
-			vk.metrics_cmd_retire(&executor.ctx, layer.experts.buffer)
+			vk.cmd_mark_retired(&executor.ctx, &layer.experts)
 		}
 		if layer.stream_experts.in_flight {
 			if !was_tail {
@@ -534,8 +533,7 @@ qwen4_vk_decode_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 					return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 				}
 			} else {
-				layer.stream_experts.in_flight = false
-				vk.metrics_cmd_retire(&executor.ctx, layer.stream_experts.buffer)
+				vk.cmd_mark_retired(&executor.ctx, &layer.stream_experts)
 			}
 		}
 	}
@@ -544,46 +542,14 @@ qwen4_vk_decode_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 	return .None
 }
 
-// Buffers a layer's route command reads before or at its first dispatch:
-// the previous layer's expert outputs and combine result, the host-published
-// token rows and tables, and this token's planner inputs. The head barrier
-// of every route (and of the tail, which combines the last layer's output)
-// covers exactly this set instead of every buffer in the device.
+// Full memory barrier before a layer's route or tail command so every bind
+// buffer and trunk scratch buffer written by the previous layer or host is
+// visible to compute. Matches verify_graph.
 @(private)
 qwen4_vk_decode_graph_head_barrier :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command,
 ) {
-	graph := &executor.decode_graph
-	tb := &executor.trunk_buffers
-	expert_in := &tb.ffn_mixed if graph.direct_ffn_mixed else &executor.buffers.input
-	buffers := [21]^vk.Buffer{
-		&executor.buffers.expert_outputs,
-		&executor.buffers.shared_out,
-		&executor.buffers.shared_gate,
-		&executor.buffers.cpu_partial,
-		&executor.buffers.gpu_weights,
-		&executor.buffers.output,
-		expert_in,
-		&executor.buffers.selected_ids,
-		&executor.buffers.selected_weights,
-		&executor.buffers.batched_table,
-		&tb.res_hc,
-		&tb.proj,
-		&tb.embd_buf,
-		&tb.ple_emb_buf,
-		&tb.ffn_readback,
-		&executor.trunk_bind.recurrent,
-		&executor.trunk_bind.conv,
-		&executor.trunk_bind.ple_conv,
-		&graph.residency,
-		&graph.layer_ready,
-		&graph.route_readback,
-	}
-	vk.cmd_barrier_buffers(
-		command, buffers[:],
-		{.HOST_WRITE, .SHADER_WRITE, .TRANSFER_WRITE}, {.SHADER_READ, .SHADER_WRITE},
-		{.HOST, .COMPUTE_SHADER, .TRANSFER}, {.COMPUTE_SHADER},
-	)
+	qwen4_vk_hybrid_barrier_all(command)
 }
 
 @(private)

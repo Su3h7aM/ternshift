@@ -23,10 +23,11 @@ Qwen4_Vk_Verify_Miss :: struct #packed {
 
 @(private)
 Qwen4_Vk_Verify_Layer :: struct {
-	route:          vk.Command_Resources,
-	experts:        vk.Command_Resources,
-	route_cached:   bool,
-	experts_cached: bool,
+	route:           vk.Command_Resources,
+	experts:         vk.Command_Resources,
+	route_cached:    bool,
+	route_combine:   Qwen4_Vk_Hybrid_Batch_Combine_Params,
+	experts_cached:  bool,
 	cpu_ns_per_miss: f64,
 }
 
@@ -165,10 +166,11 @@ qwen4_vk_verify_graph_wait :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	for &slots in graph.layers[:graph.submitted] {
-		slots.experts.in_flight = false
 		if err == .None {
-			vk.metrics_cmd_retire(ctx, slots.route.buffer)
-			vk.metrics_cmd_retire(ctx, slots.experts.buffer)
+			vk.cmd_mark_retired(ctx, &slots.route)
+			vk.cmd_mark_retired(ctx, &slots.experts)
+		} else {
+			slots.experts.in_flight = false
 		}
 	}
 	graph.pending = nil
@@ -228,7 +230,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 	batch := executor.batch
 	slots := &batch.verify_graph.layers[layer]
 	cacheable := executor.ctx.metrics == nil && executor.weights.blocks[layer].kind == .Recurrent
-	if cacheable && slots.route_cached {
+	if cacheable && slots.route_cached && slots.route_combine == combine^ {
 		return .None
 	}
 	slots.route_cached = false
@@ -254,6 +256,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 	vk.cmd_barrier_host_read(&command)
 	qwen4_vk_decode_graph_end(executor, &command, &slots.route) or_return
 	slots.route_cached = cacheable
+	slots.route_combine = combine^
 	return .None
 }
 

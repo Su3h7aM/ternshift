@@ -18,6 +18,8 @@ Submission_Phase :: enum {
 	MTP,
 	Promotion,
 	Route,
+	Prefill_Dense,
+	Prefill_Experts,
 }
 
 @(private)
@@ -29,6 +31,8 @@ submission_phase_labels := [Submission_Phase]string{
 	.MTP = "MTP",
 	.Promotion = "promotion",
 	.Route = "route",
+	.Prefill_Dense = "prefill-dense",
+	.Prefill_Experts = "prefill-experts",
 }
 
 submission_phase_label :: proc(phase: Submission_Phase) -> string {
