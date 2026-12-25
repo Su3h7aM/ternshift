@@ -9,8 +9,10 @@
 
 Tasks are executable scripts in `scripts/` (mise file tasks); `mise tasks` lists them and `mise run <task> --help` shows their flags.
 
-- Any code change: `mise run check` and `mise run test`.
-- Pointer, allocator, container or foreign-memory code: also `mise run test --asan`.
+- Any code change: `mise run check` and `mise run test --changed`, which tests the packages changed since `main` and every package that imports them.
+- While iterating, test only the part you are working on: `mise run test http`, `mise run test shokado`, `mise run test model --filter lora`. `--list` shows what a command selects.
+- The whole suite, `mise run test`, runs once on the combined result before it lands on `main`.
+- Pointer, allocator, container or foreign-memory code: also `mise run test --changed --asan`.
 - Kernels, the engine or model code: also `mise run test --models` (runs the integration tests that load real LFM3 and Qwen4 models on the GPU; needs `TERNSHIFT_MODEL_DIR`).
 - Documentation-only changes need no gates.
 
@@ -92,7 +94,7 @@ CPU-heavy or GPU runs (benchmarks, 35B tests, perf measurement, long `-o:speed` 
 - Before: ask the orchestrator `LOCK <gpu|cpu|both> <task> ~<min>`, then stop and wait for `GO`. Do not poll, sleep-loop or time out waiting for the machine.
 - After: ask `FREE <task>` with the result in one line.
 - Keep every message to the orchestrator short, caveman style.
-- While iterating, run only the focused tests for the code you changed (`-test-name:` filter). Run the full gates once, right before committing; never run two full gate runs at the same time.
+- While iterating, run only the tests of the part you changed (package names or `--filter`). Run the gates once, right before committing; never run two gate runs at the same time.
 
 ## Branches and landing (agents)
 

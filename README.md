@@ -64,7 +64,10 @@ A synthetic LFM3 fixture mixes all 31 matrix dtypes and passed the logits checks
 
 ```sh
 mise run check            # strict type check and style gates for every package
-mise run test             # fast unit tests; no model files needed
+mise run test             # every test that needs no model files
+mise run test --changed   # only packages changed since main and the packages that import them
+mise run test http        # only the named packages (`cli` is src itself)
+mise run test model --filter lora   # only tests whose name or file name contains the text
 mise run test --asan      # the same under AddressSanitizer (pointer and allocator changes)
 mise run test --models    # also the integration tests that load real models on the GPU
 mise run eval model.gguf  # fixed task evaluation (see docs/task-evals.md)

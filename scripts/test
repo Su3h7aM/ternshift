@@ -1,34 +1,178 @@
 #!/usr/bin/env bash
-#MISE description="Run the Odin unit tests (flags: --asan, --models)"
-#MISE depends=["bento-lib", "shaders"]
+#MISE description="Run the Odin tests: everything, chosen packages, or what a change affects (--changed)"
+#USAGE flag "--changed" help="only packages changed since main and the packages that import them"
+#USAGE flag "--base <ref>" help="compare --changed with this ref instead of main"
+#USAGE flag "--filter <text>" help="only tests whose name or file name contains this text"
+#USAGE flag "--list" help="print the selected packages and tests without running them"
 #USAGE flag "--asan" help="run under AddressSanitizer"
 #USAGE flag "--models" help="also run the integration tests that load real models (needs TERNSHIFT_MODEL_DIR); built with -o:speed"
-set -eu
-asan=0
-models=0
-for arg in "$@"; do
-	case "$arg" in
+#USAGE arg "[package]..." help="packages under src/ (http, vk, model, ...), or cli for src itself"
+set -euo pipefail
+asan=0 models=0 changed=0 list=0 base=main filter=
+scopes=()
+while (($#)); do
+	case "$1" in
 	--asan) asan=1 ;;
 	--models) models=1 ;;
+	--changed) changed=1 ;;
+	--list) list=1 ;;
+	--base) base=${2:?--base needs a git ref}; shift ;;
+	--base=*) base=${1#*=} ;;
+	--filter) filter=${2:?--filter needs text}; shift ;;
+	--filter=*) filter=${1#*=} ;;
 	-h | --help)
 		cat <<'USAGE'
-usage: scripts/test [--asan] [--models]
-  (default)  fast unit tests: CPU kernels, parsers, Vulkan tests on any Vulkan device
-             (a software ICD such as lavapipe works); no model files needed.
-  --asan     the same set under AddressSanitizer (-debug -sanitize:address).
-  --models   additionally run the integration tests that load real LFM3 and Qwen4 GGUFs
-             on the GPU. Needs TERNSHIFT_MODEL_DIR. The suite is compiled with
-             -o:speed -microarch:native (bounds checks stay on) because debug inference
-             is far too slow; with --asan it stays -debug.
-Flags combine. Tests run with ODIN_TEST_THREADS=1.
+usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--list] [--asan] [--models]
+  (default)      every package: CPU kernels, parsers, Vulkan tests on any Vulkan device
+                 (a software ICD such as lavapipe works); no model files needed.
+  package...     only these packages, named by their path under src/: http, chat, vk, model,
+                 shokado/link, ... A name includes its subpackages (http runs http/client too).
+                 `cli` is src itself.
+  --changed      only the packages with changes since main (committed or not) and every package
+                 that imports them. Changing only *_test.odin files runs just their package.
+  --base REF     the ref --changed compares with (default: main).
+  --filter TEXT  only tests whose name or file name contains TEXT, e.g. `model --filter lora`.
+  --list         print the selection and exit.
+  --asan         run under AddressSanitizer (-debug -sanitize:address).
+  --models       additionally run the integration tests that load real LFM3 and Qwen4 GGUFs
+                 on the GPU. Needs TERNSHIFT_MODEL_DIR. The suite is compiled with
+                 -o:speed -microarch:native (bounds checks stay on) because debug inference
+                 is far too slow; with --asan it stays -debug.
+Tests run with ODIN_TEST_THREADS=1. Packages build and run in parallel (serially with
+--models); GPU packages always run one at a time. Logs: build/tests/.
 USAGE
 		exit 0
 		;;
-	*) echo "test: unknown option $arg" >&2; exit 2 ;;
+	-*) echo "test: unknown option $1" >&2; exit 2 ;;
+	*) scopes+=("$1") ;;
 	esac
+	shift
 done
+if ((changed && ${#scopes[@]})); then
+	echo "test: use either package names or --changed" >&2
+	exit 2
+fi
 cd "$(dirname "$0")/.."
-scripts/shaders --prepare
+
+mapfile -t all_packages < <(find src -name '*_test.odin' -printf '%h\n' | sort -u)
+declare -A selected=()
+
+# imports[p] holds the packages that p's sources import, as " src/a src/b ".
+declare -A imports=()
+load_imports() {
+	local package path
+	while IFS=$'\t' read -r package path; do
+		imports[$package]="${imports[$package]:- }$(realpath -m --relative-to=. "$package/$path") "
+	done < <(find src -name '*.odin' ! -name '*_test.odin' -exec grep -HoE '^[[:space:]]*(@\(require\) )?import ([A-Za-z_0-9]+ )?"[^":]+"' {} + |
+		sed -E 's|^(.*)/[^/]*\.odin:.*"([^"]+)"$|\1\t\2|' | sort -u)
+}
+
+# Prints the given packages and every package that reaches them through imports.
+with_dependents() {
+	local -A seen=()
+	local queue=("$@") package other
+	while ((${#queue[@]})); do
+		package=${queue[0]}
+		queue=("${queue[@]:1}")
+		[ -z "${seen[$package]:-}" ] || continue
+		seen[$package]=1
+		echo "$package"
+		for other in "${!imports[@]}"; do
+			case "${imports[$other]}" in *" $package "*) queue+=("$other") ;; esac
+		done
+	done
+}
+
+select_changed() {
+	local from file package
+	local sources=() everything=0
+	from=$(git merge-base "$base" HEAD) || { echo "test: cannot compare with '$base'" >&2; exit 2; }
+	while IFS= read -r file; do
+		case "$file" in
+		*.md | docs/* | LICENSE | .gitignore) ;;
+		src/*_test.odin) selected[$(dirname "$file")]=1 ;;
+		src/*) sources+=("$(dirname "$file")") ;;
+		# The compiler tests build the shader sources; vk embeds the result.
+		shaders/* | third_party/shokado/* | scripts/shaders | scripts/lib/shaders/*)
+			sources+=(src/vk)
+			for package in "${all_packages[@]}"; do
+				case "$package" in src/shokado*) selected[$package]=1 ;; esac
+			done
+			;;
+		testdata/*)
+			while IFS= read -r package; do selected[$package]=1; done < <(grep -rl --include='*.odin' testdata src | xargs -n1 dirname | sort -u)
+			;;
+		scripts/test | scripts/bento-lib | mise.toml) everything=1 ;;
+		scripts/*) ;;
+		*) everything=1 ;;
+		esac
+	done < <({ git diff --name-only --no-renames "$from"; git ls-files --others --exclude-standard; } | sort -u)
+	if ((everything)); then
+		for package in "${all_packages[@]}"; do selected[$package]=1; done
+	elif ((${#sources[@]})); then
+		while IFS= read -r package; do selected[$package]=1; done < <(with_dependents "${sources[@]}")
+	fi
+}
+
+load_imports
+if ((changed)); then
+	select_changed
+elif ((${#scopes[@]})); then
+	for scope in "${scopes[@]}"; do
+		scope=${scope#src/}
+		scope=${scope%/}
+		matched=0
+		for package in "${all_packages[@]}"; do
+			if [ "$scope" = cli ] || [ "$scope" = src ]; then
+				[ "$package" = src ] || continue
+			else
+				case "$package/" in "src/$scope/"*) ;; *) continue ;; esac
+			fi
+			selected[$package]=1
+			matched=1
+		done
+		if ((!matched)); then
+			echo "test: no tested package '$scope'; packages: cli $(printf '%s\n' "${all_packages[@]#src/}" | grep -vx src | tr '\n' ' ')" >&2
+			exit 2
+		fi
+	done
+else
+	for package in "${all_packages[@]}"; do selected[$package]=1; done
+fi
+
+# Test names of a package that match --filter, comma separated.
+filtered_names() {
+	awk -v text="$filter" '
+		FNR == 1 { file = FILENAME; sub(/.*\//, "", file); sub(/_test\.odin$/, "", file); test = 0 }
+		/^@\(test/ { test = 1; next }
+		test && /^[A-Za-z_][A-Za-z_0-9]* *::/ {
+			name = $1; sub(/::.*/, "", name)
+			if (index(name, text) || index(file, text)) printf "%s%s", (n++ ? "," : ""), name
+			test = 0
+		}' "$1"/*_test.odin
+}
+
+declare -A names=()
+packages=()
+for package in "${all_packages[@]}"; do
+	[ -n "${selected[$package]:-}" ] || continue
+	if [ -n "$filter" ]; then
+		names[$package]=$(filtered_names "$package")
+		[ -n "${names[$package]}" ] || continue
+	fi
+	packages+=("$package")
+done
+if ((!${#packages[@]})); then
+	if [ -n "$filter" ]; then echo "test: no test matches '$filter'" >&2; exit 2; fi
+	echo "test: no package is affected; nothing to run"
+	exit 0
+fi
+if ((list)); then
+	for package in "${packages[@]}"; do echo "$package${names[$package]:+: ${names[$package]//,/ }}"; done
+	exit 0
+fi
+echo "test: ${packages[*]}"
+
 flags="-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
 if [ "$asan" = 1 ]; then
 	flags="$flags -debug -sanitize:address"
@@ -44,12 +188,104 @@ if [ "$models" = 1 ]; then
 	fi
 	flags="$flags -define:TERNSHIFT_MODEL_TESTS=true"
 fi
-# shellcheck disable=SC2086
-odin test src $flags
-for package in src/* src/http/client src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv; do
-	[ -d "$package" ] || continue
-	set -- "$package"/*_test.odin
-	[ -f "$1" ] || continue
-	# shellcheck disable=SC2086
-	odin test "$package" $flags
+# vk and model spend most of their time in CPU reference code, so full runs optimize them.
+# -debug keeps ODIN_DEBUG and bounds checks stay on; thin LTO spreads code generation over
+# all cores and needs lld. A filtered run has few tests, so the faster debug build wins.
+heavy_flags=$flags
+if [ "$asan" = 0 ] && [ "$models" = 0 ] && [ -z "$filter" ]; then
+	if command -v ld.lld >/dev/null; then
+		heavy_flags="$flags -o:size -lto:thin"
+	else
+		echo "test: ld.lld not found; vk and model tests run unoptimized (slower)" >&2
+	fi
+fi
+
+# Only packages that reach src/vk embed shaders or use the GPU. They run one at a time:
+# some check GPU timings.
+gpu_packages=() cpu_packages=()
+vk_dependents=" $(with_dependents src/vk | tr '\n' ' ')"
+for package in src/vk src src/model; do
+	case " ${packages[*]} " in *" $package "*) gpu_packages+=("$package") ;; esac
 done
+for package in "${packages[@]}"; do
+	case " src/vk src src/model " in *" $package "*) continue ;; esac
+	cpu_packages+=("$package")
+done
+for package in "${packages[@]}"; do
+	case "$vk_dependents" in
+	*" $package "*)
+		scripts/bento-lib
+		scripts/shaders
+		scripts/shaders --prepare
+		break
+		;;
+	esac
+done
+
+out=build/tests
+rm -rf -- "$out"
+mkdir -p "$out"
+trap 'trap - INT TERM; kill 0' INT TERM
+
+# build_package PACKAGE [PREFIX]: PREFIX is a command that runs the compiler, such as nice.
+build_package() {
+	local package=$1 name=${1//\//_} package_flags=$flags
+	case "$package" in src/vk | src/model) package_flags=$heavy_flags ;; esac
+	# shellcheck disable=SC2086
+	${2:-} odin build "$package" -build-mode:test $package_flags ${names[$package]:+"-define:ODIN_TEST_NAMES=${names[$package]}"} \
+		-out:"$out/$name.bin" >"$out/$name.log" 2>&1
+}
+
+# Runs one built package and prints its whole log at once, so parallel output never mixes.
+run_package() {
+	local name=${1//\//_} status=ok
+	"$out/$name.bin" >>"$out/$name.log" 2>&1 || status=FAILED
+	report_package "$1" "$status"
+}
+
+report_package() {
+	local name=${1//\//_}
+	[ "$2" = ok ] || echo "$1" >>"$out/failed"
+	{
+		flock 9
+		echo "=== $1: $2"
+		cat "$out/$name.log"
+	} 9>"$out/print.lock"
+}
+
+test_package() {
+	if build_package "$1" "${2:-}"; then run_package "$1"; else report_package "$1" "BUILD FAILED"; fi
+}
+
+if [ "$models" = 1 ]; then
+	# Real models need the whole machine: nothing runs beside them.
+	for package in "${gpu_packages[@]}" "${cpu_packages[@]}"; do
+		test_package "$package"
+	done
+else
+	# vk is the critical path: everything it does not wait for builds at lower priority.
+	low="nice -n 10"
+	declare -A builds=()
+	for package in "${gpu_packages[@]}"; do
+		priority=$low
+		if [ "$package" = src/vk ]; then priority=; fi
+		build_package "$package" "$priority" &
+		builds[$package]=$!
+	done
+	for lane in 0 1 2 3; do
+		for ((i = lane; i < ${#cpu_packages[@]}; i += 4)); do
+			test_package "${cpu_packages[i]}" "$low"
+		done &
+	done
+	for package in "${gpu_packages[@]}"; do
+		if wait "${builds[$package]}"; then run_package "$package"; else report_package "$package" "BUILD FAILED"; fi
+	done
+	wait
+fi
+
+if [ -f "$out/failed" ]; then
+	echo "test: failed packages (logs in $out):" >&2
+	sort "$out/failed" >&2
+	exit 1
+fi
+echo "test: all ${#packages[@]} packages passed"
