@@ -280,3 +280,40 @@ export fn spin() {
 		}
 	}
 }
+
+@(test)
+test_emit_barrier_divergent_scope_rejected :: proc(t: ^testing.T) {
+	Case :: struct {
+		body:    string,
+		want_ok: bool,
+		phrase:  string,
+	}
+	cases := []Case{
+		{"thread if cond { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", false, "'thread' branch or loop"},
+		{"simdgroup if cond { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", false, "'simdgroup' branch or loop"},
+		{"thread for let i: u32 = 0; i < 2; i += 1 { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", false, "'thread' branch or loop"},
+		{"thread for i in 0 ..< 2 { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", false, "'thread' branch or loop"},
+		{"thread if cond { workgroup if other { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); } }", false, "'thread' branch or loop"},
+		{"workgroup if cond { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", true, ""},
+		{"workgroup for let i: u32 = 0; i < 2; i += 1 { std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY); }", true, ""},
+		{"thread if cond { std::barrier(.Simdgroup, .Simdgroup, std::ACQUIRE_RELEASE); }", true, ""},
+	}
+	for tc, index in cases {
+		world: World
+		world_init(&world)
+		defer world_destroy(&world)
+		source := fmt.tprintf("module sample;\nimport std;\nexport fn run(cond: b32, other: b32) {{\n\t%s\n}}\n", tc.body)
+		unit := check_text(&world, "sample", source)
+		if !expect_clean(t, &world) { continue }
+		diags: ir.Diagnostics
+		ir.diagnostics_init(&diags)
+		defer ir.diagnostics_destroy(&diags)
+		ok := emit_module(&unit.ast, unit.result, &diags)
+		formatted := ir.diagnostics_format(&diags)
+		defer delete(formatted)
+		testing.expectf(t, ok == tc.want_ok, "case %d: got ok=%v, want %v:\n%s", index, ok, tc.want_ok, formatted)
+		if !tc.want_ok {
+			testing.expectf(t, strings.contains(formatted, tc.phrase), "case %d: expected '%s' in:\n%s", index, tc.phrase, formatted)
+		}
+	}
+}

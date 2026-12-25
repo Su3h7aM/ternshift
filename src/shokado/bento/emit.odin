@@ -102,6 +102,7 @@ Emitter :: struct {
 	contexts: map[ir.Context_Kind]ir.Value_Id,
 	dead: bool,
 	failed: bool,
+	control_scope: ir.Uniformity,
 	pair: ir.Operand,
 }
 
@@ -389,6 +390,7 @@ emit_function :: proc(e: ^Emitter, decl: ^Decl) {
 	entry := decl.attrs.stage != nil
 	e.decl, e.fn, e.b, e.ret, e.allocas = decl, fn, ir.builder_init(fn), signature.result, 0
 	e.dead = false
+	e.control_scope = .Const
 	clear(&e.vars)
 	clear(&e.marks)
 	clear(&e.loops)
@@ -928,6 +930,17 @@ emit_branch_arm :: proc(e: ^Emitter, arm: Node_Id, merge: ir.Block_Id) -> (open:
 }
 
 @(private = "file")
+explicit_control_scope :: proc(scope: Scope) -> ir.Uniformity {
+	switch scope {
+	case .Thread: return .Thread
+	case .Simdgroup: return .Subgroup
+	case .Workgroup: return .Workgroup
+	case .None: return .Const
+	}
+	return .Const
+}
+
+@(private = "file")
 emit_if :: proc(e: ^Emitter, id: Node_Id, data: If) {
 	push_scope(e)
 	defer pop_scope(e)
@@ -940,6 +953,8 @@ emit_if :: proc(e: ^Emitter, id: Node_Id, data: If) {
 	if ir.builder_if(&e.b, condition, {then_block, nil}, {else_block, nil}, merge, scope_uniformity(data.scope, .Thread)) == 0 {
 		e.failed = true
 	}
+	saved_scope := e.control_scope
+	e.control_scope = max(e.control_scope, explicit_control_scope(data.scope))
 	position(e, then_block)
 	then_open := emit_branch_arm(e, data.then, merge)
 	else_open := true
@@ -947,6 +962,7 @@ emit_if :: proc(e: ^Emitter, id: Node_Id, data: If) {
 		position(e, else_block)
 		else_open = emit_branch_arm(e, data.else_, merge)
 	}
+	e.control_scope = saved_scope
 	position(e, merge)
 	if !then_open && !else_open { close_unreachable(e) }
 }
@@ -980,7 +996,10 @@ emit_for :: proc(e: ^Emitter, id: Node_Id, data: For) {
 	push_scope(e)
 	defer pop_scope(e)
 	if data.init != NIL { emit_stmt(e, data.init) }
+	saved_scope := e.control_scope
+	e.control_scope = max(e.control_scope, explicit_control_scope(data.scope))
 	emit_loop(e, id, data.cond, data.step, data.body, scope_uniformity(data.scope, .Thread))
+	e.control_scope = saved_scope
 }
 
 // emit_loop builds the header, the exit test, the body and the continue block
@@ -1038,6 +1057,8 @@ emit_for_in :: proc(e: ^Emitter, id: Node_Id, data: For_In) {
 	branch(e, header)
 	position(e, header)
 	scope := scope_uniformity(data.scope, .Thread)
+	saved_scope := e.control_scope
+	e.control_scope = max(e.control_scope, explicit_control_scope(data.scope))
 	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope})
 	append(&e.loops, Loop_Target{merge, continue_block, 0})
 	position(e, head)
@@ -1060,6 +1081,7 @@ emit_for_in :: proc(e: ^Emitter, id: Node_Id, data: For_In) {
 	emit(e, .STORE, 0, {slot, next})
 	branch(e, header)
 	exits := pop(&e.loops).exits
+	e.control_scope = saved_scope
 	position(e, merge)
 	if exits == 0 { close_unreachable(e) }
 }
@@ -1866,8 +1888,14 @@ emit_opcode :: proc(e: ^Emitter, id: Node_Id, op: ir.Op, args: []Node_Id) -> (va
 		append(&operands, operand_type(e, values[0]))
 		append(&operands, ..values[:])
 	case .BARRIER:
+		exec_scope := execution_scope(lane(e, values[0]))
+		if exec_scope == .Workgroup && e.control_scope > .Workgroup {
+			fail(e, id, "workgroup barrier cannot execute inside a '%s' branch or loop (requires workgroup-uniform control flow)",
+				"thread" if e.control_scope == .Thread else "simdgroup")
+			return
+		}
 		raw_sem := lane(e, values[2])
-		append(&operands, execution_scope(lane(e, values[0])), execution_scope(lane(e, values[1])), memory_order(raw_sem))
+		append(&operands, exec_scope, execution_scope(lane(e, values[1])), memory_order(raw_sem))
 		if classes := raw_sem & ir.MEMORY_SEMANTICS_CLASS_MASK; classes != 0 {
 			append(&operands, ir.Literal_Operand(classes))
 		}

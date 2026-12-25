@@ -1413,9 +1413,25 @@ verify_operand_encoding :: proc(module: ^Module, function: ^Function, encoding: 
 			if index == 0 { _, ok = arg.(Type_Id) }
 		case .GLOBAL: _, ok = arg.(Global_Id)
 		case .BARRIER:
-			ok = scope if index < 2 else order if index == 2 else literal && (u64(arg.(Literal_Operand)) & ~MEMORY_SEMANTICS_CLASS_MASK) == 0
+			if index < 2 {
+				ok = scope
+			} else if index == 2 {
+				ok = order
+			} else {
+				bits := u64(arg.(Literal_Operand)) if literal else ~u64(0)
+				sem, has_sem := operands[2].(Memory_Order)
+				ok = literal && (bits & ~MEMORY_SEMANTICS_CLASS_MASK) == 0 && !(has_sem && sem == .Relaxed && bits != 0)
+			}
 		case .FENCE:
-			ok = scope if index == 0 else order if index == 1 else literal && (u64(arg.(Literal_Operand)) & ~MEMORY_SEMANTICS_CLASS_MASK) == 0
+			if index == 0 {
+				ok = scope
+			} else if index == 1 {
+				ok = order
+			} else {
+				bits := u64(arg.(Literal_Operand)) if literal else ~u64(0)
+				sem, has_sem := operands[1].(Memory_Order)
+				ok = literal && (bits & ~MEMORY_SEMANTICS_CLASS_MASK) == 0 && !(has_sem && sem == .Relaxed && bits != 0)
+			}
 		case .LOAD, .STORE, .ATOMIC, .CMPXCHG:
 			if index == len(operands)-2 { ok = scope }
 			if index == len(operands)-1 { ok = order }

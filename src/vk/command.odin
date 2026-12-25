@@ -1191,7 +1191,6 @@ submission_status :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	return owner.wait_error
 }
 
-@(private)
 log_submission_failure :: proc(
 	ctx: ^Compute_Context,
 	result: vulkan.Result,

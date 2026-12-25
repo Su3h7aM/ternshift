@@ -324,6 +324,69 @@ emit_push_access :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	return true, true
 }
 
+// value_needs_variable_pointer reports whether a wrapped-resource pointer (or
+// any OpAccessChain derived from it) escapes direct memory/atomic/length uses,
+// for example into a live function call parameter, phi, select, return, or
+// stored pointer value. Only escaping pointers require SPV_KHR_variable_pointers.
+@(private)
+value_needs_variable_pointer :: proc(ctx: ^Emit_Context, root: ir.Value_Id) -> bool {
+	function := ctx.function
+	if function == nil || root == 0 { return false }
+	tracked := make(map[ir.Value_Id]bool, 8, context.temp_allocator)
+	worklist := make([dynamic]ir.Value_Id, 0, 8, context.temp_allocator)
+	tracked[root] = true
+	append(&worklist, root)
+	for len(worklist) > 0 {
+		current := pop(&worklist)
+		for inst in function.instructions {
+			if inst.tombstone { continue }
+			operands, operands_ok := ir.inst_operands(function, inst)
+			if !operands_ok { continue }
+			if callee, arguments := call_target(inst, operands); callee != 0 {
+				live, live_ok := call_live_args(ctx, callee)
+				for argument, arg_index in arguments {
+					if used, is_value := argument.(ir.Value_Id); is_value && used == current {
+						if !live_ok || live == nil || (arg_index < len(live) && live[arg_index]) {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			for operand, op_index in operands {
+				used, is_value := operand.(ir.Value_Id)
+				if !is_value || used != current { continue }
+				#partial switch inst.op {
+				case .ACCESS:
+					if op_index != 0 { return true }
+					if inst.result != 0 && !tracked[inst.result] {
+						tracked[inst.result] = true
+						append(&worklist, inst.result)
+					}
+				case .LOAD, .SLOT, .ATOMICLOAD, .ATOMICSTORE, .ATOMICXCHG, .ATOMICCMPXCHG,
+				     .ATOMICIADD, .ATOMICISUB, .ATOMICIMIN, .ATOMICUMIN, .ATOMICIMAX, .ATOMICUMAX,
+				     .ATOMICBAND, .ATOMICBOR, .ATOMICBXOR, .ATOMICFADD, .ATOMICFMIN, .ATOMICFMAX:
+					if op_index != 0 { return true }
+				case .STORE:
+					if op_index != 0 { return true }
+				case:
+					return true
+				}
+			}
+		}
+		for block in function.blocks {
+			for edge in block.edges {
+				for argument in edge.arguments {
+					if used, is_value := argument.(ir.Value_Id); is_value && used == current {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // emit_global_value returns the SPIR-V id for a .GLOBAL result. A
 // wrapped (non-struct) resource is declared as a one-field Block struct,
 // so when the IR reference points at the plain global type (e.g. a
@@ -343,15 +406,17 @@ emit_global_value :: proc(ctx: ^Emit_Context, inst: ir.Inst, global: ir.Global_I
 	pointer_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
 	index_id := emit_constant(ctx.writer, .U32, 0)
 	if pointer_type == 0 || index_id == 0 { return 0 }
-	// The adjusted pointer is a computed (variable) pointer, e.g. when
-	// it is passed to a helper as a parameter. StorageBuffer pointers only
-	// require VariablePointersStorageBuffer; VariablePointers is reserved
-	// for non-Storage spaces such as Workgroup.
-	require_extension(ctx.writer, "SPV_KHR_variable_pointers")
-	if ref.space == .Storage {
-		require_capability(ctx.writer, 4441) // VariablePointersStorageBuffer
-	} else {
-		require_capability(ctx.writer, 4442) // VariablePointers
+	// StorageBuffer pointers only require VariablePointersStorageBuffer when
+	// the adjusted pointer is actually used as a variable pointer (passed
+	// across calls, selected, phi'd, etc.); VariablePointers is reserved for
+	// non-Storage spaces such as Workgroup.
+	if value_needs_variable_pointer(ctx, inst.result) {
+		require_extension(ctx.writer, "SPV_KHR_variable_pointers")
+		if ref.space == .Storage {
+			require_capability(ctx.writer, 4441) // VariablePointersStorageBuffer
+		} else {
+			require_capability(ctx.writer, 4442) // VariablePointers
+		}
 	}
 	access_id := alloc_id(ctx.writer)
 	emit_op_typed(&ctx.writer.functions, 65, []u32{pointer_type, access_id, base}, []u32{index_id})

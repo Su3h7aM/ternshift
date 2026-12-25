@@ -366,3 +366,39 @@ test_entry_interface :: proc(t: ^testing.T) {
 	testing.expect_value(t, reflection.push_members[0].original_offset, u64(24))
 	testing.expect(t, reflection.workgroup_vars[0].zero_init && .Local_Size_Id in reflection.required_caps)
 }
+
+@(test)
+test_verify_barrier_and_fence_semantics :: proc(t: ^testing.T) {
+	Case :: struct {
+		op:       Op,
+		operands: []Operand,
+		want_ok:  bool,
+	}
+	cases := []Case{
+		{.BARRIER, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Acquire_Release, Literal_Operand(0x140)}, true},
+		{.BARRIER, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Relaxed}, true},
+		{.BARRIER, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Relaxed, Literal_Operand(0)}, true},
+		{.BARRIER, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Relaxed, Literal_Operand(0x100)}, false},
+		{.BARRIER, {Execution_Scope.Workgroup, Execution_Scope.Workgroup, Memory_Order.Acquire_Release, Literal_Operand(0x200)}, false},
+		{.FENCE, {Execution_Scope.Workgroup, Memory_Order.Acquire_Release, Literal_Operand(0x40)}, true},
+		{.FENCE, {Execution_Scope.Workgroup, Memory_Order.Acquire_Release, Literal_Operand(0x1000)}, false},
+		{.FENCE, {Execution_Scope.Workgroup, Memory_Order.Relaxed, Literal_Operand(0x40)}, false},
+	}
+	for tc, index in cases {
+		module: Module
+		module_init(&module)
+		defer module_destroy(&module)
+		diagnostics: Diagnostics
+		diagnostics_init(&diagnostics)
+		defer diagnostics_destroy(&diagnostics)
+		void := type_intern(&module.types, Void{})
+		signature := type_intern(&module.types, Signature{result = void})
+		function := function_get(&module, function_add(&module, 0, signature, .Specialized))
+		builder := builder_init(function)
+		builder_block(&builder)
+		builder_emit(&builder, tc.op, 0, tc.operands)
+		builder_terminate(&builder, .RETURN)
+		ok := verify_module(&module, &diagnostics, .Specialized)
+		testing.expectf(t, ok == tc.want_ok, "case %d (%v): got ok=%v, want %v (errors=%d)", index, tc.op, ok, tc.want_ok, diagnostics.error_count)
+	}
+}

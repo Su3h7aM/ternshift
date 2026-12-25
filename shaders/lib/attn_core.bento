@@ -38,14 +38,25 @@ export fn softmax_weights(peak: f32, score: f32) -> SoftmaxWeights {
 }
 
 export fn softmax_weights4(peak: f32x4, score: f32x4) -> SoftmaxWeights4 {
-	let delta = score - peak;
+	let pos_inf = std::uint_bits_to_float(0x7f800000);
+	let neg_inf = -pos_inf;
+	let safe_score = f32x4 {
+		score.x < pos_inf ? score.x : neg_inf,
+		score.y < pos_inf ? score.y : neg_inf,
+		score.z < pos_inf ? score.z : neg_inf,
+		score.w < pos_inf ? score.w : neg_inf,
+	};
+	let delta = safe_score - peak;
 	let scale = std::exp2(-LOG2E * std::abs(delta));
+	let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let one = f32x4 { 1.0, 1.0, 1.0, 1.0 };
 	let replaces_peak = b32x4 { delta.x > 0.0, delta.y > 0.0, delta.z > 0.0, delta.w > 0.0 };
+	let peak_valid = b32x4 { peak.x == peak.x, peak.y == peak.y, peak.z == peak.z, peak.w == peak.w };
+	let delta_valid = b32x4 { delta.x == delta.x, delta.y == delta.y, delta.z == delta.z, delta.w == delta.w };
 	return SoftmaxWeights4 {
-		std::max(peak, score),
-		std::select(replaces_peak, scale, one),
-		std::select(replaces_peak, one, scale),
+		std::select(replaces_peak, safe_score, peak),
+		std::select(replaces_peak, scale, std::select(peak_valid, one, zero)),
+		std::select(replaces_peak, one, std::select(delta_valid, scale, zero)),
 	};
 }
 

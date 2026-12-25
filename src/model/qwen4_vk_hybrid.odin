@@ -8962,6 +8962,9 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	ctx.last_result = result
 	if result != .SUCCESS {
 		vk.metrics_cmd_discard(ctx, command.buffer)
+		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
+			vk.log_submission_failure(ctx, result, vk.submission_phase_label(slot.phase), slot.layer, slot.phase)
+		}
 		owner := ctx.submission_owner != nil ? ctx.submission_owner : ctx
 		if result == .ERROR_DEVICE_LOST {
 			owner.device_lost = true

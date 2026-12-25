@@ -548,7 +548,11 @@ queue_submit_batch :: proc(
 			waitSemaphoreValueCount = 1,
 			pWaitSemaphoreValues = &acquire.value,
 		}
-		submissions: [3]vulkan.SubmitInfo
+		stack_submissions: [3]vulkan.SubmitInfo
+		submissions := stack_submissions[:1+len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, 1+len(infos))
+		defer if len(infos) > 2 {
+			delete(submissions)
+		}
 		submissions[0] = {
 			sType = .SUBMIT_INFO,
 			pNext = &timeline,
@@ -556,8 +560,8 @@ queue_submit_batch :: proc(
 			pWaitSemaphores = &acquire.semaphore,
 			pWaitDstStageMask = &stage,
 		}
-		copy(submissions[1:1+len(infos)], infos)
-		result := queue_submit_raw(ctx, queue, submissions[:1+len(infos)], fence)
+		copy(submissions[1:], infos)
+		result := queue_submit_raw(ctx, queue, submissions, fence)
 		if result == .SUCCESS {
 			acquire^ = {}
 		}
