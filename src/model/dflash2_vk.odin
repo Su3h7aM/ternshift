@@ -1138,6 +1138,7 @@ dflash2_vk_barrier_compute_to_read_and_transfer :: proc(cmd: ^vk.Command) {
 dflash2_vk_begin :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 	dflash2_vk_wait_all(eng) or_return
 	vk.descriptor_arena_reset(eng.ctx, &eng.arena) or_return
+	eng.gemm_merge_count = 0 // a recording that failed may have left some
 	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources[eng.active_slot]) or_return
 	return .None
 }
