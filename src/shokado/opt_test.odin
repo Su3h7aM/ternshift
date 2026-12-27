@@ -29,7 +29,7 @@ fn main(cs: Bindings) {
 	write(&cs.aux, &cs.out, cs.condition[0] != 0 ? value : value);
 }
 `
-	std, std_ok := compile_repo_file(t, "third_party/shokado/std.bento", nil)
+	std, std_ok := compile_repo_file(t, "src/shokado/std.bento", nil)
 	if !std_ok { return }
 	defer delete(std)
 	module, compiled := features_compile(t, "optimized.bento", source, {std})

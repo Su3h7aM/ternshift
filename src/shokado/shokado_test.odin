@@ -153,7 +153,7 @@ test_compile_reports_errors :: proc(t: ^testing.T) {
 @(test)
 test_argmax_end_to_end :: proc(t: ^testing.T) {
 	names := [?]string{
-		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/reduce.bento",
+		"src/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/reduce.bento",
 		"shaders/lib/topk.bento", "shaders/kernels/argmax.bento",
 	}
 	built: [len(names)][]u8
@@ -189,10 +189,13 @@ test_argmax_end_to_end :: proc(t: ^testing.T) {
 
 @(private)
 validate_spirv :: proc(t: ^testing.T, bytes: []u8, environment: string) {
-	directory, _ := os.temp_directory(context.temp_allocator)
-	path := fmt.tprintf("%s/shokado_test_%d.spv", directory, os.get_pid())
-	if err := os.write_entire_file(path, bytes); !testing.expect(t, err == nil, "cannot write SPIR-V") { return }
+	file, file_err := os.create_temp_file("", "shokado-test-*.spv")
+	if !testing.expectf(t, file_err == nil, "cannot create temp file: %v", file_err) { return }
+	path := strings.clone(os.name(file), context.temp_allocator)
+	_, write_err := os.write(file, bytes)
+	os.close(file)
 	defer os.remove(path)
+	if !testing.expectf(t, write_err == nil, "cannot write SPIR-V: %v", write_err) { return }
 	state, _, stderr, err := os.process_exec({command = {"spirv-val", "--target-env", environment, path}}, context.allocator)
 	defer delete(stderr)
 	if err != nil {
@@ -207,7 +210,7 @@ validate_spirv :: proc(t: ^testing.T, bytes: []u8, environment: string) {
 @(test)
 test_sbc_only_imports :: proc(t: ^testing.T) {
 	names := [?]string{
-		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/quant_decode.bento",
+		"src/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/quant_decode.bento",
 		"shaders/lib/norm_core.bento", "shaders/lib/reduce.bento", "shaders/lib/rope.bento",
 		"shaders/lib/attn_core.bento", "shaders/lib/matvec_core.bento", "shaders/lib/gemm_core.bento",
 		"shaders/lib/route_plan.bento", "shaders/lib/gdn_core.bento",

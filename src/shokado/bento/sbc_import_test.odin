@@ -71,7 +71,7 @@ test_gemv_compiles_from_sbc_imports :: proc(t: ^testing.T) {
 	set: Decoded_Set
 	defer decoded_destroy(&set)
 	libraries := [?]struct{name, path: string}{
-		{"std", "third_party/shokado/std.bento"},
+		{"std", "src/shokado/std.bento"},
 		{"subgroups", "shaders/lib/subgroups.bento"},
 		{"quant_decode", "shaders/lib/quant_decode.bento"},
 		{"matvec_core", "shaders/lib/matvec_core.bento"},

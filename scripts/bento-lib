@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #MISE description="Build the Shokado/Bento AOT compiler driver and std.sbc"
-#MISE sources=["src/shokado/**/*.odin", "third_party/shokado/std.bento"]
+#MISE sources=["src/shokado/**/*.odin", "src/shokado/std.bento"]
 #MISE outputs=["build/bento-compile", "build/shaders/sbc/std.sbc"]
 set -eu
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
@@ -9,7 +9,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 cd "$(dirname "$0")/.."
 mkdir -p build/shaders/sbc
-if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado third_party/shokado/std.bento -newer build/bento-compile ! -name '*_test.odin' \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
+if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado -newer build/bento-compile ! -name '*_test.odin' \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
 	# Thin LTO spreads code generation over all cores; it needs lld.
 	lto=
 	if command -v ld.lld >/dev/null; then lto=-lto:thin; fi
@@ -18,5 +18,5 @@ if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado third_party/shokado/
 fi
 # Replace std.sbc only when it changes: scripts/shaders compares its timestamp.
 std=build/shaders/sbc/std.sbc
-./build/bento-compile --compile-sbc -o "$std.new" third_party/shokado/std.bento
+./build/bento-compile --compile-sbc -o "$std.new" src/shokado/std.bento
 if cmp -s "$std.new" "$std"; then rm -f -- "$std.new"; else mv -f -- "$std.new" "$std"; fi

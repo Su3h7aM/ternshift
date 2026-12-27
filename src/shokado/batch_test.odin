@@ -5,7 +5,7 @@ import "core:testing"
 @(test)
 test_link_batch_matches_single_threaded :: proc(t: ^testing.T) {
 	names := [?]string{
-		"third_party/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/reduce.bento",
+		"src/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/reduce.bento",
 		"shaders/lib/topk.bento", "shaders/kernels/argmax.bento",
 	}
 	built: [len(names)][]u8

@@ -7,7 +7,7 @@ import "core:strings"
 import "core:testing"
 
 // World loads and checks modules from the repository for a test: `std` from
-// third_party/shokado and everything else from shaders/lib and shaders/kernels.
+// src/shokado and everything else from shaders/lib and shaders/kernels.
 World :: struct {
 	registry: Registry,
 	diagnostics: ir.Diagnostics,
@@ -52,7 +52,7 @@ world_load :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
 		if unit.name == name { return &unit.result.module, true }
 	}
 	if name in world.loading { return nil, false }
-	roots := [?]string{"../../../third_party/shokado/", "../../../shaders/lib/", "../../../shaders/kernels/"}
+	roots := [?]string{"../../../src/shokado/", "../../../shaders/lib/", "../../../shaders/kernels/"}
 	// gemm_dense and gemm_expert each declare a module called gemm_shape, and a
 	// build picks one of them.
 	file := "gemm_dense" if name == "gemm_shape" else name

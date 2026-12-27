@@ -20,5 +20,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Third-party code under third_party/ keeps its own license (see
-third_party/shokado/COPYRIGHT).
+Some packages contain or derive from other projects and keep their notices:
+- src/http/LICENSE: odin-http by Laytan Laats (MIT).
+- src/quant/LICENSE: the quantization tables and block formats of ggml (MIT).
+- src/shokado/COPYRIGHT: Shokado and Bento by Dale Weiler (MIT), which this
+  package ports to Odin, with the notices of the works Shokado derives from.
+The fixtures under testdata/ state their source and license in each README.

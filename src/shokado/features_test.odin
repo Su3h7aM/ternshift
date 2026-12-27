@@ -384,7 +384,7 @@ fn main(u: U32Bindings, f: F32Bindings) {
 // variants of the generic helper link and validate.
 @(test)
 test_features_generic_const_if :: proc(t: ^testing.T) {
-	std_bytes, std_ok := compile_repo_file(t, "third_party/shokado/std.bento", nil)
+	std_bytes, std_ok := compile_repo_file(t, "src/shokado/std.bento", nil)
 	if !std_ok { return }
 	defer delete(std_bytes)
 	source := `
@@ -615,7 +615,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 }
 `
 	// Compile std + shader to SBC, then link with optimization and verification active.
-	std_src :: #load("../../third_party/shokado/std.bento", string)
+	std_src :: #load("std.bento", string)
 	std_sbc, std_diags, std_err := compile_sbc("std.bento", std_src)
 	defer delete(std_diags)
 	if !testing.expectf(t, std_err == .None, "compile std: %v\n%s", std_err, std_diags) { return }

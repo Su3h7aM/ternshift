@@ -322,7 +322,7 @@ quant_decode_compile_libs :: proc(
 	compiler: ^Bento_Compiler,
 ) -> (std_sbc, qd_sbc: []u8, ok: bool) {
 	source_root := filepath.dir(filepath.dir(filepath.dir(#directory)))
-	std_path, _ := filepath.join({source_root, "third_party", "shokado", "std.bento"}, context.temp_allocator)
+	std_path, _ := filepath.join({source_root, "src", "shokado", "std.bento"}, context.temp_allocator)
 	std_src, std_read_err := os.read_entire_file(std_path, context.temp_allocator)
 	if !testing.expect(t, std_read_err == nil, "vendored std.bento must exist") {
 		return nil, nil, false

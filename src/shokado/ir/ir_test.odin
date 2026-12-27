@@ -146,7 +146,7 @@ test_software_float_matches_ieee :: proc(t: ^testing.T) {
 
 @(test)
 test_std_bento_attributes :: proc(t: ^testing.T) {
-	source :: #load("../../../third_party/shokado/std.bento", string)
+	source :: #load("../std.bento", string)
 	tables := []struct{prefix: string, count: int}{
 		{"[[opcode(", int(max(Op))+1}, {"[[context(", int(max(Context_Kind))+1}, {"[[intrinsic(", int(max(Intrinsic))+1},
 	}

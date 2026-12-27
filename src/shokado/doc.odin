@@ -28,6 +28,11 @@ link_spirv runs the whole back half on a set of `.sbc` modules:
  6. spirv.emit_module writes the module. The result is checked for the SPIR-V
     magic number.
 
+Upstream: this is an Odin port of https://github.com/shokado/shokado (MIT, see
+COPYRIGHT), taken from version 0.1.1-alpha, commit 6eceee0bb121. std.bento is the
+upstream std/std.bento. Stay close to the design and language of the original: to
+bring in a feature or fix, read it there, port it and update the commit above.
+
 Every returned slice and string belongs to the caller's allocator. Diagnostics
 are formatted text and may be non-empty on success.
 

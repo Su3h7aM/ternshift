@@ -2,7 +2,8 @@ package quant
 
 // GGML importance-quantization codebook tables for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 // IQ2_S, IQ3_XXS, and IQ3_S. Each u64/u32 entry packs 8 or 4 little-endian
-// grid bytes matching ggml-common.h exactly.
+// grid bytes matching ggml-common.h exactly. The tables come from ggml (MIT, see
+// LICENSE in this directory).
 
 IQ1S_DELTA :: f32(0.125)
 IQ1M_DELTA :: f32(0.125)

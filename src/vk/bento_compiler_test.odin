@@ -12,11 +12,11 @@ test_bento_runtime_compile_link_and_feature_specialize :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, bento_compiler_version(&compiler), shokado.VERSION)
 
-	// Compile vendored std.bento in-memory so the test needs no prebuilt .sbc files on disk.
+	// Compile std.bento in-memory so the test needs no prebuilt .sbc files on disk.
 	source_root := filepath.dir(filepath.dir(filepath.dir(#directory)))
-	std_path, _ := filepath.join({source_root, "third_party", "shokado", "std.bento"}, context.temp_allocator)
+	std_path, _ := filepath.join({source_root, "src", "shokado", "std.bento"}, context.temp_allocator)
 	std_src, read_err := os.read_entire_file(std_path, context.temp_allocator)
-	if !testing.expect(t, read_err == nil, "vendored third_party/shokado/std.bento must exist") {
+	if !testing.expect(t, read_err == nil, "src/shokado/std.bento must exist") {
 		return
 	}
 
