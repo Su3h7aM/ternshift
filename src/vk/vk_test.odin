@@ -519,15 +519,25 @@ compute_family_prefers_timestamps_then_universal :: proc(t: ^testing.T) {
 	untimed_graphics.timestampValidBits = 0
 	untimed_compute := timed_compute
 	untimed_compute.timestampValidBits = 0
-	testing.expect_value(t, compute_family_score(timed_graphics), 7)
-	testing.expect_value(t, compute_family_score(timed_compute), 5)
-	testing.expect_value(t, compute_family_score(untimed_graphics), 3)
-	testing.expect_value(t, compute_family_score(untimed_compute), 1)
-	testing.expect_value(t, compute_family_score(timed_compute, prefer_async = true), 7)
-	testing.expect_value(t, compute_family_score(timed_graphics, prefer_async = true), 5)
-	testing.expect_value(t, compute_family_score(untimed_compute, prefer_async = true), 3)
+	testing.expect_value(t, compute_family_score(timed_compute), 7)
+	testing.expect_value(t, compute_family_score(timed_graphics), 5)
+	testing.expect_value(t, compute_family_score(untimed_compute), 3)
+	testing.expect_value(t, compute_family_score(untimed_graphics), 1)
+	testing.expect_value(t, compute_family_score(timed_graphics, prefer_async = false), 7)
+	testing.expect_value(t, compute_family_score(timed_compute, prefer_async = false), 5)
+	testing.expect_value(t, compute_family_score(untimed_graphics, prefer_async = false), 3)
+	testing.expect_value(t, compute_family_score(untimed_compute, prefer_async = false), 1)
 	testing.expect_value(t, compute_family_score({queueCount = 1, queueFlags = {.TRANSFER}}), -1)
 	testing.expect_value(t, compute_family_score({queueFlags = {.COMPUTE}}), -1)
+
+	kind, ok := queue_kind_parse("compute")
+	testing.expect(t, ok)
+	testing.expect_value(t, kind, Queue_Kind.Compute)
+	kind, ok = queue_kind_parse("graphics")
+	testing.expect(t, ok)
+	testing.expect_value(t, kind, Queue_Kind.Graphics)
+	_, ok = queue_kind_parse("invalid")
+	testing.expect(t, !ok)
 }
 
 @(test)

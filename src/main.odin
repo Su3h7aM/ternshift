@@ -39,6 +39,9 @@ main :: proc() {
 	if accuracy_argument_given(rest) && !command_accepts_accuracy(command) {
 		fail(fmt.tprintf("--accuracy is not valid for %s", command))
 	}
+	if vk_queue_argument_given(rest) && !command_accepts_vk_queue(command) {
+		fail(fmt.tprintf("--vk-queue is not valid for %s", command))
+	}
 	switch command {
 	case "devices":
 		if len(rest) != 0 {
@@ -208,6 +211,11 @@ options:
       Example: ternshift inspect ./trunk.gguf --ngram ./tables/ngram.gguf
   --device auto|vk|cpu picks the backend. auto uses Vulkan when it initializes
       and falls back to the CPU; vk fails instead of falling back.
+  --vk-queue compute|graphics picks which Vulkan queue family runs compute.
+      compute (default) prefers a dedicated compute-only queue when available
+      so workloads avoid competing with the desktop compositor, falling back
+      to a universal graphics+compute queue if none exists. graphics prefers
+      a universal graphics+compute queue.
   --profile balanced|performance picks how the run coexists with the machine.
       balanced (default) uses every physical core but asks for SCHED_BATCH at
       nice +5, low I/O priority, a low Vulkan queue priority and short prefill
@@ -324,9 +332,33 @@ RESERVE_MTP_OPTION :: "reserve-mtp"
 // every subcommand and the session opener reads the parsed selection.
 ACCURACY_OPTION :: "accuracy"
 
+// VK_QUEUE_OPTION selects the Vulkan compute queue preference process-wide.
+VK_QUEUE_OPTION :: "vk-queue"
+
 // GLOBAL_OPTIONS are accepted by every subcommand and do not have to be
 // repeated in a command's own `allowed` list.
-GLOBAL_OPTIONS :: []string{ACCURACY_OPTION}
+GLOBAL_OPTIONS :: []string{ACCURACY_OPTION, VK_QUEUE_OPTION}
+
+// command_accepts_vk_queue reports whether a subcommand initializes Vulkan.
+@(private)
+command_accepts_vk_queue :: proc(command: string) -> bool {
+	switch command {
+	case "run", "speak", "serve", "infer-batch", "dump-logits", "perplexity", "bench", "quant-bench":
+		return true
+	}
+	return false
+}
+
+// vk_queue_argument_given reports whether `args` contains --vk-queue.
+@(private)
+vk_queue_argument_given :: proc(args: []string) -> bool {
+	for argument in args {
+		if argument == "--" + VK_QUEUE_OPTION || strings.has_prefix(argument, "--" + VK_QUEUE_OPTION + "=") {
+			return true
+		}
+	}
+	return false
+}
 
 // command_accepts_accuracy reports whether a subcommand opens a model session
 // that can honor --accuracy. `chat` is a run mode, not a subcommand of its own.
@@ -451,6 +483,15 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 	}
 	cli_accuracy = accuracy
 	cli_prefetch_router_q8 = option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && !freeze_residency_requested(&options)
+	queue_kind := vk.Queue_Kind.Compute
+	if value, found := options.named[VK_QUEUE_OPTION]; found {
+		parsed, known := vk.queue_kind_parse(value)
+		if !known {
+			fail(fmt.tprintf("option --vk-queue needs compute or graphics, got %q", value))
+		}
+		queue_kind = parsed
+	}
+	vk.set_default_queue_kind(queue_kind)
 	return options
 }
 

@@ -126,6 +126,7 @@ Compute_Context :: struct {
 	physical_device:             vulkan.PhysicalDevice,
 	device:                      vulkan.Device,
 	compute_family:              u32,
+	compute_has_graphics:        bool,
 	transfer_family:             u32,
 	queue:                       vulkan.Queue,
 	transfer_queue:              vulkan.Queue,
@@ -204,12 +205,44 @@ Submit_Guard :: struct {
 	max_label:    string,
 }
 
+// Queue_Kind selects which Vulkan queue family runs compute workloads.
+// .Compute prefers a dedicated compute-only queue (without GRAPHICS) when
+// available so workloads avoid competing with the desktop compositor, falling
+// back to a universal graphics+compute queue if none exists. .Graphics prefers
+// a universal graphics+compute queue.
+Queue_Kind :: enum u8 {
+	Compute,
+	Graphics,
+}
+
+@(private)
+default_queue_kind: Queue_Kind = .Compute
+
+// set_default_queue_kind updates the process-wide default queue preference
+// used when Init_Options.queue_kind is nil.
+set_default_queue_kind :: proc(kind: Queue_Kind) {
+	default_queue_kind = kind
+}
+
+// queue_kind_parse parses a CLI `--vk-queue` value.
+queue_kind_parse :: proc(value: string) -> (kind: Queue_Kind, ok: bool) {
+	switch value {
+	case "compute":
+		return .Compute, true
+	case "graphics":
+		return .Graphics, true
+	}
+	return .Compute, false
+}
+
 // Init_Options is the optional policy a caller asks the context for. The zero
-// value creates an ordinary context.
+// value creates an ordinary context using the default queue kind (.Compute).
 Init_Options :: struct {
 	// low_priority requests a low global queue priority through
 	// VK_KHR_global_priority or VK_EXT_global_priority when the family lists LOW.
 	low_priority: bool,
+	// queue_kind overrides the process-wide default queue preference when set.
+	queue_kind: Maybe(Queue_Kind),
 	on_submit_timeout: proc(timeout_ns: u64) -> !,
 }
 
@@ -277,7 +310,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		return err
 	}
 
-	choice, choice_err := pick_physical_device(ctx)
+	queue_kind := options.queue_kind.? or_else default_queue_kind
+	choice, choice_err := pick_physical_device(ctx, queue_kind)
 	if choice_err != .None {
 		vk_destroy(ctx)
 		return choice_err
@@ -289,6 +323,7 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	}
 	ctx.physical_device = choice.physical_device
 	ctx.compute_family = choice.compute_family
+	ctx.compute_has_graphics = choice.compute_has_graphics
 	ctx.transfer_family = choice.transfer_family
 	ctx.has_dedicated_transfer = choice.has_dedicated_transfer
 	query_caps(ctx, choice)
@@ -305,8 +340,9 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		vk_destroy(ctx)
 		return err
 	}
-	fmt.eprintfln("Vulkan queues: compute family %d (%d timestamp bits), transfer family %d (%d timestamp bits), has_dedicated_transfer=%v",
-		ctx.compute_family, ctx.compute_timestamp_bits, ctx.transfer_family, ctx.transfer_timestamp_bits, ctx.has_dedicated_transfer)
+	queue_kind_label := ctx.compute_has_graphics ? "graphics+compute" : "compute"
+	fmt.eprintfln("Vulkan queues: compute family %d (%s, %d timestamp bits), transfer family %d (%d timestamp bits), has_dedicated_transfer=%v",
+		ctx.compute_family, queue_kind_label, ctx.compute_timestamp_bits, ctx.transfer_family, ctx.transfer_timestamp_bits, ctx.has_dedicated_transfer)
 	return .None
 }
 
@@ -490,6 +526,7 @@ supports_required_api_version :: proc(version: u32) -> bool {
 Device_Choice :: struct {
 	physical_device:        vulkan.PhysicalDevice,
 	compute_family:         u32,
+	compute_has_graphics:   bool,
 	transfer_family:        u32,
 	has_dedicated_transfer: bool,
 	compute_timestamp_bits: u32,
@@ -499,7 +536,7 @@ Device_Choice :: struct {
 // Picks the best physical device: a discrete GPU with a timestamp-capable
 // compute queue wins over anything else.
 @(private)
-pick_physical_device :: proc(ctx: ^Compute_Context) -> (Device_Choice, Vk_Error) {
+pick_physical_device :: proc(ctx: ^Compute_Context, queue_kind: Queue_Kind = .Compute) -> (Device_Choice, Vk_Error) {
 	count: u32 = MAX_PHYSICAL_DEVICES
 	devices: [MAX_PHYSICAL_DEVICES]vulkan.PhysicalDevice
 	result := vulkan.EnumeratePhysicalDevices(ctx.instance, &count, raw_data(devices[:]))
@@ -511,7 +548,7 @@ pick_physical_device :: proc(ctx: ^Compute_Context) -> (Device_Choice, Vk_Error)
 	best: Device_Choice
 	best_score := -1
 	for index in 0 ..< int(count) {
-		choice, score, ok := device_candidate(devices[index])
+		choice, score, ok := device_candidate(devices[index], queue_kind)
 		if ok && score > best_score {
 			best = choice
 			best_score = score
@@ -526,6 +563,7 @@ pick_physical_device :: proc(ctx: ^Compute_Context) -> (Device_Choice, Vk_Error)
 @(private)
 device_candidate :: proc(
 	physical_device: vulkan.PhysicalDevice,
+	queue_kind: Queue_Kind = .Compute,
 ) -> (choice: Device_Choice, score: int, ok: bool) {
 	properties: vulkan.PhysicalDeviceProperties
 	vulkan.GetPhysicalDeviceProperties(physical_device, &properties)
@@ -540,12 +578,20 @@ device_candidate :: proc(
 		family_count = MAX_QUEUE_FAMILIES
 	}
 
-	prefer_async := false
-	if raw, found := os.lookup_env("TERNSHIFT_VK_ASYNC_COMPUTE", context.temp_allocator); found && raw == "1" {
-		prefer_async = true
+	prefer_async := queue_kind == .Compute
+	if queue_kind == .Compute {
+		if raw, found := os.lookup_env("TERNSHIFT_VK_ASYNC_COMPUTE", context.temp_allocator); found {
+			switch raw {
+			case "0":
+				prefer_async = false
+			case "1":
+				prefer_async = true
+			}
+		}
 	}
 
 	compute_family := ~u32(0)
+	compute_has_graphics := false
 	compute_score := -1
 	transfer_family := ~u32(0)
 	has_transfer_only := false
@@ -559,6 +605,7 @@ device_candidate :: proc(
 		if family_score := compute_family_score(family, prefer_async); family_score > compute_score {
 			compute_score = family_score
 			compute_family = index
+			compute_has_graphics = .GRAPHICS in flags
 			compute_timestamp_bits = family.timestampValidBits
 		}
 		if .TRANSFER in flags && !has_transfer_only && .GRAPHICS not_in flags && .COMPUTE not_in flags {
@@ -579,6 +626,7 @@ device_candidate :: proc(
 	choice = Device_Choice {
 		physical_device        = physical_device,
 		compute_family         = compute_family,
+		compute_has_graphics   = compute_has_graphics,
 		transfer_family        = has_transfer_only ? transfer_family : compute_family,
 		has_dedicated_transfer = has_transfer_only,
 		compute_timestamp_bits = compute_timestamp_bits,
@@ -588,14 +636,14 @@ device_candidate :: proc(
 }
 
 @(private)
-compute_family_score :: proc(family: vulkan.QueueFamilyProperties, prefer_async: bool = false) -> int {
+compute_family_score :: proc(family: vulkan.QueueFamilyProperties, prefer_async: bool = true) -> int {
 	if family.queueCount == 0 || .COMPUTE not_in family.queueFlags {
 		return -1
 	}
-	// Default to the primary universal (graphics+compute) queue rather than a
-	// secondary async compute queue. On some drivers (e.g. Polaris/GFX8 under
-	// concurrent compositor load) async compute MEC/KCQ timeouts fail teardown
-	// and escalate into full device resets.
+	// Prefer a dedicated compute-only queue by default so inference does not
+	// compete with the desktop compositor on the primary graphics queue.
+	// Callers can select .Graphics (`--vk-queue graphics`) to prefer the
+	// universal (graphics+compute) queue instead.
 	queue_bonus := 0
 	if prefer_async {
 		queue_bonus = .GRAPHICS not_in family.queueFlags ? 2 : 0
