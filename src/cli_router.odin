@@ -137,7 +137,7 @@ command_router :: proc(options: ^Options) {
 	defer router_destroy(router)
 
 	host := option_string(options, "host", "127.0.0.1")
-	port := option_int(options, "port", 8080)
+	port := option_int(options, "port", 9931)
 	if port <= 0 || port > 65535 {
 		fail("--port needs a number from 1 to 65535")
 	}

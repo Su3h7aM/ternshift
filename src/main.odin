@@ -113,7 +113,7 @@ usage:
       [--metrics] [--metrics-json <path>] [--metrics-window 1000] [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
-  ternshift serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 8192]
+  ternshift serve <model.gguf> [--host 127.0.0.1] [--port 9931] [--ctx 8192]
       [--alias <name>] [--api-key <key>] [--lora <adapter.gguf>]
       [--ngram <file.gguf>] [--mmproj <path>]
       --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
@@ -125,7 +125,7 @@ usage:
       LFM3-DFlash2) for both greedy and sampled requests.
       Serve the OpenAI chat and completion APIs over HTTP (see serve below).
   ternshift serve --models-dir <dir> [--models-preset <file.ini>] [--models-max 1]
-      [--no-models-autoload] [--host 127.0.0.1] [--port 8080] [--api-key <key>]
+      [--no-models-autoload] [--host 127.0.0.1] [--port 9931] [--api-key <key>]
       Router: list the models of a directory, start each on demand as its own
       instance and forward requests to the model they name (see serve below).
       Every other serve option is passed on to the instances.
