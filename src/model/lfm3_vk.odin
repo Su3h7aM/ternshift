@@ -3149,7 +3149,7 @@ lfm3_vk_dispatch_matmul :: proc(
 		tokens = u32(tokens),
 	}
 	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
-	if weight.cols % 256 == 0 && tokens >= 6 && tokens <= 8 && ex.pipes.gemm8[kernel].pipeline != 0 {
+	if weight.cols % 256 == 0 && tokens >= 2 && tokens <= 8 && ex.pipes.gemm8[kernel].pipeline != 0 {
 		pipeline = &ex.pipes.gemm8[kernel]
 		groups_x = u32((weight.rows + 63) / 64)
 		groups_y = 1
@@ -3168,8 +3168,17 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
 }
 
+// lfm3_vk_small_m_prefers_gemm reports whether 2..8 rows of `weight` run on the
+// small-M GEMM instead of the fixed-width GEMV: true for formats without an
+// LDS-staged GEMV-M, whose fixed-width kernel decodes the weights once per row.
+// Q4_0 at M=5 on an RX 580: 50 ms per LFM3 verify with GEMV-M, 15 ms with GEMM.
+@(private)
+lfm3_vk_small_m_prefers_gemm :: proc(ex: ^LFM3_Vk_Executor, weight: Gpu_Tensor) -> bool {
+	return weight.cols % 256 == 0 && ex.pipes.gemm8[weight.dtype].pipeline != 0 && VK_GEMV_M_LDS[weight.dtype][0] == ""
+}
+
 // lfm3_vk_dispatch_gemm_gate_up issues the fused gate/up + SwiGLU GEMM
-// directly into `acts.buf` for batches of 6 or more tokens when compatible.
+// directly into `acts.buf` for batches of 2 or more tokens when compatible.
 @(private)
 lfm3_vk_dispatch_gemm_gate_up :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -3177,7 +3186,7 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 	layer: ^LFM3_Vk_Layer,
 	tokens: int,
 ) -> bool {
-	if tokens < 6 || layer.ds_gemm_gate_up == 0 ||
+	if tokens < 2 || layer.ds_gemm_gate_up == 0 ||
 	   layer.ffn_gate.dtype != layer.ffn_up.dtype ||
 	   layer.ffn_gate.rows != layer.ffn_up.rows ||
 	   layer.ffn_gate.cols != layer.ffn_up.cols ||

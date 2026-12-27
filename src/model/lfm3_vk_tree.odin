@@ -672,7 +672,7 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 ) {
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no LFM3 kernel")
-	if tokens >= 2 && tokens <= LFM3_VK_SPEC_MAX_M {
+	if tokens >= 2 && tokens <= LFM3_VK_SPEC_MAX_M && !lfm3_vk_small_m_prefers_gemm(ex, weight) {
 		pipeline := &s.gemv_m_fixed[kernel][tokens]
 		if pipeline.pipeline != 0 {
 			plan, groups := lfm3_vk_dense_plan(weight)

@@ -714,7 +714,7 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	ensure(supported, "weight dtype has no multi-vector GEMV kernel")
 	ensure(m >= 1 && m <= LFM3_VK_SPEC_MAX_M, "verify width outside the GEMV_M column bound")
 	pipeline := &s.gemv_m_fixed[kernel][m]
-	if pipeline.pipeline == 0 {
+	if pipeline.pipeline == 0 || m >= 2 && lfm3_vk_small_m_prefers_gemm(s.exec, weight) {
 		lfm3_vk_dispatch_matmul(s.exec, command, set, set, weight, m)
 		return
 	}
