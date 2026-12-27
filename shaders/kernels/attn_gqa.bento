@@ -622,11 +622,19 @@ fn prefill(cs: PrefillBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) 
 		let tid = wg.thread.id.x;
 		let lane = tid & 31;
 		let group = tid >> 5;
-		let paired = cs.pc.n_head % (2 * cs.pc.n_head_kv) == 0;
-		let heads = paired ? cs.pc.n_head / 2 : cs.pc.n_head;
-		let rows = paired ? BQ : 2 * BQ;
+		// The 64 query slots hold `ganged` heads of one KV head, more of them
+		// when the batch is short. Mirrors vk.attn_dim128_tile.
+		let ganged: u32 = cs.pc.n_head % (2 * cs.pc.n_head_kv) == 0 ? 2 : 1;
+		if cs.pc.n_tokens <= 16 && cs.pc.n_head % (4 * cs.pc.n_head_kv) == 0 {
+			ganged = 4;
+		}
+		if cs.pc.n_tokens <= 8 && cs.pc.n_head % (8 * cs.pc.n_head_kv) == 0 {
+			ganged = 8;
+		}
+		let heads = cs.pc.n_head / ganged;
+		let rows = 2 * BQ / ganged;
 		let base = (wg.id.x / heads) * rows;
-		let first_head = (wg.id.x % heads) * (paired ? 2 : 1);
+		let first_head = (wg.id.x % heads) * ganged;
 		let kv_head = first_head * cs.pc.n_head_kv / cs.pc.n_head;
 		let head = first_head + (group * 4) / rows;
 		let row = base + (group * 4) % rows;

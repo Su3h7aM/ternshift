@@ -1,0 +1,35 @@
+import std;
+
+// Adds the per-split copies a K-split small-M GEMM left in `output_data`:
+// copy `s` of row `r`, token `t` is at `(output_offset + s * tokens + t) * rows + r`.
+[[layout(.Std430)]]
+struct Params {
+	rows: u32,
+	cols: u32,
+	tokens: u32,
+	splits: u32,
+	output_offset: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(2)]] output_data: [array; _]f32,
+}
+
+const LANE_VALUES: u32 = 4;
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let count = cs.pc.rows * cs.pc.tokens;
+	let base = cs.pc.output_offset * cs.pc.rows;
+	let first = (wg.id.x * 64 + wg.thread.id.x) * LANE_VALUES;
+	const for let i: u32 = 0; i < LANE_VALUES; i += 1 {
+		if first + i < count {
+			let sum = cs.output_data[base + first + i];
+			for let s: u32 = 1; s < cs.pc.splits; s += 1 {
+				sum += cs.output_data[base + s * count + first + i];
+			}
+			cs.output_data[base + first + i] = sum;
+		}
+	}
+}

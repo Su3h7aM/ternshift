@@ -257,8 +257,9 @@ options:
   --draft N verifies up to N prompt-lookup draft tokens per step
       (1..%d, 0 disables) for greedy LFM3 Vulkan run and bench; on Qwen4 bench
       it enables the block's n-gram drafter (1..4, combine with --mtp).
-  --spec-gate=off disables the adaptive speculative depth governor in bench,
-      fixing each round at the requested --mtp/--draft depth.
+  --spec-gate=off disables the adaptive speculative depth governor in bench
+      and run, fixing each round at the requested --mtp/--draft/--draft-tree
+      size.
   --adaptive-depth opts into a simpler MTP depth controller driven by the last
       verification's rejection position (1..max, grows on a full accept).
   --reserve-mtp reserves the MTP drafter's VRAM in bench so plain or n-gram

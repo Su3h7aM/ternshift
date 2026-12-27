@@ -9,35 +9,64 @@ import vk "../vk"
 // (excluding the anchor at row 0) verified per LFM3-DFlash2 round.
 DFLASH2_DEFAULT_TREE_NODES :: 15
 
-// Round sizes `LFM3_DFlash2_Governor` compares, in the order it first tries
-// them. 0 is the plain single-token step; 7 (M=8) comes first because the
-// small-M GEMM costs the same for every width up to 8.
+// Round sizes `LFM3_DFlash2_Governor` compares, in the order it first times
+// them. 7 (M=8) comes first because the small-M GEMM costs the same for every
+// width up to 8. 0 is the plain single-token step.
 @(private)
 DFLASH2_GOV_SIZES := [5]int{7, 0, 4, 15, 2}
 @(private)
-DFLASH2_GOV_WARM_SAMPLES :: 3
-// Weight a new round keeps at least, so the averages follow the text.
+DFLASH2_GOV_PLAIN :: 1 // index of size 0
+// Rounds of the first size before anything is compared. One round accepts
+// anywhere from 0 to all nodes, so a mean over a few rounds says nothing.
 @(private)
-DFLASH2_GOV_MIN_ALPHA :: 0.05
-// Rounds between two samples of a size that is not the fastest.
+DFLASH2_GOV_WARM_ROUNDS :: 16
+// Timings of each size before anything is compared; round times vary little.
 @(private)
-DFLASH2_GOV_PROBE_INTERVAL :: 24
-
+DFLASH2_GOV_WARM_TIMINGS :: 2
+// Weight a new round keeps at least, so the averages follow the text. Accepted
+// tokens vary by about 2.4 per round: a mean over 50 rounds is within 0.35.
+@(private)
+DFLASH2_GOV_MIN_ALPHA :: 0.02
+// Plain steps take over only when drafting measures this much slower than them.
+@(private)
+DFLASH2_GOV_PLAIN_MARGIN :: 0.95
+// Drafted rounds between two samples of a size that is not the fastest.
+@(private)
+DFLASH2_GOV_PROBE_INTERVAL :: 48
+// Plain steps before drafting is tried again. Doubles on every retry that does
+// not pay, so text the drafter cannot predict runs at plain speed.
+@(private)
+DFLASH2_GOV_MIN_BACKOFF :: 16
+@(private)
+DFLASH2_GOV_MAX_BACKOFF :: 256
+// Rounds of one retry, and the number of past rounds the acceptance seen before
+// the plain steps still counts for: the text has moved on since.
+@(private)
+DFLASH2_GOV_RETRY_ROUNDS :: 5
 @(private)
 LFM3_DFlash2_Gov_Slot :: struct {
-	samples: int,
+	timings: int,
 	ns:      f64,
+	rounds:  int,
 	tokens:  f64,
 }
 
 // LFM3_DFlash2_Governor picks the draft tree size of each round, in
-// `[0, max_nodes]`, by measured throughput. It samples every size a few times,
-// then runs the fastest and re-samples another one now and then. 0 runs the
-// plain target step, so drafting that does not pay costs only the probes.
+// `[0, max_nodes]`, by measured throughput: mean tokens over mean time per size.
+// The nodes of a tree are in best-first order, so a round also shows what every
+// smaller tree would have accepted, and all sizes learn from each round. 0 runs
+// the plain target step.
 LFM3_DFlash2_Governor :: struct {
 	slots:       [len(DFLASH2_GOV_SIZES)]LFM3_DFlash2_Gov_Slot,
 	since_probe: int,
 	next_probe:  int,
+	backoff:     int, // plain steps before the next retry; 0 while drafting
+	retry:       int, // rounds left of the current retry
+}
+
+@(private)
+lfm3_dflash2_gov_rate :: proc(slot: LFM3_DFlash2_Gov_Slot) -> f64 {
+	return slot.ns > 0 ? slot.tokens / slot.ns : 0
 }
 
 @(private)
@@ -45,48 +74,117 @@ lfm3_dflash2_gov_choose :: proc(g: ^LFM3_DFlash2_Governor, max_nodes: int) -> in
 	if max_nodes < 2 {
 		return max(max_nodes, 0)
 	}
-	best := -1
-	best_rate: f64
+	first, best_drafted := -1, -1
 	for slot, index in g.slots {
-		if DFLASH2_GOV_SIZES[index] > max_nodes {
+		size := DFLASH2_GOV_SIZES[index]
+		if size > max_nodes {
 			continue
 		}
-		if slot.samples < DFLASH2_GOV_WARM_SAMPLES {
-			return DFLASH2_GOV_SIZES[index]
+		if size > 0 && first < 0 {
+			first = index
+			if slot.timings < DFLASH2_GOV_WARM_ROUNDS {
+				return size
+			}
 		}
-		if rate := slot.tokens/slot.ns; rate > best_rate {
-			best, best_rate = index, rate
+		if slot.timings < DFLASH2_GOV_WARM_TIMINGS {
+			return size
+		}
+		rate := lfm3_dflash2_gov_rate(slot)
+		if size > 0 && (best_drafted < 0 || rate > lfm3_dflash2_gov_rate(g.slots[best_drafted])) {
+			best_drafted = index
 		}
 	}
+	drafted, plain := lfm3_dflash2_gov_rate(g.slots[best_drafted]), lfm3_dflash2_gov_rate(g.slots[DFLASH2_GOV_PLAIN])
+	if drafted < DFLASH2_GOV_PLAIN_MARGIN * plain || g.retry > 0 {
+		if g.retry > 0 {
+			g.retry -= 1
+			return DFLASH2_GOV_SIZES[first]
+		}
+		if g.backoff == 0 {
+			g.backoff = DFLASH2_GOV_MIN_BACKOFF
+			g.since_probe = 0
+		}
+		g.since_probe += 1
+		if g.since_probe <= g.backoff {
+			return 0
+		}
+		g.since_probe = 0
+		g.backoff = min(2 * g.backoff, DFLASH2_GOV_MAX_BACKOFF)
+		g.retry = DFLASH2_GOV_RETRY_ROUNDS - 1
+		for &slot in g.slots {
+			slot.rounds = min(slot.rounds, DFLASH2_GOV_RETRY_ROUNDS)
+		}
+		// The first size, not the best one: its rounds teach every smaller size.
+		return DFLASH2_GOV_SIZES[first]
+	}
 	g.since_probe += 1
+	g.backoff = 0
 	if g.since_probe >= DFLASH2_GOV_PROBE_INTERVAL {
 		g.since_probe = 0
 		for _ in 0 ..< len(DFLASH2_GOV_SIZES) {
 			index := g.next_probe
 			g.next_probe = (g.next_probe + 1) % len(DFLASH2_GOV_SIZES)
-			if index != best && DFLASH2_GOV_SIZES[index] <= max_nodes {
+			if index != best_drafted && DFLASH2_GOV_SIZES[index] <= max_nodes {
 				return DFLASH2_GOV_SIZES[index]
 			}
 		}
 	}
-	return DFLASH2_GOV_SIZES[best]
+	return DFLASH2_GOV_SIZES[best_drafted]
 }
 
+// lfm3_dflash2_gov_record adds one round of `nodes` draft nodes that took `ns`.
+// `path` holds the tree rows of the accepted nodes in order, without the anchor.
 @(private)
-lfm3_dflash2_gov_record :: proc(g: ^LFM3_DFlash2_Governor, nodes, written: int, ns: f64) {
-	if ns <= 0 || written <= 0 {
+lfm3_dflash2_gov_record :: proc(g: ^LFM3_DFlash2_Governor, nodes: int, path: []i32, ns: f64) {
+	if ns <= 0 {
 		return
 	}
 	for &slot, index in g.slots {
-		if DFLASH2_GOV_SIZES[index] != nodes {
-			continue
+		size := DFLASH2_GOV_SIZES[index]
+		if size == nodes {
+			slot.timings += 1
+			slot.ns += max(1.0 / f64(slot.timings), DFLASH2_GOV_MIN_ALPHA) * (ns - slot.ns)
 		}
-		slot.samples += 1
-		alpha := max(1.0/f64(slot.samples), DFLASH2_GOV_MIN_ALPHA)
-		slot.ns += alpha * (ns - slot.ns)
-		slot.tokens += alpha * (f64(written) - slot.tokens)
+		if size == 0 {
+			slot.tokens = 1
+		} else if size <= nodes {
+			tokens := 1
+			for row in path {
+				tokens += int(row) <= size ? 1 : 0
+			}
+			slot.rounds += 1
+			slot.tokens += max(1.0 / f64(slot.rounds), DFLASH2_GOV_MIN_ALPHA) * (f64(tokens) - slot.tokens)
+		}
 	}
 }
+
+// LFM3_Vk_DFlash2_Profile sums the host-side time of each stage of a round, for
+// `--metrics`. The stages of drafted rounds are draft, verify, sample and commit
+// (which injects the accepted taps into the drafter).
+LFM3_Vk_DFlash2_Profile :: struct {
+	draft_rounds, plain_rounds:             int,
+	drafted_tokens:                         int,
+	draft, verify, sample, commit, plain: time.Duration,
+}
+
+// lfm3_vk_dflash2_profile_summary formats the stage means since the last prefill.
+lfm3_vk_dflash2_profile_summary :: proc(p: LFM3_Vk_DFlash2_Profile, allocator := context.temp_allocator) -> string {
+	drafted, plain := f64(max(p.draft_rounds, 1)), f64(max(p.plain_rounds, 1))
+	ms := time.duration_milliseconds
+	return fmt.aprintf(
+		"%d drafted rounds (%.2f tokens/round; draft %.2f ms, verify %.2f ms, sample %.2f ms, commit %.2f ms), %d plain (%.2f ms)",
+		p.draft_rounds, f64(p.drafted_tokens) / drafted,
+		ms(p.draft) / drafted, ms(p.verify) / drafted, ms(p.sample) / drafted, ms(p.commit) / drafted,
+		p.plain_rounds, ms(p.plain) / plain,
+		allocator = allocator,
+	)
+}
+
+// Plain steps whose taps wait for one shared injection. Injecting token by
+// token costs a submission each; plain steps only need the drafter's cache to be
+// complete when drafting resumes.
+@(private)
+DFLASH2_PLAIN_TAPS :: DFLASH2_VK_INJECT_CHUNK
 
 // LFM3_Vk_DFlash2_State owns the DFlash2 draft engine, target tree-verify
 // state, prefill tap capture buffer, and round statistics for one LFM3 Vulkan
@@ -99,8 +197,16 @@ LFM3_Vk_DFlash2_State :: struct {
 	tree_state:       LFM3_Vk_Tree_State,
 	prefill_taps:     vk.Buffer,
 	prefill_taps_cap: int,
+	// Taps of the plain steps at `plain_pos ..< plain_pos + plain_count` that
+	// the drafter has not seen yet.
+	plain_taps:       vk.Buffer,
+	plain_pos:        int,
+	plain_count:      int,
 	tree_nodes:       int,
+	// fixed_size drafts `tree_nodes` nodes every round instead of asking `governor`.
+	fixed_size:       bool,
 	stats:            Spec_Stats,
+	profile:          LFM3_Vk_DFlash2_Profile,
 	governor:         LFM3_DFlash2_Governor,
 	tree:             DFlash2_Tree,
 }
@@ -182,6 +288,12 @@ lfm3_vk_dflash2_init :: proc(
 	}
 	state.tree_state = tree_state
 
+	taps_bytes := u64(DFLASH2_PLAIN_TAPS * len(state.weights.cfg.target_layer_ids) * ex.cfg.embedding_length) * size_of(f32)
+	taps, taps_err := vk.create_buffer(&ex.ctx, taps_bytes, .Device_Local)
+	if taps_err != .None {
+		return "failed to allocate the DFlash2 tap buffer"
+	}
+	state.plain_taps = taps
 	return ""
 }
 
@@ -194,13 +306,30 @@ lfm3_vk_dflash2_destroy :: proc(s: ^LFM3_Vk_DFlash2_State) {
 	}
 	if s.tree_state.exec != nil && s.tree_state.exec.ctx.device != nil {
 		vk.destroy_buffer(&s.tree_state.exec.ctx, &s.prefill_taps)
+		vk.destroy_buffer(&s.tree_state.exec.ctx, &s.plain_taps)
 	} else if s.drafter.ctx != nil && s.drafter.ctx.device != nil {
 		vk.destroy_buffer(s.drafter.ctx, &s.prefill_taps)
+		vk.destroy_buffer(s.drafter.ctx, &s.plain_taps)
 	}
 	dflash2_vk_destroy(&s.drafter)
 	lfm3_vk_tree_destroy(&s.tree_state)
 	dflash2_weights_destroy(&s.weights)
 	s^ = {}
+}
+
+// lfm3_vk_dflash2_reset clears the draft KV cache and any taps still waiting for it.
+lfm3_vk_dflash2_reset :: proc(s: ^LFM3_Vk_DFlash2_State) -> bool {
+	s.plain_count = 0
+	return dflash2_vk_reset(&s.drafter)
+}
+
+// lfm3_vk_dflash2_flush_plain injects the taps of the plain steps run since the
+// last injection.
+@(private)
+lfm3_vk_dflash2_flush_plain :: proc(s: ^LFM3_Vk_DFlash2_State) -> bool {
+	count := s.plain_count
+	s.plain_count = 0
+	return count == 0 || dflash2_vk_inject(&s.drafter, s.plain_taps, s.plain_pos, count, wait = false)
 }
 
 // lfm3_vk_dflash2_prefill resets the draft KV cache and stats, runs `prompt`
@@ -224,10 +353,11 @@ lfm3_vk_dflash2_prefill :: proc(
 		return .Invalid_Argument
 	}
 
-	if !dflash2_vk_reset(&s.drafter) {
+	if !lfm3_vk_dflash2_reset(s) {
 		return .Pipeline_Failed
 	}
 	s.stats = {}
+	s.profile = {}
 
 	chunk_cap := min(len(prompt), ex.max_batch)
 	if chunk_cap <= 0 {
@@ -301,48 +431,44 @@ lfm3_vk_dflash2_round :: proc(
 		max_nodes = min(max_nodes, len(out_tokens) - 1)
 	}
 	round_start := time.tick_now()
-	active_nodes := lfm3_dflash2_gov_choose(&s.governor, max_nodes) if max_nodes > 0 else 0
+	active_nodes := s.fixed_size ? max_nodes : lfm3_dflash2_gov_choose(&s.governor, max_nodes)
 	if active_nodes <= 0 {
-		capture := pos < s.drafter.max_seq &&
-			len(s.weights.cfg.target_layer_ids) > 0 &&
-			s.tree_state.accepted_taps_buf.handle != 0
-		if capture {
-			lfm3_vk_capture_prefill_taps(ex, s.weights.cfg.target_layer_ids, s.tree_state.accepted_taps_buf, 0, 1)
+		if pos < s.drafter.max_seq && len(s.weights.cfg.target_layer_ids) > 0 {
+			if s.plain_count == DFLASH2_PLAIN_TAPS || pos != s.plain_pos + s.plain_count {
+				if !lfm3_vk_dflash2_flush_plain(s) {
+					return 0, false, .Pipeline_Failed
+				}
+				s.plain_pos = pos
+			}
+			lfm3_vk_capture_prefill_taps(ex, s.weights.cfg.target_layer_ids, s.plain_taps, s.plain_count, DFLASH2_PLAIN_TAPS)
+			s.plain_count += 1
 		}
-		defer if capture {
-			lfm3_vk_capture_prefill_taps(ex, nil, {}, 0, 0)
-		}
-		logits, f_err := lfm3_vk_forward_batch(ex, []u32{u32(anchor_token)}, pos, true)
-		if f_err != .None {
-			return 0, false, f_err
-		}
-		if capture && !dflash2_vk_inject(&s.drafter, s.tree_state.accepted_taps_buf, pos, 1, wait = false) {
-			return 0, false, .Pipeline_Failed
-		}
+		defer lfm3_vk_capture_prefill_taps(ex, nil, {}, 0, 0)
+		logits := lfm3_vk_forward_batch(ex, []u32{u32(anchor_token)}, pos, true) or_return
 		next := lfm3_vk_dflash2_pick_token(logits, sampler, history)
-		if capture && dflash2_vk_wait_all(&s.drafter) != .None {
-			return 0, false, .Pipeline_Failed
-		}
 		if next < 0 {
 			return 0, false, .Invalid_Argument
 		}
+		elapsed := time.tick_since(round_start)
+		s.profile.plain_rounds += 1
+		s.profile.plain += elapsed
 		out_tokens[0] = next
 		hit_stop = lfm3_vk_is_stop_token(next, stop_ids)
-		if !hit_stop && max_nodes > 0 {
-			lfm3_dflash2_gov_record(&s.governor, 0, 1, f64(time.tick_since(round_start)))
+		if max_nodes > 0 {
+			lfm3_dflash2_gov_record(&s.governor, 0, nil, f64(elapsed))
 		}
 		spec_stats_record(&s.stats, 0, {committed_len = 1})
 		return 1, hit_stop, .None
 	}
 
+	if !lfm3_vk_dflash2_flush_plain(s) {
+		return 0, false, .Pipeline_Failed
+	}
 	if !dflash2_vk_draft(&s.drafter, anchor_token, pos, active_nodes, &s.tree) {
 		return 0, false, .Pipeline_Failed
 	}
-
-	res, v_err := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter)
-	if v_err != .None {
-		return 0, false, v_err
-	}
+	s.profile.draft += time.tick_since(round_start)
+	res := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter, &s.profile) or_return
 
 	accepted := res.accepted_count
 	written = res.accepted_count + 1
@@ -360,8 +486,10 @@ lfm3_vk_dflash2_round :: proc(
 	if !hit_stop {
 		out_tokens[res.accepted_count] = res.bonus_token
 		hit_stop = lfm3_vk_is_stop_token(res.bonus_token, stop_ids)
-		lfm3_dflash2_gov_record(&s.governor, active_nodes, written, f64(time.tick_since(round_start)))
 	}
+	lfm3_dflash2_gov_record(&s.governor, active_nodes, res.path_nodes[1:][:res.accepted_count], f64(time.tick_since(round_start)))
+	s.profile.draft_rounds += 1
+	s.profile.drafted_tokens += written
 
 	spec_stats_record(&s.stats, max(s.tree.count - 1, 0), {
 		accepted_count = accepted,

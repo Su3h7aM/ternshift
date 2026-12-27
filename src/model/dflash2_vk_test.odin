@@ -19,14 +19,26 @@ test_dflash2_vk_draft_slice_layers_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, dflash2_vk_draft_slice_layers(16), vk.MAX_LAYERS_PER_SUBMIT)
 }
 
-// dflash2_gov_run drives the governor for `rounds` rounds against fixed costs
-// and returns how many rounds each size ran.
+// dflash2_gov_run drives the governor for `rounds` rounds in which a tree of n
+// nodes yields `tokens[n]` tokens in `ms[n]`, and returns how many rounds each
+// size ran.
 @(private)
 dflash2_gov_run :: proc(g: ^LFM3_DFlash2_Governor, max_nodes, rounds: int, tokens, ms: [16]f64) -> (runs: [16]int) {
+	// Rows of one accepted path that holds `tokens[n] - 1` rows up to row n.
+	path: [16]i32
+	length, previous := 0, 0
+	for size in ([4]int{2, 4, 7, 15}) {
+		added := int(tokens[size] - tokens[previous])
+		for i in 0 ..< added {
+			path[length] = i32(size - added + 1 + i)
+			length += 1
+		}
+		previous = size
+	}
 	for _ in 0 ..< rounds {
 		nodes := lfm3_dflash2_gov_choose(g, max_nodes)
 		runs[nodes] += 1
-		lfm3_dflash2_gov_record(g, nodes, int(tokens[nodes]), ms[nodes]*1e6)
+		lfm3_dflash2_gov_record(g, nodes, path[:int(tokens[nodes]) - 1], ms[nodes]*1e6)
 	}
 	return
 }
@@ -48,7 +60,7 @@ test_lfm3_dflash2_governor_runs_the_fastest_size :: proc(t: ^testing.T) {
 
 	// Drafts pay again: the probes find it.
 	tokens = {0 = 1, 2 = 3, 4 = 5, 7 = 8, 15 = 9}
-	dflash2_gov_run(&g, 15, 1500, tokens, ms)
+	dflash2_gov_run(&g, 15, 600, tokens, ms)
 	runs = dflash2_gov_run(&g, 15, 400, tokens, ms)
 	testing.expectf(t, runs[7] > 350, "7 nodes are fastest again but ran %d of 400 rounds", runs[7])
 

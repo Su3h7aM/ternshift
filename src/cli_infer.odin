@@ -515,6 +515,7 @@ command_run :: proc(args: []string) {
 		}
 		dflash2_logits = make([]f32, session_vocab_size(session))
 		step := metrics_step_begin(session, .Prefill)
+		session.lfm_dflash2.fixed_size = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
 		vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, dflash2_logits), "DFlash2 prefill")
 		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
 		logits = dflash2_logits
@@ -680,6 +681,9 @@ command_run :: proc(args: []string) {
 		stats := session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
 		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
 			stats.accepted, stats.steps, stats.avg_tokens_per_step)
+		if session.lfm_dflash2 != nil && metrics.enabled {
+			fmt.eprintfln("DFlash2 stages: %s", model.lfm3_vk_dflash2_profile_summary(session.lfm_dflash2.profile))
+		}
 	} else if use_dflash {
 		fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", session.dflash.accepted, session.dflash.drafted,
 			100*f64(session.dflash.accepted)/f64(max(1, session.dflash.drafted)))

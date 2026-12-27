@@ -126,6 +126,7 @@ qwen4_dispatch_single :: proc(
 	push_size: u32,
 	groups_x: u32,
 	groups_y: u32 = 1,
+	groups_z: u32 = 1,
 ) -> bool {
 	command, command_err := cmd_begin(ctx)
 	if command_err != .None {
@@ -139,7 +140,7 @@ qwen4_dispatch_single :: proc(
 		return false
 	}
 	cmd_push_constants(&command, &pipeline.pipeline, push, push_size)
-	cmd_dispatch(&command, groups_x, groups_y)
+	cmd_dispatch(&command, groups_x, groups_y, groups_z)
 	if err := cmd_end_and_submit(&command); err != .None {
 		testing.expectf(t, false, "compute dispatch: %s", vk_error_string(err))
 		return false

@@ -1062,7 +1062,13 @@ export fn run_gemm_small_m(
 		x_k_base[w] = quant_decode::swizzle_k4(x_off + w, FMT);
 	}
 
-	workgroup for let block: u32 = 0; block < num_blocks; block += 1 {
+	// `wg.count.z` workgroups share a row tile. Each sums its own K range into
+	// its own copy of the output; `gemm_merge` adds the copies.
+	let splits = wg.count.z;
+	let first_block = num_blocks * wg.id.z / splits;
+	let end_block = num_blocks * (wg.id.z + 1) / splits;
+	let out_base = output_offset + wg.id.z * token_end + token_base;
+	workgroup for let block = first_block; block < end_block; block += 1 {
 		// Stage activations for this 256-element K-block into swizzled LDS.
 		let blk_x = x_load_base + block * 64;
 		quant_decode::stage_activations(tile_x, activations, blk_x, x_stride, tid, remaining,
@@ -1379,7 +1385,7 @@ export fn run_gemm_small_m(
 					const for let k: u32 = 0; k < 4; k += 1 {
 						let col = c4 * 4 + k;
 						if col < remaining {
-							output_data[(output_offset + token_base + col) * rows + out_row] =
+							output_data[(out_base + col) * rows + out_row] =
 								small_m_silu(g[k]) * u[k];
 						}
 					}
@@ -1399,7 +1405,7 @@ export fn run_gemm_small_m(
 						const for let k: u32 = 0; k < 4; k += 1 {
 							let col = c4 * 4 + k;
 							if col < remaining {
-								output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+								output_data[(out_base + col) * rows + out_row] = sum[k];
 							}
 						}
 					}
@@ -1444,7 +1450,7 @@ export fn run_gemm_small_m(
 				const for let k: u32 = 0; k < 4; k += 1 {
 					let col = sub * 4 + k;
 					if col < remaining {
-						output_data[(output_offset + token_base + col) * rows + out_row] =
+						output_data[(out_base + col) * rows + out_row] =
 							small_m_silu(gate_sum[k]) * up_sum[k];
 					}
 				}
@@ -1470,7 +1476,7 @@ export fn run_gemm_small_m(
 					const for let k: u32 = 0; k < 4; k += 1 {
 						let col = sub * 4 + k;
 						if col < remaining {
-							output_data[(output_offset + token_base + col) * rows + out_row] = sum[k];
+							output_data[(out_base + col) * rows + out_row] = sum[k];
 						}
 					}
 				}

@@ -1089,11 +1089,9 @@ qwen4_vk_hybrid_batch_gemm_dispatch_plan :: proc(
 	dense64: bool,
 	has_gemm8, has_gemm16: bool,
 ) -> (variant: Qwen4_Vk_Hybrid_Gemm_Variant, groups_x, groups_y: u32) {
-	if cols%256 == 0 && tokens >= 6 && tokens <= 8 && has_gemm8 {
-		return .Small8, u32(qwen4_vk_hybrid_batch_ceil(rows, 64)), 1
-	}
-	if cols%256 == 0 && tokens >= 9 && tokens <= 32 && has_gemm16 {
-		return .Small16, u32(qwen4_vk_hybrid_batch_ceil(rows, 64)), u32(qwen4_vk_hybrid_batch_ceil(tokens, 16))
+	if cols%256 == 0 && tokens >= 6 && tokens <= vk.GEMM_SMALL_MAX_TOKENS && (tokens <= 8 ? has_gemm8 : has_gemm16) {
+		x, y, _ := vk.gemm_small_plan(rows, cols, tokens, false)
+		return tokens <= 8 ? .Small8 : .Small16, x, y
 	}
 	return .Base,
 		u32(qwen4_vk_hybrid_batch_ceil(rows, qwen4_vk_hybrid_batch_gemm_row_tile(dense64))),
@@ -4701,14 +4699,9 @@ qwen4_vk_hybrid_batch_dispatch_shared_gate_up :: proc(
 	pipeline: ^vk.Compute_Pipeline
 	groups_x: u32
 	groups_y: u32
-	if tokens <= 8 {
-		pipeline = &batch.gemm8_gate_up_pipes[k]
-		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 32))
-		groups_y = 1
-	} else if tokens <= 32 {
-		pipeline = &batch.gemm16_gate_up_pipes[k]
-		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 32))
-		groups_y = u32(qwen4_vk_hybrid_batch_ceil(tokens, 16))
+	if tokens <= vk.GEMM_SMALL_MAX_TOKENS {
+		pipeline = tokens <= 8 ? &batch.gemm8_gate_up_pipes[k] : &batch.gemm16_gate_up_pipes[k]
+		groups_x, groups_y, _ = vk.gemm_small_plan(shared_ff, width, tokens, true)
 	} else {
 		pipeline = &batch.gemm_gate_up_pipes[k]
 		groups_x = u32(qwen4_vk_hybrid_batch_ceil(shared_ff, 64))

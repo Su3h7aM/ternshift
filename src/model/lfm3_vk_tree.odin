@@ -22,6 +22,7 @@ package model
 
 import "core:math"
 import "core:mem"
+import "core:time"
 import "vendor:vulkan"
 import vk "../vk"
 
@@ -29,6 +30,8 @@ LFM3_VK_TREE_ATTN_MAX_SPLITS :: 32
 LFM3_VK_TREE_ATTN_SPLIT_MIN_KEYS :: 512
 LFM3_VK_TREE_ATTN_SPLIT_TARGET_WGS :: 384
 LFM3_VK_TREE_ATTN_SPLIT_KEYS_PER_WG :: 256
+// Output copies the ShortConv stash holds, so in_proj can split its columns.
+LFM3_VK_TREE_BCX_COPIES :: 2
 LFM3_VK_TREE_ADAPTIVE_SPLIT_NS :: u64(150_000_000)
 LFM3_VK_TREE_ADAPTIVE_RECOVER_NS :: u64(50_000_000)
 
@@ -57,7 +60,7 @@ LFM3_Vk_Tree_State :: struct {
 	path_nodes_buf:         vk.Buffer, // [DFLASH2_MAX_BLOCK]i32
 
 	// Device-local buffers.
-	tree_bcx_buf:           vk.Buffer, // [num_conv_layers][max_rows * 3 * emb]f32 (aligned)
+	tree_bcx_buf:           vk.Buffer, // [num_conv_layers][BCX_COPIES * max_rows * 3 * emb]f32 (aligned)
 	tree_taps_buf:          vk.Buffer, // [max_rows][num_taps * emb]f32
 	accepted_taps_buf:      vk.Buffer, // [DFLASH2_MAX_BLOCK][num_taps * emb]f32
 	kv_compact_buf:         vk.Buffer, // [attn_layers][DFLASH2_MAX_BLOCK][k_row + v_row]
@@ -148,11 +151,9 @@ lfm3_vk_tree_attn_groups :: proc(params: vk.Attn_Gqa_Tree_Params, dim128: bool) 
 	heads := params.n_head
 	rows := u32(LFM3_VK_ATTN_PREFILL_TILE)
 	if dim128 {
-		if heads % (2 * params.n_head_kv) == 0 {
-			heads /= 2
-		} else {
-			rows *= 2
-		}
+		ganged: u32
+		ganged, rows = vk.attn_dim128_tile(params.n_head, params.n_head_kv, params.n_tokens)
+		heads /= ganged
 	}
 	return heads * ((params.n_tokens + rows - 1) / rows)
 }
@@ -391,7 +392,7 @@ lfm3_vk_tree_init :: proc(
 		if state.conv_bcx_offsets == nil {
 			return {}, .Out_Of_Memory
 		}
-		bcx_row_bytes := u64(max_rows * 3 * emb) * u64(size_of(f32))
+		bcx_row_bytes := u64(LFM3_VK_TREE_BCX_COPIES * max_rows * 3 * emb) * u64(size_of(f32))
 		align := max(ex.binding_alignment, 16)
 		cursor := u64(0)
 		for conv_idx in 0 ..< conv_count {
@@ -465,7 +466,7 @@ lfm3_vk_tree_init :: proc(
 
 	acts := &ex.acts
 	g := lfm3_vk_gpu_slice
-	bcx_slice_bytes := u64(max_rows * 3 * emb) * u64(size_of(f32))
+	bcx_slice_bytes := u64(LFM3_VK_TREE_BCX_COPIES * max_rows * 3 * emb) * u64(size_of(f32))
 	for layer_index in 0 ..< cfg.block_count {
 		layer := &ex.layers[layer_index]
 		switch layer.kind {
@@ -661,6 +662,9 @@ lfm3_vk_tree_finish_argmax :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State
 	return i32(best_index)
 }
 
+// lfm3_vk_tree_dispatch_matmul records one matmul of the tree pass. `output_tokens`
+// is the token capacity of the bound output, which bounds how far a small GEMM
+// may split; end each group with lfm3_vk_matmul_barrier.
 @(private)
 lfm3_vk_tree_dispatch_matmul :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -669,6 +673,7 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 	gemv_set, gemm_set: vulkan.DescriptorSet,
 	weight: Gpu_Tensor,
 	tokens: int,
+	output_tokens: int,
 ) {
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no LFM3 kernel")
@@ -695,7 +700,7 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 			return
 		}
 	}
-	lfm3_vk_dispatch_matmul(ex, command, gemv_set, gemm_set, weight, tokens)
+	lfm3_vk_dispatch_matmul(ex, command, gemv_set, gemm_set, weight, tokens, split_room = output_tokens / tokens)
 }
 
 @(private)
@@ -729,8 +734,8 @@ lfm3_vk_tree_record_slice :: proc(
 		switch layer.kind {
 		case .ShortConv:
 			// in_proj writes directly into s.tree_bcx_buf[conv_bcx_offsets[conv_idx]].
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_in_proj_tree[layer_index], s.ds_in_proj_tree[layer_index], layer.shortconv_in_proj, m)
-			vk.cmd_barrier_compute(command)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_in_proj_tree[layer_index], s.ds_in_proj_tree[layer_index], layer.shortconv_in_proj, m, LFM3_VK_TREE_BCX_COPIES * s.max_rows)
+			lfm3_vk_matmul_barrier(ex, command)
 
 			conv_params := vk.Shortconv_Tree_Params {
 				n_tokens = u32(m),
@@ -743,15 +748,15 @@ lfm3_vk_tree_record_slice :: proc(
 			vk.cmd_dispatch(command, u32((emb + 63) / 64), u32(m), 1)
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, m)
-			vk.cmd_barrier_compute(command)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, m, ex.max_batch)
+			lfm3_vk_matmul_barrier(ex, command)
 
 		case .Full_Attn, .SWA_Attn:
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, m)
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, m)
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, m)
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, m)
-			vk.cmd_barrier_compute(command)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, m, ex.max_batch)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, m, ex.max_batch)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, m, ex.max_batch)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_gate_g, layer.ds_gate_m, layer.attn_gate, m, ex.max_batch)
+			lfm3_vk_matmul_barrier(ex, command)
 
 			qk_params := vk.Qk_Norm_Rope_Tree_Params {
 				n_tokens     = u32(m),
@@ -816,8 +821,8 @@ lfm3_vk_tree_record_slice :: proc(
 			}
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m)
-			vk.cmd_barrier_compute(command)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, m, ex.max_batch)
+			lfm3_vk_matmul_barrier(ex, command)
 		}
 
 		lfm3_vk_dispatch_res_norm(ex, command, layer.ds_res_mid, m, layer.has_post_attention_norm, true)
@@ -838,15 +843,15 @@ lfm3_vk_tree_record_slice :: proc(
 		} else if lfm3_vk_dispatch_gemm_gate_up(ex, command, layer, m) {
 			// Fused small-M gate + up + SwiGLU directly into acts.buf.
 		} else {
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, m)
-			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, m)
-			vk.cmd_barrier_compute(command)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_gate_g, layer.ds_ffn_gate_m, layer.ffn_gate, m, ex.max_batch)
+			lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_up_g, layer.ds_ffn_up_m, layer.ffn_up, m, ex.max_batch)
+			lfm3_vk_matmul_barrier(ex, command)
 			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, m * ff)
 		}
 		vk.cmd_barrier_compute(command)
 
-		lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, m)
-		vk.cmd_barrier_compute(command)
+		lfm3_vk_tree_dispatch_matmul(ex, s, command, layer.ds_ffn_down_g, layer.ds_ffn_down_m, layer.ffn_down, m, ex.max_batch)
+		lfm3_vk_matmul_barrier(ex, command)
 
 		lfm3_vk_dispatch_res_norm(
 			ex,
@@ -872,7 +877,7 @@ lfm3_vk_tree_record_slice :: proc(
 
 	lfm3_vk_dispatch_norm(ex, command, s.ds_final_norm, m)
 	vk.cmd_barrier_compute(command)
-	lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_lm_head, s.ds_lm_head, ex.output, m)
+	lfm3_vk_tree_dispatch_matmul(ex, s, command, s.ds_lm_head, s.ds_lm_head, ex.output, m, s.max_rows)
 	if readback_logits {
 		to_transfer := vulkan.MemoryBarrier {
 			sType         = .MEMORY_BARRIER,
@@ -1208,7 +1213,7 @@ lfm3_vk_tree_commit :: proc(
 // lfm3_vk_tree_verify_and_commit verifies `tree` against the target model at
 // starting position `pos`, runs greedy or sampled tree verification, commits
 // the accepted ShortConv state, KV rows, and target taps, and returns the
-// accepted path plus bonus token.
+// accepted path plus bonus token. The time of each stage is added to `profile`.
 lfm3_vk_tree_verify_and_commit :: proc(
 	ex: ^LFM3_Vk_Executor,
 	s: ^LFM3_Vk_Tree_State,
@@ -1217,6 +1222,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
 	inject_drafter: ^DFlash2_Vk_Engine = nil,
+	profile: ^LFM3_Vk_DFlash2_Profile = nil,
 ) -> (
 	res: DFlash2_Verify_Result,
 	err: LFM3_Vk_Error,
@@ -1263,6 +1269,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 		meta[i] = {u32(anc), u32(anc >> 32), d, 0}
 	}
 
+	verify_start := time.tick_now()
 	// Execute trunk + head in sliced, double-buffered submissions so GPU work stays short.
 	ex.prefill_timing[0].duration = {}
 	ex.prefill_timing[1].duration = {}
@@ -1302,6 +1309,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	lfm3_vk_tree_observe_slice(s, max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns))
 	ex.active_slot = slot
 
+	sample_start := time.tick_now()
 	// Verify draft tree against target predictions.
 	if sampling {
 		vocab := cfg.vocab_size
@@ -1318,7 +1326,13 @@ lfm3_vk_tree_verify_and_commit :: proc(
 		res = dflash2_verify_tree_greedy(tree, argmax[:m])
 	}
 
+	commit_start := time.tick_now()
 	// Commit accepted ShortConv state, KV rows, and target taps (plus optional fused inject).
 	lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
+	if profile != nil {
+		profile.verify += time.tick_diff(verify_start, sample_start)
+		profile.sample += time.tick_diff(sample_start, commit_start)
+		profile.commit += time.tick_since(commit_start)
+	}
 	return res, .None
 }

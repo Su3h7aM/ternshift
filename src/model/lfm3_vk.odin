@@ -520,6 +520,7 @@ LFM3_Vk_Pipelines :: struct {
 	gemm16:         [tensor.DType]vk.Compute_Pipeline,
 	gemm8_gate_up:  [tensor.DType]vk.Compute_Pipeline,
 	gemm16_gate_up: [tensor.DType]vk.Compute_Pipeline,
+	gemm_merge:     vk.Compute_Pipeline,
 	gemm_gate_up:   [tensor.DType]vk.Compute_Pipeline,
 	lora_a:         [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
 	lora_b:       [vk.LORA_DELTA_FORMAT_COUNT]vk.Compute_Pipeline,
@@ -810,6 +811,9 @@ LFM3_Vk_Executor :: struct {
 	// references.
 	recorded_verify_width: int,
 	recorded_spec_owner:   ^LFM3_Vk_Spec_State,
+	// K-split matmuls recorded since the last lfm3_vk_matmul_barrier.
+	gemm_merges:           [8]Lfm3_Vk_Gemm_Merge,
+	gemm_merge_count:      int,
 	recording_slot:  int,
 	submission_failed: bool,
 	prefill_budgets: [2]vk.Submit_Budget,
@@ -1365,6 +1369,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		for &pipeline in pipes.gemm64 {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gemm_merge)
 		for &pipeline in pipes.gemm8 {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		}
@@ -1583,6 +1588,7 @@ lfm3_vk_create_pipelines :: proc(ex: ^LFM3_Vk_Executor, weights: ^LFM3_Weights) 
 		lfm3_vk_load_pipeline(ex, gemm16_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm16_gate_up[dtype], allow_device_fallback = true) or_return
 		lfm3_vk_load_pipeline(ex, gemm_gu, 4, size_of(vk.Gemm_Params), &pipes.gemm_gate_up[dtype], allow_device_fallback = true) or_return
 	}
+	lfm3_vk_load_pipeline(ex, "gemm_merge.spv", 3, size_of(vk.Gemm_Params), &pipes.gemm_merge) or_return
 	lfm3_vk_load_pipeline(ex, "norm_rms.spv", 4, size_of(Lfm3_Vk_Rms_Params), &pipes.rms_norm) or_return
 	lfm3_vk_load_pipeline(ex, "swiglu.spv", 3, size_of(Lfm3_Vk_Count_Params), &pipes.swiglu) or_return
 	lfm3_vk_load_pipeline(ex, "norm_residual.spv", 6, size_of(Lfm3_Vk_Res_Params), &pipes.res_norm) or_return
@@ -3117,6 +3123,10 @@ lfm3_vk_dispatch_conv :: proc(
 // `gemv_split_set` is the optional K-split descriptor set of the same matrix; when
 // it is present and the shape is short enough to leave the device under-filled,
 // the decode path takes the four-wave K-split kernel instead.
+//
+// `split_room` above 1 lets a small batch split its columns over that many copies
+// of the output (see `vk.gemm_small_plan`). The caller must then end the group
+// with `lfm3_vk_matmul_barrier` in place of a plain barrier.
 @(private)
 lfm3_vk_dispatch_matmul :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -3125,6 +3135,7 @@ lfm3_vk_dispatch_matmul :: proc(
 	weight: Gpu_Tensor,
 	tokens: int,
 	gemv_split_set: vulkan.DescriptorSet = 0,
+	split_room := 1,
 ) {
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no LFM3 kernel")
@@ -3153,14 +3164,11 @@ lfm3_vk_dispatch_matmul :: proc(
 		tokens = u32(tokens),
 	}
 	groups_x, groups_y := lfm3_vk_gemm_groups(weight.rows, tokens)
-	if weight.cols % 256 == 0 && tokens >= 2 && tokens <= 8 && ex.pipes.gemm8[kernel].pipeline != 0 {
-		pipeline = &ex.pipes.gemm8[kernel]
-		groups_x = u32((weight.rows + 63) / 64)
-		groups_y = 1
-	} else if weight.cols % 256 == 0 && tokens >= 9 && tokens <= 32 && ex.pipes.gemm16[kernel].pipeline != 0 {
-		pipeline = &ex.pipes.gemm16[kernel]
-		groups_x = u32((weight.rows + 63) / 64)
-		groups_y = u32((tokens + 15) / 16)
+	splits := u32(1)
+	small := tokens <= 8 ? &ex.pipes.gemm8[kernel] : &ex.pipes.gemm16[kernel]
+	if weight.cols % 256 == 0 && tokens <= vk.GEMM_SMALL_MAX_TOKENS && small.pipeline != 0 {
+		pipeline = small
+		groups_x, groups_y, splits = vk.gemm_small_plan(weight.rows, weight.cols, tokens, false, split_room)
 	} else if ex.decision_pass && ex.pipes.gemm64[kernel].pipeline != 0 &&
 	          u64(groups_x) * u64(groups_y) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
 		pipeline = &ex.pipes.gemm64[kernel]
@@ -3169,7 +3177,38 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, gemm_set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * weight.bytes)
+	vk.cmd_dispatch(command, groups_x, groups_y, splits, read_bytes = u64(groups_y) * weight.bytes)
+	if splits > 1 {
+		ensure(ex.gemm_merge_count < len(ex.gemm_merges), "too many K-split matmuls before a barrier")
+		params.row_id_base = splits
+		ex.gemm_merges[ex.gemm_merge_count] = {gemm_set, params}
+		ex.gemm_merge_count += 1
+	}
+}
+
+// Lfm3_Vk_Gemm_Merge is a K-split GEMM whose partial outputs still need adding.
+Lfm3_Vk_Gemm_Merge :: struct {
+	set:    vulkan.DescriptorSet,
+	params: vk.Gemm_Params,
+}
+
+// lfm3_vk_matmul_barrier ends a group of matmuls: a compute barrier, plus the
+// merges of the K-split ones and a second barrier when there are any.
+@(private)
+lfm3_vk_matmul_barrier :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
+	vk.cmd_barrier_compute(command)
+	if ex.gemm_merge_count == 0 {
+		return
+	}
+	vk.cmd_bind_pipeline(command, &ex.pipes.gemm_merge)
+	for &merge in ex.gemm_merges[:ex.gemm_merge_count] {
+		lfm3_vk_bind_set(command, merge.set)
+		vk.cmd_push_constants(command, &ex.pipes.gemm_merge, &merge.params, size_of(merge.params))
+		count := merge.params.rows * merge.params.tokens
+		vk.cmd_dispatch(command, (count + vk.GEMM_MERGE_VALUES - 1) / vk.GEMM_MERGE_VALUES)
+	}
+	ex.gemm_merge_count = 0
+	vk.cmd_barrier_compute(command)
 }
 
 // lfm3_vk_small_m_prefers_gemm reports whether 2..8 rows of `weight` run on the
@@ -3204,14 +3243,9 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 	pipeline: ^vk.Compute_Pipeline
 	groups_x: u32
 	groups_y: u32
-	if tokens <= 8 {
-		pipeline = &ex.pipes.gemm8_gate_up[kernel]
-		groups_x = u32((layer.ffn_gate.rows + 31) / 32)
-		groups_y = 1
-	} else if tokens <= 32 {
-		pipeline = &ex.pipes.gemm16_gate_up[kernel]
-		groups_x = u32((layer.ffn_gate.rows + 31) / 32)
-		groups_y = u32((tokens + 15) / 16)
+	if tokens <= vk.GEMM_SMALL_MAX_TOKENS {
+		pipeline = tokens <= 8 ? &ex.pipes.gemm8_gate_up[kernel] : &ex.pipes.gemm16_gate_up[kernel]
+		groups_x, groups_y, _ = vk.gemm_small_plan(layer.ffn_gate.rows, layer.ffn_gate.cols, tokens, true)
 	} else {
 		pipeline = &ex.pipes.gemm_gate_up[kernel]
 		groups_x = u32((layer.ffn_gate.rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
@@ -3661,8 +3695,8 @@ lfm3_vk_attn_prefill_ok :: proc(ex: ^LFM3_Vk_Executor, cfg: ^LFM3_Config) -> boo
 	)
 }
 
-// Dim128 owns 64 queries. Pair adjacent heads only when every pair
-// shares a KV head, otherwise take two consecutive tiles of one head.
+// lfm3_vk_attn_prefill_groups counts the workgroups of a batched attention
+// dispatch; see vk.attn_dim128_tile for the 128-wide kernels.
 @(private)
 lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params, dim128 := false) -> u32 {
 	heads := params.n_head
@@ -3673,11 +3707,9 @@ lfm3_vk_attn_prefill_groups :: proc(params: Lfm3_Vk_Attn_Params, dim128 := false
 		params.kv_type_v == u32(quant.KV_Cache_Type.F16)
 	)
 	if use_dim128 {
-		if heads % (2 * params.n_head_kv) == 0 {
-			heads /= 2
-		} else {
-			rows *= 2
-		}
+		ganged: u32
+		ganged, rows = vk.attn_dim128_tile(params.n_head, params.n_head_kv, params.n_tokens)
+		heads /= ganged
 	}
 	return heads * ((params.n_tokens + rows - 1) / rows)
 }

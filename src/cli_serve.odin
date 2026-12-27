@@ -1797,7 +1797,7 @@ serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: string) {
 		if err = serve_reset(session); err != "" {
 			return
 		}
-		if session.lfm_dflash2 != nil && !model.dflash2_vk_reset(&session.lfm_dflash2.drafter) {
+		if session.lfm_dflash2 != nil && !model.lfm3_vk_dflash2_reset(session.lfm_dflash2) {
 			return "DFlash2 reset failed"
 		}
 		_, err = serve_prefill_tokens(session, history, 0, false)

@@ -197,6 +197,24 @@ create_qk_norm_rope_tree_pipeline :: proc(
 	)
 }
 
+// attn_dim128_tile returns how the 128-wide attention prefill kernels fill the 64
+// query slots of a workgroup: `heads` query heads that share one KV head, `rows`
+// tokens each. Short batches gang more heads instead of leaving slots empty.
+// Dispatch `(n_head / heads) * ceil(n_tokens / rows)` workgroups.
+attn_dim128_tile :: proc(n_head, n_head_kv, n_tokens: u32) -> (heads, rows: u32) {
+	heads = 1
+	if n_head % (2 * n_head_kv) == 0 {
+		heads = 2
+	}
+	if n_tokens <= 16 && n_head % (4 * n_head_kv) == 0 {
+		heads = 4
+	}
+	if n_tokens <= 8 && n_head % (8 * n_head_kv) == 0 {
+		heads = 8
+	}
+	return heads, 64 / heads
+}
+
 create_attn_gqa_prefill_tree_pipeline :: proc(
 	ctx: ^Compute_Context,
 	dim128 := false,

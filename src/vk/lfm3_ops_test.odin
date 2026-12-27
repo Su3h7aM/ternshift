@@ -885,11 +885,8 @@ lfm3_run_attention :: proc(
 		bindings = 5
 		groups = u32(((n_tokens + 31) / 32) * n_head)
 		if prefill_shader == "attn_gqa_prefill_dim128.spv" || prefill_shader == "attn_gqa_prefill_dim128_portable.spv" {
-			if n_head % (2 * n_head_kv) == 0 {
-				groups /= 2
-			} else {
-				groups = u32(((n_tokens + 63) / 64) * n_head)
-			}
+			heads, rows := attn_dim128_tile(u32(n_head), u32(n_head_kv), u32(n_tokens))
+			groups = u32(n_head) / heads * ((u32(n_tokens) + rows - 1) / rows)
 		}
 	}
 	gpu, ok := lfm3_gpu_begin(t, shader_name, bindings, push_size)
@@ -1032,6 +1029,11 @@ lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 	lfm3_run_attention(t, 65, 247, 17, 1, .F16, .F16, 0x3109, shaders[1], 128, 16, 4)
 	lfm3_run_attention(t, 33, 247, 17, 1, .F16, .F16, 0x3110, "attn_gqa_prefill_dim128_portable.spv")
 	lfm3_run_attention(t, 512, 0, 0, 1, .F16, .F16, 0x3111, shaders[1])
+	// Short batches gang four or eight heads of one KV head per workgroup.
+	lfm3_run_attention(t, 16, 247, 17, 1, .F16, .F16, 0x3112, shaders[1], 128, 16, 4)
+	lfm3_run_attention(t, 9, 47, 0, 1, .F16, .F16, 0x3113, shaders[1], 128, 8, 2)
+	lfm3_run_attention(t, 8, 247, 17, 1, .F16, .F16, 0x3114, shaders[1], 128, 16, 2)
+	lfm3_run_attention(t, 5, 247, 0, 1, .F16, .F16, 0x3115, "attn_gqa_prefill_dim128_portable.spv", 128, 16, 4)
 }
 
 // The typed prefill kernel reads every KV cache type, mixed K and V types and

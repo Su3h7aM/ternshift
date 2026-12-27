@@ -327,7 +327,9 @@ create_named_compute_pipeline :: proc(
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
 	shader := load_shader(name, ctx = ctx, extra_features = extra_features) or_return
 	defer destroy_shader(&shader)
-	return create_loaded_compute_pipeline(ctx, shader, bindings_count, push_const_size, push_descriptors)
+	pipeline = create_loaded_compute_pipeline(ctx, shader, bindings_count, push_const_size, push_descriptors) or_return
+	pipeline.profile_name = intern_name(name)
+	return pipeline, .None
 }
 
 @(private)

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 
 compile_lib gemm_core
+compile_kernel gemm_merge
+link_spv gemm_merge.spv "$SBC_DIR/gemm_merge.sbc"
 for format in "${QUANT_FORMATS[@]}"; do
   compile_quant_kernel gemm "$format"
 done

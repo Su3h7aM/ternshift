@@ -68,6 +68,9 @@ DFlash2_Vk_Engine :: struct {
 	gemm8, gemm16:    [tensor.DType]string,
 	gemm8_gate_up:    [tensor.DType]string,
 	gemm16_gate_up:   [tensor.DType]string,
+	// K-split projections recorded since the last dflash2_vk_matmul_barrier.
+	gemm_merges:      [8]DFlash2_Vk_Gemm_Merge,
+	gemm_merge_count: int,
 	gemv_m:           [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 	gemv_m_lds:       [tensor.DType][DFLASH_VK_GEMV_M_MAX + 1]string,
 
@@ -221,6 +224,7 @@ dflash2_vk_init :: proc(
 		{"norm_rms.spv", 4, 4},
 		{"qk_norm_rope.spv", 8, 12},
 		{"swiglu.spv", 3, 1},
+		{"gemm_merge.spv", 3, 5},
 	}) {
 		if _, err := dflash2_vk_pipeline(&eng, spec.name, spec.bindings, spec.words); err != .None {
 			return {}, false
@@ -456,9 +460,21 @@ dflash2_vk_draft_slice_layers :: proc(total_layers: int) -> int {
 	return vk.cmd_slice_layers(total_layers, vk.MAX_LAYERS_PER_SUBMIT, total_layers)
 }
 
-// dflash2_vk_draft runs one DFlash2 block pass over `[anchor_token, mask x 15]`
-// at positions `pos ..< pos + block_size`, reads back the 15 selector hidden
-// projections and full-vocab logits, and builds the top-scoring draft tree.
+// dflash2_vk_draft_rows is the number of block rows a draft of `pred_rows`
+// predictions runs: the smallest small-M GEMM width that holds them and the
+// anchor. A tree of n nodes never reads past prediction n. On LFM3-1.7B, 8 rows
+// accept as many tokens as the 16 the model was trained with (4.30 against 4.03
+// per round greedy, 3.91 against 3.70 at temperature 0.9 over three seeds) and
+// draft in 5.8 ms instead of 7.3 on an RX 580.
+@(private)
+dflash2_vk_draft_rows :: proc(block_size, pred_rows: int) -> int {
+	return pred_rows + 1 <= 8 ? min(block_size, 8) : block_size
+}
+
+// dflash2_vk_draft runs one DFlash2 block pass over `[anchor_token, mask, ...]`
+// at positions `pos ..< pos + rows` (see dflash2_vk_draft_rows), reads back the
+// selector hidden projections and top logits of up to `max_nodes` predictions,
+// and builds the top-scoring draft tree.
 dflash2_vk_draft :: proc(
 	eng: ^DFlash2_Vk_Engine,
 	anchor_token: i32,
@@ -472,8 +488,7 @@ dflash2_vk_draft :: proc(
 	cfg := &eng.weights.cfg
 	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length
-	block_size := cfg.block_size
-	pred_tokens := block_size - 1
+	pred_tokens := cfg.block_size - 1
 	if anchor_token < 0 || int(anchor_token) >= cfg.vocab_size {
 		return false
 	}
@@ -484,6 +499,7 @@ dflash2_vk_draft :: proc(
 		return false
 	}
 	pred_rows := min(pred_tokens, max_nodes)
+	block_size := dflash2_vk_draft_rows(cfg.block_size, pred_rows)
 	if pred_rows <= 0 {
 		empty: DFlash2_Lattice
 		dflash2_build_tree(&empty, anchor_token, nil, 0, out_tree)
@@ -518,10 +534,8 @@ dflash2_vk_draft :: proc(
 	f16 := u32(quant.KV_Cache_Type.F16)
 	attn_groups := cfg.head_count * ((block_size + 31) / 32)
 	if eng.attn_block_dim128 {
-		paired := cfg.head_count % (2 * cfg.head_count_kv) == 0
-		heads := paired ? cfg.head_count / 2 : cfg.head_count
-		rows := paired ? 32 : 64
-		attn_groups = heads * ((block_size + rows - 1) / rows)
+		ganged, rows := vk.attn_dim128_tile(u32(cfg.head_count), u32(cfg.head_count_kv), u32(block_size))
+		attn_groups = cfg.head_count / int(ganged) * ((block_size + int(rows) - 1) / int(rows))
 	}
 	visible := pos + block_size
 	attn_splits := 1
@@ -717,6 +731,9 @@ dflash2_vk_draft :: proc(
 	}
 
 	// 6. Copy hp to readback and reduce logits to per-chunk top-K + (max, sum_exp) on GPU.
+	if dflash2_vk_matmul_barrier(eng, &eng.command) != .None {
+		return false
+	}
 	dflash2_vk_barrier_compute_to_read_and_transfer(&eng.command)
 	k_eff := clamp(cfg.selector_top_k, 1, min(DFLASH2_MAX_TOP_K, cfg.vocab_size))
 	top16_groups := clamp((cfg.vocab_size + 255) / 256, 1, DFLASH2_TOP16_GROUPS)
@@ -1056,13 +1073,13 @@ dflash2_vk_alloc_state :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 		{&eng.mixed, DFLASH2_VK_INJECT_CHUNK * emb},
 		{&eng.mixed_norm, DFLASH2_VK_INJECT_CHUNK * emb},
 		{&eng.hidden, block_size * emb},
-		{&eng.x, block_size * emb},
+		{&eng.x, vk.GEMM_SMALL_MAX_SPLITS * block_size * emb},
 		{&eng.x_conv, block_size * emb},
 		{&eng.normed, pred_tokens * emb},
-		{&eng.kc, block_size * eng.conv_dim},
-		{&eng.query, block_size * q_dim},
-		{&eng.key, kv_scratch_tokens * kv_dim},
-		{&eng.value, kv_scratch_tokens * kv_dim},
+		{&eng.kc, vk.GEMM_SMALL_MAX_SPLITS * block_size * eng.conv_dim},
+		{&eng.query, vk.GEMM_SMALL_MAX_SPLITS * block_size * q_dim},
+		{&eng.key, vk.GEMM_SMALL_MAX_SPLITS * kv_scratch_tokens * kv_dim},
+		{&eng.value, vk.GEMM_SMALL_MAX_SPLITS * kv_scratch_tokens * kv_dim},
 		{&eng.attended, block_size * q_dim},
 		{&eng.gate, block_size * ff},
 		{&eng.up, block_size * ff},
@@ -1162,16 +1179,17 @@ dflash2_vk_dispatch_ranges_cmd :: proc(
 	groups: int,
 	rows := 1,
 	barrier := true,
+	splits := 1,
 ) -> vk.Vk_Error {
 	limits := eng.ctx.caps.max_compute_workgroup_count
-	if groups < 1 || rows < 1 || groups > int(limits[0]) || rows > int(limits[1]) {
+	if groups < 1 || rows < 1 || splits < 1 || groups > int(limits[0]) || rows > int(limits[1]) || splits > int(limits[2]) {
 		return .Device_Unsupported
 	}
 	set := vk.descriptor_arena_bind_ranges(eng.ctx, &eng.arena, pipeline, ranges) or_return
 	vk.cmd_bind_pipeline(cmd, pipeline)
 	lfm3_vk_bind_set(cmd, set)
 	vk.cmd_push_constants(cmd, pipeline, raw_data(params), u32(4 * len(params)))
-	vk.cmd_dispatch(cmd, u32(groups), u32(rows), 1)
+	vk.cmd_dispatch(cmd, u32(groups), u32(rows), u32(splits))
 	if barrier {
 		vk.cmd_barrier_compute(cmd)
 	}
@@ -1189,6 +1207,31 @@ dflash2_vk_dispatch_ranges :: proc(
 	barrier := true,
 ) -> vk.Vk_Error {
 	return dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, pipeline, ranges, params, groups, rows, barrier)
+}
+
+// DFlash2_Vk_Gemm_Merge is a K-split GEMM whose partial outputs still need adding.
+DFlash2_Vk_Gemm_Merge :: struct {
+	output: vk.Buffer_Range,
+	params: [5]u32,
+}
+
+// dflash2_vk_matmul_barrier ends a group of projections: a compute barrier, plus
+// the merges of the K-split ones and a second barrier when there are any.
+@(private)
+dflash2_vk_matmul_barrier :: proc(eng: ^DFlash2_Vk_Engine, cmd: ^vk.Command) -> vk.Vk_Error {
+	vk.cmd_barrier_compute(cmd)
+	if eng.gemm_merge_count == 0 {
+		return .None
+	}
+	defer eng.gemm_merge_count = 0
+	for &merge in eng.gemm_merges[:eng.gemm_merge_count] {
+		count := int(merge.params[0] * merge.params[2])
+		ranges := [3]vk.Buffer_Range{merge.output, merge.output, merge.output}
+		groups := (count + vk.GEMM_MERGE_VALUES - 1) / vk.GEMM_MERGE_VALUES
+		dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes["gemm_merge.spv"], ranges[:], merge.params[:], groups, barrier = false) or_return
+	}
+	vk.cmd_barrier_compute(cmd)
+	return .None
 }
 
 @(private)
@@ -1211,34 +1254,42 @@ dflash2_vk_project_raw_cmd :: proc(
 	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && eng.gemv_m[dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
 		params := [5]u32{u32(rows), u32(cols), u32(tokens), 0, 0}
-		if cols % 256 == 0 {
-			if tokens >= 6 && tokens <= 8 && eng.gemm8[dtype] != "" {
-				groups = u32((rows + 63) / 64)
-				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm8[dtype]], ranges[:], params[:], int(groups), 1, barrier = barrier)
+		small := tokens <= 8 ? eng.gemm8[dtype] : eng.gemm16[dtype]
+		if cols % 256 == 0 && tokens >= 6 && tokens <= vk.GEMM_SMALL_MAX_TOKENS && small != "" {
+			output_bytes := ranges[2].size
+			x, y, z := vk.gemm_small_plan(rows, cols, tokens, false, int(dst.size / output_bytes))
+			ranges[2].size = u64(z) * output_bytes
+			dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[small], ranges[:], params[:], int(x), int(y), barrier = false, splits = int(z)) or_return
+			if z > 1 {
+				params[3] = z
+				ensure(eng.gemm_merge_count < len(eng.gemm_merges), "too many K-split projections before a barrier")
+				eng.gemm_merges[eng.gemm_merge_count] = {{buffer = dst, offset = 0, size = u64(z) * output_bytes}, params}
+				eng.gemm_merge_count += 1
 			}
-			if tokens >= 9 && tokens <= 32 && eng.gemm16[dtype] != "" {
-				groups = u32((rows + 63) / 64)
-				tiles = u32((tokens + 15) / 16)
-				return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm16[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
-			}
+			return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 		}
 		if eng.gemm64[dtype] != "" && u64(groups) * u64(tiles) < LFM3_VK_GEMM_SMALL_MAX_GROUPS {
 			groups = u32((rows + LFM3_VK_GEMM_SMALL_ROWS - 1) / LFM3_VK_GEMM_SMALL_ROWS)
-			return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm64[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
+			dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm64[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = false) or_return
+			return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 		}
-		return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = barrier)
+		dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemm[dtype]], ranges[:], params[:], int(groups), int(tiles), barrier = false) or_return
+		return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 	}
 	plan, groups := lfm3_vk_dense_plan({dtype = dtype, rows = rows, cols = cols})
 	if tokens > 1 {
 		params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, u32(tokens), 0}
 		if cols % 256 == 0 && rows >= 1024 && eng.gemv_m_lds[dtype][tokens] != "" {
 			lds_groups := u32((rows + VK_GEMV_M_LDS_ROWS - 1) / VK_GEMV_M_LDS_ROWS)
-			return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m_lds[dtype][tokens]], ranges[:], params[:], int(lds_groups), barrier = barrier)
+			dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m_lds[dtype][tokens]], ranges[:], params[:], int(lds_groups), barrier = false) or_return
+			return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 		}
-		return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m[dtype][tokens]], ranges[:], params[:], int(groups), barrier = barrier)
+		dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv_m[dtype][tokens]], ranges[:], params[:], int(groups), barrier = false) or_return
+		return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 	}
 	params := [6]u32{u32(rows), u32(cols), 0, plan.lanes_per_row_log2, plan.reserved[0], 0}
-	return dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv[dtype]], ranges[:], params[:], int(groups), barrier = barrier)
+	dflash2_vk_dispatch_ranges_cmd(eng, cmd, &eng.pipes[eng.gemv[dtype]], ranges[:], params[:], int(groups), barrier = false) or_return
+	return barrier ? dflash2_vk_matmul_barrier(eng, cmd) : .None
 }
 
 @(private)
@@ -1318,15 +1369,7 @@ dflash2_vk_gate_up :: proc(
 		return false, .None
 	}
 	dtype := gate_view.dtype
-	key: string
-	groups_y: int
-	if tokens <= 8 {
-		key = eng.gemm8_gate_up[dtype]
-		groups_y = 1
-	} else {
-		key = eng.gemm16_gate_up[dtype]
-		groups_y = (tokens + 15) / 16
-	}
+	key := tokens <= 8 ? eng.gemm8_gate_up[dtype] : eng.gemm16_gate_up[dtype]
 	if key == "" {
 		return false, .None
 	}
@@ -1339,8 +1382,8 @@ dflash2_vk_gate_up :: proc(
 		{buffer = dst, offset = 0, size = u64(tokens * gate_view.rows) * size_of(f32)},
 	}
 	params := [5]u32{u32(gate_view.rows), u32(gate_view.cols), u32(tokens), 0, 0}
-	groups_x := (gate_view.rows + 31) / 32
-	err = dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, &eng.pipes[key], ranges[:], params[:], groups_x, groups_y, barrier = barrier)
+	groups_x, groups_y, _ := vk.gemm_small_plan(gate_view.rows, gate_view.cols, tokens, true)
+	err = dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, &eng.pipes[key], ranges[:], params[:], int(groups_x), int(groups_y), barrier = barrier)
 	return true, err
 }
 
