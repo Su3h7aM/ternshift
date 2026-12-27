@@ -375,7 +375,7 @@ fn load_k_slice(weights: &storage [array; _]u32, block: u32, sub: u32, const FMT
 		};
 	} else {
 		let word = block >> 2;
-		let scales = quant_decode::decode_aligned_k_scales(quant_decode::load_u32x4(weights, word), sub >> 1);
+		let scales = quant_decode::decode_k_scales(quant_decode::load_u32x4(weights, word), sub >> 1);
 		const if FMT == .Q5_K {
 			return KSlice {
 				.packed = quant_decode::load_u32x4(weights, word + (3 + sub) * 4),
@@ -791,21 +791,6 @@ export fn strip_multi_k(
 // column: column `c` occupies `tile[c * 64 ..< c * 64 + 64]`.
 export const LDS_TILE: u32 = MAX_COLUMNS * 64;
 
-fn stage_lds_block(
-	tile: &workgroup [array; LDS_TILE]f32x4, x: &storage [array; _]f32x4,
-	x_base: u32, x_stride: u32, block: u32, lane: u32, columns: u32, const COLS: u32,
-) {
-	const if COLS == 0 {
-		for let column: u32 = 0; column < columns; column += 1 {
-			tile[column * 64 + lane] = x[x_base + column * x_stride + block * 64 + lane];
-		}
-	} else {
-		const for let column: u32 = 0; column < COLS; column += 1 {
-			tile[column * 64 + lane] = x[x_base + column * x_stride + block * 64 + lane];
-		}
-	}
-}
-
 fn lds_fold_k(
 	w: [array; 4]quant_decode::KWord, tile: &workgroup [array; LDS_TILE]f32x4,
 	index: u32, high: u32, acc: f32x4, const ROWS: u32,
@@ -878,7 +863,7 @@ export fn strip_multi_lds(
 	let x_stride = k >> 2;
 	let sub = lane & 7;
 	workgroup for let block: u32 = 0; block < (k >> 8); block += 1 {
-		stage_lds_block(&tile, x, x_base, x_stride, block, lane, columns, COLS);
+		quant_decode::stage_activations(&tile, x, x_base + block * 64, x_stride, lane, columns, FMT, COLS, 64, false);
 		subgroups::wg_barrier();
 		const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K {
 			let offset = block * BLOCK_BYTES;
@@ -1044,12 +1029,9 @@ export fn strip_multi_lds(
 						pairs[row] = quant_decode::decode_grid_fragment(weights, units[row], sub, grid, fragment, FMT);
 					}
 				}
-				let base = sub * 8 + fragment * 2;
-				let gap: u32 = 1;
-				const if FMT == .Q4_0 || FMT == .Q4_1 || FMT == .Q5_0 || FMT == .Q5_1 || FMT == .IQ4_NL {
-					base = sub * 8 + fragment;
-					gap = 4;
-				}
+				let offsets = quant_decode::fragment_offsets(fragment, FMT);
+				let base = sub * 8 + offsets.x;
+				let gap = offsets.y - offsets.x;
 				const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
 					let index = column * 64 + base;
 					const if COLS == 0 {
@@ -1406,12 +1388,9 @@ export fn strip_multi_grid(
 			pairs[1] = quant_decode::decode_grid_fragment(weights, h1, sub, grid, fragment, FMT);
 			pairs[2] = quant_decode::decode_grid_fragment(weights, h2, sub, grid, fragment, FMT);
 			pairs[3] = quant_decode::decode_grid_fragment(weights, h3, sub, grid, fragment, FMT);
-			let base = x_base + unit * 8 + fragment * 2;
-			let gap: u32 = 1;
-			const if FMT == .Q4_0 || FMT == .Q4_1 || FMT == .Q5_0 || FMT == .Q5_1 || FMT == .IQ4_NL {
-				base = x_base + unit * 8 + fragment;
-				gap = 4;
-			}
+			let offsets = quant_decode::fragment_offsets(fragment, FMT);
+			let base = x_base + unit * 8 + offsets.x;
+			let gap = offsets.y - offsets.x;
 			const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
 				let offset = base + column * x_stride;
 				const if COLS == 0 {

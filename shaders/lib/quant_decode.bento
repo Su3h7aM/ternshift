@@ -311,56 +311,6 @@ export struct KScales {
 	nbias_high: f32x4,
 }
 
-fn scale_pair(scales: u32x3, index: u32) -> u32 {
-	let word = index < 4 ? scales.x : (index < 8 ? scales.y : scales.z);
-	return (word >> ((index & 3) * 8)) & 0xffff;
-}
-
-// Decode Q4_K / Q5_K superblock scale and min pairs for chunk 0..3 as scalars
-// (4 VGPRs instead of 16 VGPRs for KScales).
-export fn decode_k_scales_scalar(header: u32x4, chunk: u32) -> KScalesScalar {
-	let group = chunk * 2;
-	let dm = std::unpack_half2x16(header.x);
-	let scales = u32x3 { header.y, header.z, header.w };
-	let low_pair = scale_pair(scales, chunk < 2 ? group : group + 4);
-	let min_pair = scale_pair(scales, group + 4);
-
-	let sc_low: u32 = 0;
-	let sc_high: u32 = 0;
-	let mn_low: u32 = 0;
-	let mn_high: u32 = 0;
-	if chunk < 2 {
-		sc_low = low_pair & 0x3f;
-		sc_high = (low_pair >> 8) & 0x3f;
-		mn_low = min_pair & 0x3f;
-		mn_high = (min_pair >> 8) & 0x3f;
-	} else {
-		let scale_top = scale_pair(scales, group - 4);
-		let min_top = scale_pair(scales, group);
-		sc_low = (low_pair & 0x0f) | ((scale_top & 0xc0) >> 2);
-		sc_high = ((low_pair >> 8) & 0x0f) | (((scale_top >> 8) & 0xc0) >> 2);
-		mn_low = ((min_pair >> 4) & 0x0f) | ((min_top & 0xc0) >> 2);
-		mn_high = (((min_pair >> 8) >> 4) & 0x0f) | (((min_top >> 8) & 0xc0) >> 2);
-	}
-	return KScalesScalar {
-		.sl = dm.x * (sc_low as f32),
-		.sh = dm.x * (sc_high as f32),
-		.nl = -(dm.y * (mn_low as f32)),
-		.nh = -(dm.y * (mn_high as f32)),
-	};
-}
-
-// Decode Q4_K / Q5_K superblock scale and min pairs for chunk 0..3.
-export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
-	let s = decode_k_scales_scalar(header, chunk);
-	return KScales {
-		.scale_low  = f32x4 { s.sl, s.sl, s.sl, s.sl },
-		.scale_high = f32x4 { s.sh, s.sh, s.sh, s.sh },
-		.nbias_low  = f32x4 { s.nl, s.nl, s.nl, s.nl },
-		.nbias_high = f32x4 { s.nh, s.nh, s.nh, s.nh },
-	};
-}
-
 export struct KScalesScalar {
 	sl: f32,
 	sh: f32,
@@ -384,7 +334,7 @@ export fn decode_aligned_k_scales_scalar(header: u32x4, chunk: u32) -> KScalesSc
 	};
 }
 
-export fn decode_aligned_k_scales(header: u32x4, chunk: u32) -> KScales {
+export fn decode_k_scales(header: u32x4, chunk: u32) -> KScales {
 	let s = decode_aligned_k_scales_scalar(header, chunk);
 	return KScales {
 		.scale_low  = f32x4 { s.sl, s.sl, s.sl, s.sl },
@@ -474,15 +424,15 @@ export fn slice_xbase_q6(slice: u32) -> u32 {
 	return (slice >> 3) * 64 + (vec_in_block >> 2) * 32 + (vec_in_block & 3) * 4;
 }
 
+export fn accumulate4(weight: f32x4, activation: f32x4, acc: f32) -> f32 {
+	let sum = std::fma(weight.x, activation.x, acc);
+	sum = std::fma(weight.y, activation.y, sum);
+	sum = std::fma(weight.z, activation.z, sum);
+	return std::fma(weight.w, activation.w, sum);
+}
+
 export fn accumulate_k_word_scalar(word: KWord, xlow: f32x4, xhigh: f32x4, acc: f32) -> f32 {
-	let a = std::fma(word.low.x, xlow.x, acc);
-	a = std::fma(word.low.y, xlow.y, a);
-	a = std::fma(word.low.z, xlow.z, a);
-	a = std::fma(word.low.w, xlow.w, a);
-	a = std::fma(word.high.x, xhigh.x, a);
-	a = std::fma(word.high.y, xhigh.y, a);
-	a = std::fma(word.high.z, xhigh.z, a);
-	return std::fma(word.high.w, xhigh.w, a);
+	return accumulate4(word.high, xhigh, accumulate4(word.low, xlow, acc));
 }
 
 export fn accumulate_k_word_vec4(word: KWord, xlow: f32x4, xhigh: f32x4, acc: f32x4) -> f32x4 {
@@ -1235,16 +1185,14 @@ export fn dot_q4_0_32(
 	x: [array; 8]f32x4,
 	acc: f32,
 ) -> f32 {
-	let d = std::unpack_half2x16(read_u16_even(weights, block_byte)).x;
-	let word = (block_byte + 2) >> 2;
-	let shift = ((block_byte + 2) & 2) * 8;
+	let blk = load_nibble_block(weights, block_byte);
 	let s: f32 = 0.0;
 	const for let w: u32 = 0; w < 4; w += 1 {
-		let packed = funnel_u32(weights[word + w], weights[word + w + (shift >> 4)], shift);
+		let packed = blk.q[w];
 		s += std::dot(q4_0_value4(packed & 0x0f0f0f0f), x[w]);
 		s += std::dot(q4_0_value4((packed >> 4) & 0x0f0f0f0f), x[w + 4]);
 	}
-	return std::fma(d, s, acc);
+	return std::fma(blk.d, s, acc);
 }
 
 export fn dot_q4_1_32(
@@ -1326,13 +1274,11 @@ export fn stage_q4_0_32(
 	weights: &storage [array; _]u32,
 	block_byte: u32,
 ) {
-	let d = std::unpack_half2x16(read_u16_even(weights, block_byte)).x;
-	let word = (block_byte + 2) >> 2;
-	let shift = ((block_byte + 2) & 2) * 8;
+	let blk = load_nibble_block(weights, block_byte);
 	const for let w: u32 = 0; w < 4; w += 1 {
-		let packed = funnel_u32(weights[word + w], weights[word + w + (shift >> 4)], shift);
-		let lo = q4_0_value4(packed & 0x0f0f0f0f) * d;
-		let hi = q4_0_value4((packed >> 4) & 0x0f0f0f0f) * d;
+		let packed = blk.q[w];
+		let lo = q4_0_value4(packed & 0x0f0f0f0f) * blk.d;
+		let hi = q4_0_value4((packed >> 4) & 0x0f0f0f0f) * blk.d;
 		tile[slot + w * 2] = lo.xy;
 		tile[slot + w * 2 + 1] = lo.zw;
 		tile[slot + 8 + w * 2] = hi.xy;
@@ -2659,13 +2605,13 @@ fn unpack_iq4_nl_word(q: u32, grid: &workgroup [array; const N]u32) -> Pair4 {
 	}
 }
 
-struct Iq4NlBlock {
+struct NibbleBlock {
 	d: f32,
 	q: u32x4,
 }
 
-// Load an 18-byte, 2-byte-aligned IQ4_NL block in five word loads, no branch.
-fn load_iq4_nl_block(weights: &storage [array; _]u32, bbase: u32) -> Iq4NlBlock {
+// Load an 18-byte, 2-byte-aligned Q4_0 or IQ4_NL block in five word loads.
+fn load_nibble_block(weights: &storage [array; _]u32, bbase: u32) -> NibbleBlock {
 	let word = bbase >> 2;
 	let shift = (bbase & 2) * 8;
 	let w0 = weights[word];
@@ -2677,7 +2623,7 @@ fn load_iq4_nl_block(weights: &storage [array; _]u32, bbase: u32) -> Iq4NlBlock 
 	let qs = shift == 0
 		? u32x4 { funnel_u32(w0, w1, 16), funnel_u32(w1, w2, 16), funnel_u32(w2, w3, 16), funnel_u32(w3, w4, 16) }
 		: u32x4 { w1, w2, w3, w4 };
-	return Iq4NlBlock { .d = d, .q = qs };
+	return NibbleBlock { .d = d, .q = qs };
 }
 
 export fn dot_iq4_nl_32(
@@ -2687,7 +2633,7 @@ export fn dot_iq4_nl_32(
 	x: [array; 8]f32x4,
 	acc: f32,
 ) -> f32 {
-	let blk = load_iq4_nl_block(weights, bbase);
+	let blk = load_nibble_block(weights, bbase);
 	let s: f32 = 0.0;
 	const for let w: u32 = 0; w < 4; w += 1 {
 		let p = unpack_iq4_nl_word(blk.q[w], grid);
@@ -2704,7 +2650,7 @@ export fn stage_iq4_nl_32(
 	bbase: u32,
 	first: u32, count: u32,
 ) {
-	let blk = load_iq4_nl_block(weights, bbase);
+	let blk = load_nibble_block(weights, bbase);
 	for let w: u32 = first; w < first + count; w += 1 {
 		let p = unpack_iq4_nl_word(blk.q[w], grid);
 		tile_w[slot + w * 2] = p.v0.xy * blk.d;
@@ -3170,6 +3116,7 @@ export fn stage_iq1_s_32(
 }
 
 export struct GridUnit {
+	nibbles: u32x4,
 	scales: f32x2,
 	base: u32,
 	high: u32,
@@ -3236,6 +3183,10 @@ export fn load_grid_unit(
 		unit.scales = q3_k_scale_pair(header, sub);
 		unit.base = block + 32 + (sub >> 2) * 32;
 		unit.high = block;
+	} else const if FMT == .Q4_0 || FMT == .IQ4_NL {
+		let blk = load_nibble_block(weights, block);
+		unit.scales = f32x2 { blk.d, blk.d };
+		unit.nibbles = blk.q;
 	} else {
 		let d = std::unpack_half2x16(read_u16_even(weights, block)).x;
 		unit.scales = f32x2 { d, d };
@@ -3250,6 +3201,14 @@ export fn load_grid_unit(
 		}
 	}
 	return unit;
+}
+
+export fn fragment_offsets(const fragment: u32, const FMT: Format) -> u32x2 {
+	const if FMT == .Q4_0 || FMT == .Q4_1 || FMT == .Q5_0 || FMT == .Q5_1 || FMT == .IQ4_NL {
+		return u32x2 { fragment, fragment + 4 };
+	} else {
+		return u32x2 { fragment * 2, fragment * 2 + 1 };
+	}
 }
 
 export fn decode_grid_fragment(
@@ -3303,11 +3262,16 @@ export fn decode_grid_fragment(
 			};
 		}
 	} else {
-		let packed = read_u32_even(weights, unit.base + fragment * 4);
+		let packed: u32;
+		const if FMT == .Q4_0 || FMT == .IQ4_NL {
+			packed = unit.nibbles[fragment];
+		} else {
+			packed = read_u32_even(weights, unit.base + fragment * 4);
+		}
 		let lo = packed & 0x0f0f0f0f;
 		let hi = (packed >> 4) & 0x0f0f0f0f;
 		const if FMT == .IQ4_NL {
-			return unpack_iq4_word_grid(packed, grid);
+			return unpack_iq4_nl_word(packed, grid);
 		} else const if FMT == .Q4_0 {
 			return Pair4 { .v0 = q4_0_value4(lo), .v1 = q4_0_value4(hi) };
 		} else const if FMT == .Q4_1 {
@@ -3323,7 +3287,66 @@ export fn decode_grid_fragment(
 	}
 }
 
+export fn scaled_grid_fragment(
+	weights: &storage [array; _]u32, unit: GridUnit, sub: u32,
+	grid: &workgroup [array; const N]u32, const fragment: u32, const FMT: Format,
+) -> Pair4 {
+	const if FMT == .Q4_0 {
+		let packed = unit.nibbles[fragment];
+		let scale = unit.scales.x;
+		return Pair4 {
+			.v0 = q4_1_value4(packed & 0x0f0f0f0f, scale, -8.0 * scale),
+			.v1 = q4_1_value4((packed >> 4) & 0x0f0f0f0f, scale, -8.0 * scale),
+		};
+	} else {
+		let pair = decode_grid_fragment(weights, unit, sub, grid, fragment, FMT);
+		const if FMT == .Q2_K || FMT == .Q4_1 || FMT == .Q5_1 || FMT == .F16 {
+			return pair;
+		} else {
+			let scale = unit.scales[fragment >> 1];
+			return Pair4 { .v0 = pair.v0 * scale, .v1 = pair.v1 * scale };
+		}
+	}
+}
+
 // --- Unified 32-element activation loader, dot32, and LDS stage_slice ---
+
+export fn swizzle_k4(k4: u32, const FMT: Format) -> u32 {
+	const if FMT == .Q4_K || FMT == .Q5_K {
+		return k4 ^ ((k4 >> 4) & 3);
+	} else const if FMT == .Q6_K {
+		return k4 ^ (((k4 >> 3) & 1) | (((k4 >> 5) & 1) << 1));
+	} else {
+		return k4 ^ (k4 >> 3);
+	}
+}
+
+export fn stage_activations(
+	tile: &workgroup [array; const N]f32x4, x: &storage [array; _]f32x4,
+	base: u32, stride: u32, lane: u32, live: u32,
+	const FMT: Format, const COLS: u32, const THREADS: u32, const SWIZZLE: b32,
+) {
+	const if COLS == 0 {
+		for let column: u32 = 0; column < live; column += 1 {
+			tile[column * 64 + lane] = x[base + column * stride + lane];
+		}
+	} else {
+		const for let part: u32 = 0; part < COLS * 64 / THREADS; part += 1 {
+			let index = lane + part * THREADS;
+			let column = index >> 6;
+			let k4 = index & 63;
+			const if SWIZZLE {
+				let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				if column < live {
+					value = x[base + column * stride + k4];
+				}
+				tile[column * 64 + swizzle_k4(k4, FMT)] = value;
+			} else {
+				tile[index] = x[base + column * stride + k4];
+			}
+		}
+	}
+}
 
 // Load the 8 f32x4 activations (32 elements) matching unit `unit` for format `FMT`.
 // For Q4_K/Q5_K/Q6_K, elements [0..3] are the low half and [4..7] are the high half.

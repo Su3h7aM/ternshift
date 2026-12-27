@@ -93,8 +93,11 @@ quant_matrix_weights_are_finite :: proc(t: ^testing.T) {
 matrix_test_dispatch :: proc(
 	t: ^testing.T, ctx: ^Compute_Context, shader: string,
 	weights, input: ^Buffer, params: rawptr, size, groups: u32, expected: []f32,
+	gate: ^Buffer = nil,
 ) {
-	pipeline, ready := qwen4_pipeline_create(t, ctx, shader, 3, size)
+	bindings := [4]^Buffer{gate, weights, input, nil}
+	first := gate == nil ? 1 : 0
+	pipeline, ready := qwen4_pipeline_create(t, ctx, shader, len(bindings)-first, size)
 	if !ready {
 		return
 	}
@@ -104,7 +107,8 @@ matrix_test_dispatch :: proc(
 		return
 	}
 	defer destroy_buffer(ctx, &output)
-	if !qwen4_dispatch_single(t, ctx, &pipeline, {weights, input, &output}, params, size, groups) {
+	bindings[3] = &output
+	if !qwen4_dispatch_single(t, ctx, &pipeline, bindings[first:], params, size, groups) {
 		return
 	}
 	got, downloaded := qwen4_download_f32(t, ctx, &output, len(expected))
@@ -213,5 +217,30 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		gemm := Gemm_Params{rows = rows, cols = cols, tokens = tokens}
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm_%s.spv", name), &weight_buffer, &input,
 			&gemm, size_of(gemm), 1, products[:])
+		#partial switch dtype {
+		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_0, .Q2_K, .Q3_K, .IQ4_NL, .F16, .Q8_1, .Q4_K, .Q5_K:
+			row_bytes := len(weights) / rows
+			reversed := make([]u8, len(weights))
+			defer delete(reversed)
+			for row in 0..<rows {
+				copy(reversed[row*row_bytes:][:row_bytes], weights[(rows-1-row)*row_bytes:][:row_bytes])
+			}
+			gate, gate_ok := qwen4_upload_raw(t, &ctx, reversed, GEMV_WEIGHT_TAIL_BYTES)
+			if !gate_ok {
+				return
+			}
+			defer destroy_buffer(&ctx, &gate)
+			fused: [tokens*rows]f32
+			for value, index in products {
+				gate_value := products[index/rows*rows + rows-1-index%rows]
+				fused[index] = gate_value / (1 + math.exp(-gate_value)) * value
+			}
+			for width in ([2]int{8, 16}) {
+				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm%d_%s.spv", width, name),
+					&weight_buffer, &input, &gemm, size_of(gemm), 1, products[:])
+				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm%d_gate_up_%s.spv", width, name),
+					&weight_buffer, &input, &gemm, size_of(gemm), 1, fused[:], &gate)
+			}
+		}
 	}
 }

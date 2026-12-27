@@ -803,16 +803,6 @@ export fn run_gemm_gate_up(
 	store_gate_up_row(output_data, rows, row_base + row_group + 3 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.gate.r3, acc.up.r3);
 }
 
-fn small_m_swizzle_k4(k4: u32, const FMT: quant_decode::Format) -> u32 {
-	const if FMT == .Q4_K || FMT == .Q5_K {
-		return k4 ^ ((k4 >> 4) & 3);
-	} else const if FMT == .Q6_K {
-		return k4 ^ (((k4 >> 3) & 1) | (((k4 >> 5) & 1) << 1));
-	} else {
-		return k4 ^ (k4 >> 3);
-	}
-}
-
 fn small_m_x_offset(sub: u32, const FMT: quant_decode::Format) -> u32 {
 	const if FMT == .Q4_K || FMT == .Q5_K {
 		return quant_decode::slice_xbase_q45(sub);
@@ -823,23 +813,8 @@ fn small_m_x_offset(sub: u32, const FMT: quant_decode::Format) -> u32 {
 	}
 }
 
-fn small_m_fma4(w: f32x4, x: f32x4, acc: f32) -> f32 {
-	let a = std::fma(w.x, x.x, acc);
-	a = std::fma(w.y, x.y, a);
-	a = std::fma(w.z, x.z, a);
-	return std::fma(w.w, x.w, a);
-}
-
 fn small_m_silu(x: f32) -> f32 {
 	return x / (1.0 + std::exp2(-x * LOG2E));
-}
-
-fn small_m_reduce8_vec4(v: f32x4) -> f32x4 with (simd: std::SimdGroup) {
-	let t = v;
-	t += std::simdgroup_shuffle_xor(t, 1);
-	t += std::simdgroup_shuffle_xor(t, 2);
-	t += std::simdgroup_shuffle_xor(t, 4);
-	return t;
 }
 
 struct SmallMQ45 {
@@ -888,32 +863,6 @@ fn small_m_load_q6(
 		.sc = quant_decode::decode_q6_scales_scalar(weights, blk, half, quarter),
 		.ql = quant_decode::load_unaligned4(weights, (blk + sub * 16) >> 2, align),
 		.qh = quant_decode::load_unaligned4(weights, (blk + 128 + half * 32 + (quarter & 1) * 16) >> 2, align),
-	};
-}
-
-struct SmallMQ40 {
-	d:      f32,
-	bias:   f32,
-	packed: u32x4,
-}
-
-fn small_m_load_q40(
-	weights: &storage [array; _]u32,
-	r_byte: u32, block: u32, sub: u32,
-	const BLOCK_BYTES: u32,
-) -> SmallMQ40 {
-	let blk = r_byte + (block * 8 + sub) * BLOCK_BYTES;
-	let d = std::unpack_half2x16(quant_decode::read_u16(weights, blk)).x;
-	let qbase = blk + 2;
-	return SmallMQ40 {
-		.d    = d,
-		.bias = -8.0 * d,
-		.packed = u32x4 {
-			quant_decode::read_u32(weights, qbase),
-			quant_decode::read_u32(weights, qbase + 4),
-			quant_decode::read_u32(weights, qbase + 8),
-			quant_decode::read_u32(weights, qbase + 12),
-		},
 	};
 }
 
@@ -1110,23 +1059,14 @@ export fn run_gemm_small_m(
 	let x_off = small_m_x_offset(sub, FMT);
 	let x_k_base = [array; 4]u32 { 0, 0, 0, 0 };
 	const for let w: u32 = 0; w < 4; w += 1 {
-		x_k_base[w] = small_m_swizzle_k4(x_off + w, FMT);
+		x_k_base[w] = quant_decode::swizzle_k4(x_off + w, FMT);
 	}
 
 	workgroup for let block: u32 = 0; block < num_blocks; block += 1 {
 		// Stage activations for this 256-element K-block into swizzled LDS.
 		let blk_x = x_load_base + block * 64;
-		const for let i: u32 = 0; i < (SMALL_TOKENS * 64) / SMALL_THREADS; i += 1 {
-			let idx = tid + i * SMALL_THREADS;
-			let tok = idx >> 6;
-			let k4 = idx & 63;
-			let dst = tok * 64 + small_m_swizzle_k4(k4, FMT);
-			let val = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-			if tok < remaining {
-				val = activations[blk_x + tok * x_stride + k4];
-			}
-			tile_x[dst] = val;
-		}
+		quant_decode::stage_activations(tile_x, activations, blk_x, x_stride, tid, remaining,
+			FMT, SMALL_TOKENS, SMALL_THREADS, true);
 
 		// Issue all quantized weight loads for this block BEFORE the barrier
 		// and before any scale decoding so DRAM latency overlaps across rows
@@ -1150,7 +1090,7 @@ export fn run_gemm_small_m(
 			let shift = (sub >> 1) * 2;
 			let ks: [array; ROWS_PER_GROUP]quant_decode::KScalesScalar;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				ks[r] = quant_decode::decode_k_scales_scalar(headers[r], sub >> 1);
+				ks[r] = quant_decode::decode_aligned_k_scales_scalar(headers[r], sub >> 1);
 			}
 			const for let w: u32 = 0; w < 4; w += 1 {
 				let wlo: [array; ROWS_PER_GROUP]f32x4;
@@ -1169,7 +1109,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xlo = tile_x[c * 64 + k_lo];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(wlo[r], xlo, acc[r][c]);
 					}
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
@@ -1188,7 +1128,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(whi[r], xhi, acc[r][c]);
 					}
 				}
 			}
@@ -1221,7 +1161,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xlo = tile_x[c * 64 + k_lo];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(wlo[r], xlo, acc[r][c]);
 					}
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
@@ -1233,55 +1173,44 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(whi[r], xhi, acc[r][c]);
 					}
 				}
 			}
-		} else const if FMT == .Q4_0 {
-			let d_val: [array; ROWS_PER_GROUP]f32;
-			let bias: [array; ROWS_PER_GROUP]f32;
-			let packed_all: [array; ROWS_PER_GROUP]u32x4;
+		} else const if FMT == .Q4_0 || FMT == .Q4_1 || FMT == .Q5_0 || FMT == .Q5_1 ||
+		                FMT == .IQ4_NL || FMT == .Q2_K || FMT == .Q3_K || FMT == .Q2_0 || FMT == .F16 {
+			let units: [array; ROWS_PER_GROUP]quant_decode::GridUnit;
+			let offset = quant_decode::block_index(block * 8 + sub, FMT) * BLOCK_BYTES;
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-				let loaded: SmallMQ40;
 				const if FUSED_GATE_UP && r == 1 {
-					loaded = small_m_load_q40(weights_up, r_bytes[r], block, sub, BLOCK_BYTES);
+					units[r] = quant_decode::load_grid_unit(weights_up, r_bytes[r] + offset, sub, FMT);
 				} else {
-					loaded = small_m_load_q40(weights, r_bytes[r], block, sub, BLOCK_BYTES);
+					units[r] = quant_decode::load_grid_unit(weights, r_bytes[r] + offset, sub, FMT);
 				}
-				d_val[r] = loaded.d;
-				bias[r] = loaded.bias;
-				packed_all[r] = loaded.packed;
 			}
 			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
-			const for let w: u32 = 0; w < 4; w += 1 {
-				let wlo: [array; ROWS_PER_GROUP]f32x4;
+			const for let fragment: u32 = 0; fragment < 4; fragment += 1 {
+				let pairs: [array; ROWS_PER_GROUP]quant_decode::Pair4;
 				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					let dv = d_val[r];
-					let bv = bias[r];
-					wlo[r] = std::fma(f32x4 { dv, dv, dv, dv }, quant_decode::unpack_u8x4(packed_all[r][w] & 0x0f0f0f0f), f32x4 { bv, bv, bv, bv });
-				}
-				let k_lo = x_k_base[w];
-				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
-					let xlo = tile_x[c * 64 + k_lo];
-					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+					const if FUSED_GATE_UP && r == 1 {
+						pairs[r] = quant_decode::scaled_grid_fragment(weights_up, units[r], sub, grid, fragment, FMT);
+					} else {
+						pairs[r] = quant_decode::scaled_grid_fragment(weights, units[r], sub, grid, fragment, FMT);
 					}
 				}
-				let whi: [array; ROWS_PER_GROUP]f32x4;
-				const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-					let dv = d_val[r];
-					let bv = bias[r];
-					whi[r] = std::fma(f32x4 { dv, dv, dv, dv }, quant_decode::unpack_u8x4((packed_all[r][w] >> 4) & 0x0f0f0f0f), f32x4 { bv, bv, bv, bv });
-				}
-				let k_hi = k_lo ^ 4;
+				let offsets = quant_decode::fragment_offsets(fragment, FMT);
+				let k_lo = quant_decode::swizzle_k4(x_off + offsets.x, FMT);
+				let k_hi = quant_decode::swizzle_k4(x_off + offsets.y, FMT);
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let xlo = tile_x[c * 64 + k_lo];
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+						let partial = quant_decode::accumulate4(pairs[r].v0, xlo, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(pairs[r].v1, xhi, partial);
 					}
 				}
 			}
-		} else const if FMT == .Q8_0 {
+		} else const if FMT == .Q8_0 || FMT == .Q8_1 {
 			let d_val: [array; ROWS_PER_GROUP]f32;
 			let q_lo: [array; ROWS_PER_GROUP]u32x4;
 			let q_hi: [array; ROWS_PER_GROUP]u32x4;
@@ -1306,7 +1235,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xlo = tile_x[c * 64 + k_lo];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(wlo[r], xlo, acc[r][c]);
 					}
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
@@ -1317,7 +1246,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(whi[r], xhi, acc[r][c]);
 					}
 				}
 			}
@@ -1346,7 +1275,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xlo = tile_x[c * 64 + k_lo];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(wlo[r], xlo, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(wlo[r], xlo, acc[r][c]);
 					}
 				}
 				let whi: [array; ROWS_PER_GROUP]f32x4;
@@ -1357,7 +1286,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let xhi = tile_x[c * 64 + k_hi];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(whi[r], xhi, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(whi[r], xhi, acc[r][c]);
 					}
 				}
 			}
@@ -1391,7 +1320,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let x0 = tile_x[c * 64 + k0];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(w0[r], x0, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(w0[r], x0, acc[r][c]);
 					}
 				}
 				let w1: [array; ROWS_PER_GROUP]f32x4;
@@ -1402,7 +1331,7 @@ export fn run_gemm_small_m(
 				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
 					let x1 = tile_x[c * 64 + k1];
 					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
-						acc[r][c] = small_m_fma4(w1[r], x1, acc[r][c]);
+						acc[r][c] = quant_decode::accumulate4(w1[r], x1, acc[r][c]);
 					}
 				}
 			}
@@ -1433,18 +1362,18 @@ export fn run_gemm_small_m(
 	const if subgroups::SubgroupSpec.Mode == .Native || subgroups::SubgroupSpec.Mode == .Subgroup {
 		const if FUSED_GATE_UP {
 			const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
-				let g = small_m_reduce8_vec4(f32x4 {
+				let g = subgroups::shuffle_sum_vec4(f32x4 {
 					acc[0][c4 * 4],
 					acc[0][c4 * 4 + 1],
 					acc[0][c4 * 4 + 2],
 					acc[0][c4 * 4 + 3],
-				});
-				let u = small_m_reduce8_vec4(f32x4 {
+				}, 8, 3);
+				let u = subgroups::shuffle_sum_vec4(f32x4 {
 					acc[1][c4 * 4],
 					acc[1][c4 * 4 + 1],
 					acc[1][c4 * 4 + 2],
 					acc[1][c4 * 4 + 3],
-				});
+				}, 8, 3);
 				thread if sub == c4 && r_live[0] {
 					let out_row = row_base + row_group;
 					const for let k: u32 = 0; k < 4; k += 1 {
@@ -1459,12 +1388,12 @@ export fn run_gemm_small_m(
 		} else {
 			const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
 				const for let c4: u32 = 0; c4 < SMALL_TOKENS / 4; c4 += 1 {
-					let sum = small_m_reduce8_vec4(f32x4 {
+					let sum = subgroups::shuffle_sum_vec4(f32x4 {
 						acc[r][c4 * 4],
 						acc[r][c4 * 4 + 1],
 						acc[r][c4 * 4 + 2],
 						acc[r][c4 * 4 + 3],
-					});
+					}, 8, 3);
 					thread if sub == c4 && r_live[r] {
 						let out_row = row_base + row_group + r * row_groups;
 						const for let k: u32 = 0; k < 4; k += 1 {
