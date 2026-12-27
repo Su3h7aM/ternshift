@@ -1,7 +1,9 @@
 package model
 
+import "base:intrinsics"
 import "core:math"
 import "core:mem"
+import "core:simd"
 import "core:slice"
 
 // DEFAULT_SAMPLER_PARAMS mirrors llama.cpp's usual text generation defaults and
@@ -559,6 +561,26 @@ candidate_worse :: proc(a, b: Candidate) -> bool {
 	return candidate_descending(b, a)
 }
 
+TOP_K_LANES :: 32
+
+// top_k_skip returns the first index at or after `index` that is not in a run of
+// whole TOP_K_LANES blocks holding no logit >= `floor`. A full heap rejects
+// anything below its root, so almost all of a vocabulary is skipped here.
+// NaN compares false and is skipped too.
+@(private)
+top_k_skip :: #force_inline proc "contextless" (logits: []f32, index: int, floor: f32) -> int {
+	at := index
+	bound := #simd[TOP_K_LANES]f32{} + floor
+	for at + TOP_K_LANES <= len(logits) {
+		block := intrinsics.unaligned_load((^#simd[TOP_K_LANES]f32)(raw_data(logits[at:])))
+		if simd.reduce_or(simd.lanes_ge(block, bound)) != 0 {
+			break
+		}
+		at += TOP_K_LANES
+	}
+	return at
+}
+
 // collect_top_k fills `heap` with the finite logits that rank highest, keeping a
 // min-heap whose root is the weakest of them, and returns how many it kept.
 //
@@ -572,7 +594,14 @@ collect_top_k :: proc(logits: []f32, heap: []Candidate) -> int {
 		return 0
 	}
 	kept := 0
-	for logit, index in logits {
+	for index := 0; index < len(logits); index += 1 {
+		if kept == len(heap) && index % TOP_K_LANES == 0 {
+			index = top_k_skip(logits, index, heap[0].logit)
+			if index >= len(logits) {
+				break
+			}
+		}
+		logit := logits[index]
 		if math.is_nan(logit) || math.is_inf(logit) {
 			continue
 		}
@@ -608,10 +637,19 @@ collect_top_k_filtered :: proc(
 	if len(heap) == 0 {
 		return 0
 	}
+	// A penalty above 1 only lowers logits, so a raw logit below the floor stays
+	// below it. One under 1 raises them and needs the full scan.
+	can_skip := !repeat_active || repeat_penalty >= 1
 	kept := 0
-	for raw_logit, index in logits {
+	for index := 0; index < len(logits); index += 1 {
+		if can_skip && kept == len(heap) && index % TOP_K_LANES == 0 {
+			index = top_k_skip(logits, index, heap[0].logit)
+			if index >= len(logits) {
+				break
+			}
+		}
 		id := i32(index) if vocab_ids == nil else vocab_ids[index]
-		logit := raw_logit
+		logit := logits[index]
 		if repeat_active && is_repeated_token(id, repeat_bits, hist_win, extra_win) {
 			logit = penalize_logit(logit, repeat_penalty)
 		}
