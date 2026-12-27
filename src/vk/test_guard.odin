@@ -1,6 +1,7 @@
 package vk
 
 import "core:sync"
+import "core:time"
 
 // The Vulkan function table and the environment belong to the whole process. Tests
 // run on several threads, and a few replace a Vulkan function or set a variable.
@@ -16,6 +17,9 @@ guard: struct {
 	writers_waiting: int,
 	writing:         bool,
 }
+
+@(private = "file")
+TEST_EXCLUSIVE_TIMEOUT :: 2 * time.Minute
 
 // Contexts open on this thread. A thread that already holds the guard never waits
 // for it again, so a test can open several contexts.
@@ -62,7 +66,12 @@ test_exclusive :: proc() {
 		sync.guard(&guard.mutex)
 		guard.writers_waiting += 1
 		for guard.writing || guard.readers > 0 {
-			sync.wait(&guard.changed, &guard.mutex)
+			// A test that crashed never closes its context. Fail instead of waiting forever.
+			if !sync.wait_with_timeout(&guard.changed, &guard.mutex, TEST_EXCLUSIVE_TIMEOUT) {
+				guard.writers_waiting -= 1
+				sync.broadcast(&guard.changed)
+				panic("another test kept its context open for too long, or crashed")
+			}
 		}
 		guard.writers_waiting -= 1
 		guard.writing = true

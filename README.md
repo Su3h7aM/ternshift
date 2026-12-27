@@ -101,6 +101,16 @@ Quality tests compare against llama.cpp reference fixtures: small ones are commi
 
 `mise run ab` compares two revisions under matched conditions: Performance profile, warm page cache, GPU cooled to a fixed temperature before each run, alternating order, and decode numbers labeled with the decoding mode. For a single run, `--metrics` prints a summary, `--metrics-json FILE` adds every inference step in a form Perfetto opens, and `--profile-vk` adds GPU time per shader. Instrumented runs are slower: take throughput from plain ones.
 
+Baseline of 2026-12-27. RX 580 8 GB, Qwen4-35B-A3B GSQ-RCO IQ3_XXS, a prompt of 1515 tokens, 256 generated tokens, greedy, context 8192. Each value is the median of 3 requests over HTTP:
+
+| Engine | Decode mode | Prefill tok/s | Decode tok/s | Full request |
+|---|---|---:|---:|---:|
+| ternshift 26.12.27 | plain | 402.6 | 35.0 | 11.1 s |
+| ternshift 26.12.27 | `--mtp 3` | 396.6 | 45.0 | 9.5 s |
+| [strata-gfx803](https://github.com/vramcalculator/strata-gfx803) 0.6.0, performance mode | MTP 3 | 273.9 | 27.3 | 14.8 s |
+| llama.cpp fd36a77cf, `--moe-cache-fit` | plain | 266.1 | 26.3 | 15.4 s |
+| llama.cpp fd36a77cf, `--moe-cache-fit` | MTP 2 | 234.4 | 25.5 | 16.5 s |
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

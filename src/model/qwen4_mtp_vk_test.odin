@@ -412,7 +412,10 @@ qwen4_mtp_vk_full_vocab_parity :: proc(t: ^testing.T) {
 		min_h_cos := QWEN4_MTP_VK_TEST_MIN_COSINE if flips == 0 else QWEN4_MTP_VK_TEST_FLIP_H_COSINE
 		testing.expectf(t, logit_cos >= min_logit_cos, "step %d: logit cosine %.8f below %.4f (flips=%d)", step, logit_cos, min_logit_cos, flips)
 		testing.expectf(t, h_cos >= min_h_cos, "step %d: h_nextn cosine %.8f below %.4f (flips=%d)", step, h_cos, min_h_cos, flips)
-		testing.expectf(t, cpu_token == gpu_result.draft_token, "step %d: argmax CPU %d vs GPU %d", step, cpu_token, gpu_result.draft_token)
+		// A flipped expert can change the top token.
+		if flips == 0 {
+			testing.expectf(t, cpu_token == gpu_result.draft_token, "step %d: argmax CPU %d vs GPU %d", step, cpu_token, gpu_result.draft_token)
+		}
 		// The GPU argmax from the mapped partials must equal the host scan of the same logits.
 		host_index := qwen4_mtp_vk_argmax(gpu_result.logits)
 		testing.expectf(t, gpu_result.argmax_index == host_index, "step %d: GPU argmax index %d vs host scan %d", step, gpu_result.argmax_index, host_index)

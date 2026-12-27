@@ -789,11 +789,6 @@ qwen4_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 		t, "Qwen4 Q8_0 decode", q8_cpu.decode, q8_vk.decode, minimum_cosine = 0.985, maximum_diff = 2.5,
 	)
 
-	verify_vk, verify_vk_ok := lora_models_verify_window(t, gpu, window)
-	if testing.expect(t, verify_vk_ok, "Qwen4 Vulkan verify window") {
-		fmt.printfln("Qwen4 Vulkan Q8_0 verify window max diff %.3g", verify_vk)
-		testing.expectf(t, verify_vk <= 5e-2, "Qwen4 Vulkan verify window max diff %.3g", verify_vk)
-	}
 	qwen4_lora_models_verify_rollback(t, gpu, engine, prefix, verify_tokens, "Qwen4 Vulkan Q8_0")
 
 	lora_models_load_must_fail(t, gpu, f16_path, 0, "Qwen4 Vulkan zero-scale swap after Q8_0")

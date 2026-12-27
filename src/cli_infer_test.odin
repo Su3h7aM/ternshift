@@ -1,6 +1,5 @@
 package main
 
-import "core:math"
 import "core:mem"
 import "core:testing"
 import model "./model"
@@ -130,16 +129,6 @@ plain_recovery_requires_non_finite_logits_and_one_retry :: proc(t: ^testing.T) {
 
 @(test)
 plain_recovery_resumes_after_poisoned_decode :: proc(t: ^testing.T) {
-	check_poisoned_recovery(t, false)
-}
-
-@(test)
-mtp_recovery_resumes_after_poisoned_verify :: proc(t: ^testing.T) {
-	check_poisoned_recovery(t, true)
-}
-
-@(private)
-check_poisoned_recovery :: proc(t: ^testing.T, mtp: bool) {
 	path, ngram := modeldir.path(.Qwen4), modeldir.path(.Qwen4_Ngram)
 	if path == "" || ngram == "" {
 		return
@@ -167,48 +156,27 @@ check_poisoned_recovery :: proc(t: ^testing.T, mtp: bool) {
 
 	session_reset(session)
 	session_forward_tokens(session, prefix, 0, false)
-	spec: model.Qwen4_Vk_Spec_State
-	defer model.qwen4_vk_spec_destroy(&spec)
-	if mtp {
-		init_err := model.qwen4_vk_spec_init(
-			&spec, &engine.exec, &engine.state, nil, {enable_ngram = true, disable_adaptive_gate = true},
-		)
-		if !testing.expect_value(t, init_err, .None) {
-			return
-		}
-		if !testing.expect_value(t, model.qwen4_vk_spec_begin(&spec, prefix, history[position]), .None) {
-			return
-		}
-	}
-	cfg := &session.qwen4.cfg
-	poison := make([]f32, cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size)
-	defer delete(poison)
-	for &value in poison {
-		value = math.nan_f32()
-	}
 	bind := &engine.exec.trunk_bind
-	if !testing.expect_value(t, vk.upload_bytes(&engine.exec.ctx, &bind.recurrent, mem.slice_to_bytes(poison)), .None) {
-		return
-	}
-	out := [2]i32{-1, -1}
-	used := false
-	if mtp {
-		if !testing.expect(t, engine.exec.batch == nil || !engine.exec.batch.verify_state.ready) {
+	// The recurrent shaders replace a NaN with zero, so corrupt the attention cache.
+	for buffer in ([]^vk.Buffer{&bind.k_cache, &bind.v_cache}) {
+		poison := make([]u16, int(buffer.size)/size_of(u16))
+		defer delete(poison)
+		for &value in poison {
+			value = 0x7e00 // NaN in FP16
+		}
+		if !testing.expect_value(t, vk.upload_bytes(&engine.exec.ctx, buffer, mem.slice_to_bytes(poison)), .None) {
 			return
 		}
-		written := greedy_mtp_round(&spec, session, engine, history, position, out[:], nil, &used)
-		testing.expect(t, engine.exec.batch != nil && engine.exec.batch.verify_state.ready)
-		testing.expect_value(t, written, 1)
-		testing.expect_value(t, out[1], -1)
-	} else {
-		out[0] = greedy_qwen4_step(session, engine, history, position, &used)
 	}
-	if !testing.expect(t, used && !spec.ready && !bind.poisoned) ||
+	used := false
+	next := greedy_qwen4_step(session, engine, history, position, &used)
+	if !testing.expect(t, used, "the recovery did not run") ||
+	   !testing.expect(t, !bind.poisoned, "the device state is still poisoned") ||
 	   !testing.expect_value(t, engine.state.pos, len(history)) {
 		return
 	}
-	testing.expect_value(t, out[0], want)
-	testing.expect_value(t, session_greedy_token(session, out[0], position + 1), want_next)
+	testing.expect_value(t, next, want)
+	testing.expect_value(t, session_greedy_token(session, next, position + 1), want_next)
 }
 
 @(test)

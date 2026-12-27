@@ -5371,7 +5371,8 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 	ff := cfg.feed_forward_length
 
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
-	layer_cap := tokens > 1 ? vk.MAX_LAYERS_PER_SUBMIT : cfg.block_count
+	// Decode records whole tokens. The chain budget bounds how many by measured time.
+	layer_cap := tokens > 1 ? vk.MAX_LAYERS_PER_SUBMIT : 0
 	for layer_index in first_layer ..< last_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3")
 		layer := &ex.layers[layer_index]
