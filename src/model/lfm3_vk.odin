@@ -1462,7 +1462,7 @@ lfm3_vk_load_pipeline :: proc(
 		}
 		return .Pipeline_Failed
 	}
-	pipeline.profile_name = name
+	pipeline.profile_name = vk.intern_name(name)
 	out^ = pipeline
 	return .None
 }
@@ -1512,7 +1512,7 @@ lfm3_vk_load_kv_pipeline :: proc(
 		}
 		return .Pipeline_Failed
 	}
-	pipeline.profile_name = name
+	pipeline.profile_name = vk.intern_name(name)
 	out^ = pipeline
 	return .None
 }
@@ -3953,7 +3953,7 @@ lfm3_vk_load_lora_pipeline :: proc(
 		vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
 		return strings.clone("Vulkan device lacks push descriptors required for LoRA adapters", allocator)
 	}
-	pipeline.profile_name = name
+	pipeline.profile_name = vk.intern_name(name)
 	out^ = pipeline
 	return ""
 }

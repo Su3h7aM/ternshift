@@ -1,10 +1,12 @@
 package vk
 
+import "base:runtime"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "vendor:vulkan"
 
 // Storage-buffer bindings one pipeline can declare, matching
@@ -279,6 +281,30 @@ Compute_Pipeline :: struct {
 	push_constant_size:    u32,
 	push_descriptors:      bool,
 	profile_name:          string,
+}
+
+@(private)
+interned_names: map[string]struct{}
+@(private)
+interned_names_mutex: sync.Mutex
+
+// intern_name returns a copy of `name` that lives until the process ends.
+// Pipeline names outlive the buffers they are built in: metrics and the flight
+// recorder read them at submit time. The set is bounded by the shader names.
+intern_name :: proc(name: string) -> string {
+	sync.guard(&interned_names_mutex)
+	context.allocator = runtime.heap_allocator()
+	for known in interned_names {
+		if known == name {
+			return known
+		}
+	}
+	owned, err := strings.clone(name)
+	if err != nil {
+		return ""
+	}
+	interned_names[owned] = {}
+	return owned
 }
 
 // Builds a compute pipeline from SPIR-V. Bindings 0 ..< `bindings_count` are

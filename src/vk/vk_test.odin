@@ -1302,3 +1302,13 @@ scoped_compute_barrier_publishes_named_buffers :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+intern_name_outlives_its_source :: proc(t: ^testing.T) {
+	buffer := [8]u8{0 = 'a', 1 = 'b', 2 = 'c'}
+	first := intern_name(string(buffer[:3]))
+	again := intern_name("abc")
+	buffer[0] = 'x'
+	testing.expect_value(t, first, "abc")
+	testing.expect(t, raw_data(first) == raw_data(again))
+}
