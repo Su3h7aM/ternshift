@@ -41,7 +41,7 @@ lint_package_docs() {
 
 lint_local_paths() {
 	search '/home/[a-z0-9_-]+/|/Users/[A-Za-z0-9_-]+/|(~|\$HOME|\$\{HOME(:-)?\})/(Projects|Models|models-local|\.t3|\.agents)\b' \
-		':!*_test.odin' ':!scripts/lint' ':!third_party' ':!testdata/ab/prompt-*' |
+		':!*_test.odin' ':!scripts/lint' ':!testdata/ab/prompt-*' |
 		report local-path "a clone on another machine does not have this path; use an option, TERNSHIFT_MODEL_DIR or XDG"
 }
 
@@ -77,7 +77,7 @@ lint_model_paths() {
 lint_doc_links() {
 	local file target
 	{
-		files '*.md' ':!third_party' ':!testdata/ab/prompt-*' | while IFS= read -r file; do
+		files '*.md' ':!testdata/ab/prompt-*' | while IFS= read -r file; do
 			grep -oE '\]\([^)#[:space:]]+' "$file" | cut -c3- | while IFS= read -r target; do
 				case "$target" in *://* | mailto:*) continue ;; esac
 				[ -e "$(dirname "$file")/$target" ] || echo "$file: $target"
@@ -100,11 +100,43 @@ lint_fixture_hashes() {
 				grep -q "^$hash " <<<"$sums" || echo "$readme: $hash"
 			done
 		done
-		[ ! -f third_party/shokado/SHA256SUMS ] || sha256sum --quiet -c third_party/shokado/SHA256SUMS 2>&1
 	} | report fixture-hash "a pinned file changed, or its recorded hash is stale"
 }
 
+# Every session pays for the root instructions. In a blinded trial of 18 runs, 12 KB
+# of rules plus 200 KB of specs scored no better than 1.6 KB, and the specs were
+# hardly opened. Put a rule in a check, and knowledge in doc.odin beside the code.
+lint_instructions() {
+	{
+		[ ! -f AGENTS.md ] || [ "$(wc -c <AGENTS.md)" -le 2500 ] || echo "AGENTS.md: $(wc -c <AGENTS.md) bytes, limit 2500"
+		files 'docs/*.md'
+		files 'CLAUDE.md' '.cursorrules' '.cursor/*' '.claude/*' '.agents/*'
+	} | report instructions "turn a rule into a check, or document the package in its doc.odin"
+}
+
+# Tests run on several threads: a test that changes process state must run alone.
+lint_test_isolation() {
+	files 'src/*_test.odin' | while IFS= read -r file; do
+		grep -qE '^\s+vulkan\.[A-Z][A-Za-z]+ = |os\.set_env\(' "$file" && ! grep -q 'test_exclusive()' "$file" && echo "$file"
+	done | report test-isolation "call vk.test_exclusive() in a test that sets a variable or replaces a Vulkan function"
+}
+
+# A credit in a comment beside the code is enough: origin, author and license.
+# Larger ports keep the full notice in a LICENSE or COPYRIGHT file instead.
+lint_licenses() {
+	search '([Pp]orted|[Aa]dapted|[Cc]opied|[Dd]erived|[Tt]aken) from https?://' 'src/*' 'shaders/*' 'scripts/*' ':!scripts/lint' | while IFS= read -r line; do
+		file=${line%%:*}
+		grep -qE '\b(MIT|BSD|Apache|ISC|Zlib|zlib|CC0|CC BY|Unlicense|[Pp]ublic domain)\b' "$file" && continue
+		dir=$(dirname "$file")
+		while [ "$dir" != . ] && ! compgen -G "$dir/LICENSE*" >/dev/null && ! compgen -G "$dir/COPYRIGHT*" >/dev/null; do dir=$(dirname "$dir"); done
+		[ "$dir" != . ] || echo "$line"
+	done | report license "code taken from another project names its license in a comment or in a notice beside it"
+}
+
 lint_all() {
+	lint_licenses
+	lint_test_isolation
+	lint_instructions
 	lint_package_docs
 	lint_local_paths
 	lint_shader_sources
@@ -142,6 +174,11 @@ self_test() {
 	expect model-path src/model/a_test.odin 'package model\np := os.get_env("TERNSHIFT_MODEL_DIR", a)\n'
 	expect doc-link README.md '[a](docs/gone.md)\n'
 	expect doc-link src/a/a.odin 'package a\n// see docs/gone.md\n'
+	expect none src/a/a.odin 'package a\n// Ported from https://example.org/x by A. Author (MIT)\n'
+	expect test-isolation src/a/a_test.odin 'package a\nf :: proc() {\n\tos.set_env("A", "b")\n}\n'
+	expect license src/a/a.odin 'package a\n// Ported from https://example.org/x\n'
+	expect instructions docs/new_spec.md 'notes\n'
+	expect instructions AGENTS.md "$(printf 'a%.0s' {1..2600})"
 	expect fixture-hash testdata/x/README.md "$(printf 'a%.0s' {1..64})\n"
 	[ "$bad" = 0 ] && echo "self-test passed"
 	return "$bad"
