@@ -10,7 +10,7 @@
 
 AB_LIB=${AB_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 AB_ROOT=${AB_ROOT:-$(cd "$AB_LIB/../.." && pwd)}
-AB_BUILD_FLAGS="-o:speed -microarch:native -no-bounds-check"
+AB_BUILD_FLAGS="-o:speed -lto:thin -microarch:native -no-bounds-check"
 AB_FAULT_RE='ring[^[:cntrl:]]*timeout|gpu reset|device lost|did not signal its fence|VK_ERROR_DEVICE_LOST|amdgpu[^[:cntrl:]]*(fault|timeout|reset)'
 
 ab_die() { echo "ab: $*" >&2; exit 1; }
@@ -320,7 +320,7 @@ ab_resolve_arm() {
 	rm -rf "$dest"; mkdir -p "$dest"
 	git -C "$AB_ROOT" archive "$commit" | tar -x -C "$dest" || ab_die "cannot unpack $commit"
 	(cd "$dest" && timeout "$AB_BUILD_TIMEOUT_S" mise run shaders) || ab_die "shader build failed for $commit"
-	(cd "$dest" && mkdir -p build && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift -o:speed -microarch:native -no-bounds-check \
+	(cd "$dest" && mkdir -p build && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift -o:speed -lto:thin -microarch:native -no-bounds-check \
 		"-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=false" \
 		"-define:TERNSHIFT_BUILD_FLAGS=$AB_BUILD_FLAGS") || ab_die "release build failed for $commit"
 	printf '%s\n' "$commit" >"$dest/.ab-built"
@@ -627,7 +627,7 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 		--arg aborted "${aborted:-null}" --arg generated "$(date -u +%FT%TZ)" '
 		include "ab";
 		{tool: "scripts/ab", suite: $suite,
-		 build_flags: "-o:speed -microarch:native -no-bounds-check", profile: "performance",
+		 build_flags: "-o:speed -lto:thin -microarch:native -no-bounds-check", profile: "performance",
 		 reps: $reps, decode_tokens: $decode, threads: $threads, generated_utc: $generated,
 		 reference: {label: $ref},
 		 candidate: (if $cand == "null" then null else {label: $cand} end),
@@ -662,7 +662,7 @@ ab_render_report() { # RESULT_JSON -> stdout
 	if [ -n "$cand" ]; then echo "# ternshift A/B — \`$ref\` vs \`$cand\`"
 	else echo "# ternshift bench-main — \`$ref\`"; fi
 	echo
-	echo "Suite: $suite | profile: Performance | build: \`-o:speed -microarch:native -no-bounds-check\` | reps: $reps | decode tokens/run: $decode | page cache: warmed (all shards read before timed runs)"
+	echo "Suite: $suite | profile: Performance | build: \`-o:speed -lto:thin -microarch:native -no-bounds-check\` | reps: $reps | decode tokens/run: $decode | page cache: warmed (all shards read before timed runs)"
 	echo "Prefill is read from the plain-mode runs; decode is labelled by mode. REGRESSION = candidate worse by more than max(2%, 2x pooled spread)."
 	[ -n "$aborted" ] && echo && echo "**ABORTED:** $aborted"
 	jq -r -L "$AB_LIB" '

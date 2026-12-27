@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#MISE description="Long-prompt speed check: 4K+1K, 16K+4K and 32K+8K tokens on LFM3 and Qwen4"
+#USAGE flag "--model <model>" help="lfm3, qwen4 or all (default all)" default="all"
+#USAGE flag "--size <size>" help="4k, 16k, 32k or all (default all)" default="all"
+#USAGE flag "--mode <mode>" help="plain, spec (LFM3 DFlash2, Qwen4 MTP 3) or all (default all)" default="all"
+#USAGE flag "--vk-queue <kind>" help="graphics (default) or compute" default="graphics"
+#USAGE flag "--binary <path>" help="ternshift binary (default build/ternshift)"
+#USAGE flag "--lfm <path>" help="LFM3 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--lfm-draft <path>" help="LFM3-DFlash2 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen <path>" help="Qwen4 first shard (default: found under TERNSHIFT_MODEL_DIR)"
+#USAGE flag "--qwen-ngram <path>" help="Qwen4 ngram companion GGUF"
+#USAGE flag "--out <dir>" help="keep the output of each run in this directory"
+# The prompts are the fixed ones in testdata/ab, so a run costs nothing to
+# prepare and two builds read the same text. Sizes are nominal: the table
+# shows the real token counts. One process runs at a time, each starts from a
+# cool GPU, and the first GPU error in the kernel log stops the whole check.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AB_LIB=$ROOT/scripts/lib
+# shellcheck source=lib/ab.sh
+. "$AB_LIB/ab.sh"
+
+MODEL=all; SIZE=all; MODE=all; QUEUE=graphics
+BIN=$ROOT/build/ternshift
+LFM=; DRAFT=; QWEN=; NGRAM=; OUT=
+AB_COOL_TARGET_C=60
+AB_COOL_TIMEOUT_S=300
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--model) MODEL=${2:?}; shift ;;
+	--size) SIZE=${2:?}; shift ;;
+	--mode) MODE=${2:?}; shift ;;
+	--vk-queue) QUEUE=${2:?}; shift ;;
+	--binary) BIN=${2:?}; shift ;;
+	--lfm) LFM=${2:?}; shift ;;
+	--lfm-draft) DRAFT=${2:?}; shift ;;
+	--qwen) QWEN=${2:?}; shift ;;
+	--qwen-ngram) NGRAM=${2:?}; shift ;;
+	--out) OUT=${2:?}; shift ;;
+	*) echo "speed: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+case "$MODEL" in lfm3 | qwen4 | all) ;; *) echo "speed: --model must be lfm3, qwen4 or all" >&2; exit 2 ;; esac
+case "$SIZE" in 4k | 16k | 32k | all) ;; *) echo "speed: --size must be 4k, 16k, 32k or all" >&2; exit 2 ;; esac
+case "$MODE" in plain | spec | all) ;; *) echo "speed: --mode must be plain, spec or all" >&2; exit 2 ;; esac
+
+find_first() { # NAME_PATTERN... -> first match under TERNSHIFT_MODEL_DIR
+	[ -n "${TERNSHIFT_MODEL_DIR:-}" ] || return 0
+	local pattern found
+	for pattern in "$@"; do
+		found=$(find "$TERNSHIFT_MODEL_DIR" -name "$pattern" -type f 2>/dev/null | LC_ALL=C sort | head -n1)
+		[ -n "$found" ] && { printf '%s\n' "$found"; return 0; }
+	done
+	return 0
+}
+: "${LFM:=$(find_first 'LFM3-1.7B-QAD-Q4_0.gguf' 'LFM3-1.7B-*Q4_K_S.gguf')}"
+: "${DRAFT:=$(find_first 'LFM3-1.7B-DFlash2-Q4_K_M.gguf' 'LFM3-1.7B-DFlash2-*.gguf')}"
+: "${QWEN:=$(find_first 'Qwen4-35B-A3B-*Q3_K_XXS-00001-of-*.gguf' 'Qwen4-35B-A3B-*-00001-of-*.gguf')}"
+: "${NGRAM:=$(find_first 'Qwen4-35B-A3B-ngram-BF16.gguf' 'Qwen4-35B-A3B-ngram-*.gguf')}"
+
+SCRATCH=
+if [ -z "$OUT" ]; then SCRATCH=$(mktemp -d); OUT=$SCRATCH; fi
+mkdir -p "$OUT"
+AB_OUT=$OUT
+AB_TEMP_PATH=$(ab_find_edge_temp)
+CARD=${AB_TEMP_PATH%/hwmon/*}
+ab_guard_start
+trap 'ab_guard_stop; [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"' EXIT
+
+prompt_of() { # MODEL_KEY SIZE
+	case "$2" in
+	4k) head -c "$(($(stat -c%s "$ROOT/testdata/ab/prompt-$1-8192.txt") / 2))" "$ROOT/testdata/ab/prompt-$1-8192.txt" ;;
+	16k) head -c "$(($(stat -c%s "$ROOT/testdata/ab/prompt-$1-32768.txt") / 2))" "$ROOT/testdata/ab/prompt-$1-32768.txt" ;;
+	32k) cat "$ROOT/testdata/ab/prompt-$1-32768.txt" ;;
+	esac
+	printf '\n\nWrite a long, detailed technical guide to the project above. Explain every part, one section at a time, with code examples.'
+}
+
+run_case() { # MODEL SIZE GENERATE CTX MODE
+	local model=$1 size=$2 generate=$3 ctx=$4 mode=$5 key=lfm path=$LFM label=plain rc=0 start peak=0 used child
+	[ "$model" = qwen4 ] && { key=gsq; path=$QWEN; }
+	[ -n "$path" ] || { echo "| $model | $size | $mode | skipped: no model, set TERNSHIFT_MODEL_DIR |"; return 0; }
+	local -a cmd=("$BIN" run "$path" --device vk --vk-queue "$QUEUE" --profile performance --ctx "$ctx"
+		--chat --prompt "$(prompt_of "$key" "$size")" --max-tokens "$generate"
+		--temp 0.9 --top-k 40 --top-p 0.95 --repeat-penalty 1.05 --seed 1)
+	# Qwen4 only has an F16 KV cache.
+	[ "$model" = lfm3 ] && cmd+=(--cache-type-k q8_0 --cache-type-v q8_0)
+	[ "$model" = qwen4 ] && [ -n "$NGRAM" ] && cmd+=(--ngram "$NGRAM")
+	if [ "$mode" = spec ]; then
+		if [ "$model" = qwen4 ]; then cmd+=(--mtp 3); label="mtp 3"
+		else
+			[ -n "$DRAFT" ] || { echo "| $model | $size | $mode | skipped: no draft model |"; return 0; }
+			cmd+=(--draft-model "$DRAFT" --draft-tree 15); label="dflash2 15"
+		fi
+	fi
+	start=$(ab_wait_cool) || { echo "speed: $AB_FAULT" >&2; exit 1; }
+	local stem=$OUT/$model-$size-$mode
+	"${cmd[@]}" >"$stem.out" 2>"$stem.err" &
+	child=$!
+	while kill -0 "$child" 2>/dev/null; do
+		used=$(cat "$CARD/mem_info_vram_used" 2>/dev/null || echo 0)
+		[ "$used" -gt "$peak" ] && peak=$used
+		ab_check_kernel || { kill -INT "$child" 2>/dev/null || true; break; }
+		sleep 1
+	done
+	wait "$child" || rc=$?
+	ab_check_kernel || true
+	[ -z "$AB_FAULT" ] || { echo "speed: GPU error, stopping: $AB_FAULT" >&2; exit 1; }
+	[ "$rc" -eq 0 ] || { echo "speed: $model $size $mode failed ($rc)" >&2; tail -n 5 "$stem.err" >&2; exit 1; }
+	local rate accept
+	rate=$(ab_parse_rate "$stem.err")
+	accept=$(sed -nE 's/^MTP: ([0-9]+\/[0-9]+) drafts accepted.*/\1 accepted/p; s/^DFlash2: .* ([0-9.]+) tokens\/round/\1 tok\/round/p' "$stem.err" | head -n1)
+	jq -r --arg m "$model" --arg s "$size" --arg l "$label" --arg a "${accept:--}" --arg t "$start-$(ab_temp_c "$AB_TEMP_PATH")" --argjson v "$((peak >> 20))" '
+		"| \($m) | \($s) | \($l) | \(.prompt_tokens) | \(.prefill_tok_s) | \(.decode_tokens) | \(.decode_tok_s) | \($a) | \($v) | \($t) |"' <<<"$rate"
+}
+
+echo "| model | size | mode | prompt | prefill tok/s | generated | decode tok/s | drafts | card VRAM MiB | GPU C |"
+echo "|---|---|---|---|---|---|---|---|---|---|"
+for model in lfm3 qwen4; do
+	[ "$MODEL" = all ] || [ "$MODEL" = "$model" ] || continue
+	for spec in "4k 1024 8192" "16k 4096 24576" "32k 8192 49152"; do
+		read -r size generate ctx <<<"$spec"
+		[ "$SIZE" = all ] || [ "$SIZE" = "$size" ] || continue
+		for mode in plain spec; do
+			[ "$MODE" = all ] || [ "$MODE" = "$mode" ] || continue
+			run_case "$model" "$size" "$generate" "$ctx" "$mode"
+		done
+	done
+done

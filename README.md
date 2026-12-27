@@ -27,7 +27,7 @@ Status: pre-release. The engine runs two model families, LFM3 and Qwen4 (35B-A3B
 ```sh
 mise run shaders           # optional precompilation for tests (Vulkan 1.2)
 mise run build --release --vulkan-version 1.3  # optional precompilation for 1.2, 1.3 or 1.4
-mise run build --release   # single executable with embedded Bento and shaders (-o:speed -microarch:native)
+mise run build --release   # single executable with embedded Bento and shaders (-o:speed -lto:thin -microarch:native)
 mise run build             # debug binary with bounds checks: build/ternshift-debug
 ```
 

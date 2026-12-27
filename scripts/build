@@ -2,7 +2,7 @@
 #MISE description="Build the ternshift executable (default: debug)"
 #MISE depends=["bento-lib"]
 #USAGE flag "--vulkan-version <version>" help="precompile for Vulkan 1.2, 1.3 or 1.4 (default: compile on demand)"
-#USAGE flag "--release" help="optimized build: build/ternshift (-o:speed -microarch:native -no-bounds-check)"
+#USAGE flag "--release" help="optimized build: build/ternshift (-o:speed -lto:thin -microarch:native -no-bounds-check)"
 #USAGE flag "--debug" help="debug build with bounds checks: build/ternshift-debug (default)"
 set -eu
 mode=debug
@@ -18,7 +18,7 @@ while (($#)); do
 	-h | --help)
 		echo "usage: scripts/build [--release | --debug] [--vulkan-version 1.2|1.3|1.4]"
 		echo "  --debug    (default) build/ternshift-debug, -debug -o:none"
-		echo "  --release  build/ternshift, -o:speed -microarch:native -no-bounds-check"
+		echo "  --release  build/ternshift, -o:speed -lto:thin -microarch:native -no-bounds-check"
 		exit 0
 		;;
 	*) echo "build: unknown option $arg" >&2; exit 2 ;;
@@ -37,7 +37,10 @@ commit=$(git rev-parse HEAD 2>/dev/null || :)
 dirty=false
 if [ -n "$commit" ] && [ -n "$(git status --porcelain)" ]; then dirty=true; fi
 if [ "$mode" = release ]; then
-	flags="-o:speed -microarch:native -no-bounds-check"
+	# -o:speed alone compiles one module on one core. Thin LTO compiles every
+	# package in parallel and still inlines across them; separate modules
+	# without it make the CPU kernels several times slower.
+	flags="-o:speed -lto:thin -microarch:native -no-bounds-check"
 	out=build/ternshift
 else
 	flags="-debug -o:none"
