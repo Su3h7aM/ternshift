@@ -325,6 +325,14 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	router_bf16:         bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
+	// Follow the card's free VRAM while running: expert slabs fill what is
+	// free and leave when another program needs it. `vram_total_bytes` is then
+	// only the starting plan. Ignored without sparse buffers or with an
+	// explicit `slab_limit`.
+	dynamic_vram:        bool,
+	vram_reserve:        Vram_Reserve,
+	// Zero takes vk.SPARSE_BLOCK_BYTES.
+	vram_block_bytes:    u64,
 }
 
 @(private)
@@ -914,6 +922,10 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	layers:            []Qwen4_Vk_Hybrid_Layer,
 	slabs:             []Qwen4_Vk_Hybrid_Slab,
 	slab_pool:         []vk.Buffer,
+	// sparse_slabs back `slab_pool` one to one when the pool follows free VRAM.
+	sparse_slabs:      []vk.Sparse_Buffer,
+	vram_follow:       Qwen4_Vram_Follow,
+	resident_tokens:   int,
 	borrow_active:     bool,
 	borrow_saved_slabs: int,
 	borrow_head_slabs: int,
@@ -1235,6 +1247,9 @@ qwen4_vk_hybrid_init :: proc(
 				built.residency.spare_plus_one = pool.first+1
 			}
 		}
+		for residency_slab_offline(&built.residency, built.residency.spare_plus_one-1) {
+			built.residency.spare_plus_one += 1
+		}
 		built.router_prefetch.enabled = true
 	}
 	if built.residency_profile != nil &&
@@ -1420,8 +1435,13 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 				vk.destroy_buffer(&executor.ctx, &buffer)
 			}
 		}
-		for &buffer in executor.slab_pool {
-			vk.destroy_buffer(&executor.ctx, &buffer)
+		for &sparse in executor.sparse_slabs {
+			vk.destroy_sparse_buffer(&executor.ctx, &sparse, executor.allocator)
+		}
+		if len(executor.sparse_slabs) == 0 {
+			for &buffer in executor.slab_pool {
+				vk.destroy_buffer(&executor.ctx, &buffer)
+			}
 		}
 		qwen4_vk_hybrid_destroy_buffers(executor)
 		qwen4_vk_hybrid_destroy_trunk_buffers(executor)
@@ -1496,6 +1516,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.layers, executor.allocator, loc)
 	delete(executor.slabs, executor.allocator, loc)
 	delete(executor.slab_pool, executor.allocator, loc)
+	delete(executor.sparse_slabs, executor.allocator, loc)
 	delete(executor.batched_sets, executor.allocator, loc)
 	delete(executor.batched_entries, executor.allocator, loc)
 	delete(executor.batched_groups, executor.allocator, loc)
@@ -4050,6 +4071,9 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 	}
 	manager := &executor.residency
+	if len(executor.sparse_slabs) > 0 {
+		return 0, qwen4_vram_fit(executor)
+	}
 	residency_refill_keep_pending(manager)
 	manager.record_shrink = true
 	defer manager.record_shrink = false
@@ -4130,6 +4154,12 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 @(private)
 qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	manager := &executor.residency
+	if len(executor.sparse_slabs) > 0 {
+		vk_error := executor.last_vk_error
+		_ = qwen4_vram_fit(executor)
+		executor.last_vk_error = vk_error
+		return
+	}
 	// Losing slabs is not the failure the caller may be reporting.
 	vk_error := executor.last_vk_error
 	defer {
@@ -4321,6 +4351,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		return .Unsupported_Device
 	}
 	executor.plan_budget_bytes = plan_budget
+	executor.resident_tokens = qwen4_vk_hybrid_resident_chunk(executor)
 	executor.slab_limit_pinned = options.slab_limit > 0
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when
 	// enabled) and the caller's own reservation as dense VRAM, and the
@@ -4379,6 +4410,17 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		// budget: no slab plan can run this model on this device.
 		return .Context_Exceeds_VRAM
 	}
+	follow_vram := qwen4_vram_follow_init(executor, options)
+	if follow_vram {
+		// Give every slab the card could ever hold an address; memory follows.
+		layout = residency_layout_for({
+			dense_vram_bytes  = reserved,
+			kv_ssm_vram_bytes = state_bytes,
+			expert_slab_bytes = executor.slab_stride,
+			total_experts     = qwen4_total_experts(weights),
+			vram_budget_bytes = max(plan_budget, executor.vram_follow.total_bytes),
+		})
+	}
 	packing: Qwen4_Slab_Packing
 	if mixed {
 		packing = {weights.blocks, alignment, options.slab_limit, qwen4_vk_hybrid_slabs_per_chunk(executor)}
@@ -4410,6 +4452,16 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		return .Residency_Init_Failed
 	}
 	executor.layout.total_slabs = executor.residency.total_slabs
+	if follow_vram {
+		manager := &executor.residency
+		offline, offline_err := make([]bool, len(manager.slabs), executor.allocator, loc)
+		if offline_err != nil {
+			return .Out_Of_Memory
+		}
+		slice.fill(offline, true)
+		manager.offline = offline
+		manager.offline_slabs = len(offline)
+	}
 	return .None
 }
 
@@ -5105,11 +5157,28 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		return .Out_Of_Memory
 	}
 	executor.batched_sets = batched_sets
+	if len(executor.residency.offline) > 0 {
+		sparse, sparse_err := make([]vk.Sparse_Buffer, chunk_count, executor.allocator, loc)
+		if sparse_err != nil {
+			return .Out_Of_Memory
+		}
+		executor.sparse_slabs = sparse
+	}
 	first := 0
 	for chunk in 0 ..< chunk_count {
 		class := qwen4_slab_pool(executor, first)
 		count := min(slabs_per_chunk, class.first+class.count-first)
-		if err := qwen4_vk_hybrid_create_buffer(
+		if len(executor.sparse_slabs) > 0 {
+			sparse, err := vk.create_sparse_buffer(
+				&executor.ctx, class.slab_stride*u64(count), executor.allocator, executor.vram_follow.block_bytes,
+			)
+			if err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, err)
+			}
+			executor.sparse_slabs[chunk] = sparse
+			executor.slab_pool[chunk] = sparse.buffer
+			executor.slab_pool[chunk].size = class.slab_stride*u64(count)
+		} else if err := qwen4_vk_hybrid_create_buffer(
 			executor,
 			&executor.slab_pool[chunk],
 			class.slab_stride*u64(count),
@@ -5122,6 +5191,9 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 			slab.offset = u64(index)*class.slab_stride
 		}
 		first += count
+	}
+	if len(executor.sparse_slabs) > 0 {
+		qwen4_vram_fit(executor) or_return
 	}
 	return qwen4_vk_hybrid_allocate_trunk_buffers(executor, loc)
 }
@@ -7520,6 +7592,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		return .Invalid_Argument
 	}
 	qwen4_vk_hybrid_wait_pending(executor) or_return
+	qwen4_vram_rebalance(executor) or_return
 	if force_sync || (bind.bound && bind.state != state) {
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 		if executor.batch != nil {
@@ -9240,10 +9313,8 @@ qwen4_vk_hybrid_drm_card :: proc(
 	if ctx == nil {
 		return value, false, true
 	}
-	vendor_path := fmt.bprintf(path[:], "%s/card%d/device/vendor", QWEN4_VK_HYBRID_DRM_ROOT, index)
-	device_path := fmt.bprintf(path[:], "%s/card%d/device/device", QWEN4_VK_HYBRID_DRM_ROOT, index)
-	vendor, vendor_ok := qwen4_vk_hybrid_read_hex_file(vendor_path)
-	device, device_ok := qwen4_vk_hybrid_read_hex_file(device_path)
+	vendor, vendor_ok := qwen4_vk_hybrid_read_hex_file(fmt.bprintf(path[:], "%s/card%d/device/vendor", QWEN4_VK_HYBRID_DRM_ROOT, index))
+	device, device_ok := qwen4_vk_hybrid_read_hex_file(fmt.bprintf(path[:], "%s/card%d/device/device", QWEN4_VK_HYBRID_DRM_ROOT, index))
 	if vendor_ok && device_ok && u32(vendor) == ctx.caps.vendor_id && u32(device) == ctx.caps.device_id {
 		match = true
 	}

@@ -94,6 +94,10 @@ qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> in
 }
 
 qwen4_vk_hybrid_resident_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
+	// Buffers were sized for this at load; a budget that moves must not change it.
+	if executor.resident_tokens > 0 {
+		return executor.resident_tokens
+	}
 	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority, executor.plan_budget_bytes)
 }
 QWEN4_BALANCED_PREFILL_ROWS :: 128
@@ -1518,13 +1522,13 @@ qwen4_vk_hybrid_drain_borrow_refill :: proc(
 	if executor.borrow_active || ring.timeline == 0 {
 		return 0, .None
 	}
-	for count < max_refills && manager.used_slabs < manager.total_slabs && vk.transfer_ring_available(ring) > 0 {
+	for count < max_refills && vk.transfer_ring_available(ring) > 0 {
 		layer, expert, ok := residency_borrow_refill_next(manager)
 		if !ok {
 			break
 		}
-		slab := residency_next_slab(manager, int(layer))
-		if slab >= manager.total_slabs {
+		slab := residency_open_slab(manager, int(layer))
+		if slab < 0 {
 			continue
 		}
 		entry := manager.borrow_refill[manager.borrow_refill_cursor-1]
@@ -1567,6 +1571,10 @@ qwen4_vk_hybrid_slab_borrow_acquire :: proc(
 ) -> (acquired: bool, err: Qwen4_Vk_Hybrid_Error) {
 	if executor.borrow_active {
 		return true, .None
+	}
+	// The windows would land on slabs that may have no memory behind them.
+	if len(executor.sparse_slabs) > 0 {
+		return false, .None
 	}
 	bind := &executor.trunk_bind
 	probe: Qwen4_Vk_Hybrid_Batch

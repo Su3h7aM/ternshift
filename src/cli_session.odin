@@ -1096,6 +1096,8 @@ open_qwen4_vk_engine :: proc(
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
 	options.slab_limit = slab_limit
+	options.dynamic_vram = true
+	options.vram_reserve = model.os_profile_vram_reserve(low_priority ? .Balanced : .Performance)
 	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
 	options.profile_path = engine.profile_path

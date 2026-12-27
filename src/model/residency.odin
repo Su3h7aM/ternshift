@@ -583,6 +583,10 @@ Residency_Manager :: struct {
 	// storage for. Physical shrinking can lower it below len(slabs); no later
 	// budget increase may raise total_slabs past it until chunks are recreated.
 	slab_cap:                int,
+	// offline marks slabs whose memory was given back; nil when every slab
+	// below total_slabs is always backed.
+	offline:                 []bool,
+	offline_slabs:           int,
 	borrow_refill:           []Borrow_Refill_Entry,
 	borrow_refill_len:       int,
 	borrow_refill_cursor:    int,
@@ -711,6 +715,7 @@ residency_manager_destroy :: proc(manager: ^Residency_Manager, loc := #caller_lo
 	delete(manager.access, allocator, loc)
 	delete(manager.sketch, allocator, loc)
 	delete(manager.slabs, allocator, loc)
+	delete(manager.offline, allocator, loc)
 	delete(manager.borrow_refill, allocator, loc)
 	delete(manager.decode_layers, allocator, loc)
 	delete(manager.pools, loc)
@@ -893,22 +898,32 @@ residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int, for_bo
 		if !slab.occupant {
 			continue
 		}
-		if manager.record_shrink && manager.borrow_refill_len < len(manager.borrow_refill) {
-			layer := int(slab.layer)
-			index := layer*manager.expert_count + int(slab.expert)
-			hits := f64(residency_decode_hits(manager.access[index], manager.step))
-			if hits == 0 && index < len(manager.borrow_profile) {
-				hits = f64(manager.borrow_profile[index])
-			}
-			manager.borrow_refill[manager.borrow_refill_len] = {
-				u32(slab.layer), u32(slab.expert), residency_decode_benefit(manager, layer, hits), slab.prefill_hits,
-			}
-			manager.borrow_refill_len += 1
+		if manager.record_shrink {
+			residency_record_refill(manager, slab^)
 		}
 		residency_evict_slab(manager, manager.used_slabs, manager.step, for_borrow)
 		freed += 1
 	}
 	return freed
+}
+
+// residency_record_refill remembers an expert about to lose its slab, so it can
+// return once there is room.
+@(private)
+residency_record_refill :: proc(manager: ^Residency_Manager, slab: Expert_Slab) {
+	if manager.borrow_refill_len >= len(manager.borrow_refill) {
+		return
+	}
+	layer := int(slab.layer)
+	index := layer*manager.expert_count + int(slab.expert)
+	hits := f64(residency_decode_hits(manager.access[index], manager.step))
+	if hits == 0 && index < len(manager.borrow_profile) {
+		hits = f64(manager.borrow_profile[index])
+	}
+	manager.borrow_refill[manager.borrow_refill_len] = {
+		u32(slab.layer), u32(slab.expert), residency_decode_benefit(manager, layer, hits), slab.prefill_hits,
+	}
+	manager.borrow_refill_len += 1
 }
 
 // residency_refill_keep_pending drops the refill entries already handled, so
@@ -948,7 +963,7 @@ residency_stats :: proc(manager: ^Residency_Manager) -> Residency_Stats {
 		return {}
 	}
 	stats := Residency_Stats {
-		total_slabs   = manager.total_slabs,
+		total_slabs   = manager.total_slabs-manager.offline_slabs,
 		used_slabs    = manager.used_slabs,
 		expert_hits   = manager.expert_hits,
 		expert_misses = manager.expert_misses,
@@ -1000,10 +1015,41 @@ residency_next_slab :: proc(manager: ^Residency_Manager, layer: int) -> int {
 		index = pool.next
 		end = pool.first+pool.count
 	}
-	if index+1 == manager.spare_plus_one {
+	for index < end && (index+1 == manager.spare_plus_one || residency_slab_offline(manager, index)) {
 		index += 1
 	}
 	return index < end ? index : manager.total_slabs
+}
+
+@(private)
+residency_slab_offline :: #force_inline proc(manager: ^Residency_Manager, slab: int) -> bool {
+	return slab < len(manager.offline) && manager.offline[slab]
+}
+
+// residency_open_slab is an empty backed slab `layer` may use, or -1.
+@(private)
+residency_open_slab :: proc(manager: ^Residency_Manager, layer: int) -> int {
+	if next := residency_next_slab(manager, layer); next < manager.total_slabs {
+		return next
+	}
+	first, end := residency_slab_range(manager, layer)
+	for slab in first ..< min(end, manager.total_slabs) {
+		if !manager.slabs[slab].occupant && slab+1 != manager.spare_plus_one && !residency_slab_offline(manager, slab) {
+			return slab
+		}
+	}
+	return -1
+}
+
+// residency_set_offline takes an empty slab out of service or puts it back.
+@(private)
+residency_set_offline :: proc(manager: ^Residency_Manager, slab: int, offline: bool) {
+	if manager.offline[slab] == offline {
+		return
+	}
+	assert(!manager.slabs[slab].occupant)
+	manager.offline[slab] = offline
+	manager.offline_slabs += offline ? 1 : -1
 }
 
 @(private)
@@ -1018,9 +1064,9 @@ residency_slab_range :: proc(manager: ^Residency_Manager, layer: int) -> (first,
 @(private)
 residency_capacity :: proc(manager: ^Residency_Manager) -> int {
 	if manager.spare_plus_one > 0 && manager.spare_plus_one <= manager.total_slabs {
-		return manager.total_slabs-1
+		return manager.total_slabs-manager.offline_slabs-1
 	}
-	return manager.total_slabs
+	return manager.total_slabs-manager.offline_slabs
 }
 
 // residency_choose_slab reserves a slab for a promotion: the first unused slot
@@ -1038,7 +1084,8 @@ residency_choose_slab :: proc(manager: ^Residency_Manager, step: u64, layer: int
 	victim := -1
 	victim_score := max(u64)
 	for index in first ..< limit {
-		if index+1 == manager.spare_plus_one || residency_slab_upload_pending(manager, manager.slabs[index]) {
+		if index+1 == manager.spare_plus_one || residency_slab_offline(manager, index) ||
+		   residency_slab_upload_pending(manager, manager.slabs[index]) {
 			continue
 		}
 		score := residency_slab_score(manager, index, step)
@@ -1171,7 +1218,7 @@ residency_decode_victim :: proc(
 	for slab_index in first ..< end {
 		slab := manager.slabs[slab_index]
 		if !slab.occupant {
-			if can_grow && slab_index+1 != manager.spare_plus_one {
+			if can_grow && slab_index+1 != manager.spare_plus_one && !residency_slab_offline(manager, slab_index) {
 				return slab_index
 			}
 			continue
@@ -1235,17 +1282,7 @@ residency_decode_free_slab :: proc(manager: ^Residency_Manager, layer: int) -> i
 	if !can_grow {
 		return -1
 	}
-	if next := residency_next_slab(manager, layer); next < manager.total_slabs {
-		return next
-	}
-	first, end := residency_slab_range(manager, layer)
-	for slab_index in first ..< end {
-		slab := manager.slabs[slab_index]
-		if !slab.occupant && slab_index+1 != manager.spare_plus_one {
-			return slab_index
-		}
-	}
-	return -1
+	return residency_open_slab(manager, layer)
 }
 
 @(private)
@@ -1384,7 +1421,7 @@ residency_prefill_admit :: proc(
 		for index in first ..< end {
 			slab := manager.slabs[index]
 			if !slab.occupant {
-				if !can_grow || index+1 == manager.spare_plus_one {
+				if !can_grow || index+1 == manager.spare_plus_one || residency_slab_offline(manager, index) {
 					continue
 				}
 				slab_index = index

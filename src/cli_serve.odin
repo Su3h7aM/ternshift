@@ -1116,6 +1116,19 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 	return strings.to_string(builder)
 }
 
+// SERVE_IDLE_POLL is how often an idle server looks at the card's free VRAM.
+@(private)
+SERVE_IDLE_POLL :: 1 * time.Second
+
+// session_follow_vram lets an idle engine resize its expert pool. The caller
+// owns the session.
+@(private)
+session_follow_vram :: proc(session: ^Session) {
+	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok && session_submission_failure(session) == "" {
+		_ = model.qwen4_vk_hybrid_follow_vram(&engine.exec)
+	}
+}
+
 // serve_worker runs queued jobs one at a time until the server stops. It owns
 // the session.
 @(private)
@@ -1124,7 +1137,13 @@ serve_worker :: proc(state: ^Serve_State) {
 		job: ^Serve_Job
 		if sync.mutex_guard(&state.mutex) {
 			for len(state.queue) == 0 && !state.stopping {
-				sync.cond_wait(&state.cond, &state.mutex)
+				if !sync.cond_wait_with_timeout(&state.cond, &state.mutex, SERVE_IDLE_POLL) {
+					// Idle, but still holding VRAM another program may want.
+					sync.mutex_unlock(&state.mutex)
+					session_follow_vram(state.session)
+					free_all(context.temp_allocator)
+					sync.mutex_lock(&state.mutex)
+				}
 			}
 			if len(state.queue) == 0 {
 				return

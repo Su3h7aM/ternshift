@@ -46,6 +46,8 @@ Device_Caps :: struct {
 	subgroup_broadcast_dynamic_id:     bool,
 	timeline_semaphore:                bool,
 	host_query_reset:                  bool,
+	// Buffers may be partly backed, and the compute queue can change the backing.
+	sparse_buffers:                    bool,
 	max_compute_workgroup_invocations: u32,
 	max_compute_workgroup_size:        [3]u32,
 	max_compute_workgroup_count:       [3]u32,
@@ -525,6 +527,7 @@ supports_required_api_version :: proc(version: u32) -> bool {
 @(private)
 Device_Choice :: struct {
 	physical_device:        vulkan.PhysicalDevice,
+	compute_sparse:         bool,
 	compute_family:         u32,
 	compute_has_graphics:   bool,
 	transfer_family:        u32,
@@ -591,6 +594,7 @@ device_candidate :: proc(
 	}
 
 	compute_family := ~u32(0)
+	compute_sparse := false
 	compute_has_graphics := false
 	compute_score := -1
 	transfer_family := ~u32(0)
@@ -606,6 +610,7 @@ device_candidate :: proc(
 			compute_score = family_score
 			compute_family = index
 			compute_has_graphics = .GRAPHICS in flags
+			compute_sparse = .SPARSE_BINDING in flags
 			compute_timestamp_bits = family.timestampValidBits
 		}
 		if .TRANSFER in flags && !has_transfer_only && .GRAPHICS not_in flags && .COMPUTE not_in flags {
@@ -626,6 +631,7 @@ device_candidate :: proc(
 	choice = Device_Choice {
 		physical_device        = physical_device,
 		compute_family         = compute_family,
+		compute_sparse         = compute_sparse,
 		compute_has_graphics   = compute_has_graphics,
 		transfer_family        = has_transfer_only ? transfer_family : compute_family,
 		has_dedicated_transfer = has_transfer_only,
@@ -795,6 +801,8 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		features_2.pNext = &conditional_features
 	}
 	vulkan.GetPhysicalDeviceFeatures2(physical, &features_2)
+	ctx.caps.sparse_buffers = choice.compute_sparse && bool(features_2.features.sparseBinding) &&
+		bool(features_2.features.sparseResidencyBuffer)
 
 	memory := vulkan.PhysicalDeviceMemoryProperties2 {
 		sType = .PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
@@ -1143,6 +1151,10 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		}
 	}
 
+	core_features := vulkan.PhysicalDeviceFeatures {
+		sparseBinding         = b32(ctx.caps.sparse_buffers),
+		sparseResidencyBuffer = b32(ctx.caps.sparse_buffers),
+	}
 	create_info := vulkan.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
 		pNext                   = &features,
@@ -1150,6 +1162,7 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 		pQueueCreateInfos       = &queue_infos[0],
 		enabledExtensionCount   = u32(extension_count),
 		ppEnabledExtensionNames = &extension_names[0],
+		pEnabledFeatures        = &core_features,
 	}
 	result := vulkan.CreateDevice(ctx.physical_device, &create_info, nil, &ctx.device)
 	ctx.last_result = result

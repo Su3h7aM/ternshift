@@ -339,6 +339,27 @@ os_profile_vram_total_used_ceiling :: proc(profile: Execution_Profile, vram_tota
 	return 0
 }
 
+// Vram_Reserve is the VRAM a run that follows free memory leaves unused.
+Vram_Reserve :: struct {
+	// start is kept from the first token on.
+	start_bytes: u64,
+	// floor is as far as the reserve shrinks while nothing is being evicted.
+	floor_bytes: u64,
+}
+
+// os_profile_vram_reserve starts at the profile's planning ceiling. Its slack is
+// only a guess about the desktop, so a calm card gives it back; the margin is
+// what the driver needs to pin scanout buffers and stays.
+os_profile_vram_reserve :: proc(profile: Execution_Profile) -> Vram_Reserve {
+	switch profile {
+	case .Balanced:
+		return {BALANCED_VRAM_MARGIN_BYTES + BALANCED_VRAM_SLACK_BYTES, BALANCED_VRAM_MARGIN_BYTES}
+	case .Performance:
+		return {PERFORMANCE_VRAM_MARGIN_BYTES + PERFORMANCE_VRAM_SLACK_BYTES, PERFORMANCE_VRAM_MARGIN_BYTES}
+	}
+	return {}
+}
+
 // os_profile_compute_budget turns a snapshot into a budget for one profile.
 // It is pure: it reads nothing, so synthetic snapshots test the same code.
 //
