@@ -112,8 +112,8 @@ cache_options_are_independent :: proc(t: ^testing.T) {
 		testing.expect_value(t, selected.cache_type_v, quant.KV_Cache_Type.Auto)
 		testing.expect_value(t, cache_types_error(.Lfm3, selected), "")
 		testing.expect_value(t, cache_types_error(.Lfm3, Session_Options{cache_type_k = .F16, cache_type_v = dtype}), "")
-		testing.expect_value(t, cache_types_error(.Qwen4, selected) == "", dtype == .F16)
-		testing.expect_value(t, cache_types_error(.Qwen4, Session_Options{cache_type_v = dtype}) == "", dtype == .F16)
+		testing.expect_value(t, cache_types_error(.Qwen4, selected), "")
+		testing.expect_value(t, cache_types_error(.Qwen4, Session_Options{cache_type_v = dtype}), "")
 	}
 	for invalid in ([]string{"", "auto", "q4_k", "q8", "f32x"}) {
 		_, ok := quant.parse_kv_cache_type(invalid)

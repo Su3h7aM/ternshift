@@ -38,8 +38,9 @@ qwen4_pipeline_create :: proc(
 	shader_name: string,
 	bindings: int,
 	push_size: u32,
+	features: []Bento_Feature = nil,
 ) -> (result: Qwen4_Test_Pipeline, ok: bool) {
-	shader, shader_err := load_shader(shader_name, ctx = ctx)
+	shader, shader_err := load_shader(shader_name, ctx = ctx, extra_features = features)
 	if shader_err != .None {
 		testing.expectf(t, false, "%s: %s; run `mise run shaders` first", shader_name, vk_error_string(shader_err))
 		return {}, false

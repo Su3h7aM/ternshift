@@ -5,6 +5,8 @@ import rope;
 
 // QSA prefill, verify and decode. The indexer scores and ranks pools before
 // attention consumes the compact token list. Dense positions read KV in order.
+// With QSA_KV_F16_BIT set the K and V caches hold the attn_core::KvSpec formats
+// (binary16 by default); without it they hold plain F32.
 
 [[layout(.Std430)]]
 struct Params {
@@ -410,6 +412,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let group_counts: workgroup [array; 64]u32x2;
 	let rank_tile: workgroup [array; 256]u32;
 	let cached_idx_q: workgroup [array; QSA_OP2_QUERY_FLOATS]f32;
+	let value_row: workgroup [array; 256]f32;
 
 	let lane = wg.thread.id.x;
 	let token = cs.pc.token_base + wg.id.y;
@@ -468,7 +471,18 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 		let cache_base = pos * kv_dim + head * dim;
-		attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row_values, &cs.value_data, cache_base, base, dim, lane, kv_f16);
+		const if attn_core::KvSpec.Key == .F16 && attn_core::KvSpec.Value == .F16 {
+			attn_core::store_kv(&cs.k_cache, &cs.v_cache, &row_values, &cs.value_data, cache_base, base, dim, lane, kv_f16);
+		} else {
+			for let d: u32 = lane; d < dim; d += 64 {
+				value_row[d] = cs.value_data[base + d];
+			}
+			subgroups::wg_barrier();
+			let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, 0, cs.pc.n_head_kv, head, dim);
+			let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, 0, cs.pc.n_head_kv, head, dim);
+			attn_core::store_kv_format(attn_core::KvSpec.Key, &cs.k_cache, &row_values, attn_core::kv_head_word(k_layout, pos), dim, lane, 0, true);
+			attn_core::store_kv_format(attn_core::KvSpec.Value, &cs.v_cache, &value_row, attn_core::kv_head_word(v_layout, pos), dim, lane, 0, true);
+		}
 		return;
 	}
 
@@ -809,18 +823,19 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let q_stride = interleaved ? 2 * cs.pc.head_dim : cs.pc.head_dim;
 		let q_base = (token * cs.pc.n_head + head_base) * q_stride;
 		let partials: [array; 2]attn_core::GroupedPartial;
-		let f16_layout = attn_core::kv_layout(.F16, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
+		let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
+		let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
 		workgroup if groups == 2 {
 			partials = attn_core::grouped_partition(
-				2, 2, 64, .F16, .F16, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				2, 2, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
 				lane, q_base, q_stride, 0, sparse, list_base + 1, first, end, cs.pc.scale,
-				f16_layout, f16_layout,
+				k_layout, v_layout,
 			);
 		} else {
 			partials = attn_core::grouped_partition(
-				1, 2, 64, .F16, .F16, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
+				1, 2, 64, attn_core::KvSpec.Key, attn_core::KvSpec.Value, &cs.query_data, &cs.k_cache, &cs.v_cache, &cs.token_list, &red4,
 				lane, q_base, q_stride, 0, sparse, list_base + 1, first, end, cs.pc.scale,
-				f16_layout, f16_layout,
+				k_layout, v_layout,
 			);
 		}
 		let dim = lane * 2;
@@ -968,29 +983,31 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let q_scale = cs.pc.scale * attn_core::LOG2E;
 				let q0 = f32x2 { cs.query_data[query_read + d0], cs.query_data[query_read + d0 + 1] } * q_scale;
 				let q1 = f32x2 { cs.query_data[query_read + d1], cs.query_data[query_read + d1 + 1] } * q_scale;
-				let kv_pair_stride = kv_dim >> 1;
-				let head_pair_base = cache_head_base >> 1;
+				let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
+				let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
 				let neg_inf = -std::uint_bits_to_float(0x7f800000);
 				let zero2 = f32x2 { 0.0, 0.0 };
 				workgroup for let item: u32 = first; item < end; item += 2 {
 					let has1 = item + 1 < end;
 					let t0 = sparse ? cs.token_list[list_base + 1 + item] : item;
-					let pbase0 = t0 * kv_pair_stride + head_pair_base;
-					let k0a = attn_core::load_kv_pair(&cs.k_cache, pbase0 + pair0);
-					let k0b = attn_core::load_kv_pair(&cs.k_cache, pbase0 + pair1);
-					let v0a = attn_core::load_kv_pair(&cs.v_cache, pbase0 + pair0);
-					let v0b = attn_core::load_kv_pair(&cs.v_cache, pbase0 + pair1);
+					let kw0 = attn_core::kv_head_word(k_layout, t0);
+					let vw0 = attn_core::kv_head_word(v_layout, t0);
+					let k0a = attn_core::load_kv2(attn_core::KvSpec.Key, &cs.k_cache, kw0, d0, k_layout.kind);
+					let k0b = attn_core::load_kv2(attn_core::KvSpec.Key, &cs.k_cache, kw0, d1, k_layout.kind);
+					let v0a = attn_core::load_kv2(attn_core::KvSpec.Value, &cs.v_cache, vw0, d0, v_layout.kind);
+					let v0b = attn_core::load_kv2(attn_core::KvSpec.Value, &cs.v_cache, vw0, d1, v_layout.kind);
 					let k1a = zero2;
 					let k1b = zero2;
 					let v1a = zero2;
 					let v1b = zero2;
 					thread if has1 {
 						let t1 = sparse ? cs.token_list[list_base + 2 + item] : (item + 1);
-						let pbase1 = t1 * kv_pair_stride + head_pair_base;
-						k1a = attn_core::load_kv_pair(&cs.k_cache, pbase1 + pair0);
-						k1b = attn_core::load_kv_pair(&cs.k_cache, pbase1 + pair1);
-						v1a = attn_core::load_kv_pair(&cs.v_cache, pbase1 + pair0);
-						v1b = attn_core::load_kv_pair(&cs.v_cache, pbase1 + pair1);
+						let kw1 = attn_core::kv_head_word(k_layout, t1);
+						let vw1 = attn_core::kv_head_word(v_layout, t1);
+						k1a = attn_core::load_kv2(attn_core::KvSpec.Key, &cs.k_cache, kw1, d0, k_layout.kind);
+						k1b = attn_core::load_kv2(attn_core::KvSpec.Key, &cs.k_cache, kw1, d1, k_layout.kind);
+						v1a = attn_core::load_kv2(attn_core::KvSpec.Value, &cs.v_cache, vw1, d0, v_layout.kind);
+						v1b = attn_core::load_kv2(attn_core::KvSpec.Value, &cs.v_cache, vw1, d1, v_layout.kind);
 					}
 					let partial0 = std::fma(q0.x, k0a.x, std::fma(q0.y, k0a.y, std::fma(q1.x, k0b.x, q1.y * k0b.y)));
 					let score0 = subgroups::reduce_sum_64(partial0, lane, &red);

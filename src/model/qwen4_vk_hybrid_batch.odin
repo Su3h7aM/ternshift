@@ -2107,13 +2107,13 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 		qwen4_vk_hybrid_batch_create_grouped_sets(executor, batch) or_return
 	}
-	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_dim := cfg.indexer_key_length
 	// Windows into the physical caches: the bound capacity, not the state's
 	// logical ceiling (which may be far larger than what is allocated).
 	capacity := bind.max_seq
 	pools := max(qwen4_state_pool_count(cfg, capacity), 1)
-	k_layer := u64(capacity*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	k_layer := u64(capacity)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k)
+	v_layer := u64(capacity)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v)
 	idx_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
 	idx_raw_layer := u64(capacity*idx_dim)*idx_bytes
 	idx_pool_layer := u64(pools*idx_dim)*idx_bytes
@@ -2351,7 +2351,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)]),
 				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)]),
 				qwen4_vk_hybrid_batch_range(&bind.k_cache, slot*bind.k_stride, k_layer),
-				qwen4_vk_hybrid_batch_range(&bind.v_cache, slot*bind.k_stride, k_layer),
+				qwen4_vk_hybrid_batch_range(&bind.v_cache, slot*bind.v_stride, v_layer),
 				qwen4_vk_hybrid_batch_whole(&batch.idx_q_b),
 				qwen4_vk_hybrid_batch_range(&bind.idx_raw, slot*bind.idx_raw_stride, idx_raw_layer),
 				qwen4_vk_hybrid_batch_whole(&tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)]),

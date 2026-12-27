@@ -96,8 +96,8 @@ session_options :: proc(options: ^Options) -> Session_Options {
 }
 
 // cache_types_error names why `arch` cannot run the requested KV cache types, or
-// returns "" when it can. LFM3 runs every type on the CPU and on Vulkan; Qwen4
-// keeps the f16 cache.
+// returns "" when it can. LFM3 runs every type on the CPU and on Vulkan;
+// Qwen4 runs every type on Vulkan and f16 on the CPU, which its CPU engine checks.
 @(private)
 cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string {
 	if arch == .Inkling2 {
@@ -106,15 +106,6 @@ cache_types_error :: proc(arch: Model_Arch, options: Session_Options) -> string 
 				return "Inkling2 supports f16, f32, q8_0 and q4_0 KV caches on Vulkan and f32 on CPU"
 			}
 		}
-	}
-	f16 :: proc(dtype: quant.KV_Cache_Type) -> bool {
-		return dtype == .Auto || dtype == .F16
-	}
-	if arch == .Qwen4 && (!f16(options.cache_type_k) || !f16(options.cache_type_v)) {
-		return fmt.tprintf(
-			"Qwen4 supports only the f16 KV cache (requested K=%v, V=%v)",
-			options.cache_type_k, options.cache_type_v,
-		)
 	}
 	return ""
 }
@@ -987,6 +978,11 @@ open_vk_engine :: proc(
 // part already allocated is released and the message names the stage.
 @(private)
 open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int, ram_budget_bytes: u64 = 0) -> (failure: string) {
+	for dtype in ([2]quant.KV_Cache_Type{session.cache_type_k, session.cache_type_v}) {
+		if dtype != .Auto && dtype != .F16 {
+			return "the Qwen4 CPU engine supports only the f16 KV cache"
+		}
+	}
 	engine, allocation_err := new(Qwen4_Cpu_Engine)
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 CPU engine: %v", allocation_err)
@@ -1097,6 +1093,8 @@ open_qwen4_vk_engine :: proc(
 	options.reserved_vram_bytes = mtp_reserve
 	options.slab_limit = slab_limit
 	options.dynamic_vram = true
+	options.cache_type_k = session.cache_type_k
+	options.cache_type_v = session.cache_type_v
 	options.vram_reserve = model.os_profile_vram_reserve(low_priority ? .Balanced : .Performance)
 	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil

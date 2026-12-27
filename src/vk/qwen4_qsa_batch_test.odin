@@ -1227,3 +1227,157 @@ qwen4_qsa_batch_token_slices_match_cpu :: proc(t: ^testing.T) {
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 2557, 7, 0xd201, true, true, 3)
 	qwen4_qsa_batch_run_case(t, &ctx, &pipeline, 4093, 17, 0xd301, true, true, 4)
 }
+
+// Every KV cache format must store V like the CPU quantizer, whose half-float
+// rounding may differ in the last bit, and give
+// the attention of the F16 cache up to the format's rounding, through each of
+// the decode paths: serial, split and grouped.
+@(test)
+qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA KV format test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	TOKENS :: 70
+	KV_F16 :: u32(1) << 31
+	KV_DIM :: QWEN4_QSA_N_HEAD_KV*QWEN4_QSA_HEAD_DIM
+	Q_DIM :: QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM
+	SPLITS :: (TOKENS+31)/32
+	Format :: struct { dtype: quant.KV_Cache_Type, name: string, tolerance: f32 }
+	formats := [?]Format{{.F16, "F16", 0}, {.F32, "F32", 0.002}, {.Q8_0, "Q8_0", 0.02}, {.Q4_0, "Q4_0", 0.25}}
+	Path :: struct { name: string, ops: [2]u32, groups: [2][2]u32 }
+	paths := [?]Path{
+		{"serial", {4, 0}, {{16, 1}, {}}},
+		{"split", {5, 6}, {{16, SPLITS}, {16, 1}}},
+		{"grouped 4", {10, 0}, {{4, 1}, {}}},
+		{"grouped 8", {12, 0}, {{2, 1}, {}}},
+		{"grouped split", {11, 14}, {{4, SPLITS}, {16, QWEN4_QSA_HEAD_DIM/64}}},
+	}
+	queries := make([]f32, TOKENS*Q_DIM)
+	keys := make([]f32, TOKENS*KV_DIM)
+	values := make([]f32, TOKENS*KV_DIM)
+	gates := make([]f32, TOKENS*Q_DIM)
+	reference := make([]f32, len(paths)*TOKENS*Q_DIM)
+	norm := make([]f32, QWEN4_QSA_HEAD_DIM)
+	defer { delete(queries); delete(keys); delete(values); delete(gates); delete(reference); delete(norm) }
+	qwen4_fill_random(queries, 0x51a1, 0.8)
+	qwen4_fill_random(keys, 0x51a2, 0.8)
+	qwen4_fill_random(values, 0x51a3, 1.5)
+	slice.fill(norm, 1)
+
+	for format in formats {
+		features := [2]Bento_Feature{
+			{feature = "attn_core::KvSpec", field = "Key", value = format.name},
+			{feature = "attn_core::KvSpec", field = "Value", value = format.name},
+		}
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)), features[:])
+		if !ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		uploads: [5]Buffer
+		defer for &buffer in uploads { destroy_buffer(&ctx, &buffer) }
+		for source, index in ([5][]f32{queries, keys, values, norm, gates}) {
+			uploads[index], ok = qwen4_upload_f32(t, &ctx, source)
+			if !ok {
+				return
+			}
+		}
+		head_bytes := quant.kv_device_row_bytes(format.dtype, QWEN4_QSA_HEAD_DIM)
+		row_bytes := head_bytes*QWEN4_QSA_N_HEAD_KV
+		sizes := [4]int{TOKENS*row_bytes, TOKENS*row_bytes, TOKENS*SPLITS*QWEN4_QSA_N_HEAD*(QWEN4_QSA_HEAD_DIM+2)*4, TOKENS*Q_DIM*4}
+		results: [4]Buffer
+		defer for &buffer in results { destroy_buffer(&ctx, &buffer) }
+		for size, index in sizes {
+			err: Vk_Error
+			results[index], err = create_buffer(&ctx, u64(size), .Readback)
+			if !testing.expect_value(t, err, Vk_Error.None) {
+				return
+			}
+		}
+		buffers: [16]^Buffer
+		for &buffer in buffers {
+			buffer = &uploads[4]
+		}
+		buffers[0], buffers[1], buffers[2] = &uploads[0], &uploads[1], &uploads[2]
+		buffers[3], buffers[4] = &uploads[3], &uploads[3]
+		buffers[5], buffers[6], buffers[12], buffers[14] = &results[0], &results[1], &results[2], &results[3]
+
+		for path_index in -1 ..< len(paths) {
+			command, command_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			if path_index < 0 {
+				params := qwen4_qsa_batch_params(KV_F16, TOKENS, 0, TOKENS)
+				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+				cmd_dispatch(&command, QWEN4_QSA_N_HEAD+QWEN4_QSA_N_HEAD_KV, TOKENS)
+			} else {
+				path := paths[path_index]
+				for op, step in path.ops {
+					if op == 0 {
+						continue
+					}
+					params := qwen4_qsa_batch_params(KV_F16|op, TOKENS, 0, TOKENS)
+					cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+					cmd_dispatch(&command, path.groups[step][0], TOKENS, path.groups[step][1])
+					cmd_barrier_compute(&command)
+				}
+			}
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+			if path_index < 0 {
+				packed := make([]u8, quant.kv_row_bytes(format.dtype, KV_DIM), context.temp_allocator)
+				want := make([]f32, KV_DIM, context.temp_allocator)
+				got := make([]f32, KV_DIM, context.temp_allocator)
+				tolerance := format.dtype == .F32 ? 0 : max(format.tolerance, 0.002)
+				worst: f32
+				stored := slice.from_ptr((^u8)(results[1].mapped), TOKENS*row_bytes)
+				for row in 0 ..< TOKENS {
+					quant.quantize_kv_row(format.dtype, values[row*KV_DIM:][:KV_DIM], packed)
+					quant.dequantize_kv_row(format.dtype, packed, want)
+					quant.kv_row_from_device(format.dtype, stored[row*row_bytes:][:row_bytes], packed)
+					quant.dequantize_kv_row(format.dtype, packed, got)
+					for value, index in got {
+						worst = max(worst, math.is_nan(value) ? math.INF_F32 : abs(value-want[index]))
+					}
+				}
+				testing.expectf(t, worst <= tolerance, "%s: V differs from the CPU quantizer by %f", format.name, worst)
+				fmt.printfln("%s: V differs from the CPU quantizer by at most %f", format.name, worst)
+				continue
+			}
+			got := slice.from_ptr((^f32)(results[3].mapped), TOKENS*Q_DIM)
+			want := reference[path_index*TOKENS*Q_DIM:][:TOKENS*Q_DIM]
+			if format.dtype == .F16 {
+				copy(want, got)
+				continue
+			}
+			error, peak: f32
+			for value, index in got {
+				if math.is_nan(value) {
+					error = math.INF_F32
+				}
+				error = max(error, abs(value-want[index]))
+				peak = max(peak, abs(want[index]))
+			}
+			fmt.printfln("%s %s: error %f of peak %f", format.name, paths[path_index].name, error, peak)
+			testing.expectf(t, peak > 0.01 && error <= format.tolerance*peak, "%s %s: error %f of peak %f", format.name, paths[path_index].name, error, peak)
+		}
+	}
+	for path_index in 1 ..< len(paths) {
+		error: f32
+		for value, index in reference[path_index*TOKENS*Q_DIM:][:TOKENS*Q_DIM] {
+			error = max(error, abs(value-reference[index]))
+		}
+		testing.expectf(t, error < 1e-3, "F16 %s differs from serial by %f", paths[path_index].name, error)
+	}
+}

@@ -333,6 +333,9 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	vram_reserve:        Vram_Reserve,
 	// Zero takes vk.SPARSE_BLOCK_BYTES.
 	vram_block_bytes:    u64,
+	// Formats of the trunk's K and V caches; `.Auto` is F16.
+	cache_type_k:        quant.KV_Cache_Type,
+	cache_type_v:        quant.KV_Cache_Type,
 }
 
 @(private)
@@ -837,6 +840,7 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	ple_conv_weight:  vk.Buffer,
 	conv_stride:      u64,
 	k_stride:         u64,
+	v_stride:         u64,
 	idx_raw_stride:   u64,
 	idx_pool_stride:  u64,
 	list_stride:      u64,
@@ -926,6 +930,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	sparse_slabs:      []vk.Sparse_Buffer,
 	vram_follow:       Qwen4_Vram_Follow,
 	resident_tokens:   int,
+	// Trunk KV cache formats, never `.Auto`.
+	cache_type_k:      quant.KV_Cache_Type,
+	cache_type_v:      quant.KV_Cache_Type,
 	borrow_active:     bool,
 	borrow_saved_slabs: int,
 	borrow_head_slabs: int,
@@ -3927,6 +3934,8 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	weights: ^Qwen4_Weights,
 	max_seq: int,
 	alignment: u64,
+	cache_type_k: quant.KV_Cache_Type = .F16,
+	cache_type_v: quant.KV_Cache_Type = .F16,
 ) -> (sizes: [Qwen4_Vk_State_Buffer]Qwen4_Vk_State_Size, total: u64) {
 	cfg := &weights.cfg
 	buffer_alignment := max(alignment, QWEN4_VK_HYBRID_ALIGNMENT_FLOOR)
@@ -3942,7 +3951,6 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	}
 	rec_bytes := u64(cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size)*size_of(f32)
 	conv_bytes := u64((cfg.ssm_conv_kernel-1)*2*cfg.ssm_inner_size)*size_of(f32)
-	kv_bytes := u64(max_seq)*u64(cfg.head_count_kv*cfg.key_length)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_bytes := u64(cfg.indexer_key_length)*qwen4_vk_hybrid_qsa_index_bytes(cfg.indexer_key_length)
 	score_words, list_words := qwen4_vk_qsa_scratch_words(cfg, max_seq, 1)
 	max_attention_count := min(max_seq, cpu.QWEN4_QSA_TOP_K+qwen4_state_compress_ratio(cfg)-1)
@@ -3958,8 +3966,8 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	layer_sizes := [Qwen4_Vk_State_Buffer]u64{
 		.Recurrent   = rec_bytes,
 		.Conv        = conv_bytes,
-		.K           = kv_bytes,
-		.V           = kv_bytes,
+		.K           = u64(max_seq)*qwen4_vk_hybrid_kv_row_size(cfg, cache_type_k),
+		.V           = u64(max_seq)*qwen4_vk_hybrid_kv_row_size(cfg, cache_type_v),
 		.Index_Raw   = u64(max_seq)*idx_bytes,
 		.Index_Pool  = u64(score_words)*idx_bytes,
 		.Qsa_Scratch = u64(qsa_scratch_words)*size_of(f32),
@@ -4039,15 +4047,36 @@ qwen4_vk_hybrid_kv_grow_free_bytes :: proc(
 	return plan_budget_bytes - occupied
 }
 
+// qwen4_vk_hybrid_kv_row_size is the device size of one position of one layer's K
+// or V cache in format `dtype`.
+@(private)
+qwen4_vk_hybrid_kv_row_size :: proc(cfg: ^Qwen4_Config, dtype: quant.KV_Cache_Type) -> u64 {
+	dim := cfg.head_count_kv*cfg.key_length
+	if dtype == .Auto || dtype == .F16 {
+		return u64(dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	}
+	return u64(quant.kv_device_row_bytes(dtype, dim))
+}
+
+// qwen4_vk_kv_types_ok reports whether the trunk caches can hold the model's
+// heads in these formats: block formats need a head size that is a multiple of 32.
+qwen4_vk_kv_types_ok :: proc(cfg: ^Qwen4_Config, key_type, value_type: quant.KV_Cache_Type) -> bool {
+	for dtype in ([2]quant.KV_Cache_Type{key_type, value_type}) {
+		if dtype != .Auto && (QWEN4_VK_F32_KV || quant.kv_device_row_bytes(dtype, cfg.key_length) == 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // qwen4_vk_hybrid_kv_row_bytes is the per-position footprint of the growing
 // caches (K + V + indexer raw + indexer pool) across every full-attention layer.
 @(private)
 qwen4_vk_hybrid_kv_row_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
 	cfg := &executor.weights.cfg
-	kv_dim := cfg.head_count_kv*cfg.key_length
 	idx_bytes := u64(cfg.indexer_key_length)*qwen4_vk_hybrid_qsa_index_bytes(cfg.indexer_key_length)
 	kpool := u64(max(qwen4_state_compress_ratio(cfg), 1))
-	per_layer := 2*u64(kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT + idx_bytes + (idx_bytes + kpool - 1)/kpool
+	per_layer := qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k) + qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v) + idx_bytes + (idx_bytes + kpool - 1)/kpool
 	attn_layers: u64
 	for &block in executor.weights.blocks {
 		if block.kind != .Recurrent {
@@ -4264,6 +4293,11 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		alignment = QWEN4_VK_HYBRID_ALIGNMENT_FLOOR
 	}
 	executor.alignment = alignment
+	if !qwen4_vk_kv_types_ok(&weights.cfg, options.cache_type_k, options.cache_type_v) {
+		return .Invalid_Argument
+	}
+	executor.cache_type_k = options.cache_type_k == .Auto ? .F16 : options.cache_type_k
+	executor.cache_type_v = options.cache_type_v == .Auto ? .F16 : options.cache_type_v
 	executor.trunk_enabled = qwen4_vk_hybrid_trunk_supported(weights, alignment)
 	if !qwen4_vk_hybrid_device_limits_supported(properties.limits, executor.trunk_enabled) {
 		return .Unsupported_Device
@@ -4373,7 +4407,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	state_bytes: u64
 	if executor.trunk_enabled {
 		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(executor.max_seq, options.kv_initial_rows, plan_budget)
-		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment)
+		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment, options.cache_type_k, options.cache_type_v)
 		state_bytes = initial_bytes
 		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes_at(executor, qwen4_vk_hybrid_resident_chunk(executor)))
 		snapshot := sizes[.Recurrent].bytes + 2*sizes[.Conv].bytes + sizes[.Ple_Conv].bytes
@@ -4835,7 +4869,14 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.argmax, "argmax_partial.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
 	for entry in trunk_pipelines {
-		if err := qwen4_vk_hybrid_create_pipeline(executor, entry.pipeline, entry.name, entry.bindings, entry.push); err != .None {
+		features: []vk.Bento_Feature
+		if entry.pipeline == &executor.pipelines.qsa && (executor.cache_type_k != .F16 || executor.cache_type_v != .F16) {
+			features = {
+				{feature = "attn_core::KvSpec", field = "Key", value = lfm3_vk_kv_feature_name(executor.cache_type_k)},
+				{feature = "attn_core::KvSpec", field = "Value", value = lfm3_vk_kv_feature_name(executor.cache_type_v)},
+			}
+		}
+		if err := qwen4_vk_hybrid_create_pipeline(executor, entry.pipeline, entry.name, entry.bindings, entry.push, features = features); err != .None {
 			return err
 		}
 	}
@@ -4904,8 +4945,9 @@ qwen4_vk_hybrid_create_pipeline :: proc(
 	bindings: int,
 	push_size: u32,
 	push_descriptors: bool = false,
+	features: []vk.Bento_Feature = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
-	return qwen4_vk_hybrid_create_pipeline_spec_m(executor, dst, shader_name, bindings, push_size, 0, push_descriptors)
+	return qwen4_vk_hybrid_create_pipeline_spec_m(executor, dst, shader_name, bindings, push_size, 0, push_descriptors, features)
 }
 
 @(private)
@@ -4917,8 +4959,9 @@ qwen4_vk_hybrid_create_pipeline_spec_m :: proc(
 	push_size: u32,
 	specialized_m: u32,
 	push_descriptors: bool = false,
+	features: []vk.Bento_Feature = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
-	shader, shader_err := vk.load_shader(shader_name, executor.allocator, &executor.ctx)
+	shader, shader_err := vk.load_shader(shader_name, executor.allocator, &executor.ctx, features)
 	if shader_err != .None {
 		executor.last_vk_error = shader_err
 		return .Vulkan
@@ -7129,6 +7172,39 @@ qwen4_vk_hybrid_reset_or_upload_bytes :: proc(
 	return qwen4_vk_hybrid_upload_chunked(executor, dst, dst_offset, src, size)
 }
 
+// qwen4_vk_hybrid_reset_or_upload_kv moves one layer's binary16 host K or V
+// cache to the device in format `dtype`, or clears it when the host is zero.
+@(private)
+qwen4_vk_hybrid_reset_or_upload_kv :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	dst: ^vk.Buffer,
+	dst_offset: u64,
+	src: []u16,
+	dtype: quant.KV_Cache_Type,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	dim := cfg.head_count_kv*cfg.key_length
+	row_size := int(qwen4_vk_hybrid_kv_row_size(cfg, dtype))
+	rows := len(src)/dim
+	bytes := u64(rows*row_size)
+	host := slice.to_bytes(src)
+	if dtype == .Auto || dtype == .F16 || mem.check_zero(host) {
+		return qwen4_vk_hybrid_reset_or_upload_bytes(executor, dst, dst_offset, host, bytes)
+	}
+	device, device_err := make([]u8, rows*row_size, context.temp_allocator)
+	values, values_err := make([]f32, dim, context.temp_allocator)
+	packed, packed_err := make([]u8, quant.kv_row_bytes(dtype, dim), context.temp_allocator)
+	if device_err != nil || values_err != nil || packed_err != nil {
+		return .Out_Of_Memory
+	}
+	for row in 0 ..< rows {
+		quant.dequantize_row_f16(src[row*dim:][:dim], values)
+		quant.quantize_kv_row(dtype, values, packed)
+		quant.kv_row_to_device(dtype, packed, device[row*row_size:][:row_size])
+	}
+	return qwen4_vk_hybrid_upload_chunked(executor, dst, dst_offset, device, bytes)
+}
+
 // qwen4_vk_hybrid_reset_or_upload_f16 is the f16-history variant: an all-zero
 // host cache clears the f32 device region instead of widening and uploading it.
 @(private)
@@ -7206,13 +7282,8 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 				len(attn.idx_raw) < max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
 				return .Unsupported_Weights
 			}
-			k_bytes := u64(max_seq*kv_dim)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
-			if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.k_cache, u64(slot)*bind.k_stride, slice.to_bytes(attn.k[:max_seq*kv_dim]), k_bytes); err != .None {
-				return err
-			}
-			if err := qwen4_vk_hybrid_reset_or_upload_bytes(executor, &bind.v_cache, u64(slot)*bind.k_stride, slice.to_bytes(attn.v[:max_seq*kv_dim]), k_bytes); err != .None {
-				return err
-			}
+			qwen4_vk_hybrid_reset_or_upload_kv(executor, &bind.k_cache, u64(slot)*bind.k_stride, attn.k[:max_seq*kv_dim], executor.cache_type_k) or_return
+			qwen4_vk_hybrid_reset_or_upload_kv(executor, &bind.v_cache, u64(slot)*bind.v_stride, attn.v[:max_seq*kv_dim], executor.cache_type_v) or_return
 			if err := qwen4_vk_hybrid_reset_or_upload_f16(executor, &bind.idx_raw, u64(slot)*bind.idx_raw_stride, attn.idx_raw[:max_seq*idx_dim], idx_bytes); err != .None {
 				return err
 			}
@@ -7246,18 +7317,18 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 qwen4_vk_hybrid_copy_kv_prefix :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	old_k, old_v, old_idx, old_pool, new_k, new_v, new_idx, new_pool: ^vk.Buffer,
-	old_k_stride, old_idx_stride, old_pool_stride: u64,
-	new_k_stride, new_idx_stride, new_pool_stride: u64,
+	old_k_stride, old_v_stride, old_idx_stride, old_pool_stride: u64,
+	new_k_stride, new_v_stride, new_idx_stride, new_pool_stride: u64,
 	old_capacity, filled: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if filled <= 0 || old_k.handle == 0 || new_k.handle == 0 {
 		return .None
 	}
 	cfg := &executor.weights.cfg
-	kv_row := u64(cfg.head_count_kv*cfg.key_length)*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	idx_row := u64(cfg.indexer_key_length)*qwen4_vk_hybrid_qsa_index_bytes(cfg.indexer_key_length)
 	rows := min(u64(filled), u64(old_capacity))
-	k_bytes := rows*kv_row
+	k_bytes := rows*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k)
+	v_bytes := rows*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v)
 	idx_bytes := rows*idx_row
 	kpool := max(qwen4_state_compress_ratio(cfg), 1)
 	pool_rows := min(u64(filled/kpool), u64(old_capacity/kpool))
@@ -7267,11 +7338,10 @@ qwen4_vk_hybrid_copy_kv_prefix :: proc(
 		if executor.weights.blocks[layer].kind == .Recurrent {
 			continue
 		}
-		// K and V share the layer stride.
 		if err := vk.copy_buffer(&executor.ctx, new_k, old_k, k_bytes, slot*new_k_stride, slot*old_k_stride); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
-		if err := vk.copy_buffer(&executor.ctx, new_v, old_v, k_bytes, slot*new_k_stride, slot*old_k_stride); err != .None {
+		if err := vk.copy_buffer(&executor.ctx, new_v, old_v, v_bytes, slot*new_v_stride, slot*old_v_stride); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 		if err := vk.copy_buffer(&executor.ctx, new_idx, old_idx, idx_bytes, slot*new_idx_stride, slot*old_idx_stride); err != .None {
@@ -7337,8 +7407,8 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		qwen4_vk_hybrid_batch_destroy(executor)
 	}
 	old_capacity := bind.max_seq
-	old_k_stride, old_idx_stride, old_pool_stride := bind.k_stride, bind.idx_raw_stride, bind.idx_pool_stride
-	old_sizes, old_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment)
+	old_k_stride, old_v_stride, old_idx_stride, old_pool_stride := bind.k_stride, bind.v_stride, bind.idx_raw_stride, bind.idx_pool_stride
+	old_sizes, old_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
 	free_bytes, known := qwen4_vk_hybrid_vram_free(executor)
 	if !executor.slab_limit_pinned && executor.plan_budget_bytes > 0 {
 		// On RADV, VK_EXT_memory_budget reports usage = 0, and on drivers that
@@ -7354,7 +7424,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		known = true
 	}
 	capacity := qwen4_vk_hybrid_kv_grow_rows(old_capacity, needed, executor.max_seq, qwen4_vk_hybrid_kv_row_bytes(executor), free_bytes, known)
-	new_sizes, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
+	new_sizes, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
 	// Both old_* and new_* stay simultaneously alive during the prefix copy,
 	// so shrink the slab pool against the full transient peak (`old + new`),
 	// then restore `post_kv_ssm_bytes` once old_* is destroyed (or
@@ -7475,8 +7545,8 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	}
 	if copy_err := qwen4_vk_hybrid_copy_kv_prefix(
 		executor, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool, &new_k, &new_v, &new_idx, &new_pool,
-		old_k_stride, old_idx_stride, old_pool_stride,
-		new_sizes[.K].stride, new_sizes[.Index_Raw].stride, new_sizes[.Index_Pool].stride,
+		old_k_stride, old_v_stride, old_idx_stride, old_pool_stride,
+		new_sizes[.K].stride, new_sizes[.V].stride, new_sizes[.Index_Raw].stride, new_sizes[.Index_Pool].stride,
 		old_capacity, filled,
 	); copy_err != .None {
 		discard_new(executor, &new_k, &new_v, &new_idx, &new_pool, &new_qsa_scratch, &new_token_list)
@@ -7503,6 +7573,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	bind.idx_raw = new_idx
 	bind.idx_pool = new_pool
 	bind.k_stride = new_sizes[.K].stride
+	bind.v_stride = new_sizes[.V].stride
 	bind.idx_raw_stride = new_sizes[.Index_Raw].stride
 	bind.idx_pool_stride = new_sizes[.Index_Pool].stride
 	bind.max_seq = capacity
@@ -7520,7 +7591,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		slot := u64(layer_data.attn_slot)
 		kv_ranges := [2]vk.Buffer_Range{
 			{buffer = &bind.k_cache, offset = slot*bind.k_stride, size = new_sizes[.K].layer_bytes},
-			{buffer = &bind.v_cache, offset = slot*bind.k_stride, size = new_sizes[.K].layer_bytes},
+			{buffer = &bind.v_cache, offset = slot*bind.v_stride, size = new_sizes[.V].layer_bytes},
 		}
 		if err := vk.update_descriptor_ranges(&executor.ctx, layer_data.qsa_set, kv_ranges[:], 5); err != .None {
 			bind.poisoned = true
@@ -7659,7 +7730,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	bind = &executor.trunk_bind
 	// Physical capacity: the initial window, never the whole logical ceiling.
 	capacity := qwen4_vk_hybrid_kv_initial_rows(state.max_seq, executor.kv_initial_rows)
-	sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment)
+	sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
 	conv_layer := sizes[.Conv].layer_bytes
 	k_layer := sizes[.K].layer_bytes
 	idx_raw_layer := sizes[.Index_Raw].layer_bytes
@@ -7667,6 +7738,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	list_layer := sizes[.Token_List].layer_bytes
 	bind.conv_stride = sizes[.Conv].stride
 	bind.k_stride = sizes[.K].stride
+	bind.v_stride = sizes[.V].stride
 	bind.idx_raw_stride = sizes[.Index_Raw].stride
 	bind.idx_pool_stride = sizes[.Index_Pool].stride
 	bind.list_stride = sizes[.Token_List].stride
@@ -7744,7 +7816,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q_Norm)]},
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K_Norm)]},
 				{buffer = &bind.k_cache, offset = slot*bind.k_stride, size = k_layer},
-				{buffer = &bind.v_cache, offset = slot*bind.k_stride, size = k_layer},
+				{buffer = &bind.v_cache, offset = slot*bind.v_stride, size = sizes[.V].layer_bytes},
 				{buffer = &tb.idx_q_buf},
 				{buffer = &bind.idx_raw, offset = slot*bind.idx_raw_stride, size = idx_raw_layer},
 				{buffer = &tw[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Iq_Norm)]},
@@ -8483,7 +8555,8 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
 	single_rank := sparse && rank_tiles <= 4
 	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length)
-	cache_bytes := u64(attention_count)*u64(attn_groups_x)*u64(key_length)*2*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
+	cache_bytes := u64(attention_count)*u64(attn_groups_x)*
+		(qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k) + qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v))/u64(cfg.head_count_kv)
 	list_bytes := sparse ? u64(attention_count+1)*size_of(u32) : 0
 	gate_bytes := u64(q_dim)*size_of(f32)
 	pool_score_bytes := u64(pool_total)*size_of(u32)
