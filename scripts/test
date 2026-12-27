@@ -31,7 +31,7 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
                  shokado/link, ... A name includes its subpackages (http runs http/client too).
                  `cli` is src itself.
   --changed      only the packages with changes since main (committed or not) and every package
-                 that imports them. Changing only *_test.odin files runs just their package.
+                 that imports them. A change only in tests/ runs just the packages of those tests.
   --base REF     the ref --changed compares with (default: main).
   --filter TEXT  only tests whose name or file name contains TEXT, e.g. `model --filter lora`.
   --list         print the selection and exit.
@@ -43,7 +43,8 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
   --no-gpu-check skip the GPU health preflight check (also TERNSHIFT_SKIP_GPU_CHECK=1);
                  useful for CPU-only --filter runs in GPU packages.
 Tests run on several threads, except with --models. A test that changes process state
-calls vk.test_exclusive(). Packages build and run in parallel (serially with
+calls vk.test_exclusive(). The tests of src/X are in tests/X, and those of src itself in
+tests/cli; scripts/lib/test-overlay.sh compiles them into the package. Packages build and run in parallel (serially with
 --models); GPU packages always run one at a time. Logs: build/tests/.
 USAGE
 		exit 0
@@ -59,7 +60,11 @@ if ((changed && ${#scopes[@]})); then
 fi
 cd "$(dirname "$0")/.."
 
-mapfile -t all_packages < <(find src -name '*_test.odin' -printf '%h\n' | sort -u)
+# The package that a directory under tests/ tests, and the directory of a package.
+package_of() { if [ "$1" = tests/cli ]; then echo src; else echo "src/${1#tests/}"; fi; }
+tests_of() { if [ "$1" = src ]; then echo tests/cli; else echo "tests/${1#src/}"; fi; }
+
+mapfile -t all_packages < <(find tests -name '*_test.odin' -printf '%h\n' | sort -u | while IFS= read -r dir; do package_of "$dir"; done | sort)
 declare -A selected=()
 
 # imports[p] holds the packages that p's sources import, as " src/a src/b ".
@@ -68,7 +73,7 @@ load_imports() {
 	local package path
 	while IFS=$'\t' read -r package path; do
 		imports[$package]="${imports[$package]:- }$(realpath -m --relative-to=. "$package/$path") "
-	done < <(find src -name '*.odin' ! -name '*_test.odin' -exec grep -HoE '^[[:space:]]*(@\(require\) )?import ([A-Za-z_0-9]+ )?"[^":]+"' {} + |
+	done < <(find src -name '*.odin' -exec grep -HoE '^[[:space:]]*(@\(require\) )?import ([A-Za-z_0-9]+ )?"[^":]+"' {} + |
 		sed -E 's|^(.*)/[^/]*\.odin:.*"([^"]+)"$|\1\t\2|' | sort -u)
 }
 
@@ -95,7 +100,11 @@ select_changed() {
 	while IFS= read -r file; do
 		case "$file" in
 		*.md | docs/* | .github/* | LICENSE | .gitignore) ;;
-		src/*_test.odin) selected[$(dirname "$file")]=1 ;;
+		tests/*_test.odin)
+			package=$(package_of "$(dirname "$file")")
+			# The last test of a package can be deleted.
+			case " ${all_packages[*]} " in *" $package "*) selected[$package]=1 ;; esac
+			;;
 		src/*) sources+=("$(dirname "$file")") ;;
 		# The compiler tests build the shader sources; vk embeds the result.
 		shaders/* | scripts/shaders | scripts/lib/shaders/*)
@@ -105,9 +114,12 @@ select_changed() {
 			done
 			;;
 		testdata/*)
-			while IFS= read -r package; do selected[$package]=1; done < <(grep -rl --include='*.odin' testdata src | xargs -n1 dirname | sort -u)
+			while IFS= read -r package; do selected[$package]=1; done < <({
+				grep -rl --include='*.odin' testdata src | xargs -n1 dirname
+				grep -rl --include='*.odin' testdata tests | xargs -n1 dirname | while IFS= read -r dir; do package_of "$dir"; done
+			} | sort -u)
 			;;
-		scripts/test | scripts/bento-lib | mise.toml) everything=1 ;;
+		scripts/test | scripts/lib/test-overlay.sh | scripts/bento-lib | mise.toml) everything=1 ;;
 		scripts/*) ;;
 		*) everything=1 ;;
 		esac
@@ -154,7 +166,7 @@ filtered_names() {
 			name = $1; sub(/::.*/, "", name)
 			if (index(name, text) || index(file, text)) printf "%s%s", (n++ ? "," : ""), name
 			test = 0
-		}' "$1"/*_test.odin
+		}' "$(tests_of "$1")"/*_test.odin
 }
 
 declare -A names=()
@@ -178,7 +190,7 @@ if ((list)); then
 fi
 echo "test: ${packages[*]}"
 
-flags="-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
+flags="-overlay:$(scripts/lib/test-overlay.sh) -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
 if [ "$asan" = 1 ]; then
 	flags="$flags -debug -sanitize:address"
 else

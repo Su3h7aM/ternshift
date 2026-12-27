@@ -9,7 +9,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 cd "$(dirname "$0")/.."
 mkdir -p build/shaders/sbc
-if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado -newer build/bento-compile ! -name '*_test.odin' \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
+if [ ! -x build/bento-compile ] || [ -n "$(find src/shokado -newer build/bento-compile \( -name '*.odin' -o -name std.bento \) -print -quit)" ]; then
 	# Thin LTO spreads code generation over all cores; it needs lld.
 	lto=
 	if command -v ld.lld >/dev/null; then lto=-lto:thin; fi

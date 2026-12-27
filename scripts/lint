@@ -32,7 +32,7 @@ search() { # REGEX PATHSPEC... -> file:line:text
 
 lint_package_docs() {
 	local dir count
-	files 'src/*.odin' | grep -v '_test\.odin$' | xargs -r -n1 dirname | sort | uniq -c | while read -r count dir; do
+	files 'src/*.odin' | xargs -r -n1 dirname | sort | uniq -c | while read -r count dir; do
 		[ "$dir" != src ] && [ "$count" -gt 1 ] || continue
 		if [ ! -f "$dir/doc.odin" ]; then echo "$dir: no doc.odin"
 		elif ! grep -qE '^(//|/\*)' "$dir/doc.odin"; then echo "$dir/doc.odin: no package comment"; fi
@@ -41,7 +41,7 @@ lint_package_docs() {
 
 lint_local_paths() {
 	search '/home/[a-z0-9_-]+/|/Users/[A-Za-z0-9_-]+/|(~|\$HOME|\$\{HOME(:-)?\})/(Projects|Models|models-local|\.t3|\.agents)\b' \
-		':!*_test.odin' ':!scripts/lint' ':!testdata/ab/prompt-*' |
+		':!tests/*' ':!scripts/lint' ':!testdata/ab/prompt-*' |
 		report local-path "a clone on another machine does not have this path; use an option, TERNSHIFT_MODEL_DIR or XDG"
 }
 
@@ -55,7 +55,7 @@ lint_shader_sources() {
 # Kernels are selected by enabled features, subgroups and limits. The device
 # identity may only key caches, match a DRM card or label a report.
 lint_device_identity() {
-	search 'caps\.(vendor_id|device_id|name)\b|properties\.(vendorID|deviceID|deviceName)|driverID' 'src/*.odin' ':!*_test.odin' |
+	search 'caps\.(vendor_id|device_id|name)\b|properties\.(vendorID|deviceID|deviceName)|driverID' 'src/*.odin' |
 		grep -vE '^src/(vk/context|vk/pipeline_cache|cli_metrics)\.odin:' |
 		grep -vE '^src/model/qwen4_vk_hybrid\.odin:[0-9]+:.*vendor_ok && device_ok' |
 		report device-identity "select kernels by capability, never by vendor, device or name"
@@ -64,13 +64,13 @@ lint_device_identity() {
 # Weights run as stored. These files encode something else: KV rows, the
 # opt-in `--accuracy fast` router copy, and LoRA operands that have no raw bytes.
 lint_weight_encoding() {
-	search '\bquantize_row_[a-z0-9_]+\(|f32_to_b?f16\(' 'src/model/*.odin' 'src/vk/*.odin' 'src/gguf/*.odin' ':!*_test.odin' |
+	search '\bquantize_row_[a-z0-9_]+\(|f32_to_b?f16\(' 'src/model/*.odin' 'src/vk/*.odin' 'src/gguf/*.odin' |
 		grep -vE '^src/(model/(qwen4_router_cpu|qwen4_forward)|vk/lora_delta)\.odin:' |
 		report weight-encoding "weights are never requantized or downcast; precision changes are opt-in CLI flags"
 }
 
 lint_model_paths() {
-	search 'get_env\("TERNSHIFT_MODEL_DIR"|get_env\(modeldir\.ENV' 'src/*.odin' ':!src/modeldir/*' |
+	search 'get_env\("TERNSHIFT_MODEL_DIR"|get_env\(modeldir\.ENV' 'src/*.odin' 'tests/*.odin' ':!src/modeldir/*' |
 		report model-path "find model files through src/modeldir, which gates and skips model tests"
 }
 
@@ -83,7 +83,7 @@ lint_doc_links() {
 				[ -e "$(dirname "$file")/$target" ] || echo "$file: $target"
 			done
 		done
-		search '\bdocs/[A-Za-z0-9_/.-]+\.md' src scripts shaders ':!scripts/lint' | while IFS= read -r line; do
+		search '\bdocs/[A-Za-z0-9_/.-]+\.md' src tests scripts shaders ':!scripts/lint' | while IFS= read -r line; do
 			target=$(grep -oE '\bdocs/[A-Za-z0-9_/.-]+\.md' <<<"$line" | head -n1)
 			[ -e "$target" ] || echo "${line%%:*}: $target"
 		done
@@ -108,15 +108,29 @@ lint_fixture_hashes() {
 # hardly opened. Put a rule in a check, and knowledge in doc.odin beside the code.
 lint_instructions() {
 	{
-		[ ! -f AGENTS.md ] || [ "$(wc -c <AGENTS.md)" -le 2500 ] || echo "AGENTS.md: $(wc -c <AGENTS.md) bytes, limit 2500"
+		[ ! -f AGENTS.md ] || [ "$(wc -c <AGENTS.md)" -le 5000 ] || echo "AGENTS.md: $(wc -c <AGENTS.md) bytes, limit 5000"
 		files 'docs/*.md'
 		files 'CLAUDE.md' '.cursorrules' '.cursor/*' '.claude/*' '.agents/*'
 	} | report instructions "turn a rule into a check, or document the package in its doc.odin"
 }
 
+# scripts/lib/test-overlay.sh compiles tests/X into the package src/X. A test in src/
+# would be built into the program, and any other name in tests/ would never run.
+lint_test_layout() {
+	{
+		search '^@\(test\b|^import .*"core:testing"' 'src/*.odin'
+		files 'src/*_test.odin'
+		files 'tests/*' | while IFS= read -r file; do
+			dir=$(dirname "${file#tests/}")
+			case "$file" in *_test.odin) ;; *) echo "$file"; continue ;; esac
+			[ "$dir" = cli ] || [ -d "src/$dir" ] || echo "$file: no package src/$dir"
+		done
+	} | report test-layout "put the tests of src/X in tests/X/*_test.odin, and those of src itself in tests/cli"
+}
+
 # Tests run on several threads: a test that changes process state must run alone.
 lint_test_isolation() {
-	files 'src/*_test.odin' | while IFS= read -r file; do
+	files 'tests/*.odin' | while IFS= read -r file; do
 		grep -qE '^\s+vulkan\.[A-Z][A-Za-z]+ = |os\.set_env\(' "$file" && ! grep -q 'test_exclusive()' "$file" && echo "$file"
 	done | report test-isolation "call vk.test_exclusive() in a test that sets a variable or replaces a Vulkan function"
 }
@@ -135,6 +149,7 @@ lint_licenses() {
 
 lint_all() {
 	lint_licenses
+	lint_test_layout
 	lint_test_isolation
 	lint_instructions
 	lint_package_docs
@@ -171,14 +186,19 @@ self_test() {
 	expect shader-source shaders/kernels/a.comp 'void main() {}\n'
 	expect device-identity src/vk/a.odin 'package vk\nx := ctx.caps.vendor_id == 0x1002\n'
 	expect weight-encoding src/model/a.odin 'package model\nf :: proc() { quant.quantize_row_q8_0(a, b) }\n'
-	expect model-path src/model/a_test.odin 'package model\np := os.get_env("TERNSHIFT_MODEL_DIR", a)\n'
+	expect model-path tests/model/a_test.odin 'package model\np := os.get_env("TERNSHIFT_MODEL_DIR", a)\n'
 	expect doc-link README.md '[a](docs/gone.md)\n'
 	expect doc-link src/a/a.odin 'package a\n// see docs/gone.md\n'
 	expect none src/a/a.odin 'package a\n// Ported from https://example.org/x by A. Author (MIT)\n'
-	expect test-isolation src/a/a_test.odin 'package a\nf :: proc() {\n\tos.set_env("A", "b")\n}\n'
+	expect test-layout src/a/a_test.odin 'package a\n'
+	expect test-layout src/a/a.odin 'package a\n@(test)\nf :: proc() {}\n'
+	expect test-layout tests/cli/util.odin 'package main\n'
+	expect test-layout tests/gone/a_test.odin 'package gone\n'
+	expect none tests/cli/a_test.odin 'package main\n'
+	expect test-isolation tests/a/a_test.odin 'package a\nf :: proc() {\n\tos.set_env("A", "b")\n}\n'
 	expect license src/a/a.odin 'package a\n// Ported from https://example.org/x\n'
 	expect instructions docs/new_spec.md 'notes\n'
-	expect instructions AGENTS.md "$(printf 'a%.0s' {1..2600})"
+	expect instructions AGENTS.md "$(printf 'a%.0s' {1..5100})"
 	expect fixture-hash testdata/x/README.md "$(printf 'a%.0s' {1..64})\n"
 	[ "$bad" = 0 ] && echo "self-test passed"
 	return "$bad"

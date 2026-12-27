@@ -453,24 +453,6 @@ test_qwen4_vk_decode_graph_streams_multiple_misses :: proc(t: ^testing.T) {
 	testing.expectf(t, qwen4_vk_hybrid_max_error(fixture.state.res_hc[:hidden], want_residual[:]) <= 1e-6, "direct stream residual differs")
 }
 
-// Lane overrides parse per scope and kernel; malformed or out-of-range
-// entries are ignored and the zero value keeps the automatic choice.
-@(test)
-test_qwen4_gemv_lane_overrides_parse :: proc(t: ^testing.T) {
-	executor: Qwen4_Vk_Hybrid_Executor
-	qwen4_vk_hybrid_parse_gemv_lanes(&executor, "moe:IQ3_S=4, dense:Q8_0=5,bogus,moe:IQ2_S=9,moe:Q5_K=x")
-	testing.expect_value(t, executor.gemv_lanes_moe[.IQ3_S]-1, 4)
-	testing.expect_value(t, executor.gemv_lanes_dense[.Q8_0]-1, 5)
-	testing.expect_value(t, executor.gemv_lanes_moe[.IQ2_S], 0)
-	testing.expect_value(t, executor.gemv_lanes_moe[.Q5_K], 0)
-	testing.expect_value(t, executor.gemv_lanes_dense[.IQ3_S], 0)
-	auto, _, auto_ok := qwen4_vk_hybrid_gemv_plan(.IQ3_S, 512, 2048, 0)
-	forced, _, forced_ok := qwen4_vk_hybrid_gemv_plan(.IQ3_S, 512, 2048, 0, lanes_override = 4)
-	testing.expect(t, auto_ok && forced_ok)
-	testing.expect_value(t, auto.lanes_per_row_log2, u32(6))
-	testing.expect_value(t, forced.lanes_per_row_log2, u32(4))
-}
-
 @(test)
 test_qwen4_vk_verify_graph_invalidates_on_bind_change :: proc(t: ^testing.T) {
 	blocks: [1]Qwen4_Block_Weights

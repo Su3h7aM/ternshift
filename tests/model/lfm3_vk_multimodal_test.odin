@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem/virtual"
 import "core:slice"
 import "core:testing"
+import cpu "../cpu"
 import gguf "../gguf"
 
 @(private)
@@ -113,4 +114,14 @@ test_lfm3_vk_multimodal_cpu_parity :: proc(t: ^testing.T) {
 	got, err = lfm3_vk_forward_multimodal(&ex, {tokens = []u32{5}, embed_spans = []Embedding_Span{{0, 1, row, nil, 0}}}, len(plain), false, got_hidden[:])
 	testing.expect(t, err == .None && got == nil)
 	lfm3_vk_mm_test_expect_cosine(t, "token hidden", got_hidden[:], want_hidden[:])
+}
+
+// lfm3_mm_test_embed decodes the token embedding rows of `tokens` into one span.
+@(private)
+lfm3_mm_test_embed :: proc(m: ^Synthetic_Model, tokens: []i32) -> []f32 {
+	rows := make([]f32, len(tokens)*SYNTHETIC_EMBEDDING)
+	for token, index in tokens {
+		cpu.embed_row(m.weights.token_embd.data, m.weights.token_embd.dtype, int(token), SYNTHETIC_EMBEDDING, rows[index*SYNTHETIC_EMBEDDING:][:SYNTHETIC_EMBEDDING])
+	}
+	return rows
 }

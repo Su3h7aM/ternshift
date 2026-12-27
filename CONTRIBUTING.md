@@ -14,6 +14,8 @@ mise run test cpu quant   # packages that need no GPU
 mise run test             # everything that needs no model file
 ```
 
+The tests of the package `src/X` are in `tests/X`, and the tests of `src` itself are in `tests/cli`. They declare the name of the package that they test, and `scripts/lib/test-overlay.sh` compiles them into it with `odin -overlay`, so they can use its private names. `odin test src/X` alone finds no tests: use `mise run test X`.
+
 GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many of them exceed the submission time limit. `--no-gpu-check` skips the driver preflight for CPU-only packages. No test needs a file from someone else's machine: `mise run models` lists the real models some tests use and downloads the ones you ask for.
 
 ## Pull requests

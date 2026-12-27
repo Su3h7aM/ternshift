@@ -2,12 +2,16 @@
 #MISE description="Repository lint, then type check every package with strict Odin vet and style gates"
 set -eu
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-	echo "usage: scripts/check   (scripts/lint, then odin check of src and every package, warnings are errors)"
+	echo "usage: scripts/check   (scripts/lint, then odin check of src and of every package with its tests, warnings are errors)"
 	exit 0
 fi
 cd "$(dirname "$0")/.."
 scripts/lint
 flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
+# Alone first: the program must not need a name from a test.
+# shellcheck disable=SC2086
+odin check src $flags
+flags="$flags -overlay:$(scripts/lib/test-overlay.sh)"
 # shellcheck disable=SC2086
 odin check src $flags
 find src -mindepth 2 -name '*.odin' -printf '%h\n' | sort -u | while IFS= read -r package; do

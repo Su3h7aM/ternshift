@@ -5,7 +5,7 @@
 #
 # The large artifacts (saved logits, ~0.5 MiB per LFM3 fixture and 1 MiB per
 # Qwen4 fixture) never live in git. They land in the cache directory the tests
-# read, resolved exactly like src/model/quality_fixtures_test.odin does it:
+# read, resolved exactly like tests/model/quality_fixtures_test.odin does it:
 #
 #	TERNSHIFT_BASELINES                  explicit directory
 #	$XDG_CACHE_HOME/ternshift/baselines  XDG cache

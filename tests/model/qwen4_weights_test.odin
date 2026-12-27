@@ -46,17 +46,6 @@ counting_allocator :: proc(counter: ^Counting_Allocator) -> mem.Allocator {
 	return mem.Allocator{procedure = counting_allocation_proc, data = counter}
 }
 
-// splitmix64 is the deterministic generator the Zipfian trace uses, so the
-// residency hit rate test needs no seed plumbing and no randomness dependency.
-@(private)
-splitmix64 :: proc(state: ^u64) -> u64 {
-	state^ += 0x9E3779B97F4A7C15
-	z := state^
-	z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
-	z = (z ~ (z >> 27)) * 0x94D049BB133111EB
-	return z ~ (z >> 31)
-}
-
 // qwen4_test_open opens the pinned Qwen4 trunk together with its n-gram table.
 // It returns nil after a SKIPPED line or a test failure.
 @(private)

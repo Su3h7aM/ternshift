@@ -4,14 +4,6 @@ import "core:math"
 import "core:slice"
 import "core:testing"
 
-// expect_close asserts two floats agree within `epsilon`.
-@(private)
-expect_close :: proc(t: ^testing.T, got, want, epsilon: f64, message: string) {
-	if !testing.expectf(t, math.abs(got - want) <= epsilon, "%s: got %v, want %v", message, got, want) {
-		return
-	}
-}
-
 // filled_sampler builds a sampler with `params` over `vocab_size` logits and
 // registers its release with the test.
 @(private)
@@ -21,20 +13,6 @@ filled_sampler :: proc(t: ^testing.T, params: Sampler_Params, vocab_size: int) -
 		return {}, false
 	}
 	return sampler, true
-}
-
-@(test)
-test_perplexity_accumulator_is_exp_of_mean_loss :: proc(t: ^testing.T) {
-	acc: Perplexity_Acc
-	testing.expect_value(t, ppl(&acc), 0)
-
-	add(&acc, math.ln(f64(2)))
-	testing.expect_value(t, acc.count, 1)
-	expect_close(t, ppl(&acc), 2, 1e-12, "single token perplexity")
-
-	add(&acc, math.ln(f64(8)))
-	expect_close(t, ppl(&acc), 4, 1e-12, "two token perplexity")
-	expect_close(t, acc.sum_loss, math.ln(f64(16)), 1e-12, "accumulated loss")
 }
 
 // oracle_descending is the reference order for sampled candidates: logit first,

@@ -14,5 +14,5 @@ template prompt for "Hello, how are you today?" (American English, female),
 with LFM3-Audio-2B-Q4_K_S and mmproj-LFM3-Audio-2B-Q8_0 (SHA-256
 `7be32bd75020b3ea9557f54f8d7e30f53aacb1b8dd8e9df486bd8f14e64a2e27`). It is
 a derived numeric model output with no creative expression; dedicated to the
-public domain under CC0 1.0. Used by `src/mmproj/lfm3a_depth_test.odin` and
-`src/model/lfm3a_vk_test.odin`.
+public domain under CC0 1.0. Used by `tests/mmproj/lfm3a_depth_test.odin` and
+`tests/model/lfm3a_vk_test.odin`.
