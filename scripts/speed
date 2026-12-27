@@ -83,10 +83,9 @@ run_case() { # MODEL SIZE GENERATE CTX MODE
 	[ "$model" = qwen4 ] && { key=gsq; path=$QWEN; }
 	[ -n "$path" ] || { echo "| $model | $size | $mode | skipped: no model, set TERNSHIFT_MODEL_DIR |"; return 0; }
 	local -a cmd=("$BIN" run "$path" --device vk --vk-queue "$QUEUE" --profile performance --ctx "$ctx"
+		--cache-type-k q8_0 --cache-type-v q8_0
 		--chat --prompt "$(prompt_of "$key" "$size")" --max-tokens "$generate"
 		--temp 0.9 --top-k 40 --top-p 0.95 --repeat-penalty 1.05 --seed 1)
-	# Qwen4 only has an F16 KV cache.
-	[ "$model" = lfm3 ] && cmd+=(--cache-type-k q8_0 --cache-type-v q8_0)
 	[ "$model" = qwen4 ] && [ -n "$NGRAM" ] && cmd+=(--ngram "$NGRAM")
 	if [ "$mode" = spec ]; then
 		if [ "$model" = qwen4 ]; then cmd+=(--mtp 3); label="mtp 3"
