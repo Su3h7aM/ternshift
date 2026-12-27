@@ -32,6 +32,17 @@ router_forwards_cache_types :: proc(t: ^testing.T) {
 	testing.expect_value(t, session_options(&child), Session_Options{cache_type_k = .Q8_0, cache_type_v = .IQ4_NL})
 }
 
+// The router frees these on exit, so every entry must be its own allocation.
+@(test)
+router_shown_args_are_owned :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	merged := make(map[string]string, context.temp_allocator)
+	merged["ctx"] = "4096"
+	args := router_shown_args("/models/m.gguf", merged)
+	defer router_args_destroy(args)
+	testing.expect(t, slice.equal(args, []string{"ternshift", "serve", "/models/m.gguf", "--ctx=4096"}))
+}
+
 // A failed speculative round recomputes the confirmed prefix from a clean
 // engine instead of stepping `current` on a state the round already advanced
 // past it; the replay below pins the prefix length the recovery feeds and

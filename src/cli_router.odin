@@ -210,6 +210,28 @@ router_option_args :: proc(merged: map[string]string, allocator := context.alloc
 	return args
 }
 
+// router_shown_args builds the command the model list shows. It leaves out the
+// secrets and the port. The caller owns the strings.
+@(private)
+router_shown_args :: proc(path: string, merged: map[string]string) -> []string {
+	options := router_option_args(merged)
+	defer delete(options)
+	shown := make([]string, 3+len(options))
+	shown[0] = strings.clone("ternshift")
+	shown[1] = strings.clone("serve")
+	shown[2] = strings.clone(path)
+	copy(shown[3:], options)
+	return shown
+}
+
+@(private)
+router_args_destroy :: proc(args: []string) {
+	for argument in args {
+		delete(argument)
+	}
+	delete(args)
+}
+
 // router_destroy frees what the router owns after every instance has exited.
 @(private)
 router_destroy :: proc(router: ^Router) {
@@ -219,10 +241,7 @@ router_destroy :: proc(router: ^Router) {
 			delete(value)
 		}
 		delete(model.options)
-		for argument in model.args {
-			delete(argument)
-		}
-		delete(model.args)
+		router_args_destroy(model.args)
 		delete(model.id)
 		delete(model.path)
 		free(model)
@@ -636,14 +655,8 @@ router_spawn :: proc(router: ^Router, model: ^Router_Model) -> bool {
 		model.exit_code = 127
 		return false
 	}
-	delete(model.args)
-	// The args the model list shows leave out the secrets and the port.
-	shown := make([dynamic]string)
-	append(&shown, "ternshift", "serve", strings.clone(model.path))
-	for option in router_option_args(merged, context.temp_allocator) {
-		append(&shown, strings.clone(option))
-	}
-	model.args = shown[:]
+	router_args_destroy(model.args)
+	model.args = router_shown_args(model.path, merged)
 	model.process = process
 	model.port = port
 	model.status = .Loading
