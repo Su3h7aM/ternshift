@@ -957,6 +957,22 @@ make_iq_bytes_weight :: proc(dtype: tensor.DType, rows, cols: int) -> ([]u8, []f
 	return bytes, reference
 }
 
+// Payload of a 32-element nibble format: arbitrary code bytes, finite scales.
+@(private)
+make_nibble_weight :: proc(rows, cols: int, decode: proc(block: $Block) -> [quant.QK8_0]f32) -> ([]u8, []f32) {
+	bytes := make([]u8, rows*cols/quant.QK8_0*size_of(Block))
+	for &b, i in bytes { b = u8((i*109 + (i/17)*37 + 13) % 256) }
+	for &block, i in slice.reinterpret([]Block, bytes) {
+		block.d = quant.f32_to_f16(0.01 + 0.002*f32(i%7))
+		when Block == quant.Block_Q4_1 || Block == quant.Block_Q5_1 {
+			block.m = quant.f32_to_f16(-0.02*f32(i%5))
+		}
+	}
+	reference := make([]f32, rows*cols)
+	decode_blocks(bytes, reference, decode)
+	return bytes, reference
+}
+
 @(private)
 make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, []f32) {
 	bytes: []u8
@@ -970,6 +986,14 @@ make_test_weight :: proc(dtype: tensor.DType, rows, cols: int) -> (Mat_Weight, [
 		bytes, reference = make_bf16_weight(rows, cols)
 	case .Q8_0:
 		bytes, reference = make_q8_0_weight(rows, cols)
+	case .Q4_0:
+		bytes, reference = make_nibble_weight(rows, cols, quant.dequantize_q4_0)
+	case .Q4_1:
+		bytes, reference = make_nibble_weight(rows, cols, quant.dequantize_q4_1)
+	case .Q5_0:
+		bytes, reference = make_nibble_weight(rows, cols, quant.dequantize_q5_0)
+	case .Q5_1:
+		bytes, reference = make_nibble_weight(rows, cols, quant.dequantize_q5_1)
 	case .Q4_K:
 		bytes, reference = make_q4_k_weight(rows, cols)
 	case .Q5_K:
@@ -1634,12 +1658,54 @@ ptq1_lanes_and_fused_swiglu_parity :: proc(t: ^testing.T) {
 	}
 }
 
+// Checks every token tile width of the shared Q4/Q5 kernel against a dequantized
+// f64 reference. Row 0 holds the largest codes, the i16 worst case against -128.
+@(private = "file")
+check_nibble_tiles :: proc(t: ^testing.T, acts: []quant.Block_Q8_0, $decode: proc(block: $Block) -> [quant.QK8_0]f32) {
+	when AVX2_KERNELS {
+		check_width :: proc(t: ^testing.T, rows: [4][^]$Block, acts: []quant.Block_Q8_0, want: [4]f64, $TL: int) {
+			ys: [TL][^]quant.Block_Q8_0
+			for &y in ys { y = raw_data(acts) }
+			out: [4*TL]f32
+			dot_nibble_avx2(rows, len(acts), ys, &out[0])
+			for got, i in out {
+				w := want[i/TL]
+				testing.expectf(t, abs(f64(got)-w) <= 1e-4 + 1e-5*abs(w), "%v TL=%d nb=%d r=%d got=%v want=%v", typeid_of(Block), TL, len(acts), i/TL, got, w)
+				testing.expect_value(t, got, out[i-i%TL])
+			}
+		}
+		nb := len(acts)
+		w := make([]Block, 4*nb)
+		defer delete(w)
+		for &b, i in slice.to_bytes(w) { b = u8((i*109 + (i/17)*37 + 13) % 256) }
+		slice.fill(slice.to_bytes(w[:nb]), 0xff)
+		rows: [4][^]Block
+		want: [4]f64
+		for &b, i in w {
+			b.d = quant.f32_to_f16(f32((i%5)+1)*0.0625)
+			when Block == quant.Block_Q4_1 || Block == quant.Block_Q5_1 {
+				b.m = quant.f32_to_f16(f32((i%7)-3)*0.03125)
+			}
+			rows[i/nb] = raw_data(w[i/nb*nb:])
+			yd := f64(quant.f16_to_f32(acts[i%nb].d))
+			for v, j in decode(b) {
+				want[i/nb] += f64(v)*yd*f64(acts[i%nb].qs[j])
+			}
+		}
+		check_width(t, rows, acts, want, 1)
+		check_width(t, rows, acts, want, 2)
+		check_width(t, rows, acts, want, 3)
+		check_width(t, rows, acts, want, 4)
+		check_width(t, rows, acts, want, 8)
+	}
+}
+
 @(test)
 avx2_decode_edge_and_parity :: proc(t: ^testing.T) {
 	when AVX2_KERNELS {
 		// Edge activations include -128 across every lane and mixed patterns.
 		for nb in ([]int{1, 2, 3, 4, 5}) {
-			// Q4_0 and Q4_1 (tests both paired 256-bit path and odd-block tail)
+			// Q4_0, Q4_1, Q5_0 and Q5_1 (tests both paired 256-bit path and odd-block tail)
 			acts := make([]quant.Block_Q8_0, nb)
 			defer delete(acts)
 			for &a, bi in acts {
@@ -1653,84 +1719,10 @@ avx2_decode_edge_and_parity :: proc(t: ^testing.T) {
 				}
 			}
 
-			// Q4_0
-			{
-				w := make([]quant.Block_Q4_0, 4*nb)
-				defer delete(w)
-				for &b, i in w {
-					b.d = quant.f32_to_f16(f32((i%5)+1)*0.0625)
-					for &q, j in b.qs {
-						q = u8((i*29 + j*17) & 0xff)
-					}
-				}
-				wptrs := [4][^]quant.Block_Q4_0{&w[0], &w[nb], &w[2*nb], &w[3*nb]}
-				act1 := [1][^]quant.Block_Q8_0{raw_data(acts)}
-				act2 := [2][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts)}
-				act4 := [4][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
-				act8 := [8][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
-				out1: [4]f32
-				out2: [8]f32
-				out4: [16]f32
-				out8: [32]f32
-				dot_q4_0_avx2(wptrs, nb, act1, &out1[0])
-				dot_q4_0_avx2(wptrs, nb, act2, &out2[0])
-				dot_q4_0_avx2(wptrs, nb, act4, &out4[0])
-				dot_q4_0_avx2(wptrs, nb, act8, &out8[0])
-				for r in 0..<4 {
-					want := f64(0)
-					for bi in 0..<nb {
-						vals := quant.dequantize_q4_0(w[r*nb+bi])
-						yd := f64(quant.f16_to_f32(acts[bi].d))
-						for j in 0..<quant.QK8_0 {
-							want += f64(vals[j])*yd*f64(acts[bi].qs[j])
-						}
-					}
-					testing.expectf(t, abs(f64(out1[r])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=1 nb=%d r=%d got=%v want=%v", nb, r, out1[r], want)
-					testing.expectf(t, abs(f64(out2[r*2])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=2 nb=%d r=%d got=%v want=%v", nb, r, out2[r*2], want)
-					testing.expectf(t, abs(f64(out4[r*4])-want) <= 1e-4 + 1e-5*abs(want), "Q4_0 TL=4 nb=%d r=%d got=%v want=%v", nb, r, out4[r*4], want)
-					for l in 0..<8 { testing.expect_value(t, out8[r*8+l], out1[r]) }
-				}
-			}
-
-			// Q4_1
-			{
-				w := make([]quant.Block_Q4_1, 4*nb)
-				defer delete(w)
-				for &b, i in w {
-					b.d = quant.f32_to_f16(f32((i%5)+1)*0.0625)
-					b.m = quant.f32_to_f16(f32((i%7)-3)*0.03125)
-					for &q, j in b.qs {
-						q = u8((i*31 + j*19) & 0xff)
-					}
-				}
-				wptrs := [4][^]quant.Block_Q4_1{&w[0], &w[nb], &w[2*nb], &w[3*nb]}
-				act1 := [1][^]quant.Block_Q8_0{raw_data(acts)}
-				act2 := [2][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts)}
-				act4 := [4][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
-				act8 := [8][^]quant.Block_Q8_0{raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts), raw_data(acts)}
-				out1: [4]f32
-				out2: [8]f32
-				out4: [16]f32
-				out8: [32]f32
-				dot_q4_1_avx2(wptrs, nb, act1, &out1[0])
-				dot_q4_1_avx2(wptrs, nb, act2, &out2[0])
-				dot_q4_1_avx2(wptrs, nb, act4, &out4[0])
-				dot_q4_1_avx2(wptrs, nb, act8, &out8[0])
-				for r in 0..<4 {
-					want := f64(0)
-					for bi in 0..<nb {
-						vals := quant.dequantize_q4_1(w[r*nb+bi])
-						yd := f64(quant.f16_to_f32(acts[bi].d))
-						for j in 0..<quant.QK8_0 {
-							want += f64(vals[j])*yd*f64(acts[bi].qs[j])
-						}
-					}
-					testing.expectf(t, abs(f64(out1[r])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=1 nb=%d r=%d got=%v want=%v", nb, r, out1[r], want)
-					testing.expectf(t, abs(f64(out2[r*2])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=2 nb=%d r=%d got=%v want=%v", nb, r, out2[r*2], want)
-					testing.expectf(t, abs(f64(out4[r*4])-want) <= 1e-4 + 1e-5*abs(want), "Q4_1 TL=4 nb=%d r=%d got=%v want=%v", nb, r, out4[r*4], want)
-					for l in 0..<8 { testing.expect_value(t, out8[r*8+l], out1[r]) }
-				}
-			}
+			check_nibble_tiles(t, acts, quant.dequantize_q4_0)
+			check_nibble_tiles(t, acts, quant.dequantize_q4_1)
+			check_nibble_tiles(t, acts, quant.dequantize_q5_0)
+			check_nibble_tiles(t, acts, quant.dequantize_q5_1)
 
 			// IQ4_NL (including odd nb tail and -128 edge activations)
 			{

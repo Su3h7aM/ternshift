@@ -373,7 +373,7 @@ large_tiled_mat_mul_handles_ragged_tiles :: proc(t: ^testing.T) {
 	testing.expect_value(t, scratch_init(&scratch, cols, tokens), nil)
 	defer scratch_destroy(&scratch)
 
-	for dtype in ([]tensor.DType{.Q4_K, .Q5_K, .Q6_K, .Q8_0, .F32}) {
+	for dtype in ([]tensor.DType{.Q4_K, .Q5_K, .Q6_K, .Q8_0, .Q5_0, .Q5_1, .F32}) {
 		weight, reference := make_test_weight(dtype, rows, cols)
 		threaded := make([]f32, tokens*rows)
 		inline := make([]f32, tokens*rows)
