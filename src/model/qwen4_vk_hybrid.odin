@@ -1026,9 +1026,6 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// them, so a decode step allocates no Vulkan submission objects.
 	decode_submits:    [QWEN4_VK_HYBRID_DECODE_SLOTS]vk.Command_Resources,
 	decode_graph:      Qwen4_Vk_Decode_Graph,
-	// Owned copies of dynamically constructed shader names stored in
-	// `pipeline.profile_name`, kept alive until executor destruction.
-	shader_names:      [dynamic]string,
 	// host_reclaimed_bytes accumulates the page-aligned host ranges handed
 	// back with MADV_DONTNEED after their tensors reached DEVICE_LOCAL.
 	host_reclaimed_bytes: u64,
@@ -1146,7 +1143,6 @@ qwen4_vk_hybrid_init :: proc(
 
 	built: Qwen4_Vk_Hybrid_Executor
 	built.allocator = allocator
-	built.shader_names = make([dynamic]string, 0, 0, allocator)
 	built.weights = weights
 	built.profile_enabled = options.profile
 	built.freeze_promotions = options.freeze_promotions
@@ -1517,10 +1513,6 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.cpu_swiglu, executor.allocator, loc)
 	delete(executor.cpu_down, executor.allocator, loc)
 	delete(executor.cpu_refs, executor.allocator, loc)
-	for name in executor.shader_names {
-		delete(name, executor.allocator, loc)
-	}
-	delete(executor.shader_names)
 	delete(executor.router_ids_host, executor.allocator, loc)
 	delete(executor.router_logits_host, executor.allocator, loc)
 	vk.vk_destroy(&executor.ctx)
@@ -4045,8 +4037,9 @@ qwen4_vk_hybrid_kv_row_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64
 }
 
 // qwen4_vk_hybrid_shrink_slab_pool physically releases whole slab chunks from
-// the tail of the pool until the resident slabs fit `budget` (the plan budget
-// minus the new KV state). Evicted experts simply run on the CPU tier again;
+// the tail of the pool until the chunks left fit `budget` (the plan budget
+// minus the new KV state). The caller follows it with
+// `qwen4_vk_hybrid_regrow_slab_pool`. Evicted experts run on the CPU tier;
 // the residency tables keep describing the surviving prefix, so every
 // descriptor set, batched set and pre-recorded command that referenced a
 // released chunk must be dropped by the caller. The GPU must be idle.
@@ -4057,6 +4050,9 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
 	}
 	manager := &executor.residency
+	residency_refill_keep_pending(manager)
+	manager.record_shrink = true
+	defer manager.record_shrink = false
 	// The manager also records the smaller budget so later promotions never
 	// re-grow past it; it evicts occupants above the new bound.
 	residency_shrink_to_budget(manager, budget)
@@ -4075,6 +4071,21 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	for slab, index in executor.slabs {
 		if slab.chunk < keep_chunks {
 			surviving_slabs = index+1
+		}
+	}
+	// A chunk can hold the whole pool, so keeping one that is only partly
+	// inside the budget would leave the KV growth unpaid. Release it too;
+	// `qwen4_vk_hybrid_regrow_slab_pool` recreates it at the size that fits.
+	if keep_chunks > 0 && surviving_slabs > keep_slabs {
+		first := surviving_slabs
+		for first > 0 && executor.slabs[first-1].chunk == keep_chunks-1 {
+			first -= 1
+		}
+		residency_set_slab_limit(manager, first, for_borrow = true)
+		if manager.total_slabs == first {
+			keep_chunks -= 1
+			surviving_slabs = first
+			keep_slabs = first
 		}
 	}
 	// The slab metadata and physical chunks were sized once. Lowering the cap
@@ -4108,6 +4119,95 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 		qwen4_prefetch_reset(executor)
 	}
 	return freed_chunks, .None
+}
+
+// qwen4_vk_hybrid_regrow_slab_pool fills the plan budget with expert slabs
+// again after `qwen4_vk_hybrid_shrink_slab_pool` and the allocation it made
+// room for. Released chunks come back in order, the last one cut to the slabs
+// that fit, so slab indices, offsets and `slabs_per_chunk` stay valid. Evicted
+// experts are queued for refill. A failed allocation only leaves a smaller
+// pool: the experts run on the CPU. The GPU must be idle.
+@(private)
+qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	manager := &executor.residency
+	// Losing slabs is not the failure the caller may be reporting.
+	vk_error := executor.last_vk_error
+	defer {
+		executor.last_vk_error = vk_error
+		residency_set_slab_limit(manager, residency_total_for_budget(manager, executor.plan_budget_bytes))
+		residency_borrow_refill_prepare(manager)
+	}
+	if raw_data(executor.slabs) == nil || raw_data(executor.slab_pool) == nil || raw_data(executor.batched_sets) == nil {
+		return
+	}
+	// Shrinking only shortens these slices; the arrays keep their first size.
+	slabs := raw_data(executor.slabs)[:len(manager.slabs)]
+	manager.slab_cap = len(slabs)
+	target := residency_total_for_budget(manager, executor.plan_budget_bytes)
+	defer manager.slab_cap = len(executor.slabs)
+	for len(executor.slabs) < target {
+		first := len(executor.slabs)
+		chunk := slabs[first].chunk
+		if chunk != len(executor.slab_pool) {
+			return
+		}
+		end := first
+		for end < target && slabs[end].chunk == chunk {
+			end += 1
+		}
+		qwen4_vk_decode_graph_destroy(executor)
+		qwen4_vk_hybrid_batch_destroy(executor)
+		buffer: vk.Buffer
+		if err := qwen4_vk_hybrid_create_buffer(
+			executor, &buffer, slabs[end-1].offset+qwen4_slab_pool(executor, first).slab_stride, .Device_Local,
+		); err != .None {
+			return
+		}
+		executor.slab_pool = raw_data(executor.slab_pool)[:chunk+1]
+		executor.batched_sets = raw_data(executor.batched_sets)[:chunk+1]
+		executor.slab_pool[chunk] = buffer
+		if err := qwen4_vk_hybrid_rebind_slab_chunk(executor, chunk, slabs[first:end]); err != .None {
+			vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
+			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, buffer.size)
+			executor.slab_pool = executor.slab_pool[:chunk]
+			executor.batched_sets = executor.batched_sets[:chunk]
+			return
+		}
+		executor.slabs = slabs[:end]
+	}
+}
+
+// qwen4_vk_hybrid_rebind_slab_chunk points the existing descriptor sets of one
+// chunk at its new buffer. Binding 0 is the weights in every one of them.
+@(private)
+qwen4_vk_hybrid_rebind_slab_chunk :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, chunk: int, slabs: []Qwen4_Vk_Hybrid_Slab,
+) -> Qwen4_Vk_Hybrid_Error {
+	rebind :: proc(
+		executor: ^Qwen4_Vk_Hybrid_Executor, set: vulkan.DescriptorSet, buffer: ^vk.Buffer, offset: u64 = 0, size: u64 = 0,
+	) -> Qwen4_Vk_Hybrid_Error {
+		if set == 0 {
+			return .None
+		}
+		range := [1]vk.Buffer_Range{{buffer = buffer, offset = offset, size = size}}
+		if err := vk.update_descriptor_ranges(&executor.ctx, set, range[:]); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		return .None
+	}
+	buffer := &executor.slab_pool[chunk]
+	class := qwen4_slab_pool(executor, len(executor.slabs))
+	for &slab in slabs {
+		rebind(executor, slab.gate, buffer, slab.offset, class.gate_capacity) or_return
+		rebind(executor, slab.up, buffer, slab.offset+class.up_offset, class.up_capacity) or_return
+		// `down_slots[0]` is `down`.
+		rebind(executor, slab.down, buffer, slab.offset+class.down_offset, class.down_capacity) or_return
+		for set in slab.down_slots[1:] {
+			rebind(executor, set, buffer, slab.offset+class.down_offset, class.down_capacity) or_return
+		}
+	}
+	rebind(executor, executor.batched_sets[chunk].gate_up, buffer) or_return
+	return rebind(executor, executor.batched_sets[chunk].down, buffer)
 }
 
 @(private)
@@ -4778,17 +4878,7 @@ qwen4_vk_hybrid_create_pipeline_spec_m :: proc(
 		executor.last_vk_error = pipeline_err
 		return .Vulkan
 	}
-	owned_name, clone_err := strings.clone(shader_name, executor.allocator)
-	if clone_err != nil {
-		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
-		return .Out_Of_Memory
-	}
-	if _, append_err := append(&executor.shader_names, owned_name); append_err != nil {
-		delete(owned_name, executor.allocator)
-		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
-		return .Out_Of_Memory
-	}
-	pipeline.profile_name = owned_name
+	pipeline.profile_name = vk.intern_name(shader_name)
 	dst^ = pipeline
 	return .None
 }
@@ -7228,7 +7318,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 			return
 		}
 		executor.residency.kv_ssm_bytes = prev_kv_ssm_bytes
-		residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+		qwen4_vk_hybrid_regrow_slab_pool(executor)
 	}
 	// New packed buffers; old ones stay alive until the prefix is copied.
 	// Any failure below destroys every temporary and keeps the accounting
@@ -7334,7 +7424,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	}
 	if shrunk {
 		executor.residency.kv_ssm_bytes = post_kv_ssm_bytes
-		residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+		qwen4_vk_hybrid_regrow_slab_pool(executor)
 	}
 	bind.k_cache = new_k
 	bind.v_cache = new_v

@@ -2253,7 +2253,7 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 			return
 		}
 		executor.residency.kv_ssm_bytes = prev_kv_ssm_bytes
-		residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+		qwen4_vk_hybrid_regrow_slab_pool(executor)
 	}
 	pool_cap := max(1, capacity/d.kpool)
 	new_k, new_v, new_idx, new_pool, new_scores, new_list: vk.Buffer
@@ -2344,7 +2344,7 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 		executor.mtp_kv_growth_bytes = saturating_add(executor.mtp_kv_growth_bytes, delta)
 		executor.residency.kv_ssm_bytes = saturating_add(prev_kv_ssm_bytes, delta)
 		if shrunk {
-			residency_set_slab_limit(&executor.residency, residency_total_for_budget(&executor.residency, executor.plan_budget_bytes))
+			qwen4_vk_hybrid_regrow_slab_pool(executor)
 		}
 	}
 	b.k_cache, b.v_cache, b.index_keys = new_k, new_v, new_idx

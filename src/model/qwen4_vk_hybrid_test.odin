@@ -2857,13 +2857,15 @@ test_qwen4_vk_hybrid_ensure_capacity_destroys_batch_and_accounts_peak :: proc(t:
 	testing.expect_value(t, executor.trunk_bind.max_seq, target)
 	expected_post_kv_ssm := new_state + u64(extra_words)*size_of(f32) + mtp_extra
 	testing.expect_value(t, executor.residency.kv_ssm_bytes, expected_post_kv_ssm)
-	testing.expect_value(t, executor.residency.slab_cap, 0)
-	testing.expect_value(t, executor.residency.total_slabs, 0)
+	// The peak left no room for slabs; the old caches' space holds them again.
+	regrown := executor.residency.total_slabs
+	testing.expect_value(t, regrown, min(int(old_kv/executor.slab_stride), len(executor.residency.slabs)))
+	testing.expect_value(t, executor.residency.slab_cap, regrown)
 	slab_bytes_after := u64(0)
 	for chunk in executor.slab_pool {
 		slab_bytes_after += chunk.size
 	}
-	testing.expect_value(t, slab_bytes_after, u64(0))
+	testing.expect_value(t, slab_bytes_after, u64(regrown)*executor.slab_stride)
 	freed_slabs := slab_bytes_before - slab_bytes_after
 	testing.expect(t, freed_slabs > 0, "transient old + new peak must shrink slab pool")
 	testing.expect_value(t, executor.vram_accounted_bytes, accounted_before - batch_bytes - freed_slabs + new_kv - old_kv + qsa_delta)

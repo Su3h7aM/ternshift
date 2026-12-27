@@ -893,7 +893,7 @@ residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int, for_bo
 		if !slab.occupant {
 			continue
 		}
-		if manager.record_shrink {
+		if manager.record_shrink && manager.borrow_refill_len < len(manager.borrow_refill) {
 			layer := int(slab.layer)
 			index := layer*manager.expert_count + int(slab.expert)
 			hits := f64(residency_decode_hits(manager.access[index], manager.step))
@@ -909,6 +909,15 @@ residency_set_slab_limit :: proc(manager: ^Residency_Manager, limit: int, for_bo
 		freed += 1
 	}
 	return freed
+}
+
+// residency_refill_keep_pending drops the refill entries already handled, so
+// evictions recorded next join the ones still waiting.
+residency_refill_keep_pending :: proc(manager: ^Residency_Manager) {
+	pending := manager.borrow_refill[manager.borrow_refill_cursor:manager.borrow_refill_len]
+	copy(manager.borrow_refill, pending)
+	manager.borrow_refill_cursor = 0
+	manager.borrow_refill_len = len(pending)
 }
 
 residency_borrow_refill_prepare :: proc(manager: ^Residency_Manager) {

@@ -152,6 +152,73 @@ test_qwen4_shrunk_slab_pool_cannot_regrow_past_released_chunks :: proc(t: ^testi
 	testing.expect_value(t, manager.total_slabs, 0)
 }
 
+// The whole pool fits in one chunk here, as on a card whose storage buffer
+// range exceeds the pool. Shrinking must still give memory back, and the pool
+// must come back at the size the budget allows, with usable descriptors.
+@(test)
+test_qwen4_slab_pool_regrows_partial_chunk :: proc(t: ^testing.T) {
+	KEEP :: 3
+	TOKENS :: 12
+	SPLIT :: 6
+	expected: [TOKENS][]f32
+	defer for row in expected {
+		delete(row)
+	}
+	for shrink in ([2]bool{false, true}) {
+		fx: Qwen4_Vk_Hybrid_Fixture
+		if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+			return
+		}
+		defer qwen4_vk_hybrid_fixture_destroy(&fx)
+		executor: Qwen4_Vk_Hybrid_Executor
+		if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {vram_total_bytes = 1 << 30}) {
+			return
+		}
+		defer qwen4_vk_hybrid_destroy(&executor)
+		manager := &executor.residency
+		if !testing.expect(t, manager.total_slabs > KEEP && len(executor.slab_pool) == 1) {
+			return
+		}
+		for index in 0 ..< TOKENS {
+			if shrink && index == SPLIT {
+				testing.expect_value(t, qwen4_vk_hybrid_wait_pending(&executor), Qwen4_Vk_Hybrid_Error.None)
+				used := executor.vram_accounted_bytes
+				pool_bytes := executor.slab_pool[0].size
+				held := manager.used_slabs
+				manager.kv_ssm_bytes = executor.plan_budget_bytes - manager.dense_bytes - RESIDENCY_HEADROOM_BYTES - KEEP*executor.slab_stride
+				_, err := qwen4_vk_hybrid_shrink_slab_pool(&executor, executor.plan_budget_bytes)
+				testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+				testing.expect_value(t, len(executor.slab_pool), 0)
+				testing.expect(t, executor.vram_accounted_bytes <= used-pool_bytes)
+				qwen4_vk_hybrid_regrow_slab_pool(&executor)
+				testing.expect_value(t, manager.total_slabs, KEEP)
+				testing.expect_value(t, len(executor.slabs), KEEP)
+				if !testing.expect_value(t, len(executor.slab_pool), 1) {
+					return
+				}
+				testing.expect_value(t, executor.slab_pool[0].size, KEEP*executor.slab_stride)
+				testing.expect_value(t, manager.borrow_refill_len, held)
+				executor.counters.gpu_experts = 0
+			}
+			logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, i32(index%5+1), index)
+			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+				return
+			}
+			if !shrink {
+				expected[index] = slice.clone(logits)
+				continue
+			}
+			scale, worst: f32
+			for value, at in logits {
+				scale = max(scale, abs(expected[index][at]))
+				worst = max(worst, abs(value-expected[index][at]))
+			}
+			testing.expectf(t, worst <= 1e-2*scale, "token %d differs by %v of %v", index, worst, scale)
+		}
+		testing.expect(t, executor.counters.gpu_experts > 0)
+	}
+}
+
 @(test)
 test_qwen4_bind_trunk_force_sync_keeps_grown_capacity :: proc(t: ^testing.T) {
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE

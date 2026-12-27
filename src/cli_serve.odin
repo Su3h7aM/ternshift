@@ -1705,8 +1705,9 @@ serve_spec_round :: proc(
 		}
 		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids, sampler, history)
 		if err != .None || count <= 0 {
-			fmt.eprintfln("ternshift: Qwen4 speculative round at %d returned %d tokens, error=%v hybrid=%v mtp=%v",
-				position, count, err, session.spec.last_hybrid_err, session.spec.last_mtp_err)
+			fmt.eprintfln("ternshift: Qwen4 speculative round at %d returned %d tokens, error=%v hybrid=%v mtp=%v vk=%v result=%v",
+				position, count, err, session.spec.last_hybrid_err, session.spec.last_mtp_err,
+				model.qwen4_vk_hybrid_last_vk_error(&engine.exec), engine.exec.ctx.last_result)
 		}
 		return count, err == .None
 	}
