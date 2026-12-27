@@ -11,7 +11,9 @@
 AB_LIB=${AB_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 AB_ROOT=${AB_ROOT:-$(cd "$AB_LIB/../.." && pwd)}
 AB_BUILD_FLAGS="-o:speed -lto:thin -microarch:native -no-bounds-check"
-AB_FAULT_RE='ring[^[:cntrl:]]*timeout|gpu reset|device lost|did not signal its fence|VK_ERROR_DEVICE_LOST|amdgpu[^[:cntrl:]]*(fault|timeout|reset)'
+# "Disabling VM faults because of PRT request" is not a fault: amdgpu may log it
+# when a process binds a sparse buffer.
+AB_FAULT_RE='ring[^[:cntrl:]]*timeout|ring buffer overflow|gpu reset|device lost|did not signal its fence|VK_ERROR_DEVICE_LOST|amdgpu[^[:cntrl:]]*(fault detected|vm fault \(|protection_fault|page fault|timeout|reset)'
 
 ab_die() { echo "ab: $*" >&2; exit 1; }
 
