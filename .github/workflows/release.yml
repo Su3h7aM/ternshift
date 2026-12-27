@@ -1,0 +1,34 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld spirv-tools
+      - uses: jdx/mise-action@v2
+      - name: The tag must match the version in the source
+        run: test "$TAG" = "v$(scripts/version)"
+      - run: mise run check
+      # x86-64-v3 runs on every CPU with AVX2, unlike the default native build.
+      - run: mise run build --release --microarch x86-64-v3
+      - name: Package and publish
+        run: |
+          name=ternshift-${TAG#v}-linux-x86_64
+          mkdir "$name"
+          cp build/ternshift README.md LICENSE "$name/"
+          mkdir "$name/licenses"
+          cp src/http/LICENSE "$name/licenses/odin-http"
+          cp src/quant/LICENSE "$name/licenses/ggml"
+          cp src/shokado/COPYRIGHT "$name/licenses/shokado"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+          gh release create "$TAG" --title "Ternshift ${TAG#v}" --generate-notes "$name.tar.gz" "$name.tar.gz.sha256"

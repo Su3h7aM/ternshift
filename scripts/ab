@@ -17,9 +17,9 @@
 #USAGE flag "--cool-target-c <n>" help="GPU edge temperature target in Celsius (default 60)"
 #USAGE flag "--cool-timeout <n>" help="cooldown timeout in seconds (default 600)"
 #USAGE flag "--out <dir>" help="output directory outside the repo (default XDG cache ternshift/ab/<stamp>)"
-#USAGE flag "--lfm <path>" help="LFM3 GGUF (default: found under TERNSHIFT_MODEL_DIR)"
-#USAGE flag "--qwen <path>" help="Qwen4 GSQ first shard (default: found under TERNSHIFT_MODEL_DIR)"
-#USAGE flag "--qwen-ngram <path>" help="Qwen4 ngram companion GGUF (default: sibling of the trunk)"
+#USAGE flag "--lfm <path>" help="LFM3 GGUF (default: pinned in testdata/models.tsv)"
+#USAGE flag "--qwen <path>" help="Qwen4 GSQ first shard (default: pinned in testdata/models.tsv)"
+#USAGE flag "--qwen-ngram <path>" help="Qwen4 ngram companion GGUF (default: pinned in testdata/models.tsv)"
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -44,13 +44,12 @@ every timed run, alternating arm order, radeontop per run, kernel-log
 watchdog. Each timed Qwen4 pair must have the same frozen expert slab
 map. Each arm also runs once with automatic residency. Writes ab-report.md
 (pasteable, no local paths) and ab-result.json outside the repo. Exit 1 on REGRESSION.
-Models come from TERNSHIFT_MODEL_DIR or --lfm/--qwen/--qwen-ngram.
+Models come from testdata/models.tsv (mise run models fetch lfm3 qwen4) or --lfm/--qwen/--qwen-ngram.
 If the output directory contains a previous build or run, the script
 writes the new results in a separate run directory below it.
 USAGE
 }
 
-AB_SINGLE=false
 AB_QUICK=true
 AB_REPS=3
 AB_DECODE_TOKENS=256
@@ -118,7 +117,7 @@ EOF
 	expect "full matrix plain sizes" '2048,8192,32768' \
 		"$(ab_cases_json false 2 frozen | jq -r '[.[] | select(.mode=="plain" and .model=="qwen4") | .n] | join(",")')"
 	expect "prompt file lfm 2k bytes" 7323 "$(stat -c%s "$(ab_prompt_file /nonexistent lfm3 2048)")"
-	local plan; plan=$(AB_SINGLE=false ab_render_plan true 3 256 8 main HEAD "lfm3=x")
+	local plan; plan=$(ab_render_plan true 3 256 8 main HEAD "lfm3=x")
 	expect "plan total" true "$([ "${plan##*total timed runs: }" != "$plan" ] && echo true || echo false)"
 	expect "plan total value" 36 "$(echo "$plan" | sed -n 's/.*total timed runs: \([0-9]*\).*/\1/p')"
 	local tmpdir; tmpdir=$(mktemp -d)
@@ -278,18 +277,15 @@ while [ $# -gt 0 ]; do
 done
 case "$AB_REPS" in '' | *[!0-9]* | 0) echo "ab: --reps must be a positive integer" >&2; exit 2 ;; esac
 
-model_root=${TERNSHIFT_MODEL_DIR:-}
-[ -n "$AB_LFM" ] || AB_LFM=$(ab_find_model "$model_root" "LFM3-1.7B-BR-Q4_K_S.gguf")
-[ -n "$AB_QWEN" ] || AB_QWEN=$(ab_find_model "$model_root" "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
-if [ -z "$AB_NGRAM" ] && [ -n "$AB_QWEN" ] && [ -f "$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf" ]; then
-	AB_NGRAM=$(dirname "$AB_QWEN")/Qwen4-35B-A3B-ngram-Q8_0.gguf
-fi
+[ -n "$AB_LFM" ] || AB_LFM=$(ab_pinned_model Lfm3)
+[ -n "$AB_QWEN" ] || AB_QWEN=$(ab_pinned_model Qwen4)
+[ -n "$AB_NGRAM" ] || AB_NGRAM=$(ab_pinned_model Qwen4_Ngram)
 model_labels() {
 	local s=""
 	s="lfm3=${AB_LFM:+$(basename "$AB_LFM")}"
-	[ -n "$AB_LFM" ] || s="lfm3=<missing: set TERNSHIFT_MODEL_DIR or pass --lfm>"
+	[ -n "$AB_LFM" ] || s="lfm3=<missing: run 'mise run models fetch lfm3 qwen4' or pass --lfm>"
 	s="$s qwen4=${AB_QWEN:+$(basename "$AB_QWEN")}"
-	[ -n "$AB_QWEN" ] || s="$s<missing: set TERNSHIFT_MODEL_DIR or pass --qwen>"
+	[ -n "$AB_QWEN" ] || s="$s<missing: run 'mise run models fetch lfm3 qwen4' or pass --qwen>"
 	if [ -n "$AB_NGRAM" ]; then s="$s qwen4_ngram=$(basename "$AB_NGRAM")"
 	elif [ -n "$AB_QWEN" ]; then s="$s qwen4_ngram=<sibling shard auto-opened by the engine>"; fi
 	printf '%s' "$s"
@@ -302,8 +298,8 @@ if [ "$PLAN" = true ]; then
 	exit 0
 fi
 
-[ -n "$AB_LFM" ] && [ -f "$AB_LFM" ] || { echo "ab: LFM3 model not found: set TERNSHIFT_MODEL_DIR or pass --lfm" >&2; exit 2; }
-[ -n "$AB_QWEN" ] && [ -f "$AB_QWEN" ] || { echo "ab: Qwen4 model not found: set TERNSHIFT_MODEL_DIR or pass --qwen" >&2; exit 2; }
+[ -n "$AB_LFM" ] && [ -f "$AB_LFM" ] || { echo "ab: LFM3 model not found: run 'mise run models fetch lfm3 qwen4' or pass --lfm" >&2; exit 2; }
+[ -n "$AB_QWEN" ] && [ -f "$AB_QWEN" ] || { echo "ab: Qwen4 model not found: run 'mise run models fetch lfm3 qwen4' or pass --qwen" >&2; exit 2; }
 [ -z "$AB_NGRAM" ] || [ -f "$AB_NGRAM" ] || { echo "ab: ngram companion not found: $AB_NGRAM" >&2; exit 2; }
 command -v jq >/dev/null || { echo "ab: jq is required" >&2; exit 2; }
 "$AB_LIB/gpu-health.sh" || exit 1

@@ -11,10 +11,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld spirv-tools bubblewrap
       - uses: jdx/mise-action@v2
       - run: scripts/lint --self-test
       - run: mise run check
       - run: scripts/ab --self-test
       - run: scripts/eval --self-test
-      # Packages that need neither a GPU nor the shader toolchain.
-      - run: mise run test --no-gpu-check chat cpu decision gguf http mmproj quant sse tensor tokenizer
+      - run: scripts/version --self-test
+      # Packages that need no GPU.
+      - run: mise run test --no-gpu-check chat cpu decision gguf http mmproj quant shokado sse tensor tokenizer

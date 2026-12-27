@@ -3,4 +3,5 @@
 includes = ["scripts"]
 
 [tools]
-odin = "latest"
+# Pinned: a nightly can break the build. Update it in its own commit.
+odin = "dev-2026-12a"

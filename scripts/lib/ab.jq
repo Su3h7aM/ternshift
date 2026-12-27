@@ -1,4 +1,4 @@
-# jq library for scripts/ab and scripts/bench-main: run-record statistics,
+# jq library for scripts/ab: run-record statistics,
 # the regression flag, radeontop summarising and the per-kernel diff.
 # Behaviour follows the original ab_bench.py; scripts/ab --self-test pins it.
 # Input records are run objects emitted by scripts/lib/ab.sh (JSON lines).
@@ -182,7 +182,7 @@ def ab_kernel_diffs($records):
     (latest("reference"; $model)) as $r | (latest("candidate"; $model)) as $c
     | if $r and $c then .[$model] = ab_kernel_diff($r.kernels; $c.kernels) else . end);
 
-# Median decode/prefill/acceptance for one case key and arm (bench-main rows).
+# Median decode/prefill/acceptance for one case key and arm.
 def ab_case_medians($records; $key; $arm):
   {decode: (ab_values($records; $key; $arm; "decode_tok_s") | ab_median),
    prefill: (ab_values($records; $key; $arm; "prefill_tok_s") | ab_median)}

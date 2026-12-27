@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+#MISE description="Compare ternshift with a current, well-configured llama.cpp on CPU and GPU: speed and memory"
+#USAGE flag "--device <device>" help="cpu, vk or all (default all)" default="all"
+#USAGE flag "--model <model>" help="lfm3, qwen4 or all (default lfm3)" default="lfm3"
+#USAGE flag "--mode <mode>" help="plain, spec (LFM3 DFlash2, Qwen4 MTP) or all (default plain)" default="plain"
+#USAGE flag "--prompt <n>" help="nominal prompt size: 1024, 2048, 8192 or 32768 (default 2048)" default="2048"
+#USAGE flag "--generate <n>" help="generated tokens (default 256)" default="256"
+#USAGE flag "--rounds <n>" help="timed requests per engine, alternating (default 6)" default="6"
+#USAGE flag "--threads <n>" help="CPU threads (default: physical cores)"
+#USAGE flag "--binary <path>" help="ternshift binary (default build/ternshift)"
+#USAGE flag "--llama-server <path>" help="llama-server (default: in $TERNSHIFT_LLAMA_BIN, or on PATH)"
+#USAGE flag "--max-age <days>" help="refuse a llama.cpp commit older than this (default 14)" default="14"
+# The engine must be faster and leaner than llama.cpp on both CPU and GPU, and
+# that only means something against llama.cpp at its best:
+#   - its commit must be recent;
+#   - both engines serve the same file and the same requests over HTTP, and
+#     report their speeds in the same `timings` object;
+#   - plain decode meets plain decode, and speculative meets speculative;
+#   - for a MoE model on the GPU, llama.cpp runs every placement its
+#     MoE cache documentation suggests and the fastest one is kept.
+# Exit 1 when ternshift loses a speed row.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DEVICE=all MODEL=lfm3 MODE=plain PROMPT=2048 GENERATE=256 ROUNDS=6 MAX_AGE=14
+THREADS=$(lscpu -p=CORE | grep -v '^#' | sort -u | wc -l)
+BIN=$ROOT/build/ternshift
+LLAMA=${TERNSHIFT_LLAMA_BIN:+$TERNSHIFT_LLAMA_BIN/llama-server}
+LLAMA=${LLAMA:-$(command -v llama-server || true)}
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--device) DEVICE=${2:?}; shift ;;
+	--model) MODEL=${2:?}; shift ;;
+	--mode) MODE=${2:?}; shift ;;
+	--prompt) PROMPT=${2:?}; shift ;;
+	--generate) GENERATE=${2:?}; shift ;;
+	--rounds) ROUNDS=${2:?}; shift ;;
+	--threads) THREADS=${2:?}; shift ;;
+	--binary) BIN=${2:?}; shift ;;
+	--llama-server) LLAMA=${2:?}; shift ;;
+	--max-age) MAX_AGE=${2:?}; shift ;;
+	-h | --help) sed -n 's/^#USAGE flag "\([^"]*\)" help="\([^"]*\)".*/  \1: \2/p' "$0"; exit 0 ;;
+	*) echo "versus: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+pick() { # NAME VALUE CHOICES -> the chosen list
+	if [ "$2" = all ]; then echo "$3"; else case " $3 " in *" $2 "*) echo "$2" ;; *) echo "versus: --$1 must be one of: $3 all" >&2; return 2 ;; esac; fi
+}
+devices=$(pick device "$DEVICE" "cpu vk") || exit 2
+models=$(pick model "$MODEL" "lfm3 qwen4") || exit 2
+modes=$(pick mode "$MODE" "plain spec") || exit 2
+[ -x "$BIN" ] || { echo "versus: $BIN not found: run 'mise run build --release'" >&2; exit 2; }
+[ -x "$LLAMA" ] || { echo "versus: llama-server not found: build llama.cpp with -DGGML_VULKAN=ON and set TERNSHIFT_LLAMA_BIN" >&2; exit 2; }
+
+commit=$("$LLAMA" --version 2>&1 | sed -n 's/.*commit \([0-9a-f]*\).*/\1/p' | head -n1)
+built=$(git -C "$(dirname "$(realpath "$LLAMA")")" log -1 --format=%ct "$commit" 2>/dev/null) ||
+	{ echo "versus: cannot date llama.cpp commit '$commit'; run llama-server from its git checkout" >&2; exit 2; }
+age=$((($(date +%s) - built) / 86400))
+[ "$age" -le "$MAX_AGE" ] || { echo "versus: llama.cpp $commit is $age days old; update and rebuild it (limit $MAX_AGE)" >&2; exit 2; }
+
+# shellcheck source=lib/machine-lock.sh
+. "$ROOT/scripts/lib/machine-lock.sh"
+machine_lock versus
+work=$(mktemp -d)
+server=
+stop() {
+	[ -n "$server" ] || return 0
+	kill -INT "$server" 2>/dev/null || true
+	wait "$server" 2>/dev/null || true
+	server=
+}
+trap 'stop; rm -rf "$work"' EXIT
+port=$((20000 + RANDOM % 20000))
+vram() { { cat /sys/class/drm/card*/device/mem_info_vram_used 2>/dev/null || echo 0; } | sort -n | tail -n1; }
+
+start() { # COMMAND... : starts a server and waits until it answers
+	idle_vram=$(vram)
+	"$@" --host 127.0.0.1 --port "$port" >"$work/server.log" 2>&1 &
+	server=$!
+	local waited
+	for ((waited = 0; waited < 600; waited++)); do
+		curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1 && return 0
+		kill -0 "$server" 2>/dev/null || break
+		sleep 1
+	done
+	echo "versus: server did not start: $*" >&2
+	tail -n 8 "$work/server.log" >&2
+	return 1
+}
+
+request() { # ROUND -> "prefill decode" in tok/s
+	# The round number comes first, so no engine can reuse a cached prefix.
+	jq -n --arg round "$1" --rawfile text "$prompt_file" --argjson n "$GENERATE" \
+		'{prompt: ("Run " + $round + ".\n" + $text), max_tokens: $n, temperature: 0, stream: false}' |
+		curl -fsS --max-time 1800 "http://127.0.0.1:$port/v1/completions" -H 'content-type: application/json' -d @- |
+		jq -er '.timings | select(.prompt_n > 100 and .predicted_n > 16) | "\(.prompt_per_second) \(.predicted_per_second)"'
+}
+
+sample() { # ENGINE FIRST_ROUND COUNT : the first request only warms the server up
+	local round rates
+	request "warm-$1-$2" >/dev/null
+	for ((round = $2; round < $2 + $3; round++)); do
+		rates=$(request "$round") || { echo "versus: $1 gave no usable timings" >&2; tail -n 5 "$work/server.log" >&2; exit 1; }
+		echo "${rates% *}" >>"$work/$1.prefill"
+		echo "${rates#* }" >>"$work/$1.decode"
+	done
+	awk '/^VmHWM/ { print $2 / 1024 }' "/proc/$server/status" >>"$work/$1.rss"
+	echo $((($(vram) - idle_vram) >> 20)) >>"$work/$1.vram"
+}
+median() { sort -n | awk '{ v[NR] = $1 } END { print (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2 }'; }
+
+ctx=$((PROMPT * 2 + GENERATE + 1024))
+echo "ternshift $("$BIN" --version | cut -d' ' -f2), llama.cpp $commit ($age days old), nominal prompt $PROMPT, $GENERATE generated, $THREADS threads, median of $ROUNDS"
+echo
+echo "| model | device | mode | metric | ternshift | llama.cpp | ratio |"
+echo "|---|---|---|---|---:|---:|---:|"
+lost=0
+for model in $models; do
+	if [ "$model" = lfm3 ]; then
+		file=$("$ROOT/scripts/models" path Lfm3); extra=$("$ROOT/scripts/models" path Lfm3_DFlash2); prompt_file=$ROOT/testdata/ab/prompt-lfm-$PROMPT.txt
+		ours_model=("$file"); theirs_model=(-m "$file")
+		ours_spec=(--draft-model "$extra"); theirs_spec=(-md "$extra" --spec-type draft-dflash2 --spec-draft-n-max 7)
+	else
+		file=$("$ROOT/scripts/models" path Qwen4); extra=$("$ROOT/scripts/models" path Qwen4_Ngram); prompt_file=$ROOT/testdata/ab/prompt-gsq-$PROMPT.txt
+		ours_model=("$file" --ngram "$extra"); theirs_model=(-m "$file" --ple "$extra")
+		ours_spec=(--mtp 3); theirs_spec=(--spec-type draft-mtp --spec-draft-n-max 3)
+	fi
+	for needed in "$file" "$extra" "$prompt_file"; do
+		[ -f "$needed" ] || { echo "versus: $needed is missing: see 'mise run models'" >&2; exit 2; }
+	done
+	for device in $devices; do
+		for mode in $modes; do
+			ours=("$BIN" serve "${ours_model[@]}" --device "$device" --profile performance --threads "$THREADS" --ctx "$ctx")
+			theirs=("$LLAMA" "${theirs_model[@]}" -t "$THREADS" -c "$ctx" -np 1 --no-webui)
+			if [ "$mode" = spec ]; then ours+=("${ours_spec[@]}"); theirs+=("${theirs_spec[@]}"); fi
+			placements=("-ngl 99")
+			if [ "$device" = cpu ]; then placements=("-ngl 0 -dev none")
+			elif [ "$model" = qwen4 ]; then
+				placements=("--moe-cache-fit" "--moe-cache-fit --moe-cache-cpu-share 0.5" "--moe-cache-fit --moe-cache-cpu-share 0.95" "-ngl 99 -ncmoe 36")
+			fi
+			best=${placements[0]}
+			if [ ${#placements[@]} -gt 1 ]; then
+				top=0
+				for placement in "${placements[@]}"; do
+					rm -f "$work"/tune.*
+					# shellcheck disable=SC2086
+					if start "${theirs[@]}" $placement; then sample tune 9000 2; else stop; continue; fi
+					stop
+					rate=$(median <"$work/tune.decode")
+					echo "versus: llama.cpp $placement: prefill $(median <"$work/tune.prefill"), decode $rate tok/s" >&2
+					if awk -v a="$rate" -v b="$top" 'BEGIN { exit !(a > b) }'; then top=$rate; best=$placement; fi
+				done
+				echo "versus: llama.cpp runs with $best" >&2
+			fi
+			rm -f "$work"/ours.* "$work"/theirs.*
+			# ours, theirs, theirs, ours: drift in temperature or load hits both.
+			half=$(((ROUNDS + 1) / 2))
+			for turn in "ours 0" "theirs 0" "theirs $half" "ours $half"; do
+				read -r engine first <<<"$turn"
+				# shellcheck disable=SC2086
+				if [ "$engine" = ours ]; then start "${ours[@]}"; else start "${theirs[@]}" $best; fi
+				sample "$engine" "$first" "$half"
+				stop
+			done
+			for metric in prefill decode rss vram; do
+				[ "$metric" != vram ] || [ "$device" = vk ] || continue
+				a=$(median <"$work/ours.$metric"); b=$(median <"$work/theirs.$metric")
+				case "$metric" in prefill | decode) unit="$metric tok/s" ;; *) unit="${metric^^} MiB" ;; esac
+				printf '| %s | %s | %s | %s | %.1f | %.1f | %.2fx |\n' "$model" "$device" "$mode" "$unit" "$a" "$b" "$(awk -v a="$a" -v b="$b" 'BEGIN { print b ? a / b : 0 }')"
+				case "$metric" in prefill | decode) if awk -v a="$a" -v b="$b" 'BEGIN { exit !(a < b) }'; then lost=1; fi ;; esac
+			done
+		done
+	done
+done
+[ "$lost" = 0 ] || { echo; echo "versus: ternshift is slower than llama.cpp in at least one row" >&2; exit 1; }

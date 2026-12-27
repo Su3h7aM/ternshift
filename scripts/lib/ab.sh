@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Shared A/B runner for scripts/ab and scripts/bench-main.
+# Runner of scripts/ab. scripts/speed uses its cooling and parsing helpers.
 # Sourced, not executed: the entry scripts parse flags, set the AB_* globals
 # below, then call ab_execute. Statistics live in scripts/lib/ab.jq.
 
 # AB_QUICK (true/false), AB_REPS, AB_DECODE_TOKENS, AB_THREADS,
 # AB_COOL_TARGET_C, AB_COOL_TIMEOUT_S, AB_TIMEOUT_S, AB_BUILD_TIMEOUT_S,
-# AB_OUT, AB_LFM, AB_QWEN, AB_NGRAM, AB_SINGLE (true for bench-main).
+# AB_OUT, AB_LFM, AB_QWEN, AB_NGRAM.
 # ARM_NAMES / ARM_BINS / ARM_SHADERS / ARM_LABELS: indexed arrays per arm.
 
 AB_LIB=${AB_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
@@ -21,7 +21,7 @@ ab_die() { echo "ab: $*" >&2; exit 1; }
 # ab_cases_json QUICK REPS RESIDENCY_MODE -> JSON array of cases.
 # RESIDENCY_MODE=frozen gives Qwen4 the frozen map and LFM3 automatic;
 # =auto gives Qwen4 steady-state automatic residency (auto-shared:
-# shared warm-up-trained profile) and LFM3 automatic (bench-main).
+# shared warm-up-trained profile) and LFM3 automatic.
 ab_cases_json() {
 	local quick=$1 reps=$2 mode=$3
 	local plain_sizes spec_sizes
@@ -57,36 +57,27 @@ ab_auto_case_json() {
 ab_render_plan() { # QUICK REPS DECODE_TOKENS THREADS REFERENCE_LABEL CANDIDATE_LABEL MODEL_LABELS...
 	local quick=$1 reps=$2 decode=$3 threads=$4 ref=$5 cand=$6; shift 6
 	local cases_json
-	if [ "$AB_SINGLE" = true ]; then cases_json=$(ab_cases_json true "$reps" auto)
-	else cases_json=$(ab_cases_json "$quick" "$reps" frozen); fi
+	cases_json=$(ab_cases_json "$quick" "$reps" frozen)
 	{
 		echo "ternshift A/B plan ($([ "$quick" = true ] && echo quick || echo full)): Performance profile, $AB_BUILD_FLAGS, $threads threads"
 		echo "reference: $ref"
 		echo "candidate: $cand"
 		echo "models: $*"
 		echo "protocol: warm page cache for all shards; cool GPU edge to <=60 C before each timed run; alternate arm order per rep; radeontop -i 1 per run; kernel-log watchdog aborts on faults; $decode timed decode tokens per run (greedy, temp 0, seed 1, no chat template)"
-		if [ "$AB_SINGLE" = true ]; then
-			echo "qwen4 residency: steady-state automatic (shared warm-up-trained profile, live promotions, no freeze)"
-		else
-			echo "Each arm reuses its own warm driver, Mesa and Vulkan pipeline caches."
-			echo "qwen4 residency: restore the same reference profile before each frozen run and verify slab maps per timed pair (--freeze-residency). Each arm also runs once with automatic residency (informational)."
-		fi
+		echo "Each arm reuses its own warm driver, Mesa and Vulkan pipeline caches."
+		echo "qwen4 residency: restore the same reference profile before each frozen run and verify slab maps per timed pair (--freeze-residency). Each arm also runs once with automatic residency (informational)."
 		printf '%-44s %-6s %-10s %s\n' "case" "ctx" "reps/arm" "timed runs"
 	} 
-	local legs=2; [ "$AB_SINGLE" = true ] && legs=1
+	local legs=2
 	local total=0
 	while IFS=$'\t' read -r label ctx reps; do
 		local runs=$((reps * legs)); total=$((total + runs))
 		printf '%-44s %-6s %-10s %s\n' "$label" "$ctx" "$reps" "$runs"
 	done < <(jq -r '.[] | [.key, .ctx, .reps] | @tsv' <<<"$cases_json")
 	local profile_runs=0
-	if [ "$AB_SINGLE" != true ]; then
-		profile_runs=$((2 * legs)); total=$((total + profile_runs))
-		printf '%-44s %-6s %-10s %s\n' "profile-vk breakdown (2K, per model)" "" "1" "$profile_runs"
-	fi
-	if [ "$AB_SINGLE" != true ]; then
-		printf '%-44s %-6s %-10s %s\n' "qwen4 2K plain auto" "3392" "1" "2"; total=$((total + 2))
-	fi
+	profile_runs=$((2 * legs)); total=$((total + profile_runs))
+	printf '%-44s %-6s %-10s %s\n' "profile-vk breakdown (2K, per model)" "" "1" "$profile_runs"
+	printf '%-44s %-6s %-10s %s\n' "qwen4 2K plain auto" "3392" "1" "2"; total=$((total + 2))
 	echo "total timed runs: $total (plus warmups and the residency seed run)"
 }
 
@@ -139,10 +130,10 @@ ab_shards() { # MODEL -> shard paths, one per line
 	esac
 }
 
-ab_find_model() { # MODEL_DIR FILENAME -> path or empty
-	[ -n "${1:-}" ] || return 0
-	if [ -f "$1/$2" ]; then printf '%s/%s\n' "$1" "$2"; return 0; fi
-	find "$1" -name "$2" -type f 2>/dev/null | sort | head -n1
+ab_pinned_model() { # KEY of testdata/models.tsv -> path, empty when it is not downloaded
+	local path
+	path=$("$AB_ROOT/scripts/models" path "$1")
+	[ ! -f "$path" ] || printf '%s\n' "$path"
 }
 
 # Protocol prompts are committed under testdata/ab/, regenerated from files
@@ -386,20 +377,10 @@ ab_run_once() {
 	if [ "$model" = qwen4 ] && [ -n "$AB_NGRAM" ]; then cmd+=(--ngram "$AB_NGRAM"); fi
 	if [ "$model" = qwen4 ] && [ "$residency" = frozen ]; then cmd+=(--freeze-residency); fi
 	if [ "$profile" = true ]; then cmd+=(--profile-vk --metrics-json "$AB_OUT/runs/$stem.metrics.json"); fi
-	local cache_home=$AB_OUT/cache-runs/$stem
+	local cache_home
 	local -a envs=("TERNSHIFT_SHADER_DIR=$shaders")
-	if [ "$AB_SINGLE" = false ]; then
-		cache_home=$(ab_arm_cache "$arm" "$residency") || { AB_FAULT="cannot prepare cache for $arm"; return 1; }
-		envs+=("MESA_SHADER_CACHE_DIR=$cache_home")
-	elif [ "$residency" = auto-shared ]; then
-		# Steady-state automatic residency (bench-main): one shared cache
-		# home the untimed warm-up trains and every timed rep reuses, like
-		# a user running the model repeatedly. No freeze, live promotions.
-		cache_home=$AB_OUT/cache-auto
-		mkdir -p "$cache_home"
-	else
-		mkdir -p "$cache_home"; envs+=("TERNSHIFT_NO_DISK_CACHE=1")
-	fi
+	cache_home=$(ab_arm_cache "$arm" "$residency") || { AB_FAULT="cannot prepare cache for $arm"; return 1; }
+	envs+=("MESA_SHADER_CACHE_DIR=$cache_home")
 	envs+=("XDG_CACHE_HOME=$cache_home")
 	local radeontop_log=$AB_OUT/runs/$stem.radeontop.log top_pid=
 	rm -f "$radeontop_log"
@@ -572,7 +553,7 @@ ab_seed_residency() { # reference arm index
 }
 
 # ---- suite ----------------------------------------------------------------------
-ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main) CASES_JSON SEED_NEEDED
+ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL CASES_JSON SEED_NEEDED
 	local suite=$1 ref_label=$2 cand_label=$3 cases_json=$4 seed=$5
 	mkdir -p "$AB_OUT/runs"
 	: >"$AB_OUT/runs/records.jsonl"
@@ -598,12 +579,12 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 		done
 	fi
 	# automatic-residency absolute number (informational, A/B only)
-	if [ -z "$aborted" ] && [ "$AB_SINGLE" != true ]; then
+	if [ -z "$aborted" ]; then
 		local auto; auto=$(ab_auto_case_json)
 		ab_timed_case "$auto" || aborted=$AB_FAULT
 	fi
 	# per-kernel breakdown: one instrumented run per arm, 2K per model (A/B only)
-	if [ -z "$aborted" ] && [ "$AB_SINGLE" != true ]; then
+	if [ -z "$aborted" ]; then
 		local model residency pcase i
 		for model in lfm3 qwen4; do
 			residency=auto; [ "$model" = qwen4 ] && residency=frozen
@@ -619,9 +600,7 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL(null for bench-main
 	ab_guard_stop
 	# assemble results
 	local all_cases=$cases_json
-	if [ "$AB_SINGLE" != true ]; then
-		all_cases=$(jq -c --argjson auto "[$(ab_auto_case_json)]" '. + $auto' <<<"$cases_json")
-	fi
+	all_cases=$(jq -c --argjson auto "[$(ab_auto_case_json)]" '. + $auto' <<<"$cases_json")
 	if [ "$cand_label" = null ]; then cand_label=null; fi
 	jq -n -L "$AB_LIB" --slurpfile records "$AB_OUT/runs/records.jsonl" --argjson cases "$all_cases" \
 		--arg suite "$suite" --argjson reps "$AB_REPS" --argjson decode "$AB_DECODE_TOKENS" \
@@ -661,8 +640,7 @@ ab_render_report() { # RESULT_JSON -> stdout
 	suite=$(jq -r .suite "$res"); reps=$(jq -r .reps "$res")
 	decode=$(jq -r .decode_tokens "$res"); threads=$(jq -r .threads "$res")
 	aborted=$(jq -r '.aborted // empty' "$res")
-	if [ -n "$cand" ]; then echo "# ternshift A/B — \`$ref\` vs \`$cand\`"
-	else echo "# ternshift bench-main — \`$ref\`"; fi
+	echo "# ternshift A/B — \`$ref\` vs \`$cand\`"
 	echo
 	echo "Suite: $suite | profile: Performance | build: \`-o:speed -lto:thin -microarch:native -no-bounds-check\` | reps: $reps | decode tokens/run: $decode | page cache: warmed (all shards read before timed runs)"
 	echo "Prefill is read from the plain-mode runs; decode is labelled by mode. REGRESSION = candidate worse by more than max(2%, 2x pooled spread)."
