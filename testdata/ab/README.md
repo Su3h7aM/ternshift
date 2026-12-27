@@ -2,7 +2,7 @@
 
 These eight prompts are generated from files tracked in this repository by
 `scripts/ab --regen-prompts`: concatenated `src/**/*.odin`, `docs/*.md`,
-`AGENTS.md` and `README.md` (MIT), truncated to each prompt's byte budget with
+`AGENTS.md` and `README.md` as they were then (MIT), truncated to each prompt's byte budget with
 local-path patterns filtered out. No third-party fixture text is included.
 
 | File | SHA-256 |

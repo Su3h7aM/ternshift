@@ -183,8 +183,8 @@ rt_wait_for :: proc(c: ^Realtime_Test_Client, wanted: string, timeout := 120 * t
 realtime_jfk_speech_to_speech :: proc(t: ^testing.T, device: Device) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}

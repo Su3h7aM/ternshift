@@ -3,16 +3,10 @@ package model
 import "core:math"
 import "core:mem"
 import "core:testing"
+import cpu "../cpu"
 import modeldir "../modeldir"
 import gguf "../gguf"
-import quant "../quant"
 import tensor "../tensor"
-
-// QWEN4_MODEL_REL is the two shard UD-Q4_K_S file, relative to TERNSHIFT_MODEL_DIR.
-// The tests that need it skip with a SKIPPED line when it is absent, so the suite stays
-// portable.
-@(private)
-QWEN4_MODEL_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
 // QWEN4_PLE_TABLE_ROWS is the observed per-layer embedding row count, the sum of
 // every hash head's vocabulary size.
@@ -63,6 +57,19 @@ splitmix64 :: proc(state: ^u64) -> u64 {
 	return z ~ (z >> 31)
 }
 
+// qwen4_test_open opens the pinned Qwen4 trunk together with its n-gram table.
+// It returns nil after a SKIPPED line or a test failure.
+@(private)
+qwen4_test_open :: proc(t: ^testing.T, mode := gguf.Open_Mode.Auto) -> ^gguf.File {
+	trunk, ngram := modeldir.path(.Qwen4), modeldir.path(.Qwen4_Ngram)
+	if trunk == "" || ngram == "" {
+		return nil
+	}
+	file, err := gguf.open_split_with_companion(trunk, ngram, QWEN4_PLE_TABLE_NAME, mode)
+	testing.expectf(t, err == .None, "open %s with %s: %v", trunk, ngram, err)
+	return file
+}
+
 // open_qwen4_model loads the observed model, reporting and skipping on a missing
 // file. The caller owns both values and must destroy them.
 @(private)
@@ -71,16 +78,12 @@ open_qwen4_model :: proc(t: ^testing.T) -> (
 	weights: Qwen4_Weights,
 	ok: bool,
 ) {
-	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
-	if qwen4_model_path == "" {
-		return nil, {}, false
-	}
-	opened, open_err := gguf.open(qwen4_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_model_path, open_err) {
+	opened := qwen4_test_open(t)
+	if opened == nil {
 		return nil, {}, false
 	}
 	loaded, load_err := qwen4_weights_load(opened, {mtp = .Validate})
-	if !testing.expectf(t, load_err == .None, "load %s: %s", qwen4_model_path, qwen4_error_string(load_err)) {
+	if !testing.expectf(t, load_err == .None, "load Qwen4: %s", qwen4_error_string(load_err)) {
 		gguf.close(opened)
 		return nil, {}, false
 	}
@@ -97,13 +100,14 @@ test_qwen4_ple_cold_cache_lru :: proc(t: ^testing.T) {
 	defer qwen4_weights_destroy(&weights)
 
 	table := weights.ple_table
-	testing.expect_value(t, table.row_bytes, QWEN4_PLE_ROW_BYTES)
+	row_bytes := tensor.dtype_byte_size(table.dtype, 128)
+	testing.expect_value(t, table.row_bytes, row_bytes)
 	testing.expect_value(t, table.cols, 128)
 	testing.expect_value(t, table.n_rows, QWEN4_PLE_TABLE_ROWS)
-	testing.expect_value(t, cold_tensor_ref_bytes(table), u64(11520258048))
+	testing.expect_value(t, cold_tensor_ref_bytes(table), u64(QWEN4_PLE_TABLE_ROWS * row_bytes))
 
 	cache: PLE_Cold_Cache
-	if init_err := ple_cold_cache_init(&cache, table, 3 * QWEN4_PLE_ROW_BYTES); !testing.expectf(t, init_err == .None, "cache init: %s", qwen4_error_string(init_err)) {
+	if init_err := ple_cold_cache_init(&cache, table, 3 * row_bytes); !testing.expectf(t, init_err == .None, "cache init: %s", qwen4_error_string(init_err)) {
 		return
 	}
 	defer ple_cold_cache_destroy(&cache)
@@ -116,10 +120,10 @@ test_qwen4_ple_cold_cache_lru :: proc(t: ^testing.T) {
 		if !testing.expectf(t, row_ok, "row %d must read", row) {
 			return
 		}
-		testing.expect_value(t, len(data), QWEN4_PLE_ROW_BYTES)
+		testing.expect_value(t, len(data), row_bytes)
 	}
 	testing.expect_value(t, cache.misses, u64(3))
-	testing.expect_value(t, cache.disk_bytes_read, u64(3 * QWEN4_PLE_ROW_BYTES))
+	testing.expect_value(t, cache.disk_bytes_read, u64(3 * row_bytes))
 
 	_, hit_ok := ple_cold_cache_row(&cache, 10)
 	testing.expect(t, hit_ok, "row 10 must still be resident")
@@ -148,24 +152,18 @@ test_qwen4_ple_cold_cache_lru :: proc(t: ^testing.T) {
 	if !testing.expect(t, cached_ok, "row must read") {
 		return
 	}
-	direct: [QWEN4_PLE_ROW_BYTES]u8
-	read, read_err := gguf.read_tensor_range(file, table.info, u64(row) * QWEN4_PLE_ROW_BYTES, direct[:])
-	if !testing.expectf(t, read_err == .None && read == QWEN4_PLE_ROW_BYTES, "direct read: %v (%d)", read_err, read) {
+	direct := make([]u8, row_bytes, context.temp_allocator)
+	read, read_err := gguf.read_tensor_range(file, table.info, u64(row * row_bytes), direct)
+	if !testing.expectf(t, read_err == .None && read == row_bytes, "direct read: %v (%d)", read_err, read) {
 		return
 	}
-	testing.expect(t, mem.compare(cached, direct[:]) == 0, "cache must return the exact 72 on-disk bytes")
+	testing.expect(t, mem.compare(cached, direct) == 0, "cache must return the exact on-disk bytes")
 
 	// Dequantizing the row yields 128 finite values.
-	for block_index in 0 ..< QWEN4_PLE_ROW_BYTES / size_of(quant.Block_IQ4_NL) {
-		block: quant.Block_IQ4_NL
-		// The row is a byte payload, so view the destination block as bytes.
-		// `Block_IQ4_NL` is `#packed` and 18 bytes long, which the copy bounds.
-		block_bytes := (cast([^]u8)&block)[:size_of(quant.Block_IQ4_NL)]
-		copy(block_bytes, cached[block_index * size_of(quant.Block_IQ4_NL):][:size_of(quant.Block_IQ4_NL)])
-		values := quant.dequantize_iq4_nl(block)
-		for value in values {
-			testing.expect(t, !math.is_nan(value) && !math.is_inf(value), "dequantized IQ4_NL values stay finite")
-		}
+	values: [128]f32
+	cpu.embed_row(cached, table.dtype, 0, len(values), values[:])
+	for value in values {
+		testing.expect(t, !math.is_nan(value) && !math.is_inf(value), "dequantized PLE values stay finite")
 	}
 
 	// After init, serving both hits and misses allocates nothing: a miss only
@@ -586,43 +584,42 @@ test_qwen4_weights_real_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, weights.mtp.nextn_eh_proj.rows, 2048)
 	testing.expect_value(t, weights.mtp.nextn_eh_proj.cols, 4096)
 	testing.expect_value(t, weights.mtp.nextn_hc_head_down.rows, 256)
-	testing.expect_value(t, weights.mtp.attn_q.dtype, tensor.DType.Q5_K)
 
 	// Globals.
-	testing.expect_value(t, weights.token_embd.dtype, tensor.DType.IQ4_NL)
 	testing.expect_value(t, weights.token_embd.rows, 248320)
 	testing.expect_value(t, weights.token_embd.cols, 2048)
-	testing.expect_value(t, weights.output.dtype, tensor.DType.Q6_K)
 	testing.expect_value(t, weights.output.rows, 248320)
 	testing.expect_value(t, weights.output_hc_norm.cols, 8192)
 	testing.expect_value(t, weights.output_hc_down.rows, 256)
 	testing.expect_value(t, weights.output_hc_up.cols, 256)
 
-	// Routed expert byte slices: IQ4_XS gate and up, Q5_K down on the trunk.
+	// Routed expert byte slices: gate rows hold 2048 values, down rows 512.
 	gate := weights.blocks[0].ffn_gate_exps
-	testing.expect_value(t, gate.dtype, tensor.DType.IQ4_XS)
+	gate_bytes := 512 * tensor.dtype_byte_size(gate.dtype, 2048)
 	testing.expect_value(t, expert_slice_count(gate), 256)
-	testing.expect_value(t, expert_slice_bytes(gate), 512 * 1088)
-	testing.expect_value(t, len(expert_slice(gate, 0)), 512 * 1088)
-	testing.expect_value(t, len(expert_slice(gate, 255)), 512 * 1088)
+	testing.expect_value(t, expert_slice_bytes(gate), gate_bytes)
+	testing.expect_value(t, len(expert_slice(gate, 0)), gate_bytes)
+	testing.expect_value(t, len(expert_slice(gate, 255)), gate_bytes)
 	testing.expect(t, expert_slice(gate, 256) == nil, "an out-of-range expert has no slice")
 
 	down := weights.blocks[0].ffn_down_exps
-	testing.expect_value(t, down.dtype, tensor.DType.Q5_K)
-	testing.expect_value(t, expert_slice_bytes(down), 2048 * 352)
-	testing.expect_value(t, len(expert_slice(down, 7)), 2048 * 352)
+	testing.expect_value(t, len(expert_slice(down, 7)), 2048 * tensor.dtype_byte_size(down.dtype, 512))
 
-	// The late trunk blocks and the MTP block use wider quants.
-	testing.expect_value(t, weights.blocks[39].ffn_gate_exps.dtype, tensor.DType.Q4_K)
-	testing.expect_value(t, expert_slice_bytes(weights.blocks[39].ffn_gate_exps), 512 * 1152)
-	testing.expect_value(t, weights.mtp.ffn_gate_exps.dtype, tensor.DType.Q5_K)
-	testing.expect_value(t, expert_slice_bytes(weights.mtp.ffn_gate_exps), 512 * 1408)
+	// The file mixes types by layer.
+	expect_stored_types(t, file, {
+		{"token_embd.weight", weights.token_embd.dtype},
+		{"output.weight", weights.output.dtype},
+		{"blk.0.ffn_gate_exps.weight", gate.dtype},
+		{"blk.0.ffn_down_exps.weight", down.dtype},
+		{"blk.39.ffn_gate_exps.weight", weights.blocks[39].ffn_gate_exps.dtype},
+		{"blk.40.ffn_gate_exps.weight", weights.mtp.ffn_gate_exps.dtype},
+		{"blk.40.attn_q.weight", weights.mtp.attn_q.dtype},
+	})
 
 	// The cold PLE table is a reference, never a mapping.
 	table := weights.ple_table
-	testing.expect_value(t, table.row_bytes, QWEN4_PLE_ROW_BYTES)
+	testing.expect_value(t, table.row_bytes, tensor.dtype_byte_size(table.dtype, 128))
 	testing.expect_value(t, table.n_rows, QWEN4_PLE_TABLE_ROWS)
-	testing.expect_value(t, table.dtype, tensor.DType.IQ4_NL)
 	_, mapped := gguf.tensor_bytes(file, table.info)
 	testing.expect(t, !mapped, "the PLE table must not be mapped")
 
@@ -747,12 +744,8 @@ test_qwen4_config_validation :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_weights_reject_truncated_model :: proc(t: ^testing.T) {
-	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
-	if qwen4_model_path == "" {
-		return
-	}
-	file, open_err := gguf.open(qwen4_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -770,14 +763,10 @@ test_qwen4_weights_reject_truncated_model :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_weights_reject_cold_shard :: proc(t: ^testing.T) {
-	qwen4_model_path := modeldir.resolve(QWEN4_MODEL_REL)
-	if qwen4_model_path == "" {
-		return
-	}
 	// Everything cold: the trunk payloads have no mapping, so loading fails
 	// instead of returning empty views.
-	file, open_err := gguf.open(qwen4_model_path, .Cold_Fd)
-	if !testing.expectf(t, open_err == .None, "open cold: %v", open_err) {
+	file := qwen4_test_open(t, .Cold_Fd)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)

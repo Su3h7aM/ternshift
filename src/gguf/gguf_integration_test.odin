@@ -4,21 +4,10 @@ import "core:bytes"
 import "core:testing"
 import modeldir "../modeldir"
 
-// Real models are found relative to TERNSHIFT_MODEL_DIR (see package modeldir).
-// The integration tests return early, with a SKIPPED line, when one is missing.
-@(private)
-LFM3_MODEL_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
-
-@(private)
-QWEN_SPLIT_FIRST_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
-
-@(private)
-QWEN_SPLIT_SECOND_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
-
-// QWEN_EXPERT_EMBED_BYTES is the encoded size of one IQ4_NL tensor of
+// QWEN_EXPERT_EMBED_BYTES is the encoded size of one Q8_0 tensor of
 // 128 x 160003584 elements: 32 elements per 18 byte block.
 @(private)
-QWEN_EXPERT_EMBED_BYTES :: u64(11520258048)
+QWEN_EXPERT_EMBED_BYTES :: u64(160003584 * 136)
 
 @(private)
 any_non_zero :: proc(data: []u8) -> bool {
@@ -32,7 +21,7 @@ any_non_zero :: proc(data: []u8) -> bool {
 
 @(test)
 test_lfm3_real_model :: proc(t: ^testing.T) {
-	lfm3_model_path := modeldir.resolve(LFM3_MODEL_REL)
+	lfm3_model_path := modeldir.path(.Lfm3)
 	if lfm3_model_path == "" {
 		return
 	}
@@ -99,13 +88,13 @@ test_lfm3_real_model :: proc(t: ^testing.T) {
 
 @(test)
 test_qwen4_split_real_model :: proc(t: ^testing.T) {
-	first_path := modeldir.resolve(QWEN_SPLIT_FIRST_REL)
-	second_path := modeldir.resolve(QWEN_SPLIT_SECOND_REL)
+	first_path := modeldir.path(.Qwen4)
+	second_path := modeldir.path(.Qwen4_Ngram)
 	if first_path == "" || second_path == "" {
 		return
 	}
 
-	file, err := open(first_path, .Cold_Fd)
+	file, err := open_split_with_companion(first_path, second_path, "per_layer_token_embd.weight", .Cold_Fd)
 	if !testing.expectf(t, err == .None, "open %s: %v", first_path, err) {
 		return
 	}
@@ -131,7 +120,7 @@ test_qwen4_split_real_model :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect_value(t, expert_embed.shard, u32(1))
-	testing.expect_value(t, expert_embed.type, GGML_Type.IQ4_NL)
+	testing.expect_value(t, expert_embed.type, GGML_Type.Q8_0)
 	testing.expect_value(t, expert_embed.offset, u64(0))
 	dims := tensor_dims(expert_embed)
 	testing.expect_value(t, len(dims), 2)
@@ -159,8 +148,8 @@ test_qwen4_split_real_model :: proc(t: ^testing.T) {
 	_, tail_err := read_tensor_range(file, expert_embed, expert_embed.nbytes - u64(len(tail)), tail)
 	testing.expect_value(t, tail_err, Error.None)
 
-	// .Auto maps shard 0 and keeps the 11.5 GiB shard a cold descriptor.
-	auto_file, auto_err := open(first_path, .Auto)
+	// .Auto maps shard 0 and keeps the 20 GiB shard a cold descriptor.
+	auto_file, auto_err := open_split_with_companion(first_path, second_path, "per_layer_token_embd.weight", .Auto)
 	if !testing.expectf(t, auto_err == .None, "open auto %s: %v", first_path, auto_err) {
 		return
 	}
@@ -168,7 +157,7 @@ test_qwen4_split_real_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, shard_count(auto_file), 2)
 	testing.expect_value(t, tensor_count(auto_file), 912)
 	testing.expect(t, is_mapped(auto_file, 0), "shard 0 is mapped under .Auto")
-	testing.expect(t, !is_mapped(auto_file, 1), "an 11.5 GiB shard stays cold under .Auto")
+	testing.expect(t, !is_mapped(auto_file, 1), "an 20 GiB shard stays cold under .Auto")
 
 	auto_embed, auto_found := find_tensor(auto_file, "per_layer_token_embd.weight")
 	if !testing.expect(t, auto_found) {

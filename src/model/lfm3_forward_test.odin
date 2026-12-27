@@ -853,11 +853,11 @@ lfm3_forward_rejects_positions_beyond_the_state :: proc(t: ^testing.T) {
 // the exact values; this is the loader and graph smoke test.
 @(test)
 lfm3_real_model_decodes :: proc(t: ^testing.T) {
-	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
-	if lfm3_q4_k_s_path == "" {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return
 	}
-	file, open_err := gguf.open(lfm3_q4_k_s_path, .Mmap)
+	file, open_err := gguf.open(lfm3_path, .Mmap)
 	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
 		return
 	}
@@ -922,11 +922,11 @@ lfm3_real_model_decodes :: proc(t: ^testing.T) {
 // parity fixtures use, which also proves the metadata plumbing is wired right.
 @(test)
 lfm3_loaded_tokenizer_matches_reference_ids :: proc(t: ^testing.T) {
-	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
-	if lfm3_q4_k_s_path == "" {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return
 	}
-	file, open_err := gguf.open(lfm3_q4_k_s_path, .Cold_Fd)
+	file, open_err := gguf.open(lfm3_path, .Cold_Fd)
 	if !testing.expectf(t, open_err == .None, "open: %v", open_err) {
 		return
 	}

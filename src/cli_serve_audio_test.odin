@@ -178,8 +178,8 @@ SERVE_JFK_TRANSCRIPT :: "And so, my fellow Americans, ask not what your country 
 
 @(test)
 serve_transcribes_and_chats_over_http :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}
@@ -314,8 +314,8 @@ serve_transcribes_and_chats_over_http :: proc(t: ^testing.T) {
 // A Vulkan serve session answers /v1/audio/speech with generated 24 kHz speech.
 @(test)
 serve_speech_on_vulkan :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}

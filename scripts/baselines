@@ -17,18 +17,15 @@
 #
 # Flags are pinned because the references depend on them: `-fa off`
 # everywhere, `-t 8`, `-c 512`, one saved row per logits fixture (`-n 1`), and
-# prompts without a trailing newline. Qwen4 is the 31.82 GiB MoE model run as the
-# measured hybrid (`-ngl 99 -ncmoe 36`), which needs the GPU and about 22 GiB of
-# RAM.
+# prompts without a trailing newline. Everything runs on the CPU (`-ngl 0`), so
+# no GPU is needed. Qwen4 maps 35 GiB of files: use a machine with 32 GiB of RAM.
 #
 # Usage: scripts/baselines [all|lfm3|qwen]   (or: mise run baselines [mode])
 #
 # Environment:
 #   TERNSHIFT_BASELINES        output directory (default: XDG cache)
 #   TERNSHIFT_LLAMA_BIN        llama.cpp build/bin (default: where llama-debug is on PATH)
-#   TERNSHIFT_MODEL_DIR        root of the model trees, for the two defaults below
-#   TERNSHIFT_LFM3_MODELS      directory holding the two LFM3 GGUFs
-#   TERNSHIFT_QWEN4_MODEL      Qwen4 shard 1 GGUF
+#   TERNSHIFT_LFM3_MODEL       LFM3 GGUF (default: the pinned one, `mise run models fetch lfm3`)
 #   TERNSHIFT_BASELINE_THREADS CPU threads for the reference runs (default: 8)
 #
 # Text outputs (tokens.txt, logits_summary.txt) are regenerated in the cache
@@ -63,20 +60,18 @@ if [[ $ROOT != /* ]]; then
 	fi
 fi
 LLAMA_BIN=${TERNSHIFT_LLAMA_BIN:-$(dirname "$(command -v llama-debug || echo ./llama-debug)")}
-LFM3_MODELS=${TERNSHIFT_LFM3_MODELS:-${TERNSHIFT_MODEL_DIR:-}/LFM3-1.7B-BR-GGUF}
-QWEN4_MODEL=${TERNSHIFT_QWEN4_MODEL:-${TERNSHIFT_MODEL_DIR:-}/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf}
+QWEN4_TRUNK=$("$REPO_ROOT/scripts/models" path Qwen4)
+QWEN4_NGRAM=$("$REPO_ROOT/scripts/models" path Qwen4_Ngram)
 THREADS=${TERNSHIFT_BASELINE_THREADS:-8}
 
 CTX=512
 PPL_CHUNKS=3
 PPL_BATCH=512
 
-LFM3_Q4KS=$LFM3_MODELS/LFM3-1.7B-BR-Q4_K_S.gguf
-LFM3_POLARIS=$LFM3_MODELS/LFM3-1.7B-BR-Polaris-4K.gguf
+LFM3_MODEL=${TERNSHIFT_LFM3_MODEL:-$("$REPO_ROOT/scripts/models" path Lfm3)}
 
-Q4KS_STEM=llamacpp-LFM3-1.7B-BR-Q4_K_S
-POLARIS_STEM=llamacpp-LFM3-1.7B-BR-Polaris-4K
-QWEN4_STEM=llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002
+LFM3_STEM=llamacpp-LFM3-1.7B-QAD-Q4_0
+QWEN4_STEM=llamacpp-qwen4-00001-of-00002
 
 die() {
 	echo "baselines: $*" >&2
@@ -110,12 +105,17 @@ for prompt in c1 c2 p1 p2 p3 p4 p5; do
 	need_file "$TESTDATA/prompts/$prompt.txt"
 done
 if [ "$want_lfm3" = 1 ]; then
-	need_file "$LFM3_Q4KS"
-	need_file "$LFM3_POLARIS"
+	need_file "$LFM3_MODEL"
 fi
 if [ "$want_qwen" = 1 ]; then
-	need_file "$QWEN4_MODEL"
+	need_file "$QWEN4_TRUNK"
+	need_file "$QWEN4_NGRAM"
+	# llama.cpp finds the n-gram table only as the second shard beside the trunk.
+	mkdir -p "$ROOT/qwen4"
+	ln -sf "$QWEN4_TRUNK" "$ROOT/qwen4/qwen4-00001-of-00002.gguf"
+	ln -sf "$QWEN4_NGRAM" "$ROOT/qwen4/qwen4-00002-of-00002.gguf"
 fi
+QWEN4_MODEL=$ROOT/qwen4/qwen4-00001-of-00002.gguf
 
 mkdir -p "$ROOT/logits" "$ROOT/ppl" "$ROOT/prompts"
 cp -f "$TESTDATA"/prompts/*.txt "$ROOT/prompts/"
@@ -192,32 +192,26 @@ write_tokens() {
 		echo "  p5 --no-parse-special ($((raw_count + 1)) tok): $raw" >> "$tokens"
 		echo >> "$tokens"
 	}
-	if [ -f "$LFM3_Q4KS" ]; then
-		token_ids "LFM3-1.7B-BR-Q4_K_S" "$LFM3_Q4KS"
+	if [ "$want_lfm3" = 1 ]; then
+		token_ids "LFM3-1.7B-QAD-Q4_0" "$LFM3_MODEL"
 	fi
-	if [ -f "$LFM3_POLARIS" ]; then
-		token_ids "LFM3-1.7B-BR-Polaris-4K" "$LFM3_POLARIS"
-	fi
-	if [ -f "$QWEN4_MODEL" ]; then
-		token_ids "Qwen4-35B-A3B UD-Q4_K_S" "$QWEN4_MODEL"
+	if [ "$want_qwen" = 1 ]; then
+		token_ids "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS" "$QWEN4_MODEL"
 	fi
 }
 
 if [ "$want_lfm3" = 1 ]; then
-	save_logits lfm3_q4ks_c1 "$Q4KS_STEM" "$LFM3_Q4KS" c1 -ngl 0
-	save_logits lfm3_q4ks_c2 "$Q4KS_STEM" "$LFM3_Q4KS" c2 -ngl 0
-	save_logits lfm3_polaris_c1 "$POLARIS_STEM" "$LFM3_POLARIS" c1 -ngl 0
-	save_logits lfm3_polaris_c2 "$POLARIS_STEM" "$LFM3_POLARIS" c2 -ngl 0
+	save_logits lfm3_c1 "$LFM3_STEM" "$LFM3_MODEL" c1 -ngl 0
+	save_logits lfm3_c2 "$LFM3_STEM" "$LFM3_MODEL" c2 -ngl 0
 
-	score_ppl lfm3_q4ks "$LFM3_Q4KS" -ngl 0
-	score_ppl lfm3_polaris "$LFM3_POLARIS" -ngl 0
+	score_ppl lfm3 "$LFM3_MODEL" -ngl 0
 fi
 
 if [ "$want_qwen" = 1 ]; then
-	save_logits qwen_hybrid_c1 "$QWEN4_STEM" "$QWEN4_MODEL" c1 -ngl 99 -ncmoe 36
-	save_logits qwen_hybrid_c2 "$QWEN4_STEM" "$QWEN4_MODEL" c2 -ngl 99 -ncmoe 36
+	save_logits qwen4_c1 "$QWEN4_STEM" "$QWEN4_MODEL" c1 -ngl 0
+	save_logits qwen4_c2 "$QWEN4_STEM" "$QWEN4_MODEL" c2 -ngl 0
 
-	score_ppl qwen_hybrid "$QWEN4_MODEL" -ngl 99 -ncmoe 36
+	score_ppl qwen4 "$QWEN4_MODEL" -ngl 0
 fi
 
 write_tokens
@@ -232,7 +226,7 @@ logits_root = os.path.join(root, "logits")
 lines = [
     "Saved-logits reference summary, one row per fixture directory.",
     "Recorded with llama-debug --save-logits, -fa off, -n 1, -c 512, prompts without a trailing newline.",
-    f"root: {logits_root}",
+    "root: $XDG_CACHE_HOME/ternshift/baselines/logits",
     "",
 ]
 for tag in sorted(os.listdir(logits_root)):
@@ -275,6 +269,10 @@ echo
 if [ "$MODE" = all ]; then
 	cp -f "$ROOT/tokens.txt" "$TESTDATA/tokens.txt"
 	cp -f "$ROOT/logits_summary.txt" "$TESTDATA/logits_summary.txt"
+	for name in tokens.txt logits_summary.txt; do
+		sum=$(sha256sum "$TESTDATA/$name" | cut -d' ' -f1)
+		sed -i -E "/^\| \`$name\`/s/[0-9a-f]{64}/$sum/" "$TESTDATA/README.md"
+	done
 fi
 echo "baselines: done. Fixtures in $ROOT"
 echo "baselines: tests read $ROOT/logits and the committed corpus in $TESTDATA"

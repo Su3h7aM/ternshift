@@ -96,7 +96,7 @@ lfm3vl_golden_image :: proc() -> Image_RGB {
 // `MTMD_DEBUG_EMBEDDINGS`, mmproj-d1-2B-Q8_0.gguf and the image above.
 @(test)
 test_lfm3vl_encode_matches_llama_cpp :: proc(t: ^testing.T) {
-	path := modeldir.d1_mmproj_path()
+	path := modeldir.path(.D1_Mmproj)
 	if path == "" {
 		return
 	}

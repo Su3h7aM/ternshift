@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+#MISE description="List, download and verify the models the integration tests and benchmarks use"
+#USAGE arg "[command]" help="list (default), fetch, verify or path"
+#USAGE arg "[selection]..." help="groups or keys from testdata/models.tsv; fetch needs at least one"
+# testdata/models.tsv pins every model: Hugging Face repository, revision, size
+# and SHA-256. The tests read the same file (src/modeldir).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+MANIFEST=$ROOT/testdata/models.tsv
+DIR=${TERNSHIFT_MODEL_DIR:-${XDG_DATA_HOME:-${HOME:?set TERNSHIFT_MODEL_DIR}/.local/share}/ternshift/models}
+
+usage() {
+	cat <<USAGE
+usage: scripts/models [list]                  what is pinned and what is present
+       scripts/models fetch <group|key>...    download from Hugging Face, resuming, then verify
+       scripts/models verify [<group|key>...] check the SHA-256 of the files present
+       scripts/models path <key>              where the file is or would be
+
+Groups: $(tail -n +2 "$MANIFEST" | cut -f2 | uniq | tr '\n' ' ')or all.
+Files go to <dir>/<owner>/<repo>/<file>, the layout \`hf download --local-dir\` gives.
+<dir> is TERNSHIFT_MODEL_DIR, by default \$XDG_DATA_HOME/ternshift/models; now $DIR
+Downloads use the \`hf\` command when it is installed and curl otherwise.
+USAGE
+}
+
+rows() { # SELECTION... -> manifest rows
+	local want row found
+	if [ $# -eq 0 ] || [ "$1" = all ]; then tail -n +2 "$MANIFEST"; return; fi
+	for want in "$@"; do
+		found=0
+		while IFS= read -r row; do printf '%s\n' "$row"; found=1; done < <(awk -F'\t' -v w="$want" 'NR > 1 && ($1 == w || $2 == w)' "$MANIFEST")
+		[ "$found" = 1 ] || { echo "models: no group or key '$want'; see scripts/models list" >&2; return 2; }
+	done
+}
+
+state() { # PATH BYTES
+	if [ ! -f "$1" ]; then echo missing
+	elif [ "$(stat -Lc %s "$1")" != "$2" ]; then echo "other version"
+	else echo present; fi
+}
+
+verify() { # PATH SHA256
+	echo "$2  $1" | sha256sum --quiet -c - >/dev/null 2>&1
+}
+
+fetch() { # REPO REVISION FILE BYTES SHA256
+	local dir=$DIR/$1 path=$DIR/$1/$3
+	case "$(state "$path" "$4")" in
+	present) if verify "$path" "$5"; then echo "ok       $1/$3"; return; fi ;;
+	"other version")
+		echo "models: $path is another version of this file; move it away to fetch the pinned one" >&2
+		return 1
+		;;
+	esac
+	echo "fetch    $1/$3 ($(numfmt --to=iec "$4"))"
+	mkdir -p "$(dirname "$path")"
+	if command -v hf >/dev/null; then
+		hf download "$1" "$3" --revision "$2" --local-dir "$dir" >/dev/null
+	else
+		curl -fL --retry 3 -C - -o "$path.part" "https://huggingface.co/$1/resolve/$2/$3"
+		mv "$path.part" "$path"
+	fi
+	verify "$path" "$5" || { echo "models: $path does not match its pinned SHA-256" >&2; return 1; }
+	echo "ok       $1/$3"
+}
+
+command=${1:-list}
+[ $# -eq 0 ] || shift
+case "$command" in
+-h | --help) usage; exit 0 ;;
+list)
+	selected=$(rows "$@")
+	echo "models in $DIR"
+	while IFS=$'\t' read -r key group repo _ file bytes _; do
+		printf '%-10s %-18s %6s  %-13s %s\n' "$group" "$key" "$(numfmt --to=iec "$bytes")" "$(state "$DIR/$repo/$file" "$bytes")" "$repo/$file"
+	done <<<"$selected"
+	;;
+fetch)
+	[ $# -gt 0 ] || { usage >&2; exit 2; }
+	selected=$(rows "$@")
+	failed=0
+	while IFS=$'\t' read -r _ _ repo revision file bytes sha; do
+		fetch "$repo" "$revision" "$file" "$bytes" "$sha" </dev/null || failed=1
+	done <<<"$selected"
+	exit "$failed"
+	;;
+verify)
+	selected=$(rows "$@")
+	failed=0
+	while IFS=$'\t' read -r _ _ repo _ file _ sha; do
+		[ -f "$DIR/$repo/$file" ] || continue
+		if verify "$DIR/$repo/$file" "$sha"; then echo "ok       $repo/$file"; else echo "MISMATCH $repo/$file"; failed=1; fi
+	done <<<"$selected"
+	exit "$failed"
+	;;
+path)
+	[ $# -eq 1 ] || { usage >&2; exit 2; }
+	selected=$(rows "$1")
+	IFS=$'\t' read -r _ _ repo _ file _ <<<"$selected"
+	printf '%s\n' "$DIR/$repo/$file"
+	;;
+*) usage >&2; exit 2 ;;
+esac

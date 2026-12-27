@@ -8,16 +8,10 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
-import modeldir "../modeldir"
 import "core:time"
 import cpu "../cpu"
 import gguf "../gguf"
 import tensor "../tensor"
-
-// QWEN4_FULL_MODEL_REL mirrors the loader fixture path, relative to TERNSHIFT_MODEL_DIR. The full parity test
-// returns early when the file is absent, so the suite stays portable.
-@(private)
-QWEN4_FULL_MODEL_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 
 // QWEN4_FULL_LOGITS_ROOT is the resolved `llama-debug --save-logits` directory
 // holding the reference rows and prompt token ids. It is filled once at test
@@ -30,7 +24,7 @@ QWEN4_FULL_LOGITS_ROOT: string
 
 // QWEN4_FULL_REFERENCE_STEM is the artifact stem inside each fixture directory.
 @(private)
-QWEN4_FULL_REFERENCE_STEM :: "llamacpp-Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002"
+QWEN4_FULL_REFERENCE_STEM :: "llamacpp-qwen4-00001-of-00002"
 
 // QWEN4_FULL_CPU_REFERENCE_ROOT holds an optional llama.cpp CPU-only mirror of
 // the same fixtures, produced with:
@@ -729,13 +723,8 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 	if !qwen4_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		return
-	}
-
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -791,8 +780,8 @@ test_qwen4_logit_parity :: proc(t: ^testing.T) {
 	reference_roots := [2]string{QWEN4_FULL_CPU_REFERENCE_ROOT, QWEN4_FULL_LOGITS_ROOT}
 
 	fixtures := [2]Qwen4_Full_Fixture {
-		{"c1", "qwen_hybrid_c1"},
-		{"c2", "qwen_hybrid_c2"},
+		{"c1", "qwen4_c1"},
+		{"c2", "qwen4_c2"},
 	}
 	for fixture in fixtures {
 		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)

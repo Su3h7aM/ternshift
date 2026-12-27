@@ -1,20 +1,10 @@
 package model
 
+import "core:fmt"
 import "core:testing"
 import modeldir "../modeldir"
 import gguf "../gguf"
 import tensor "../tensor"
-
-// Quant_Expectation records the quantized types that differ between the two
-// observed files, per the "Weight types observed in Q4_K_S" section of the spec.
-@(private)
-Quant_Expectation :: struct {
-	down_first:  tensor.DType,
-	down_third:  tensor.DType,
-	down_late:   tensor.DType,
-	value_first: tensor.DType,
-	value_late:  tensor.DType,
-}
 
 // Dtype_Case pairs an on-disk GGUF type with the host dtype it must map to.
 @(private)
@@ -23,13 +13,24 @@ Dtype_Case :: struct {
 	dtype: tensor.DType,
 }
 
-// LFM3_Q4_K_S_REL and LFM3_POLARIS_REL are the two LFM3 files, relative to
-// TERNSHIFT_MODEL_DIR. Their tests skip with a SKIPPED line when a file is missing.
 @(private)
-LFM3_Q4_K_S_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
+Stored_Type :: struct {
+	name:  string,
+	dtype: tensor.DType,
+}
 
+// expect_stored_types checks that a loader kept every matrix in the type its file
+// stores it in: weights run as stored.
 @(private)
-LFM3_POLARIS_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Polaris-4K.gguf"
+expect_stored_types :: proc(t: ^testing.T, file: ^gguf.File, loaded: []Stored_Type) {
+	for entry in loaded {
+		info, found := gguf.find_tensor(file, entry.name)
+		if testing.expectf(t, found, "%s is missing", entry.name) {
+			stored := fmt.tprint(info.type)
+			testing.expectf(t, stored == tensor.dtype_name(entry.dtype), "%s is %s in the file, loaded as %v", entry.name, stored, entry.dtype)
+		}
+	}
+}
 
 // LFM3_TENSOR_COUNT is every tensor the spec accounts for: 3 globals, ten per
 // ShortConv layer and fourteen per attention layer.
@@ -48,40 +49,19 @@ LFM3_EXPECTED_FULL_LAYERS :: 6
 LFM3_EXPECTED_SWA_LAYERS :: 5
 
 @(test)
-test_lfm3_weights_q4_k_s :: proc(t: ^testing.T) {
-	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
-	if lfm3_q4_k_s_path == "" {
+test_lfm3_weights :: proc(t: ^testing.T) {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return
 	}
-	check_lfm3_weights(t, lfm3_q4_k_s_path, {
-		down_first  = .Q5_K,
-		down_third  = .Q5_K,
-		down_late   = .Q4_K,
-		value_first = .Q5_K,
-		value_late  = .Q4_K,
-	})
-}
-
-@(test)
-test_lfm3_weights_polaris :: proc(t: ^testing.T) {
-	lfm3_polaris_path := modeldir.resolve(LFM3_POLARIS_REL)
-	if lfm3_polaris_path == "" {
-		return
-	}
-	check_lfm3_weights(t, lfm3_polaris_path, {
-		down_first  = .Q6_K,
-		down_third  = .Q4_K,
-		down_late   = .Q4_K,
-		value_first = .Q6_K,
-		value_late  = .Q6_K,
-	})
+	check_lfm3_weights(t, lfm3_path)
 }
 
 // check_lfm3_weights loads one real model and verifies the geometry, the layer
 // split, the tied output projection, the partial-RoPE factors and the quantized
 // types the file is known to use.
 @(private)
-check_lfm3_weights :: proc(t: ^testing.T, path: string, expected: Quant_Expectation) {
+check_lfm3_weights :: proc(t: ^testing.T, path: string) {
 	file, open_err := gguf.open(path, .Mmap)
 	if !testing.expectf(t, open_err == .None, "open %s: %v", path, open_err) {
 		return
@@ -178,7 +158,6 @@ check_lfm3_weights :: proc(t: ^testing.T, path: string, expected: Quant_Expectat
 	in_proj := weights.layers[0].shortconv_in_proj
 	testing.expect_value(t, in_proj.rows, 3 * 2048)
 	testing.expect_value(t, in_proj.cols, 2048)
-	testing.expect_value(t, in_proj.dtype, tensor.DType.Q4_K)
 
 	// Attention geometry: 16 query heads of 128 and 4 KV heads of 128.
 	attn := &weights.layers[2]
@@ -192,14 +171,14 @@ check_lfm3_weights :: proc(t: ^testing.T, path: string, expected: Quant_Expectat
 	testing.expect_value(t, attn.attn_q_norm.cols, 128)
 	testing.expect_value(t, attn.attn_k_norm.dtype, tensor.DType.F32)
 
-	// The per-file quantization differences are exactly the ones observed.
-	testing.expect_value(t, weights.layers[0].ffn_down.dtype, expected.down_first)
-	testing.expect_value(t, weights.layers[2].ffn_down.dtype, expected.down_third)
-	testing.expect_value(t, weights.layers[3].ffn_down.dtype, expected.down_late)
-	testing.expect_value(t, weights.layers[2].attn_v.dtype, expected.value_first)
-	testing.expect_value(t, weights.layers[10].attn_v.dtype, expected.value_late)
-	testing.expect_value(t, weights.layers[2].ffn_gate.dtype, tensor.DType.Q4_K)
-	testing.expect_value(t, weights.layers[2].attn_q.dtype, tensor.DType.Q4_K)
+	expect_stored_types(t, file, {
+		{"token_embd.weight", weights.token_embd.dtype},
+		{"blk.0.shortconv.in_proj.weight", in_proj.dtype},
+		{"blk.0.ffn_down.weight", weights.layers[0].ffn_down.dtype},
+		{"blk.2.ffn_gate.weight", weights.layers[2].ffn_gate.dtype},
+		{"blk.2.attn_q.weight", weights.layers[2].attn_q.dtype},
+		{"blk.10.attn_v.weight", weights.layers[10].attn_v.dtype},
+	})
 
 	// rope_freqs is the partial-RoPE factor vector: 32 ones then 32 poison
 	// values, so only the first 64 of 128 dimensions rotate.
@@ -363,14 +342,14 @@ test_config_validation :: proc(t: ^testing.T) {
 
 @(test)
 test_weights_load_rejects_cold_file :: proc(t: ^testing.T) {
-	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
-	if lfm3_q4_k_s_path == "" {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return
 	}
 	// The geometry parses from a cold descriptor, but the tensor payloads have no
 	// mapping to hand out, so loading must fail instead of returning empty views.
-	file, open_err := gguf.open(lfm3_q4_k_s_path, .Cold_Fd)
-	if !testing.expectf(t, open_err == .None, "open cold %s: %v", lfm3_q4_k_s_path, open_err) {
+	file, open_err := gguf.open(lfm3_path, .Cold_Fd)
+	if !testing.expectf(t, open_err == .None, "open cold %s: %v", lfm3_path, open_err) {
 		return
 	}
 	defer gguf.close(file)
@@ -502,7 +481,7 @@ test_lfm3_config_decision_metadata :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_d1_config_from_model :: proc(t: ^testing.T) {
-	path := modeldir.d1_path()
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}

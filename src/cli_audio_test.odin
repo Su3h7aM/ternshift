@@ -16,8 +16,8 @@ LFM3_AUDIO_JFK_TRANSCRIPT :: "And so, my fellow Americans, ask not what your cou
 
 @(private = "file")
 lfm3_audio_transcribes_jfk_with :: proc(t: ^testing.T, device: Device) -> bool {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return true
 	}
@@ -116,8 +116,8 @@ lfm3_audio_transcribe_with_session :: proc(
 
 @(test)
 lfm3_audio_transcribes_45s_chunked_vk_matches_cpu :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}

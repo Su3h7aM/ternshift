@@ -7,6 +7,7 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -251,6 +252,41 @@ lora_fixture_write_file :: proc(t: ^testing.T, f: ^Lora_Fixture, dir, name: stri
 		return ""
 	}
 	return path
+}
+
+// write_q8_0_adapter writes a Q8_0 copy of the F16 adapter at `source` into `dir`
+// and returns its path, or "" after a test failure. Only the F16 adapters are
+// published; the swap tests need a second operand format.
+write_q8_0_adapter :: proc(t: ^testing.T, source, dir: string) -> string {
+	file, err := gguf.open(source)
+	if !testing.expectf(t, err == .None, "open %s: %v", source, err) {
+		return ""
+	}
+	defer gguf.close(file)
+	arch, arch_ok := gguf.get_string(file, "general.architecture")
+	alpha, alpha_ok := gguf.get_f32(file, "adapter.lora.alpha")
+	if !testing.expect(t, arch_ok && alpha_ok, "adapter metadata") {
+		return ""
+	}
+	f := lora_fixture_init()
+	lora_fixture_meta_string(&f, "general.architecture", arch)
+	lora_fixture_meta_string(&f, "general.type", "adapter")
+	lora_fixture_meta_string(&f, "adapter.type", "lora")
+	lora_fixture_meta_f32(&f, "adapter.lora.alpha", alpha)
+	for &info in file.tensors {
+		dims := gguf.tensor_dims(&info)
+		raw, raw_ok := gguf.tensor_bytes(file, &info)
+		if !testing.expectf(t, raw_ok && info.type == .F16 && len(dims) == 2, "%s must be a F16 matrix", info.name) {
+			return ""
+		}
+		half := slice.reinterpret([]u16, raw)
+		values := make([]f32, len(half), f.allocator)
+		quant.dequantize_row_f16(half, values)
+		blocks := make([]quant.Block_Q8_0, len(values)/quant.QK8_0, f.allocator)
+		quant.quantize_row_q8_0(values, blocks)
+		lora_fixture_add_tensor(&f, info.name, {dims[0], dims[1]}, 2, .Q8_0, slice.to_bytes(blocks))
+	}
+	return lora_fixture_write_file(t, &f, dir, "adapter-q8_0.gguf")
 }
 
 @(private = "file")

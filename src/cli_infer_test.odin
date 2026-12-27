@@ -11,7 +11,7 @@ import vk "./vk"
 
 @(test)
 lfm3_q8_auto_draft_three :: proc(t: ^testing.T) {
-	path := modeldir.resolve("Minico-M2-1.7B-Q8_0.gguf")
+	path := modeldir.path(.Minico)
 	if path == "" {
 		return
 	}
@@ -164,11 +164,11 @@ mtp_recovery_resumes_after_poisoned_verify :: proc(t: ^testing.T) {
 
 @(private)
 check_poisoned_recovery :: proc(t: ^testing.T, mtp: bool) {
-	path := modeldir.resolve(BENCH_TEST_QWEN4_SHARD)
-	if path == "" {
+	path, ngram := modeldir.path(.Qwen4), modeldir.path(.Qwen4_Ngram)
+	if path == "" || ngram == "" {
 		return
 	}
-	session, opened := open_session(path, 16, 8, .Vk, .Performance, false, qwen4_slab_limit = 1)
+	session, opened := open_session(path, 16, 8, .Vk, .Performance, false, qwen4_slab_limit = 1, ngram_path = ngram)
 	if !testing.expect(t, opened) {
 		return
 	}

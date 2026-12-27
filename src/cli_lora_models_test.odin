@@ -3,24 +3,12 @@ package main
 import "base:runtime"
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "core:testing"
 import model "./model"
 import modeldir "./modeldir"
 import vk "./vk"
-
-@(private = "file")
-LORA_MODELS_LFM3_BASE :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
-@(private = "file")
-LORA_MODELS_QWEN4_BASE :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
-@(private = "file")
-LORA_MODELS_LFM3_Q4 :: "harness-hub/LFM3-1.7B-pi-GGUF/LFM3-1.7B-harbor-pi-lora-Q4_K_S.gguf"
-@(private = "file")
-LORA_MODELS_LFM3_Q8 :: "harness-hub/LFM3-1.7B-pi-GGUF/LFM3-1.7B-harbor-pi-lora-Q8_0.gguf"
-@(private = "file")
-LORA_MODELS_QWEN4_Q4 :: "harness-hub/Qwen4-35B-A3B-pi-adapted-GGUF/Qwen4-35B-A3B-pi-adapted-lora-UD-Q4_K_S.gguf"
-@(private = "file")
-LORA_MODELS_QWEN4_Q8 :: "harness-hub/Qwen4-35B-A3B-pi-adapted-GGUF/Qwen4-35B-A3B-pi-adapted-lora-Q8_0.gguf"
 
 @(private = "file")
 LORA_MODELS_CTX :: 64
@@ -490,11 +478,11 @@ lora_models_cross_backend :: proc(
 lora_models_cpu_reference :: proc(
 	t: ^testing.T,
 	$family: string,
-	base, q4_path, q8_path, wrong_path: string,
+	base, ngram, f16_path, q8_path, wrong_path: string,
 	prompt, window: []i32,
-) -> (base_cpu, q4_cpu, q8_cpu: Lora_Models_Capture, ok: bool) {
-	// --- CPU: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
-	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false)
+) -> (base_cpu, f16_cpu, q8_cpu: Lora_Models_Capture, ok: bool) {
+	// --- CPU: base -> F16 -> zero scale -> Q8_0 -> rollback -> unload ---
+	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false, ngram_path = ngram)
 	if !testing.expect(t, cpu_opened, family + " CPU base session must open") {
 		return
 	}
@@ -506,17 +494,17 @@ lora_models_cpu_reference :: proc(
 	}
 	mapped_before, mapped_ok := lora_models_file_digest(cpu)
 
-	if !lora_models_load(t, cpu, q4_path, family + " CPU Q4_K_S") {
+	if !lora_models_load(t, cpu, f16_path, family + " CPU F16") {
 		return
 	}
-	q4_cpu_ok: bool
-	q4_cpu, q4_cpu_ok = lora_models_capture(t, cpu, prompt)
-	if !testing.expect(t, q4_cpu_ok) {
+	f16_cpu_ok: bool
+	f16_cpu, f16_cpu_ok = lora_models_capture(t, cpu, prompt)
+	if !testing.expect(t, f16_cpu_ok) {
 		return
 	}
-	lora_models_expect_finite(t, family + " CPU Q4_K_S prefill", q4_cpu.prefill)
-	lora_models_expect_changed(t, family + " CPU Q4_K_S prefill vs base", q4_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, family + " CPU Q4_K_S decode vs base", q4_cpu.decode, base_cpu.decode)
+	lora_models_expect_finite(t, family + " CPU F16 prefill", f16_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU F16 prefill vs base", f16_cpu.prefill, base_cpu.prefill)
+	lora_models_expect_changed(t, family + " CPU F16 decode vs base", f16_cpu.decode, base_cpu.decode)
 
 	saved_user_scale := cpu.lora.user_scale
 	cpu.lora.user_scale = 0
@@ -535,8 +523,8 @@ lora_models_cpu_reference :: proc(
 	}
 	lora_models_expect_finite(t, family + " CPU Q8_0 prefill", q8_cpu.prefill)
 	lora_models_expect_changed(t, family + " CPU Q8_0 prefill vs base", q8_cpu.prefill, base_cpu.prefill)
-	lora_models_expect_changed(t, family + " CPU Q8_0 decode vs Q4_K_S", q8_cpu.decode, q4_cpu.decode)
-	lora_models_load_must_fail(t, cpu, q4_path, 0, family + " CPU zero-scale swap")
+	lora_models_expect_changed(t, family + " CPU Q8_0 decode vs F16", q8_cpu.decode, f16_cpu.decode)
+	lora_models_load_must_fail(t, cpu, f16_path, 0, family + " CPU zero-scale swap")
 	if wrong_path != "" {
 		lora_models_load_must_fail(t, cpu, wrong_path, 1, family + " CPU wrong-arch swap")
 	}
@@ -548,9 +536,9 @@ lora_models_cpu_reference :: proc(
 		fmt.printfln(family + " CPU Q8_0 verify window max diff %.3g", verify_cpu)
 		testing.expectf(t, verify_cpu <= 5e-2, family + " CPU verify window max diff %.3g", verify_cpu)
 	}
-	if lora_models_load(t, cpu, q4_path, family + " CPU swap back to Q4_K_S") {
+	if lora_models_load(t, cpu, f16_path, family + " CPU swap back to F16") {
 		back_cpu := lora_models_prefill(cpu, prompt)
-		lora_models_expect_close(t, family + " CPU swap back to Q4_K_S", back_cpu, q4_cpu.prefill, 1e-4)
+		lora_models_expect_close(t, family + " CPU swap back to F16", back_cpu, f16_cpu.prefill, 1e-4)
 		delete(back_cpu)
 	}
 	if unload_failure := session_set_lora(cpu, ""); unload_failure != "" {
@@ -569,28 +557,36 @@ lora_models_cpu_reference :: proc(
 }
 
 @(test)
-lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
-	base := modeldir.resolve(LORA_MODELS_LFM3_BASE)
-	q4_path := modeldir.resolve(LORA_MODELS_LFM3_Q4)
-	q8_path := modeldir.resolve(LORA_MODELS_LFM3_Q8)
-	wrong_path := modeldir.resolve(LORA_MODELS_QWEN4_Q4)
-	if base == "" || q4_path == "" || q8_path == "" {
+lfm3_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
+	base := modeldir.path(.Lfm3)
+	f16_path := modeldir.path(.Lfm3_Lora)
+	wrong_path := modeldir.path(.Qwen4_Lora)
+	if base == "" || f16_path == "" {
+		return
+	}
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-*", context.temp_allocator)
+	if !testing.expectf(t, dir_err == nil, "temp dir: %v", dir_err) {
+		return
+	}
+	defer os.remove_all(dir)
+	q8_path := write_q8_0_adapter(t, f16_path, dir)
+	if q8_path == "" {
 		return
 	}
 	prompt := []i32{100, 101, 102}
 	window := []i32{100, 101, 102, 103}
 
-	base_cpu, q4_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
-		t, "LFM3", base, q4_path, q8_path, wrong_path, prompt, window,
+	base_cpu, f16_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
+		t, "LFM3", base, "", f16_path, q8_path, wrong_path, prompt, window,
 	)
 	defer lora_models_capture_destroy(&base_cpu)
-	defer lora_models_capture_destroy(&q4_cpu)
+	defer lora_models_capture_destroy(&f16_cpu)
 	defer lora_models_capture_destroy(&q8_cpu)
 	if !cpu_ok {
 		return
 	}
 
-	// --- Vulkan: base -> Q4_K_S -> zero scale -> Q8_0 -> rollback -> unload ---
+	// --- Vulkan: base -> F16 -> zero scale -> Q8_0 -> rollback -> unload ---
 	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false)
 	if !testing.expect(t, gpu_opened, "LFM3 Vulkan base session must open") {
 		return
@@ -608,21 +604,21 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	gpu_mapped_before, gpu_mapped_ok := lora_models_file_digest(gpu)
 	weight_digest_before, weight_ok := lora_models_buffer_digest(&engine.exec.ctx, &engine.exec.weight_buffer)
 
-	if !lora_models_load(t, gpu, q4_path, "LFM3 Vulkan Q4_K_S") {
+	if !lora_models_load(t, gpu, f16_path, "LFM3 Vulkan F16") {
 		return
 	}
-	testing.expect(t, len(engine.exec.lora.pairs) > 0, "Q4_K_S must upload GPU LoRA pairs")
+	testing.expect(t, len(engine.exec.lora.pairs) > 0, "F16 must upload GPU LoRA pairs")
 	testing.expect(t, session_on_gpu(gpu), "LoRA must not move the session to CPU")
-	q4_vk, q4_vk_ok := lora_models_capture(t, gpu, prompt)
-	if !testing.expect(t, q4_vk_ok) {
+	f16_vk, f16_vk_ok := lora_models_capture(t, gpu, prompt)
+	if !testing.expect(t, f16_vk_ok) {
 		return
 	}
-	defer lora_models_capture_destroy(&q4_vk)
-	lora_models_expect_finite(t, "LFM3 Vulkan Q4_K_S prefill", q4_vk.prefill)
-	lora_models_expect_changed(t, "LFM3 Vulkan Q4_K_S prefill vs base", q4_vk.prefill, base_vk.prefill)
-	lora_models_expect_changed(t, "LFM3 Vulkan Q4_K_S decode vs base", q4_vk.decode, base_vk.decode)
-	lora_models_cross_backend(t, "LFM3 Q4_K_S prefill", q4_cpu.prefill, q4_vk.prefill)
-	lora_models_cross_backend(t, "LFM3 Q4_K_S decode", q4_cpu.decode, q4_vk.decode)
+	defer lora_models_capture_destroy(&f16_vk)
+	lora_models_expect_finite(t, "LFM3 Vulkan F16 prefill", f16_vk.prefill)
+	lora_models_expect_changed(t, "LFM3 Vulkan F16 prefill vs base", f16_vk.prefill, base_vk.prefill)
+	lora_models_expect_changed(t, "LFM3 Vulkan F16 decode vs base", f16_vk.decode, base_vk.decode)
+	lora_models_cross_backend(t, "LFM3 F16 prefill", f16_cpu.prefill, f16_vk.prefill)
+	lora_models_cross_backend(t, "LFM3 F16 decode", f16_cpu.decode, f16_vk.decode)
 
 	saved := gpu.lora.user_scale
 	gpu.lora.user_scale = 0
@@ -645,7 +641,7 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	defer lora_models_capture_destroy(&q8_vk)
 	lora_models_expect_finite(t, "LFM3 Vulkan Q8_0 prefill", q8_vk.prefill)
 	lora_models_expect_changed(t, "LFM3 Vulkan Q8_0 prefill vs base", q8_vk.prefill, base_vk.prefill)
-	lora_models_expect_changed(t, "LFM3 Vulkan Q8_0 decode vs Q4_K_S", q8_vk.decode, q4_vk.decode)
+	lora_models_expect_changed(t, "LFM3 Vulkan Q8_0 decode vs F16", q8_vk.decode, f16_vk.decode)
 	lora_models_cross_backend(t, "LFM3 Q8_0 prefill", q8_cpu.prefill, q8_vk.prefill)
 	lora_models_cross_backend(t, "LFM3 Q8_0 decode", q8_cpu.decode, q8_vk.decode)
 
@@ -656,7 +652,7 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	}
 	lfm3_lora_models_spec_rollback(t, gpu, engine, prompt, "LFM3 Vulkan Q8_0 spec rollback")
 
-	lora_models_load_must_fail(t, gpu, q4_path, 0, "LFM3 Vulkan zero-scale swap")
+	lora_models_load_must_fail(t, gpu, f16_path, 0, "LFM3 Vulkan zero-scale swap")
 	if wrong_path != "" {
 		lora_models_load_must_fail(t, gpu, wrong_path, 1, "LFM3 Vulkan wrong-arch swap")
 	}
@@ -664,9 +660,9 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	rollback_vk := lora_models_prefill(gpu, prompt)
 	lora_models_expect_close(t, "LFM3 Vulkan rollback keeps Q8_0", rollback_vk, q8_vk.prefill, 1e-4)
 	delete(rollback_vk)
-	if lora_models_load(t, gpu, q4_path, "LFM3 Vulkan swap back to Q4_K_S") {
+	if lora_models_load(t, gpu, f16_path, "LFM3 Vulkan swap back to F16") {
 		back_vk := lora_models_prefill(gpu, prompt)
-		lora_models_expect_close(t, "LFM3 Vulkan swap back to Q4_K_S", back_vk, q4_vk.prefill, 1e-4)
+		lora_models_expect_close(t, "LFM3 Vulkan swap back to F16", back_vk, f16_vk.prefill, 1e-4)
 		delete(back_vk)
 	}
 	if unload_failure := session_set_lora(gpu, ""); unload_failure != "" {
@@ -691,12 +687,20 @@ lfm3_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 }
 
 @(test)
-qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
-	base := modeldir.resolve(LORA_MODELS_QWEN4_BASE)
-	q4_path := modeldir.resolve(LORA_MODELS_QWEN4_Q4)
-	q8_path := modeldir.resolve(LORA_MODELS_QWEN4_Q8)
-	wrong_path := modeldir.resolve(LORA_MODELS_LFM3_Q4)
-	if base == "" || q4_path == "" || q8_path == "" {
+qwen4_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
+	base, ngram := modeldir.path(.Qwen4), modeldir.path(.Qwen4_Ngram)
+	f16_path := modeldir.path(.Qwen4_Lora)
+	wrong_path := modeldir.path(.Lfm3_Lora)
+	if base == "" || ngram == "" || f16_path == "" {
+		return
+	}
+	dir, dir_err := os.make_directory_temp("", "ternshift-lora-*", context.temp_allocator)
+	if !testing.expectf(t, dir_err == nil, "temp dir: %v", dir_err) {
+		return
+	}
+	defer os.remove_all(dir)
+	q8_path := write_q8_0_adapter(t, f16_path, dir)
+	if q8_path == "" {
 		return
 	}
 	prompt := []i32{100, 101, 102}
@@ -704,18 +708,18 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	verify_tokens := []i32{103, 104}
 	window := []i32{100, 101, 102, 103}
 
-	base_cpu, q4_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
-		t, "Qwen4", base, q4_path, q8_path, wrong_path, prompt, window,
+	base_cpu, f16_cpu, q8_cpu, cpu_ok := lora_models_cpu_reference(
+		t, "Qwen4", base, ngram, f16_path, q8_path, wrong_path, prompt, window,
 	)
 	defer lora_models_capture_destroy(&base_cpu)
-	defer lora_models_capture_destroy(&q4_cpu)
+	defer lora_models_capture_destroy(&f16_cpu)
 	defer lora_models_capture_destroy(&q8_cpu)
 	if !cpu_ok {
 		return
 	}
 
-	// --- Vulkan: base -> Q4_K_S -> zero scale rejection -> Q8_0 -> verify/rollback -> unload ---
-	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false)
+	// --- Vulkan: base -> F16 -> zero scale rejection -> Q8_0 -> verify/rollback -> unload ---
+	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false, ngram_path = ngram)
 	if !testing.expect(t, gpu_opened, "Qwen4 Vulkan base session must open") {
 		return
 	}
@@ -742,29 +746,29 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	gpu_mapped_before, gpu_mapped_ok := lora_models_file_digest(gpu)
 	gpu_digest_before, gpu_digest_ok := lora_models_qwen4_gpu_digest(engine)
 
-	if !lora_models_load(t, gpu, q4_path, "Qwen4 Vulkan Q4_K_S") {
+	if !lora_models_load(t, gpu, f16_path, "Qwen4 Vulkan F16") {
 		return
 	}
-	testing.expect(t, engine.exec.lora.pair_count > 0, "Q4_K_S must upload GPU LoRA pairs")
+	testing.expect(t, engine.exec.lora.pair_count > 0, "F16 must upload GPU LoRA pairs")
 	testing.expect(t, session_on_gpu(gpu), "LoRA must not move the session to CPU")
-	q4_vk, q4_vk_ok := lora_models_capture(t, gpu, prompt)
-	if !testing.expect(t, q4_vk_ok) {
+	f16_vk, f16_vk_ok := lora_models_capture(t, gpu, prompt)
+	if !testing.expect(t, f16_vk_ok) {
 		return
 	}
-	defer lora_models_capture_destroy(&q4_vk)
-	lora_models_expect_finite(t, "Qwen4 Vulkan Q4_K_S prefill", q4_vk.prefill)
-	lora_models_expect_changed(t, "Qwen4 Vulkan Q4_K_S prefill vs base", q4_vk.prefill, base_vk.prefill)
-	lora_models_expect_changed(t, "Qwen4 Vulkan Q4_K_S decode vs base", q4_vk.decode, base_vk.decode)
-	lora_models_cross_backend(t, "Qwen4 Q4_K_S prefill", q4_cpu.prefill, q4_vk.prefill)
+	defer lora_models_capture_destroy(&f16_vk)
+	lora_models_expect_finite(t, "Qwen4 Vulkan F16 prefill", f16_vk.prefill)
+	lora_models_expect_changed(t, "Qwen4 Vulkan F16 prefill vs base", f16_vk.prefill, base_vk.prefill)
+	lora_models_expect_changed(t, "Qwen4 Vulkan F16 decode vs base", f16_vk.decode, base_vk.decode)
+	lora_models_cross_backend(t, "Qwen4 F16 prefill", f16_cpu.prefill, f16_vk.prefill)
 	lora_models_cross_backend(
-		t, "Qwen4 Q4_K_S decode", q4_cpu.decode, q4_vk.decode, minimum_cosine = 0.985, maximum_diff = 2.5,
+		t, "Qwen4 F16 decode", f16_cpu.decode, f16_vk.decode, minimum_cosine = 0.985, maximum_diff = 2.5,
 	)
 
 	// Scale zero is rejected at the runtime API; the active adapter stays intact.
 	lora_models_load_must_fail(t, gpu, q8_path, 0, "Qwen4 Vulkan zero-scale swap")
 	testing.expect(t, session_on_gpu(gpu), "zero-scale rejection must keep Vulkan")
 	zero_rejected := lora_models_prefill(gpu, prompt)
-	lora_models_expect_close(t, "Qwen4 Vulkan zero-scale rejection", zero_rejected, q4_vk.prefill, 1e-4)
+	lora_models_expect_close(t, "Qwen4 Vulkan zero-scale rejection", zero_rejected, f16_vk.prefill, 1e-4)
 	delete(zero_rejected)
 
 	if !lora_models_load(t, gpu, q8_path, "Qwen4 Vulkan Q8_0") {
@@ -779,7 +783,7 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	defer lora_models_capture_destroy(&q8_vk)
 	lora_models_expect_finite(t, "Qwen4 Vulkan Q8_0 prefill", q8_vk.prefill)
 	lora_models_expect_changed(t, "Qwen4 Vulkan Q8_0 prefill vs base", q8_vk.prefill, base_vk.prefill)
-	lora_models_expect_changed(t, "Qwen4 Vulkan Q8_0 decode vs Q4_K_S", q8_vk.decode, q4_vk.decode)
+	lora_models_expect_changed(t, "Qwen4 Vulkan Q8_0 decode vs F16", q8_vk.decode, f16_vk.decode)
 	lora_models_cross_backend(t, "Qwen4 Q8_0 prefill", q8_cpu.prefill, q8_vk.prefill)
 	lora_models_cross_backend(
 		t, "Qwen4 Q8_0 decode", q8_cpu.decode, q8_vk.decode, minimum_cosine = 0.985, maximum_diff = 2.5,
@@ -792,7 +796,7 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	}
 	qwen4_lora_models_verify_rollback(t, gpu, engine, prefix, verify_tokens, "Qwen4 Vulkan Q8_0")
 
-	lora_models_load_must_fail(t, gpu, q4_path, 0, "Qwen4 Vulkan zero-scale swap after Q8_0")
+	lora_models_load_must_fail(t, gpu, f16_path, 0, "Qwen4 Vulkan zero-scale swap after Q8_0")
 	if wrong_path != "" {
 		lora_models_load_must_fail(t, gpu, wrong_path, 1, "Qwen4 Vulkan wrong-arch swap")
 	}
@@ -800,9 +804,9 @@ qwen4_quantized_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	rollback_vk := lora_models_prefill(gpu, prompt)
 	lora_models_expect_close(t, "Qwen4 Vulkan rollback keeps Q8_0", rollback_vk, q8_vk.prefill, 1e-4)
 	delete(rollback_vk)
-	if lora_models_load(t, gpu, q4_path, "Qwen4 Vulkan swap back to Q4_K_S") {
+	if lora_models_load(t, gpu, f16_path, "Qwen4 Vulkan swap back to F16") {
 		back_vk := lora_models_prefill(gpu, prompt)
-		lora_models_expect_close(t, "Qwen4 Vulkan swap back to Q4_K_S", back_vk, q4_vk.prefill, 1e-4)
+		lora_models_expect_close(t, "Qwen4 Vulkan swap back to F16", back_vk, f16_vk.prefill, 1e-4)
 		delete(back_vk)
 	}
 	if unload_failure := session_set_lora(gpu, ""); unload_failure != "" {

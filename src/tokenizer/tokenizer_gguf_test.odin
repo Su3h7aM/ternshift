@@ -14,12 +14,6 @@ The `gguf` import lives in this test file only: production code in this package
 stays independent of the model file format so the dependency graph stays acyclic.
 */
 
-@(private)
-LFM3_REL :: "LFM3-1.7B-BR-GGUF/LFM3-1.7B-BR-Q4_K_S.gguf"
-
-@(private)
-QWEN4_REL :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
-
 // Probe texts. Each one exercises a pre-tokenizer branch: contractions, letters
 // with a leading space, three digit groups, punctuation runs, whitespace runs,
 // combining marks, CJK, and literal special-token spellings.
@@ -151,7 +145,13 @@ pre_settings :: proc(pre: string) -> (kind: Pre_Type, ignore_merges: bool, ok: b
 // releases both in the right order.
 @(private)
 load_model :: proc(t: ^testing.T, path: string) -> (model: Model, ok: bool) {
-	file, file_err := gguf.open(path, .Cold_Fd)
+	file: ^gguf.File
+	file_err: gguf.Error
+	if path == modeldir.path(.Qwen4) {
+		file, file_err = gguf.open_split_with_companion(path, modeldir.path(.Qwen4_Ngram), "per_layer_token_embd.weight", .Cold_Fd)
+	} else {
+		file, file_err = gguf.open(path, .Cold_Fd)
+	}
 	if !testing.expectf(t, file_err == .None, "gguf.open %s: %v", path, file_err) {
 		return {}, false
 	}
@@ -304,12 +304,12 @@ run_parity :: proc(t: ^testing.T, path: string, kind: Pre_Type) {
 
 @(test)
 lfm3_gguf_encode_parity_test :: proc(t: ^testing.T) {
-	run_parity(t, modeldir.resolve(LFM3_REL), .Lfm2)
+	run_parity(t, modeldir.path(.Lfm3), .Lfm2)
 }
 
 @(test)
 qwen4_gguf_encode_parity_test :: proc(t: ^testing.T) {
-	run_parity(t, modeldir.resolve(QWEN4_REL), .Qwen4)
+	run_parity(t, modeldir.path(.Qwen4), .Qwen4)
 }
 
 // The metadata these tokenizers are built from must not drift silently: a
@@ -322,8 +322,8 @@ gguf_tokenizer_metadata_test :: proc(t: ^testing.T) {
 		bos:   i32,
 		eos:   i32,
 	}{
-		{modeldir.resolve(LFM3_REL), 128000, 124894, 124900},
-		{modeldir.resolve(QWEN4_REL), 248320, -1, 248046},
+		{modeldir.path(.Lfm3), 128000, 124894, 124900},
+		{modeldir.path(.Qwen4), 248320, -1, 248046},
 	}
 	for entry in lfm3_cases {
 		if !os.exists(entry.path) {

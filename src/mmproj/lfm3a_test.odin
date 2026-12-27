@@ -74,7 +74,7 @@ LFM3A_JFK_GOLDEN := [3]struct {
 
 @(test)
 test_lfm3a_encoder_matches_llama_cpp :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return
 	}

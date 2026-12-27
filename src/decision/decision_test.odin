@@ -205,7 +205,7 @@ reject_invalid_requests :: proc(t: ^testing.T) {
 
 @(test)
 d1_llama_tokenize_parity :: proc(t: ^testing.T) {
-	path := modeldir.resolve("d1-2B-GGUF/d1-2B-Q4_K_M.gguf")
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}

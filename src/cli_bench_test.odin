@@ -84,15 +84,11 @@ bench_prompt_preserves_text_tokens_without_an_early_eos :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(repeated, []i32{2, 0, 1, 1, 0, 1}))
 }
 
-// BENCH_TEST_QWEN4_SHARD is the first shard of the two-shard Q4_K_S reference
-// model, relative to the models root. The sibling shard opens with it.
-BENCH_TEST_QWEN4_SHARD :: "Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
-
 // BENCH_TEST_QWEN4_PPL is llama.cpp's perplexity for the same corpus and window.
 // Candidate PPL must not exceed it by more than BENCH_TEST_QWEN4_PPL_TOLERANCE,
 // and must stay within BENCH_TEST_QWEN4_PPL_LOWER_TOLERANCE below it (higher
 // GPU F32 residency can slightly improve PPL over CPU Q8_K activations).
-BENCH_TEST_QWEN4_PPL :: 3.7869
+BENCH_TEST_QWEN4_PPL :: 3.9503
 BENCH_TEST_QWEN4_PPL_TOLERANCE :: 0.02
 BENCH_TEST_QWEN4_PPL_LOWER_TOLERANCE :: 0.08
 
@@ -103,8 +99,8 @@ BENCH_TEST_QWEN4_CHUNKS :: 3
 
 @(test)
 test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
-	model_path_from_env := modeldir.resolve(BENCH_TEST_QWEN4_SHARD)
-	if model_path_from_env == "" {
+	trunk, ngram := modeldir.path(.Qwen4), modeldir.path(.Qwen4_Ngram)
+	if trunk == "" || ngram == "" {
 		return
 	}
 
@@ -118,12 +114,13 @@ test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
 	defer delete(text, context.allocator)
 
 	session, opened := open_session(
-		model_path_from_env,
+		trunk,
 		BENCH_TEST_QWEN4_CTX,
 		8,
 		.Vk,
 		.Performance,
 		false,
+		ngram_path = ngram,
 	)
 	if !testing.expect(t, opened, "Qwen4 Vulkan session must open") {
 		return

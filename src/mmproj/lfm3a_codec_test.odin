@@ -221,7 +221,7 @@ LFM3A_CODEC_GOLDEN := []struct {
 
 @(test)
 test_lfm3a_codec_decoder_matches_llama_cpp :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return
 	}
@@ -294,7 +294,7 @@ test_lfm3a_codec_decoder_matches_llama_cpp :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3a_codec_stream_matches_batch_decode :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return
 	}

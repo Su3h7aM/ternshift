@@ -82,21 +82,12 @@ is_zero_f32 :: proc(values: []f32) -> bool {
 }
 
 @(test)
-test_lfm3_state_q4_k_s :: proc(t: ^testing.T) {
-	lfm3_q4_k_s_path := modeldir.resolve(LFM3_Q4_K_S_REL)
-	if lfm3_q4_k_s_path == "" {
+test_lfm3_state :: proc(t: ^testing.T) {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return
 	}
-	check_lfm3_state(t, lfm3_q4_k_s_path)
-}
-
-@(test)
-test_lfm3_state_polaris :: proc(t: ^testing.T) {
-	lfm3_polaris_path := modeldir.resolve(LFM3_POLARIS_REL)
-	if lfm3_polaris_path == "" {
-		return
-	}
-	check_lfm3_state(t, lfm3_polaris_path)
+	check_lfm3_state(t, lfm3_path)
 }
 
 // check_lfm3_state loads one real model and builds the inference state for a 512

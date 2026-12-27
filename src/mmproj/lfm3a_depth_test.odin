@@ -107,7 +107,7 @@ test_lfm3a_depth_load_rejects_missing_gen :: proc(t: ^testing.T) {
 // embedding is the sum of its rows, and that a greedy frame is deterministic.
 @(test)
 test_lfm3a_depth_loads_lfm3_audio :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return
 	}
@@ -166,7 +166,7 @@ test_lfm3a_depth_loads_lfm3_audio :: proc(t: ^testing.T) {
 // give its exact first frame with the seed-42 reveal order.
 @(test)
 test_lfm3a_depth_matches_llama_cpp_on_its_hidden :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return
 	}

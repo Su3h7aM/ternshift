@@ -32,8 +32,8 @@ LFM3_AUDIO_TTS_GREEDY_CODES := [?]i32{
 
 @(test)
 lfm3_audio_tts_greedy_codes_match_llama_cpp :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}
@@ -111,8 +111,8 @@ lfm3_audio_tts_greedy_codes_match_llama_cpp :: proc(t: ^testing.T) {
 // near-tie agreement over the eight-frame golden, like the CPU golden above.
 @(test)
 lfm3_audio_tts_greedy_codes_vk_match_cpu :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}
@@ -238,8 +238,8 @@ asr_words_match :: proc(got, want: string) -> bool {
 // ASR transcribes the synthesized speech back to the expected words.
 @(private = "file")
 lfm3_audio_tts_wav_and_asr_roundtrip_device :: proc(t: ^testing.T, device: Device) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}

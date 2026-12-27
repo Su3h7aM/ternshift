@@ -102,7 +102,7 @@ serve_systemone_over_http_vk :: proc(t: ^testing.T) {
 serve_systemone_over_http_on :: proc(t: ^testing.T, device: Device) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
-	path := modeldir.d1_path()
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}
@@ -208,8 +208,8 @@ serve_systemone_image_over_http_vk :: proc(t: ^testing.T) {
 serve_systemone_image_over_http_on :: proc(t: ^testing.T, device: Device) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
-	path := modeldir.d1_path()
-	mmproj_path := modeldir.d1_mmproj_path()
+	path := modeldir.path(.D1)
+	mmproj_path := modeldir.path(.D1_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}
