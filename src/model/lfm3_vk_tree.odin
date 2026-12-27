@@ -70,7 +70,7 @@ LFM3_Vk_Tree_State :: struct {
 	verify_logits_readback: vk.Buffer, // lazily allocated only when sampling
 
 	// Descriptor sets allocated from exec.descriptors.
-	kv_state_handle:        vulkan.Buffer,
+	kv_generation:          u64,
 	ds_qk_norm_tree:        []vulkan.DescriptorSet,
 	ds_attn_tree:           []vulkan.DescriptorSet,
 	ds_attn_tree_split:     []vulkan.DescriptorSet,
@@ -222,7 +222,7 @@ lfm3_vk_tree_write_kv_sets :: proc(ex: ^LFM3_Vk_Executor, s: ^LFM3_Vk_Tree_State
 			}
 		}
 	}
-	s.kv_state_handle = ex.state_buffer.handle
+	s.kv_generation = ex.kv_generation
 	return .None
 }
 
@@ -1238,7 +1238,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	}
 
 	lfm3_vk_validate_forward(ex, m, pos) or_return
-	if s.kv_state_handle != ex.state_buffer.handle {
+	if s.kv_generation != ex.kv_generation {
 		lfm3_vk_tree_write_kv_sets(ex, s) or_return
 	}
 	if ex.token_buffer.mapped == nil {

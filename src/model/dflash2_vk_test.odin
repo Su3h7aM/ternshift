@@ -152,7 +152,7 @@ test_lfm3_vk_dflash2_parity_and_sampling :: proc(t: ^testing.T) {
 	N_GEN :: 32
 	max_seq := len(prompt) + N_GEN + DFLASH2_MAX_BLOCK + 16
 	ex: LFM3_Vk_Executor
-	if err := lfm3_vk_init(&ex, &weights, LFM3_Vk_Options{max_seq = max_seq, max_batch = 512}); err != .None {
+	if err := lfm3_vk_init(&ex, &weights, LFM3_Vk_Options{max_seq = max_seq, max_batch = 512, kv_initial_rows = 16}); err != .None {
 		fmt.printfln("SKIPPED: Vulkan unavailable: %s", lfm3_vk_error_string(err))
 		return
 	}
@@ -182,6 +182,12 @@ test_lfm3_vk_dflash2_parity_and_sampling :: proc(t: ^testing.T) {
 		}
 		plain_tokens[i] = i32(next)
 	}
+
+	// The plain run grew the KV cache twice since the tree state wrote its
+	// descriptors. The second new buffer may reuse the first one's handle, so
+	// the tree state must notice the growth without comparing handles.
+	testing.expect_value(t, ex.kv_generation, 2)
+	testing.expect(t, df.tree_state.kv_generation != ex.kv_generation, "tree descriptors are stale and must read as stale")
 
 	df_tokens: [N_GEN]i32
 	df_logits := make([]f32, weights.cfg.vocab_size)

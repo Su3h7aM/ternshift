@@ -728,6 +728,10 @@ LFM3_Vk_Executor :: struct {
 	state_buffer:   vk.Buffer,
 	state_bytes:    u64,
 	kv_capacity:    int,
+	// kv_generation counts replacements of state_buffer. Descriptor owners
+	// compare it instead of the buffer handle: the driver may give a new buffer
+	// the handle of one freed two growths ago.
+	kv_generation:  u64,
 	// cache_type_k and cache_type_v are the KV cache formats, never `.Auto`.
 	cache_type_k:   quant.KV_Cache_Type,
 	cache_type_v:   quant.KV_Cache_Type,
@@ -3455,6 +3459,7 @@ lfm3_vk_ensure_kv_capacity :: proc(ex: ^LFM3_Vk_Executor, needed: int) -> LFM3_V
 
 	vk.destroy_buffer(&ex.ctx, &ex.state_buffer)
 	ex.state_buffer = grown
+	ex.kv_generation += 1
 	ex.state_bytes = bytes
 	ex.kv_capacity = capacity
 	cursor = 0
