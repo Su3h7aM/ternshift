@@ -16,9 +16,9 @@
 #   - both engines serve the same file and the same requests over HTTP, and
 #     report their speeds in the same `timings` object;
 #   - plain decode meets plain decode, and speculative meets speculative;
-#   - for a MoE model on the GPU, llama.cpp runs every placement its
-#     MoE cache documentation suggests and the fastest one is kept.
-# Exit 1 when ternshift loses a speed row.
+#   - llama.cpp first runs with several settings, and the fastest one is kept: the
+#     placements of its MoE cache, and the draft length in speculative mode.
+# Exit 1 when ternshift loses a speed row or lacks the mode.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -70,12 +70,19 @@ stop() {
 	wait "$server" 2>/dev/null || true
 	server=
 }
+# A hung GPU makes every later number wrong, and more load can take the desktop
+# down. Check it before the first run and after each server.
+check_gpu() {
+	[ "$device" = vk ] || return 0
+	"$ROOT/scripts/lib/gpu-health.sh" || { echo "versus: GPU fault, stopping. Last server: ${last_server:-none}" >&2; exit 1; }
+}
 trap 'stop; rm -rf "$work"' EXIT
 port=$((20000 + RANDOM % 20000))
 vram() { { cat /sys/class/drm/card*/device/mem_info_vram_used 2>/dev/null || echo 0; } | sort -n | tail -n1; }
 
 start() { # COMMAND... : starts a server and waits until it answers
 	idle_vram=$(vram)
+	last_server=$*
 	"$@" --host 127.0.0.1 --port "$port" >"$work/server.log" 2>&1 &
 	server=$!
 	local waited
@@ -101,7 +108,7 @@ sample() { # ENGINE FIRST_ROUND COUNT : the first request only warms the server 
 	local round rates
 	request "warm-$1-$2" >/dev/null
 	for ((round = $2; round < $2 + $3; round++)); do
-		rates=$(request "$round") || { echo "versus: $1 gave no usable timings" >&2; tail -n 5 "$work/server.log" >&2; exit 1; }
+		rates=$(request "$round") || { echo "versus: $1 gave no usable timings" >&2; tail -n 5 "$work/server.log" >&2; stop; check_gpu; exit 1; }
 		echo "${rates% *}" >>"$work/$1.prefill"
 		echo "${rates#* }" >>"$work/$1.decode"
 	done
@@ -120,24 +127,39 @@ for model in $models; do
 	if [ "$model" = lfm3 ]; then
 		file=$("$ROOT/scripts/models" path Lfm3); extra=$("$ROOT/scripts/models" path Lfm3_DFlash2); prompt_file=$ROOT/testdata/ab/prompt-lfm-$PROMPT.txt
 		ours_model=("$file"); theirs_model=(-m "$file")
-		ours_spec=(--draft-model "$extra"); theirs_spec=(-md "$extra" --spec-type draft-dflash2 --spec-draft-n-max 7)
+		ours_spec=(--draft-model "$extra"); theirs_spec=(-md "$extra" --spec-type draft-dflash2); drafts="3 7 15"
 	else
 		file=$("$ROOT/scripts/models" path Qwen4); extra=$("$ROOT/scripts/models" path Qwen4_Ngram); prompt_file=$ROOT/testdata/ab/prompt-gsq-$PROMPT.txt
 		ours_model=("$file" --ngram "$extra"); theirs_model=(-m "$file" --ple "$extra")
-		ours_spec=(--mtp 3); theirs_spec=(--spec-type draft-mtp --spec-draft-n-max 3)
+		ours_spec=(--mtp 3); theirs_spec=(--spec-type draft-mtp); drafts="1 2 3"
 	fi
 	for needed in "$file" "$extra" "$prompt_file"; do
 		[ -f "$needed" ] || { echo "versus: $needed is missing: see 'mise run models'" >&2; exit 2; }
 	done
 	for device in $devices; do
+		check_gpu
 		for mode in $modes; do
 			ours=("$BIN" serve "${ours_model[@]}" --device "$device" --profile performance --threads "$THREADS" --ctx "$ctx")
 			theirs=("$LLAMA" "${theirs_model[@]}" -t "$THREADS" -c "$ctx" -np 1 --no-webui)
+			if [ "$mode" = spec ] && [ "$device" = cpu ]; then
+				echo "| $model | cpu | spec | - | not supported | - | - |"
+				lost=1
+				continue
+			fi
 			if [ "$mode" = spec ]; then ours+=("${ours_spec[@]}"); theirs+=("${theirs_spec[@]}"); fi
 			placements=("-ngl 99")
 			if [ "$device" = cpu ]; then placements=("-ngl 0 -dev none")
 			elif [ "$model" = qwen4 ]; then
-				placements=("--moe-cache-fit" "--moe-cache-fit --moe-cache-cpu-share 0.5" "--moe-cache-fit --moe-cache-cpu-share 0.95" "-ngl 99 -ncmoe 36")
+				placements=("--moe-cache-fit" "--moe-cache-fit --moe-cache-cpu-share 0.95" "-ngl 99 -ncmoe 36")
+				[ "$mode" = plain ] || placements=("--moe-cache-fit" "--moe-cache-fit --moe-cache-cpu-share 0.95")
+			fi
+			if [ "$mode" = spec ]; then
+				# The best draft length depends on the machine: try each one.
+				tried=()
+				for placement in "${placements[@]}"; do
+					for draft in $drafts; do tried+=("$placement --spec-draft-n-max $draft"); done
+				done
+				placements=("${tried[@]}")
 			fi
 			best=${placements[0]}
 			if [ ${#placements[@]} -gt 1 ]; then
@@ -145,8 +167,9 @@ for model in $models; do
 				for placement in "${placements[@]}"; do
 					rm -f "$work"/tune.*
 					# shellcheck disable=SC2086
-					if start "${theirs[@]}" $placement; then sample tune 9000 2; else stop; continue; fi
+					if start "${theirs[@]}" $placement; then sample tune 9000 2; else stop; check_gpu; continue; fi
 					stop
+					check_gpu
 					rate=$(median <"$work/tune.decode")
 					echo "versus: llama.cpp $placement: prefill $(median <"$work/tune.prefill"), decode $rate tok/s" >&2
 					if awk -v a="$rate" -v b="$top" 'BEGIN { exit !(a > b) }'; then top=$rate; best=$placement; fi
@@ -162,6 +185,7 @@ for model in $models; do
 				if [ "$engine" = ours ]; then start "${ours[@]}"; else start "${theirs[@]}" $best; fi
 				sample "$engine" "$first" "$half"
 				stop
+				check_gpu
 			done
 			for metric in prefill decode rss vram; do
 				[ "$metric" != vram ] || [ "$device" = vk ] || continue
