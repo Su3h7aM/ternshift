@@ -14,8 +14,8 @@ interrupt_notify_signal :: proc "c" (_: linux.Signal) {
 	_, _ = linux.write(interrupt_notify_fd, signaled[:])
 }
 
-// interrupt_notify_install makes SIGINT write one byte to notify, which must stay
-// open for as long as the handler can run. The handler is process-wide, so one
+// interrupt_notify_install makes SIGINT and SIGTERM write one byte to notify,
+// which must stay open for as long as the handler can run. The handler is process-wide, so one
 // notification pipe serves the whole program.
 @(private, require_results)
 interrupt_notify_install :: proc(notify: ^os.File) -> os.Error {
@@ -25,8 +25,10 @@ interrupt_notify_install :: proc(notify: ^os.File) -> os.Error {
 	action := linux.Sig_Action {
 		handler = interrupt_notify_signal,
 	}
-	if errno := linux.rt_sigaction(.SIGINT, &action, nil); errno != .NONE {
-		return os.Platform_Error(errno)
+	for signal in ([2]linux.Signal{.SIGINT, .SIGTERM}) {
+		if errno := linux.rt_sigaction(signal, &action, nil); errno != .NONE {
+			return os.Platform_Error(errno)
+		}
 	}
 	return nil
 }

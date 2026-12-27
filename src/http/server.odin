@@ -64,7 +64,7 @@ Server :: struct {
 	// Threads will decrement the wait group when they have fully closed/shutdown.
 	// The main thread waits on this to clean up global data and return.
 	threads_closed:       sync.Wait_Group,
-	// interrupt_read becomes readable when SIGINT arrives, once
+	// interrupt_read becomes readable when SIGINT or SIGTERM arrives, once
 	// server_shutdown_on_interrupt armed it.
 	interrupt_read:       ^os.File,
 	interrupt_write:      ^os.File,
@@ -319,8 +319,8 @@ on_interrupt :: proc(op: ^nbio.Operation, server: ^Server) {
 	server_shutdown(server)
 }
 
-// server_shutdown_on_interrupt shuts the server down gracefully on SIGINT. The
-// signal handler only writes to a pipe the server's first thread waits on, so
+// server_shutdown_on_interrupt shuts the server down gracefully on SIGINT or
+// SIGTERM. The signal handler only writes to a pipe the server's first thread waits on, so
 // the shutdown itself runs in ordinary thread context. Call it before serve,
 // once per program: the pipe stays open for the handler it serves.
 @(require_results)
