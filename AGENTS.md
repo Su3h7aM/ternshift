@@ -14,3 +14,4 @@ Odin and Vulkan inference engine. `mise tasks` lists the commands, `--help` expl
 - Test with the ISTA-DASLab quantization of a model, else the GGUF of the lab that trained it, through `testdata/models.tsv`.
 - The repository is public. Internals can change freely; say in the commit when a flag, API or file format changes.
 - Only the user or the orchestrator moves `main`, and only forward. Subagents commit on `<user>/<task>`.
+- Put each change that a user can see under `## Unreleased` in `CHANGELOG.md`, in the same commit. Release only when the user asks, with the steps in `CONTRIBUTING.md`.

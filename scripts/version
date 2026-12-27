@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #MISE description="Show or set the release version, which is the date: 26.12.27, then 26.12.27a, 26.12.27b"
 #USAGE flag "--next" help="print the version a release made now would get"
-#USAGE flag "--set" help="write that version to src/main.odin"
-#USAGE flag "--tag" help="tag HEAD as v<version>; the version must be committed and check must pass"
+#USAGE flag "--set" help="write that version to src/main.odin and close the Unreleased section of CHANGELOG.md"
+#USAGE flag "--notes" help="print the CHANGELOG.md section of the current version"
+#USAGE flag "--tag" help="tag HEAD as v<version>; the version must be committed, have notes, and check must pass"
 #USAGE flag "--self-test" help="check the version arithmetic"
 set -euo pipefail
 
@@ -10,14 +11,16 @@ usage() {
 	cat <<'USAGE'
 usage: scripts/version              the version in src/main.odin
        scripts/version --next       the version a release made now would get
-       scripts/version --set        write it to src/main.odin
+       scripts/version --set        write it to src/main.odin, and move the Unreleased
+                                    notes of CHANGELOG.md to a section for it
+       scripts/version --notes      the notes of the current version
        scripts/version --tag        tag HEAD as v<version> (does not push)
 
 A version is the release date, YY.MM.DD. Another release on the same day adds a
 letter: 26.12.27, 26.12.27a, 26.12.27b.
 
-To release: --set, commit, --tag, then push the tag. The release workflow builds
-and publishes it.
+To release: --set, commit, --tag, push main, then push the tag. The release
+workflow builds it and publishes it with the notes.
 USAGE
 }
 
@@ -31,12 +34,26 @@ next() { # DATE TAGS... -> the first version of that date without a tag
 	return 1
 }
 
+notes() { # SECTION < CHANGELOG -> its text, without blank lines around it
+	awk -v heading="## $1" '
+		/^## / { inside = ($0 == heading); next }
+		inside && (NF || started) { started = 1; text = text $0 "\n"; if (NF) { printf "%s", text; text = "" } }'
+}
+
+close_section() { # VERSION < CHANGELOG -> the changelog with Unreleased renamed and a new empty one
+	awk -v version="$1" '{ print } $0 == "## Unreleased" { print "\n## " version }'
+}
+
 self_test() {
-	local bad=0
+	local bad=0 log=$'# Changelog\n\n## Unreleased\n\n- new\n\n- more\n\n## 26.12.26\n\n- old'
 	expect() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $2, got $3"; bad=1; fi; }
 	expect "first of the day" 26.12.27 "$(next 26.12.27 v26.12.26)"
 	expect "second of the day" 26.12.27a "$(next 26.12.27 v26.12.27)"
 	expect "third of the day" 26.12.27b "$(next 26.12.27 v26.12.27 v26.12.27a)"
+	expect "notes of a section" $'- new\n\n- more' "$(notes Unreleased <<<"$log")"
+	expect "no notes for an unknown version" "" "$(notes 26.12.2 <<<"$log")"
+	expect "release takes the unreleased notes" $'- new\n\n- more' "$(close_section 26.12.27 <<<"$log" | notes 26.12.27)"
+	expect "unreleased is empty after a release" "" "$(close_section 26.12.27 <<<"$log" | notes Unreleased)"
 	return "$bad"
 }
 
@@ -50,12 +67,23 @@ case "${1:-}" in
 --next | --set)
 	# shellcheck disable=SC2046
 	version=$(next "$(date +%y.%m.%d)" $(git tag -l 'v*'))
-	[ "$1" = --next ] || sed -i "s/^VERSION :: \".*\"$/VERSION :: \"$version\"/" src/main.odin
+	if [ "$1" = --set ]; then
+		[ -n "$(notes Unreleased <CHANGELOG.md)" ] || { echo "version: write the changes under '## Unreleased' in CHANGELOG.md first" >&2; exit 1; }
+		changelog=$(close_section "$version" <CHANGELOG.md)
+		printf '%s\n' "$changelog" >CHANGELOG.md
+		sed -i "s/^VERSION :: \".*\"$/VERSION :: \"$version\"/" src/main.odin
+	fi
 	echo "$version"
+	;;
+--notes)
+	text=$(notes "$current" <CHANGELOG.md)
+	[ -n "$text" ] || { echo "version: CHANGELOG.md has no notes for $current" >&2; exit 1; }
+	echo "$text"
 	;;
 --tag)
 	[ -z "$(git status --porcelain)" ] || { echo "version: commit your changes first" >&2; exit 1; }
 	git rev-parse -q --verify "refs/tags/v$current" >/dev/null && { echo "version: v$current exists; run --set and commit" >&2; exit 1; }
+	scripts/version --notes >/dev/null
 	scripts/check
 	git tag -a "v$current" -m "ternshift $current"
 	echo "tagged v$current; publish it with: git push origin v$current"

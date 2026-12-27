@@ -20,6 +20,7 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 
 - Run `mise run check` and `mise run test --changed`. If your change needs hardware or a model you do not have, say so in the pull request.
 - Add a test that fails without the change.
+- If a user can see the change, describe it under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
 - A performance change states the numbers before and after, the hardware, the model and the command that measured them.
 - Code taken from another project needs a compatible license and a comment beside it with the origin, author and license. A whole ported package keeps the upstream license file.
 - Use a `type(scope): summary` commit title, as in `git log`.
@@ -28,5 +29,18 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 ## Adding a test model
 
 Add a row to `testdata/models.tsv` and a member to `modeldir.Model`. Prefer the ISTA-DASLab quantization of a model, then the GGUF published by the lab that trained it. Pin a commit, not a branch, so that reference values stay valid.
+
+## Releasing
+
+Only a maintainer makes a release. The version is the date, and a second release on the same day adds a letter.
+
+1. Read `## Unreleased` in `CHANGELOG.md`. It must describe every change that a user can see.
+2. Run `git fetch --tags`, then `mise run version --set`. It writes the version and moves the notes to a section for it.
+3. Commit as `release: <version>`.
+4. Run `mise run test` and `mise run test --models` on a machine with a GPU. CI has none.
+5. Run `mise run version --tag`.
+6. Push `main`, wait for CI to pass, then run `git push origin v<version>`. GitHub builds the binary and publishes it with the notes.
+
+With Jujutsu, commit with `jj commit`, move `main` with `jj bookmark set main -r @-`, and push it with `jj git push`. The tag still needs `git push`.
 
 By contributing you agree that your work is released under the [MIT license](LICENSE).

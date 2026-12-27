@@ -1,0 +1,30 @@
+# Changelog
+
+This file lists the changes that matter to a user of Ternshift. A version is its release date: `26.12.27` is 27 December 2026, and `26.12.27a` is the next release on the same day.
+
+Add each change under **Unreleased**, in one of these groups: Added, Changed, Fixed, Removed, Known issues.
+
+## Unreleased
+
+### Changed
+
+- The README is shorter and starts with a download and a first run.
+- The notes of a release on GitHub come from this file.
+
+## 26.12.27
+
+The first public release.
+
+### Added
+
+- LFM3, Qwen4 35B-A3B and Inkling 2 on the CPU and on Vulkan GPUs.
+- Models larger than the GPU memory: the busiest experts run on the GPU, the others on the CPU.
+- Speculative decoding: `--mtp` for Qwen4, `--draft` for LFM3, and `--draft-model` for LFM3 and Inkling 2.
+- An API server compatible with OpenAI, for one model or for a folder of models.
+- LoRA adapters for LFM3 and Qwen4.
+- A Linux binary for x86-64 processors with AVX2.
+
+### Known issues
+
+- Qwen4 on the GPU: if the state in GPU memory becomes corrupt, the engine can give a wrong answer without an error.
+- LFM3 Q4_0 on the GPU: two runs with the same prompt can give slightly different scores.

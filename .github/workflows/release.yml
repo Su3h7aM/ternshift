@@ -31,4 +31,5 @@ jobs:
           cp src/shokado/COPYRIGHT "$name/licenses/shokado"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
-          gh release create "$TAG" --title "Ternshift ${TAG#v}" --generate-notes "$name.tar.gz" "$name.tar.gz.sha256"
+          scripts/version --notes >notes.md
+          gh release create "$TAG" --title "Ternshift ${TAG#v}" --notes-file notes.md "$name.tar.gz" "$name.tar.gz.sha256"
