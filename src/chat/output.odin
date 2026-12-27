@@ -80,6 +80,9 @@ Output_Parser :: struct {
 	// seen_content reports that content other than whitespace was produced,
 	// after which a `<think>` tag is content too.
 	seen_content: bool,
+	// truncated reports that the token limit ended the output, so an open
+	// `<tool_call>` block may be missing part of its arguments.
+	truncated:    bool,
 	format:       Output_Format,
 	// raw_reasoning keeps Inkling-2 thinking in the content.
 	raw_reasoning: bool,
@@ -136,9 +139,12 @@ output_parser_feed :: proc(parser: ^Output_Parser, text: string) -> Delta {
 
 // output_parser_finish ends the output: held text is released, and a tool
 // call that never closed is parsed when it is complete enough, or returned as
-// content.
-output_parser_finish :: proc(parser: ^Output_Parser) -> Delta {
+// content. `truncated` says the token limit ended the output: then an open
+// call counts only if its function closed, because a client would otherwise
+// run it with cut arguments.
+output_parser_finish :: proc(parser: ^Output_Parser, truncated := false) -> Delta {
 	context.allocator = parser.allocator
+	parser.truncated = truncated
 	return output_parser_step(parser, true)
 }
 
@@ -210,7 +216,13 @@ output_parser_step :: proc(parser: ^Output_Parser, final: bool) -> Delta {
 				break
 			}
 			block := at >= 0 ? text[:at] : text
-			if call, ok := parse_tool_call(block, parser.tools); ok {
+			cut := at < 0 && parser.truncated && !tool_call_closed(block)
+			call: Output_Call
+			ok := false
+			if !cut {
+				call, ok = parse_tool_call(block, parser.tools)
+			}
+			if ok {
 				append(&parser.calls, call)
 				append(&out.calls, call)
 				// Whitespace before a call is a separator, not content.
@@ -286,6 +298,21 @@ partial_suffix :: proc(text, tag: string) -> int {
 		}
 	}
 	return 0
+}
+
+// tool_call_closed reports whether the text of an unclosed `<tool_call>` block
+// already holds the whole call: only its closing tag may be missing. A JSON
+// body needs no check here, since cut JSON does not parse.
+@(private)
+tool_call_closed :: proc(block: string) -> bool {
+	if !strings.contains(block, "<function=") {
+		return true
+	}
+	end := strings.last_index(block, "</function>")
+	if end < 0 {
+		return false
+	}
+	return strings.has_prefix(TOOL_CALL_CLOSE, strings.trim_space(block[end + len("</function>"):]))
 }
 
 // parse_tool_call reads the body of one `<tool_call>` block. The XML function

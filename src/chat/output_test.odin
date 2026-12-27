@@ -68,6 +68,30 @@ output_keeps_unfinished_and_unrequested_tags_as_content :: proc(t: ^testing.T) {
 	testing.expect_value(t, cut.content, "")
 }
 
+// A call the token limit cut must not reach the client as a call: it would run
+// with cut arguments, and the model would then retry it turn after turn.
+@(test)
+output_returns_a_call_cut_by_the_token_limit_as_content :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tools_value, _ := json_parse(WEATHER_TOOLS)
+	tools := ([]Value)(tools_value.(Array))
+	whole := "<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>\n</tool_call>"
+	closed := strings.index(whole, "</function>") + len("</function>")
+	for length in len("<tool_call>") ..= len(whole) {
+		parser: Output_Parser
+		output_parser_init(&parser, false, false, tools, true, context.temp_allocator)
+		output_parser_feed(&parser, whole[:length])
+		delta := output_parser_finish(&parser, truncated = true)
+		calls := output_parser_calls(&parser)
+		if length < closed {
+			testing.expectf(t, len(calls) == 0, "cut at %d: got a call", length)
+			testing.expect_value(t, delta.content, strings.trim_space(whole[:length]))
+		} else if testing.expectf(t, len(calls) == 1, "cut at %d: lost the call", length) {
+			testing.expect_value(t, calls[0].arguments, `{"city":"Lima"}`)
+		}
+	}
+}
+
 @(test)
 output_reads_a_think_block_the_model_opens_itself :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

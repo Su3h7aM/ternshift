@@ -1620,8 +1620,9 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	}
 	serve_stops_flush(&stops, &output)
 	if job.kind == .Chat {
-		serve_output_delta(&output, chat.output_parser_finish(&output.parser))
-		if finish != .Cancelled && len(chat.output_parser_calls(&output.parser)) > 0 {
+		serve_output_delta(&output, chat.output_parser_finish(&output.parser, truncated = finish == .Length))
+		// A cut answer stays `length`, so the client knows it is incomplete.
+		if finish == .Stop && len(chat.output_parser_calls(&output.parser)) > 0 {
 			finish = .Tool_Calls
 		}
 	}
