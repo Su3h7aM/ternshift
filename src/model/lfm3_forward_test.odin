@@ -849,7 +849,7 @@ lfm3_forward_rejects_positions_beyond_the_state :: proc(t: ^testing.T) {
 }
 
 // The real checkpoint must load and run: one decode step has to produce a full,
-// finite logit vector. The parity fixtures in `docs/baseline_metrics.md` cover
+// finite logit vector. The llama.cpp parity fixtures cover
 // the exact values; this is the loader and graph smoke test.
 @(test)
 lfm3_real_model_decodes :: proc(t: ^testing.T) {

@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+#MISE description="Repository rules the compiler cannot check (run by check)"
+#USAGE flag "--self-test" help="prove that every rule rejects a violation"
+# No -e or pipefail: grep exits 1 when a rule finds nothing. lastpipe keeps
+# `failed` in this shell when report ends a pipeline.
+set -u
+shopt -s lastpipe
+
+usage() {
+	cat <<'USAGE'
+usage: scripts/lint               check tracked and new files
+       scripts/lint --self-test   prove that every rule rejects a violation
+USAGE
+}
+
+failed=0
+report() { # RULE REASON, offending lines on stdin
+	local lines
+	lines=$(cat)
+	[ -n "$lines" ] || return 0
+	printf 'lint: %s: %s\n' "$1" "$2" >&2
+	printf '%s\n' "$lines" | sed 's/^/  /' >&2
+	failed=1
+}
+
+files() { git ls-files -co --exclude-standard -- "$@" | sort -u | while IFS= read -r f; do [ ! -f "$f" ] || printf '%s\n' "$f"; done; }
+search() { # REGEX PATHSPEC... -> file:line:text
+	local regex=$1
+	shift
+	files "$@" | xargs -r -d '\n' grep -HnIE -e "$regex" --
+}
+
+lint_package_docs() {
+	local dir count
+	files 'src/*.odin' | grep -v '_test\.odin$' | xargs -r -n1 dirname | sort | uniq -c | while read -r count dir; do
+		[ "$dir" != src ] && [ "$count" -gt 1 ] || continue
+		if [ ! -f "$dir/doc.odin" ]; then echo "$dir: no doc.odin"
+		elif ! grep -qE '^(//|/\*)' "$dir/doc.odin"; then echo "$dir/doc.odin: no package comment"; fi
+	done | report package-doc "a package with several files documents itself in doc.odin"
+}
+
+lint_local_paths() {
+	search '/home/[a-z0-9_-]+/|/Users/[A-Za-z0-9_-]+/|(~|\$HOME|\$\{HOME(:-)?\})/(Projects|Models|models-local|\.t3|\.agents)\b' \
+		':!*_test.odin' ':!scripts/lint' ':!third_party' ':!testdata/ab/prompt-*' |
+		report local-path "a clone on another machine does not have this path; use an option, TERNSHIFT_MODEL_DIR or XDG"
+}
+
+lint_shader_sources() {
+	{
+		files 'shaders/*' | grep -v '\.bento$'
+		files '*.comp' '*.glsl' '*.hlsl' '*.frag' '*.vert'
+	} | sort -u | report shader-source "shaders/ holds only Bento sources; build code lives in scripts/shaders"
+}
+
+# Kernels are selected by enabled features, subgroups and limits. The device
+# identity may only key caches, match a DRM card or label a report.
+lint_device_identity() {
+	search 'caps\.(vendor_id|device_id|name)\b|properties\.(vendorID|deviceID|deviceName)|driverID' 'src/*.odin' ':!*_test.odin' |
+		grep -vE '^src/(vk/context|vk/pipeline_cache|cli_metrics)\.odin:' |
+		grep -vE '^src/model/qwen4_vk_hybrid\.odin:[0-9]+:.*vendor_ok && device_ok' |
+		report device-identity "select kernels by capability, never by vendor, device or name"
+}
+
+# Weights run as stored. These files encode something else: KV rows, the
+# opt-in `--accuracy fast` router copy, and LoRA operands that have no raw bytes.
+lint_weight_encoding() {
+	search '\bquantize_row_[a-z0-9_]+\(|f32_to_b?f16\(' 'src/model/*.odin' 'src/vk/*.odin' 'src/gguf/*.odin' ':!*_test.odin' |
+		grep -vE '^src/(model/(qwen4_router_cpu|qwen4_forward)|vk/lora_delta)\.odin:' |
+		report weight-encoding "weights are never requantized or downcast; precision changes are opt-in CLI flags"
+}
+
+lint_model_paths() {
+	search 'get_env\("TERNSHIFT_MODEL_DIR"|get_env\(modeldir\.ENV' 'src/*.odin' ':!src/modeldir/*' |
+		report model-path "find model files through src/modeldir, which gates and skips model tests"
+}
+
+lint_doc_links() {
+	local file target
+	{
+		files '*.md' ':!third_party' ':!testdata/ab/prompt-*' | while IFS= read -r file; do
+			grep -oE '\]\([^)#[:space:]]+' "$file" | cut -c3- | while IFS= read -r target; do
+				case "$target" in *://* | mailto:*) continue ;; esac
+				[ -e "$(dirname "$file")/$target" ] || echo "$file: $target"
+			done
+		done
+		search '\bdocs/[A-Za-z0-9_/.-]+\.md' src scripts shaders ':!scripts/lint' | while IFS= read -r line; do
+			target=$(grep -oE '\bdocs/[A-Za-z0-9_/.-]+\.md' <<<"$line" | head -n1)
+			[ -e "$target" ] || echo "${line%%:*}: $target"
+		done
+	} | sort -u | report doc-link "the linked file does not exist"
+}
+
+# Every SHA-256 a fixture README states must belong to a file beside it.
+lint_fixture_hashes() {
+	local readme hash sums
+	{
+		files 'testdata/*/README.md' | while IFS= read -r readme; do
+			sums=$(files "$(dirname "$readme")" | xargs -r -d '\n' sha256sum)
+			grep -oE '\b[0-9a-f]{64}\b' "$readme" | while IFS= read -r hash; do
+				grep -q "^$hash " <<<"$sums" || echo "$readme: $hash"
+			done
+		done
+		[ ! -f third_party/shokado/SHA256SUMS ] || sha256sum --quiet -c third_party/shokado/SHA256SUMS 2>&1
+	} | report fixture-hash "a pinned file changed, or its recorded hash is stale"
+}
+
+lint_all() {
+	lint_package_docs
+	lint_local_paths
+	lint_shader_sources
+	lint_device_identity
+	lint_weight_encoding
+	lint_model_paths
+	lint_doc_links
+	lint_fixture_hashes
+}
+
+self_test() {
+	local script tmp bad=0 output
+	script=$(realpath "$0")
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' RETURN
+	expect() { # RULE PATH CONTENT: the rule must fire on a tree holding only this file
+		rm -rf "$tmp/repo"
+		mkdir -p "$tmp/repo/scripts" "$tmp/repo/$(dirname "$2")"
+		git -C "$tmp/repo" init -q
+		cp "$script" "$tmp/repo/scripts/lint"
+		printf '%b' "$3" >"$tmp/repo/$2"
+		[ "$1" != package-doc ] || printf 'package a\n' >"$tmp/repo/$(dirname "$2")/second.odin"
+		if output=$("$tmp/repo/scripts/lint" 2>&1); then output="${output}(passed)"; fi
+		if [ "$1" = none ] && [ "$output" = "(passed)" ] || grep -q "^lint: $1:" <<<"$output"; then echo "ok   $1 $2"
+		else echo "FAIL $1 $2: $output"; bad=1; fi
+	}
+	expect none src/a/a.odin 'package a\n'
+	expect package-doc src/a/a.odin 'package a\n'
+	expect package-doc src/a/doc.odin 'package a\n'
+	expect local-path scripts/run 'DIR=${HOME:-}/Models/x\n'
+	expect local-path README.md 'see /home/someone/notes\n'
+	expect shader-source shaders/kernels/a.comp 'void main() {}\n'
+	expect device-identity src/vk/a.odin 'package vk\nx := ctx.caps.vendor_id == 0x1002\n'
+	expect weight-encoding src/model/a.odin 'package model\nf :: proc() { quant.quantize_row_q8_0(a, b) }\n'
+	expect model-path src/model/a_test.odin 'package model\np := os.get_env("TERNSHIFT_MODEL_DIR", a)\n'
+	expect doc-link README.md '[a](docs/gone.md)\n'
+	expect doc-link src/a/a.odin 'package a\n// see docs/gone.md\n'
+	expect fixture-hash testdata/x/README.md "$(printf 'a%.0s' {1..64})\n"
+	[ "$bad" = 0 ] && echo "self-test passed"
+	return "$bad"
+}
+
+case "${1:-}" in
+-h | --help) usage; exit 0 ;;
+--self-test) self_test; exit $? ;;
+"") ;;
+*) echo "lint: unknown option $1" >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/.." || exit 2
+lint_all
+exit "$failed"

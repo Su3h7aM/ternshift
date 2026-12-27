@@ -133,7 +133,7 @@ test_qwen4_spec_decode_matrix :: proc(t: ^testing.T) {
 	}
 	defer tokenizer.destroy(&tok)
 
-	notes, notes_err := os.read_entire_file("docs/qwen4_mtp_spec.md", context.allocator)
+	notes, notes_err := os.read_entire_file("testdata/ab/prompt-gsq-8192.txt", context.allocator)
 	if !testing.expectf(t, notes_err == nil, "read context fixture: %v", notes_err) {
 		return
 	}

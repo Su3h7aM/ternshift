@@ -93,7 +93,7 @@ select_changed() {
 	from=$(git merge-base "$base" HEAD) || { echo "test: cannot compare with '$base'" >&2; exit 2; }
 	while IFS= read -r file; do
 		case "$file" in
-		*.md | docs/* | LICENSE | .gitignore) ;;
+		*.md | docs/* | .github/* | LICENSE | .gitignore) ;;
 		src/*_test.odin) selected[$(dirname "$file")]=1 ;;
 		src/*) sources+=("$(dirname "$file")") ;;
 		# The compiler tests build the shader sources; vk embeds the result.
@@ -190,6 +190,9 @@ if [ "$models" = 1 ]; then
 		echo "test --models: set TERNSHIFT_MODEL_DIR to the directory holding the model trees" >&2
 		exit 2
 	fi
+	# shellcheck source=lib/machine-lock.sh
+	. scripts/lib/machine-lock.sh
+	machine_lock "test --models"
 	flags="$flags -define:TERNSHIFT_MODEL_TESTS=true"
 fi
 # vk and model spend most of their time in CPU reference code, so full runs optimize them.

@@ -7,7 +7,7 @@ import "core:testing"
 import "ir"
 import "link"
 
-// End-to-end regression suite for the six FEATURE_REQUESTS.md improvements:
+// End-to-end regression suite for the features this port adds to upstream Bento:
 // Bento source -> SBC -> link -> SPIR-V, validated with spirv-val and
 // inspected with spirv-dis.
 

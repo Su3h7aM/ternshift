@@ -4,7 +4,7 @@
 //
 // Matrix weights
 // LFM3 and Qwen4 select CPU and Vulkan kernels per matrix using its stored
-// GGUF dtype. The 31 matrix dtypes share the block layouts in `tensor`.
+// GGUF dtype. The matrix dtypes share the block layouts in `tensor`.
 // Each row must contain whole blocks. Qwen4 auxiliary tensors retain their
 // own dtype requirements.
 //
@@ -155,9 +155,4 @@
 // Loading and state construction allocate once. `sample`, the loss helpers and
 // the state cache helpers allocate nothing, so a decode step can run with an
 // allocator that refuses to allocate at all.
-//
-// Dependencies
-// The package imports only `src/gguf` and `src/tensor`. Kernels, tokenization and
-// device work stay in their own packages, so this one can grow without coupling
-// the loader to an execution backend.
 package model

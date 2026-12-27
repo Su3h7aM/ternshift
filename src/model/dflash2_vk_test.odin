@@ -1,8 +1,6 @@
 package model
 
 import "core:fmt"
-import "core:os"
-import "core:strings"
 import "core:testing"
 import gguf "../gguf"
 import modeldir "../modeldir"
@@ -73,45 +71,7 @@ test_lfm3_dflash2_governor_runs_the_fastest_size :: proc(t: ^testing.T) {
 
 @(private)
 dflash2_find_draft_model :: proc() -> string {
-	if !modeldir.ENABLED {
-		fmt.println("SKIPPED: LFM3-1.7B-DFlash2*.gguf: model tests are off; run `mise run test --models`")
-		return ""
-	}
-	root := os.get_env(modeldir.ENV, context.temp_allocator)
-	if root == "" {
-		fmt.printfln("SKIPPED: LFM3-1.7B-DFlash2*.gguf: set %s to the directory holding the model trees", modeldir.ENV)
-		return ""
-	}
-	if found := dflash2_scan_dir_for_gguf(root, 2); found != "" {
-		return found
-	}
-	fmt.printfln("SKIPPED: LFM3-1.7B-DFlash2*.gguf: not found under %s", modeldir.ENV)
-	return ""
-}
-
-@(private)
-dflash2_scan_dir_for_gguf :: proc(dir: string, depth: int) -> string {
-	entries, err := os.read_all_directory_by_path(dir, context.temp_allocator)
-	if err != nil {
-		return ""
-	}
-	for entry in entries {
-		if entry.type == .Regular &&
-		   strings.has_prefix(entry.name, "LFM3-1.7B-DFlash2") &&
-		   strings.has_suffix(entry.name, ".gguf") {
-			return fmt.aprintf("%s/%s", dir, entry.name, allocator = context.temp_allocator)
-		}
-	}
-	if depth > 0 {
-		for entry in entries {
-			if entry.type == .Directory {
-				if found := dflash2_scan_dir_for_gguf(entry.fullpath, depth - 1); found != "" {
-					return found
-				}
-			}
-		}
-	}
-	return ""
+	return modeldir.find("LFM3-1.7B-DFlash2", ".gguf", 2)
 }
 
 @(test)

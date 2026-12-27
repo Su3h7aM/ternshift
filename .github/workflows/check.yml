@@ -1,0 +1,20 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - run: scripts/lint --self-test
+      - run: mise run check
+      - run: scripts/ab --self-test
+      - run: scripts/eval --self-test
+      # Packages that need neither a GPU nor the shader toolchain.
+      - run: mise run test --no-gpu-check chat cpu decision gguf http mmproj quant sse tensor tokenizer

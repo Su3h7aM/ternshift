@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-#MISE description="Type check all packages with strict Odin vet and style gates"
+#MISE description="Repository lint, then type check every package with strict Odin vet and style gates"
 set -eu
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-	echo "usage: scripts/check   (odin check of src and every package, warnings are errors)"
+	echo "usage: scripts/check   (scripts/lint, then odin check of src and every package, warnings are errors)"
 	exit 0
 fi
 cd "$(dirname "$0")/.."
+scripts/lint
 flags="-vet -vet-cast -vet-using-param -vet-using-stmt -strict-style -vet-tabs -disallow-do -warnings-as-errors"
 # shellcheck disable=SC2086
 odin check src $flags
-for package in src/http src/http/client src/sse src/chat src/decision src/mmproj src/gguf src/quant src/tokenizer src/tensor src/cpu src/vk src/model src/modeldir src/shokado src/shokado/ir src/shokado/sbc src/shokado/bento src/shokado/link src/shokado/spirv src/shokado/cli; do
+find src -mindepth 2 -name '*.odin' -printf '%h\n' | sort -u | while IFS= read -r package; do
 	# shellcheck disable=SC2086
 	odin check "$package" $flags -no-entry-point
 done

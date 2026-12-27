@@ -38,7 +38,7 @@ LFM3_Conv_State :: struct {
 // LFM3_Scratch is every activation one decode step needs, sized for the model
 // and reused in place. A step therefore allocates nothing.
 //
-// Vector widths follow `lfm3_spec.md`: `attn_gate` has one scalar per query
+// `attn_gate` has one scalar per query
 // head, `bcx` holds the three ShortConv projections (B, C and x), `conv_out`
 // holds the convolved channels. `conv_weight` holds the tap-major kernel of
 // the current ShortConv layer. The FFN gate buffer also holds its SwiGLU result.

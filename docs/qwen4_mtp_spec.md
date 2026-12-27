@@ -118,7 +118,7 @@ The synthetic shader test exercises F32 routing and both activation and output s
 In the combined experiment, a prefill bucket already in a slab uses GEMM from six routed rows when all three projection pipelines support the shape. Smaller eligible buckets use grouped GEMV. Prefill promotions still upload before projection, and the nonresident offload tier keeps its 32-row minimum. Decode and verify keep their grouped selection rules. In a diagnostic run, `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_VERIFY=1` reports `grouped_rows` and `slab_iq_gemm_rows` for full prefill. Nonzero values show both paths ran, independently of offload. `TERNSHIFT_TEST_QWEN4_SPEC_PROFILE_SHADERS=1` reports grouped `qwen4_moe_batched_*` dispatches during speculative decode. Disable profiling for throughput measurements.
 
 ```bash
-dir="$HOME/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+dir="$TERNSHIFT_MODEL_DIR/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 export TERNSHIFT_TEST_QWEN4_SPEC_MODEL="$dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 export TERNSHIFT_TEST_QWEN4_SPEC_NGRAM="$dir/Qwen4-35B-A3B-ngram-Q8_0.gguf"
 export TERNSHIFT_NO_DISK_CACHE=1

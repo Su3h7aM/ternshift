@@ -34,7 +34,7 @@ import tensor "../tensor"
 import "../tokenizer"
 import "../vk"
 
-// LFM3_VK_PROMPT_C2 replicates the 24-token fixture from docs/baseline_metrics.md,
+// LFM3_VK_PROMPT_C2 replicates the 24-token fixture testdata/baselines/prompts/c2.txt,
 // the stable reference prompt (top-1 minus top-2 is 3.4).
 @(rodata)
 LFM3_VK_PROMPT_C2 := [24]u32 {

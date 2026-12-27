@@ -305,7 +305,7 @@ Kernels :: struct {
 }
 
 // forward_pass is the whole LFM3 graph for `len(tokens)` tokens: embedding,
-// 24 mixer/FFN blocks in the order of `lfm3_spec.md`, the final RMSNorm and the
+// 24 mixer/FFN blocks, the final RMSNorm and the
 // tied vocabulary projection.
 //
 // Every operation writes into a buffer of `rows` and reads another one, so the

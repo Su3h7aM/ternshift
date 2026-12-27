@@ -7,6 +7,7 @@ package modeldir
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 
 // ENV names the environment variable that holds the models root.
 ENV :: "TERNSHIFT_MODEL_DIR"
@@ -104,6 +105,43 @@ resolve_first :: proc(candidates: []string) -> string {
 		}
 	}
 	return resolve(candidates[0])
+}
+
+// find returns the first file under TERNSHIFT_MODEL_DIR, at most `depth`
+// directories down, whose name has this prefix and suffix. It returns "" after
+// one SKIPPED line, like `resolve`.
+find :: proc(prefix, suffix: string, depth: int) -> string {
+	if ENABLED {
+		if root := os.get_env(ENV, context.temp_allocator); root != "" {
+			if found := scan(root, prefix, suffix, depth); found != "" {
+				return found
+			}
+		}
+	}
+	return resolve(fmt.tprintf("%s*%s", prefix, suffix))
+}
+
+@(private)
+scan :: proc(dir, prefix, suffix: string, depth: int) -> string {
+	entries, err := os.read_all_directory_by_path(dir, context.temp_allocator)
+	if err != nil {
+		return ""
+	}
+	for entry in entries {
+		if entry.type == .Regular && strings.has_prefix(entry.name, prefix) && strings.has_suffix(entry.name, suffix) {
+			return join(dir, entry.name)
+		}
+	}
+	if depth > 0 {
+		for entry in entries {
+			if entry.type == .Directory {
+				if found := scan(entry.fullpath, prefix, suffix, depth-1); found != "" {
+					return found
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // inkling2_path resolves the Inkling-2-Mini GSQ-RCO IQ3_XXS trunk, or "" to skip.

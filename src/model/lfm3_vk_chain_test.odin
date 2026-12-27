@@ -17,7 +17,7 @@ import "core:testing"
 import modeldir "../modeldir"
 import vk "../vk"
 
-// Reference prompt fixture: the same 24 tokens as docs/baseline_metrics.md
+// Reference prompt fixture: the 24 tokens of testdata/baselines/prompts/c2.txt
 // (top-1 minus top-2 is 3.4), seeded the same way the executor benchmark does.
 @(rodata)
 CHAIN_PROMPT_TOKENS := [24]u32 {

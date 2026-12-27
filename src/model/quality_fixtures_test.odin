@@ -6,8 +6,7 @@ import "core:strings"
 import "core:testing"
 
 // Quality fixtures are llama.cpp reference artifacts: saved logits, prompt token
-// ids, the perplexity corpus and the logits summary. docs/baseline_metrics.md
-// records which number each one pins down.
+// ids, the perplexity corpus and the logits summary.
 //
 // The large artifacts (0.5 to 1 MiB of saved logits per fixture) never live in
 // git. They are read from a cache directory resolved in this order:

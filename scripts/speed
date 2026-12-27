@@ -60,6 +60,10 @@ find_first() { # NAME_PATTERN... -> first match under TERNSHIFT_MODEL_DIR
 : "${QWEN:=$(find_first 'Qwen4-35B-A3B-*Q3_K_XXS-00001-of-*.gguf' 'Qwen4-35B-A3B-*-00001-of-*.gguf')}"
 : "${NGRAM:=$(find_first 'Qwen4-35B-A3B-ngram-BF16.gguf' 'Qwen4-35B-A3B-ngram-*.gguf')}"
 
+# shellcheck source=lib/machine-lock.sh
+. "$AB_LIB/machine-lock.sh"
+machine_lock speed
+
 SCRATCH=
 if [ -z "$OUT" ]; then SCRATCH=$(mktemp -d); OUT=$SCRATCH; fi
 mkdir -p "$OUT"

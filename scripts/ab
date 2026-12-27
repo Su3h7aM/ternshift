@@ -307,6 +307,9 @@ fi
 [ -z "$AB_NGRAM" ] || [ -f "$AB_NGRAM" ] || { echo "ab: ngram companion not found: $AB_NGRAM" >&2; exit 2; }
 command -v jq >/dev/null || { echo "ab: jq is required" >&2; exit 2; }
 "$AB_LIB/gpu-health.sh" || exit 1
+# shellcheck source=lib/machine-lock.sh
+. "$AB_LIB/machine-lock.sh"
+machine_lock ab
 
 if [ -z "$AB_OUT" ]; then
 	AB_OUT=${XDG_CACHE_HOME:-$HOME/.cache}/ternshift/ab/$(date -u +%Y%m%dT%H%M%SZ)

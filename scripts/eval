@@ -298,6 +298,9 @@ workdir=$(mktemp -d "${TMPDIR:-/tmp}/ternshift-eval-XXXXXX")
 trap 'rm -rf "$workdir"' EXIT
 
 # datasets: ENEM is downloaded at a pinned revision and verified; POSCOMP ships in testdata/eval
+# shellcheck source=lib/machine-lock.sh
+. "$LIB/machine-lock.sh"
+machine_lock eval
 mkdir -p "$DATA_DIR/enem/$ENEM_REVISION"
 enem_paths=()
 while IFS=: read -r name sha; do
