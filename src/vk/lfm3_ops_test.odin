@@ -103,9 +103,36 @@ LFM3_RMS_EPS :: f32(1.0e-5)
 // Harness
 // ---------------------------------------------------------------------------
 
+// The context that the running test shares between its cases. Opening a device per
+// case cost more than all the kernels and their CPU references together.
+@(private = "file", thread_local)
+lfm3_shared: ^Compute_Context
+
+// lfm3_share_context opens one context for every case of the calling test.
+@(private = "file", deferred_none = lfm3_unshare_context)
+lfm3_share_context :: proc() {
+	ctx := new(Compute_Context)
+	if vk_init(ctx) != .None {
+		// Each case reports the missing device itself.
+		free(ctx)
+		return
+	}
+	lfm3_shared = ctx
+}
+
+@(private = "file")
+lfm3_unshare_context :: proc() {
+	if lfm3_shared != nil {
+		vk_destroy(lfm3_shared)
+		free(lfm3_shared)
+		lfm3_shared = nil
+	}
+}
+
 @(private)
 Lfm3_Gpu :: struct {
-	ctx:      Compute_Context,
+	ctx:      ^Compute_Context,
+	owned:    bool,
 	shader:   Shader_Bytecode,
 	pipeline: Compute_Pipeline,
 	set:      vulkan.DescriptorSet,
@@ -113,9 +140,14 @@ Lfm3_Gpu :: struct {
 
 @(private)
 lfm3_gpu_destroy :: proc(gpu: ^Lfm3_Gpu) {
-	destroy_compute_pipeline(&gpu.ctx, &gpu.pipeline)
+	destroy_compute_pipeline(gpu.ctx, &gpu.pipeline)
 	destroy_shader(&gpu.shader)
-	vk_destroy(&gpu.ctx)
+	if gpu.owned {
+		vk_destroy(gpu.ctx)
+		free(gpu.ctx)
+	} else {
+		vulkan.ResetDescriptorPool(gpu.ctx.device, gpu.ctx.descriptor_pool, {})
+	}
 }
 
 @(private)
@@ -125,23 +157,29 @@ lfm3_gpu_begin :: proc(
 	bindings: int,
 	push_size: u32,
 ) -> (gpu: Lfm3_Gpu, ok: bool) {
-	if err := vk_init(&gpu.ctx); err != .None {
-		fmt.printfln("skipping GPU test: %s", vk_error_string(err))
-		return gpu, false
+	gpu.ctx = lfm3_shared
+	if gpu.ctx == nil {
+		gpu.ctx = new(Compute_Context)
+		gpu.owned = true
+		if err := vk_init(gpu.ctx); err != .None {
+			fmt.printfln("skipping GPU test: %s", vk_error_string(err))
+			free(gpu.ctx)
+			return {}, false
+		}
 	}
-	shader, shader_err := load_shader(shader_name, ctx = &gpu.ctx)
+	shader, shader_err := load_shader(shader_name, ctx = gpu.ctx)
 	if shader_err != .None {
 		fmt.printfln(
 			"skipping GPU test: %s; run `mise run shaders` first",
 			vk_error_string(shader_err),
 		)
-		vk_destroy(&gpu.ctx)
+		lfm3_gpu_destroy(&gpu)
 		return gpu, false
 	}
 	gpu.shader = shader
 
 	pipeline, pipeline_err := create_compute_pipeline(
-		&gpu.ctx,
+		gpu.ctx,
 		gpu.shader,
 		bindings,
 		push_size,
@@ -153,7 +191,7 @@ lfm3_gpu_begin :: proc(
 	}
 	gpu.pipeline = pipeline
 
-	set, set_err := allocate_descriptor_set(&gpu.ctx, &gpu.pipeline)
+	set, set_err := allocate_descriptor_set(gpu.ctx, &gpu.pipeline)
 	if set_err != .None {
 		testing.expectf(t, false, "%s: %s", shader_name, vk_error_string(set_err))
 		lfm3_gpu_destroy(&gpu)
@@ -246,7 +284,7 @@ lfm3_dispatch :: proc(
 	push_size: u32,
 	groups_x, groups_y, groups_z: u32,
 ) -> bool {
-	return lfm3_dispatch_pipeline(t, &gpu.ctx, &gpu.pipeline, gpu.set, buffers, push, push_size, groups_x, groups_y, groups_z)
+	return lfm3_dispatch_pipeline(t, gpu.ctx, &gpu.pipeline, gpu.set, buffers, push, push_size, groups_x, groups_y, groups_z)
 }
 
 // lfm3_dispatch_pipeline records, submits and waits for one dispatch of `pipeline`.
@@ -478,28 +516,28 @@ lfm3_run_rms_norm :: proc(
 		}
 	}
 
-	buffer_x, x_ok := lfm3_upload_f32(t, &gpu.ctx, x)
+	buffer_x, x_ok := lfm3_upload_f32(t, gpu.ctx, x)
 	if !x_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_x)
-	buffer_residual, residual_ok := lfm3_upload_f32(t, &gpu.ctx, residual)
+	defer destroy_buffer(gpu.ctx, &buffer_x)
+	buffer_residual, residual_ok := lfm3_upload_f32(t, gpu.ctx, residual)
 	if !residual_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_residual)
-	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, weight)
+	defer destroy_buffer(gpu.ctx, &buffer_residual)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, gpu.ctx, weight)
 	if !weight_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_weight)
+	defer destroy_buffer(gpu.ctx, &buffer_weight)
 	zeros := make([]f32, count)
 	defer delete(zeros)
-	buffer_y, y_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	buffer_y, y_ok := lfm3_upload_f32(t, gpu.ctx, zeros)
 	if !y_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_y)
+	defer destroy_buffer(gpu.ctx, &buffer_y)
 
 	params := Lfm3_RMS_Norm_Params {
 		n              = u32(n),
@@ -521,7 +559,7 @@ lfm3_run_rms_norm :: proc(
 		return
 	}
 
-	y_got, y_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_y, count)
+	y_got, y_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_y, count)
 	if !y_got_ok {
 		return
 	}
@@ -529,7 +567,7 @@ lfm3_run_rms_norm :: proc(
 	lfm3_expect_close(t, y_got, y_reference, 1e-4, "rms_norm y")
 
 	if write_residual != 0 {
-		x_got, x_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_x, count)
+		x_got, x_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_x, count)
 		if !x_got_ok {
 			return
 		}
@@ -540,6 +578,7 @@ lfm3_run_rms_norm :: proc(
 
 @(test)
 lfm3_rms_norm_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_rms_norm(t, 1, LFM3_N_EMBD, 0, 0, 0x1001)
 	lfm3_run_rms_norm(t, 5, LFM3_N_EMBD, 0, 0, 0x1002)
 	lfm3_run_rms_norm(t, 5, LFM3_N_EMBD, 1, 0, 0x1003)
@@ -628,50 +667,50 @@ lfm3_run_qk_rope_kv :: proc(
 		copy(v_want[slot*kv_dim:][:kv_dim], v[token*kv_dim:][:kv_dim])
 	}
 
-	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, q)
+	buffer_q, q_ok := lfm3_upload_f32(t, gpu.ctx, q)
 	if !q_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_q)
-	buffer_k, k_ok := lfm3_upload_f32(t, &gpu.ctx, k)
+	defer destroy_buffer(gpu.ctx, &buffer_q)
+	buffer_k, k_ok := lfm3_upload_f32(t, gpu.ctx, k)
 	if !k_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_k)
-	buffer_v, v_ok := lfm3_upload_f32(t, &gpu.ctx, v)
+	defer destroy_buffer(gpu.ctx, &buffer_k)
+	buffer_v, v_ok := lfm3_upload_f32(t, gpu.ctx, v)
 	if !v_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_v)
-	buffer_q_norm, q_norm_ok := lfm3_upload_f32(t, &gpu.ctx, q_norm)
+	defer destroy_buffer(gpu.ctx, &buffer_v)
+	buffer_q_norm, q_norm_ok := lfm3_upload_f32(t, gpu.ctx, q_norm)
 	if !q_norm_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_q_norm)
-	buffer_k_norm, k_norm_ok := lfm3_upload_f32(t, &gpu.ctx, k_norm)
+	defer destroy_buffer(gpu.ctx, &buffer_q_norm)
+	buffer_k_norm, k_norm_ok := lfm3_upload_f32(t, gpu.ctx, k_norm)
 	if !k_norm_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_k_norm)
-	buffer_factors, factors_ok := lfm3_upload_f32(t, &gpu.ctx, factors)
+	defer destroy_buffer(gpu.ctx, &buffer_k_norm)
+	buffer_factors, factors_ok := lfm3_upload_f32(t, gpu.ctx, factors)
 	if !factors_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_factors)
+	defer destroy_buffer(gpu.ctx, &buffer_factors)
 	k_cache := make([]u8, max_seq*quant.kv_device_row_bytes(key_type, kv_dim))
 	defer delete(k_cache)
 	v_cache := make([]u8, max_seq*quant.kv_device_row_bytes(value_type, kv_dim))
 	defer delete(v_cache)
-	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, k_cache)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, gpu.ctx, k_cache)
 	if !k_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
-	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, v_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, gpu.ctx, v_cache)
 	if !v_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_v_cache)
 
 	params := Lfm3_QK_Params {
 		n_tokens     = u32(n_tokens),
@@ -710,19 +749,19 @@ lfm3_run_qk_rope_kv :: proc(
 		return
 	}
 
-	q_got, q_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_q, len(q))
+	q_got, q_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_q, len(q))
 	if !q_got_ok {
 		return
 	}
 	defer delete(q_got)
 	lfm3_expect_close(t, q_got, q_reference, 1e-4, "qk norm+rope q")
 
-	k_cache_got, k_got_ok := lfm3_download_raw(t, &gpu.ctx, &buffer_k_cache, len(k_cache))
+	k_cache_got, k_got_ok := lfm3_download_raw(t, gpu.ctx, &buffer_k_cache, len(k_cache))
 	if !k_got_ok {
 		return
 	}
 	defer delete(k_cache_got)
-	v_cache_got, v_got_ok := lfm3_download_raw(t, &gpu.ctx, &buffer_v_cache, len(v_cache))
+	v_cache_got, v_got_ok := lfm3_download_raw(t, gpu.ctx, &buffer_v_cache, len(v_cache))
 	if !v_got_ok {
 		return
 	}
@@ -733,6 +772,7 @@ lfm3_run_qk_rope_kv :: proc(
 
 @(test)
 lfm3_qk_norm_rope_kv_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_qk_rope_kv(t, 1, 300, 1, .F32, .F32, 0x2001)
 	lfm3_run_qk_rope_kv(t, 5, 300, 1, .F32, .F32, 0x2002)
 	lfm3_run_qk_rope_kv(t, 5, 300, 0, .F32, .F32, 0x2003)
@@ -745,6 +785,7 @@ lfm3_qk_norm_rope_kv_matches_cpu :: proc(t: ^testing.T) {
 // Every KV cache type, alone, mixed between K and V, and wrapping a ring.
 @(test)
 lfm3_qk_norm_rope_kv_types_match_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	for dtype in quant.KV_Cache_Type {
 		if dtype == .Auto {
 			continue
@@ -898,40 +939,40 @@ lfm3_run_attention :: proc(
 	c := lfm3_attn_case_make(n_tokens, start_pos, swa_window, has_gate, key_type, value_type, seed, head_dim, n_head, n_head_kv)
 	defer lfm3_attn_case_destroy(&c)
 
-	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, c.q)
+	buffer_q, q_ok := lfm3_upload_f32(t, gpu.ctx, c.q)
 	if !q_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_q)
+	defer destroy_buffer(gpu.ctx, &buffer_q)
 	out_host := make([]f32, len(c.reference))
 	defer delete(out_host)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, out_host)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, out_host)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
-	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.k_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_out)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, gpu.ctx, c.k_cache)
 	if !k_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
-	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.v_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, gpu.ctx, c.v_cache)
 	if !v_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
-	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, c.gate)
+	defer destroy_buffer(gpu.ctx, &buffer_v_cache)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, gpu.ctx, c.gate)
 	if !gate_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_gate)
+	defer destroy_buffer(gpu.ctx, &buffer_gate)
 
 	dummy_vals := [1]f32{0}
-	buffer_dummy, dummy_ok := lfm3_upload_f32(t, &gpu.ctx, dummy_vals[:])
+	buffer_dummy, dummy_ok := lfm3_upload_f32(t, gpu.ctx, dummy_vals[:])
 	if !dummy_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_dummy)
+	defer destroy_buffer(gpu.ctx, &buffer_dummy)
 
 	params := Lfm3_Attn_Params {
 		n_tokens     = u32(n_tokens),
@@ -955,7 +996,7 @@ lfm3_run_attention :: proc(
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, len(c.reference))
+	out_got, out_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, len(c.reference))
 	if !out_got_ok {
 		return
 	}
@@ -972,6 +1013,7 @@ lfm3_run_attention :: proc(
 
 @(test)
 lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	// Decode: one query token against a full 256-key sliding window.
 	lfm3_run_attention(t, 1, 300, 256, 0, .F32, .F32, 0x3001)
 	// Prefill: five query tokens, sliding window and the attention gate.
@@ -989,6 +1031,7 @@ lfm3_gqa_attention_matches_cpu :: proc(t: ^testing.T) {
 // wrapped SWA ring, and the paired-head path of long full-attention decode.
 @(test)
 lfm3_gqa_attention_types_match_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	for dtype in quant.KV_Cache_Type {
 		if dtype == .Auto {
 			continue
@@ -1006,6 +1049,7 @@ lfm3_gqa_attention_types_match_cpu :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_prefill_decode_fallback_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_attention(t, 37, 47, 0, 1, .F16, .F16, 0x3101)
 	lfm3_run_attention(t, 37, 47, 17, 1, .F16, .F16, 0x3102)
 	lfm3_run_attention(t, 37, 47, 17, 0, .F32, .F32, 0x3103)
@@ -1016,6 +1060,7 @@ lfm3_prefill_decode_fallback_matches_cpu :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	shaders := [?]string{"attn_gqa_prefill_values.spv", "attn_gqa_prefill_dim128.spv"}
 	for shader in shaders {
 		lfm3_run_attention(t, 37, 47, 0, 1, .F16, .F16, 0x3101, shader)
@@ -1040,6 +1085,7 @@ lfm3_prefill_value_prefetch_matches_cpu :: proc(t: ^testing.T) {
 // a wrapped SWA ring.
 @(test)
 lfm3_prefill_types_match_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	shader :: "attn_gqa_prefill_typed.spv"
 	for dtype in quant.KV_Cache_Type {
 		if dtype == .Auto {
@@ -1082,49 +1128,49 @@ lfm3_run_attention_split :: proc(
 		fmt.printfln("skipping split attention test: subgroup size %d", gpu.ctx.caps.subgroup_size)
 		return
 	}
-	merge, merge_ok := qwen4_pipeline_create(t, &gpu.ctx, "attn_gqa_merge.spv", 6, push_size)
+	merge, merge_ok := qwen4_pipeline_create(t, gpu.ctx, "attn_gqa_merge.spv", 6, push_size)
 	if !merge_ok {
 		return
 	}
-	defer qwen4_pipeline_destroy(&gpu.ctx, &merge)
+	defer qwen4_pipeline_destroy(gpu.ctx, &merge)
 
 	c := lfm3_attn_case_make(rows, start_pos, swa_window, 1, key_type, value_type, seed, LFM3_HEAD_DIM)
 	defer lfm3_attn_case_destroy(&c)
 
-	buffer_q, q_ok := lfm3_upload_f32(t, &gpu.ctx, c.q)
+	buffer_q, q_ok := lfm3_upload_f32(t, gpu.ctx, c.q)
 	if !q_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_q)
+	defer destroy_buffer(gpu.ctx, &buffer_q)
 	out_host := make([]f32, len(c.reference))
 	defer delete(out_host)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, out_host)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, out_host)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
-	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.k_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_out)
+	buffer_k_cache, k_cache_ok := lfm3_upload_raw(t, gpu.ctx, c.k_cache)
 	if !k_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_k_cache)
-	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, &gpu.ctx, c.v_cache)
+	defer destroy_buffer(gpu.ctx, &buffer_k_cache)
+	buffer_v_cache, v_cache_ok := lfm3_upload_raw(t, gpu.ctx, c.v_cache)
 	if !v_cache_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_v_cache)
-	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, c.gate)
+	defer destroy_buffer(gpu.ctx, &buffer_v_cache)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, gpu.ctx, c.gate)
 	if !gate_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_gate)
+	defer destroy_buffer(gpu.ctx, &buffer_gate)
 	partials := make([]f32, rows*LFM3_N_HEAD*splits*(LFM3_HEAD_DIM+2))
 	defer delete(partials)
-	buffer_partials, partials_ok := lfm3_upload_f32(t, &gpu.ctx, partials)
+	buffer_partials, partials_ok := lfm3_upload_f32(t, gpu.ctx, partials)
 	if !partials_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_partials)
+	defer destroy_buffer(gpu.ctx, &buffer_partials)
 
 	params := Lfm3_Attn_Params {
 		n_head_kv    = LFM3_N_HEAD_KV,
@@ -1145,11 +1191,11 @@ lfm3_run_attention_split :: proc(
 	if !lfm3_dispatch(t, &gpu, split_buffers, &params, push_size, LFM3_N_HEAD_KV, u32(splits), u32(rows)) {
 		return
 	}
-	if !lfm3_dispatch_pipeline(t, &gpu.ctx, &merge.pipeline, merge.set, merge_buffers, &params, push_size, LFM3_N_HEAD, 8, u32(rows)) {
+	if !lfm3_dispatch_pipeline(t, gpu.ctx, &merge.pipeline, merge.set, merge_buffers, &params, push_size, LFM3_N_HEAD, 8, u32(rows)) {
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, len(c.reference))
+	out_got, out_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, len(c.reference))
 	if !out_got_ok {
 		return
 	}
@@ -1165,6 +1211,7 @@ lfm3_run_attention_split :: proc(
 // and for a verify window, with mixed K and V types and a wrapped ring.
 @(test)
 lfm3_split_attention_types_match_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_attention_split(t, 1, 2047, 0, 32, .F16, .F16, 0x3401)
 	lfm3_run_attention_split(t, 3, 1541, 256, 16, .F16, .F16, 0x3402)
 	for dtype in quant.KV_Cache_Type {
@@ -1185,6 +1232,7 @@ lfm3_split_attention_types_match_cpu :: proc(t: ^testing.T) {
 // decode row, verify rows and a wrapped SWA ring.
 @(test)
 lfm3_split_attention_q8_0_matches_typed :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	Case :: struct {
 		rows, start_pos, swa_window, splits: int,
 		seed:                                u32,
@@ -1267,28 +1315,28 @@ lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 		l_cache,
 	)
 
-	buffer_bcx, bcx_ok := lfm3_upload_f32(t, &gpu.ctx, bcx)
+	buffer_bcx, bcx_ok := lfm3_upload_f32(t, gpu.ctx, bcx)
 	if !bcx_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_bcx)
-	buffer_state, state_ok := lfm3_upload_f32(t, &gpu.ctx, state)
+	defer destroy_buffer(gpu.ctx, &buffer_bcx)
+	buffer_state, state_ok := lfm3_upload_f32(t, gpu.ctx, state)
 	if !state_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_state)
-	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, tap_major)
+	defer destroy_buffer(gpu.ctx, &buffer_state)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, gpu.ctx, tap_major)
 	if !weight_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_weight)
+	defer destroy_buffer(gpu.ctx, &buffer_weight)
 	zeros := make([]f32, n_tokens*d_inner)
 	defer delete(zeros)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, zeros)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	defer destroy_buffer(gpu.ctx, &buffer_out)
 
 	params := Lfm3_Shortconv_Params {
 		n_tokens = u32(n_tokens),
@@ -1311,7 +1359,7 @@ lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 
 	out_got, out_got_ok := lfm3_download_f32(
 		t,
-		&gpu.ctx,
+		gpu.ctx,
 		&buffer_out,
 		n_tokens*d_inner,
 	)
@@ -1323,7 +1371,7 @@ lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 
 	state_got, state_got_ok := lfm3_download_f32(
 		t,
-		&gpu.ctx,
+		gpu.ctx,
 		&buffer_state,
 		len(state),
 	)
@@ -1336,12 +1384,14 @@ lfm3_run_shortconv :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 
 @(test)
 lfm3_shortconv_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_shortconv(t, 1, 0x4001)
 	lfm3_run_shortconv(t, 5, 0x4002)
 }
 
 @(test)
 lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	gpu, ok := lfm3_gpu_begin(
 		t,
 		SHORTCONV_TREE_SHADER,
@@ -1353,12 +1403,12 @@ lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
 	}
 	defer lfm3_gpu_destroy(&gpu)
 
-	commit_pipe, commit_err := create_shortconv_commit_pipeline(&gpu.ctx)
+	commit_pipe, commit_err := create_shortconv_commit_pipeline(gpu.ctx)
 	if commit_err != .None {
 		testing.expectf(t, false, "create_shortconv_commit_pipeline failed: %v", commit_err)
 		return
 	}
-	defer destroy_compute_pipeline(&gpu.ctx, &commit_pipe)
+	defer destroy_compute_pipeline(gpu.ctx, &commit_pipe)
 
 	d_inner :: 128
 	l_cache :: 5
@@ -1383,33 +1433,33 @@ lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
 	defer delete(bcx)
 	lfm3_fill_random(bcx, 0x5103)
 
-	buffer_bcx, bcx_ok := lfm3_upload_f32(t, &gpu.ctx, bcx)
+	buffer_bcx, bcx_ok := lfm3_upload_f32(t, gpu.ctx, bcx)
 	if !bcx_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_bcx)
-	buffer_weight, weight_ok := lfm3_upload_f32(t, &gpu.ctx, tap_major)
+	defer destroy_buffer(gpu.ctx, &buffer_bcx)
+	buffer_weight, weight_ok := lfm3_upload_f32(t, gpu.ctx, tap_major)
 	if !weight_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_weight)
-	buffer_state, state_ok := lfm3_upload_f32(t, &gpu.ctx, init_state)
+	defer destroy_buffer(gpu.ctx, &buffer_weight)
+	buffer_state, state_ok := lfm3_upload_f32(t, gpu.ctx, init_state)
 	if !state_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_state)
+	defer destroy_buffer(gpu.ctx, &buffer_state)
 	zeros := make([]f32, n_tokens*d_inner)
 	defer delete(zeros)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, zeros)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
-	buffer_parents, parents_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(parents[:]))
+	defer destroy_buffer(gpu.ctx, &buffer_out)
+	buffer_parents, parents_ok := lfm3_upload_raw(t, gpu.ctx, slice.to_bytes(parents[:]))
 	if !parents_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_parents)
+	defer destroy_buffer(gpu.ctx, &buffer_parents)
 
 	tree_params := Shortconv_Tree_Params {
 		n_tokens = u32(n_tokens),
@@ -1429,14 +1479,14 @@ lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, n_tokens*d_inner)
+	out_got, out_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, n_tokens*d_inner)
 	if !out_got_ok {
 		return
 	}
 	defer delete(out_got)
 
 	// Verify conv_state was not mutated by shortconv_tree.
-	state_after_tree, state_after_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_state, len(init_state))
+	state_after_tree, state_after_ok := lfm3_download_f32(t, gpu.ctx, &buffer_state, len(init_state))
 	if !state_after_ok {
 		return
 	}
@@ -1483,24 +1533,24 @@ lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
 		}
 		cpu.shortconv_prefill(commit_state_ref, tap_major, path_bcx[:len(path)*3*d_inner], path_out[:len(path)*d_inner], len(path), d_inner, l_cache)
 
-		path_gpu, path_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(path))
+		path_gpu, path_ok := lfm3_upload_raw(t, gpu.ctx, slice.to_bytes(path))
 		if !path_ok {
 			return
 		}
-		commit_set, set_err := allocate_descriptor_set(&gpu.ctx, &commit_pipe)
+		commit_set, set_err := allocate_descriptor_set(gpu.ctx, &commit_pipe)
 		if set_err != .None {
-			destroy_buffer(&gpu.ctx, &path_gpu)
+			destroy_buffer(gpu.ctx, &path_gpu)
 			testing.expectf(t, false, "allocate_descriptor_set failed: %v", set_err)
 			return
 		}
-		if upd_err := update_descriptor_buffers(&gpu.ctx, commit_set, []^Buffer{&buffer_bcx, &buffer_state, &path_gpu}); upd_err != .None {
-			destroy_buffer(&gpu.ctx, &path_gpu)
+		if upd_err := update_descriptor_buffers(gpu.ctx, commit_set, []^Buffer{&buffer_bcx, &buffer_state, &path_gpu}); upd_err != .None {
+			destroy_buffer(gpu.ctx, &path_gpu)
 			testing.expectf(t, false, "update_descriptor_buffers failed: %v", upd_err)
 			return
 		}
-		cmd, cmd_err := cmd_begin(&gpu.ctx)
+		cmd, cmd_err := cmd_begin(gpu.ctx)
 		if cmd_err != .None {
-			destroy_buffer(&gpu.ctx, &path_gpu)
+			destroy_buffer(gpu.ctx, &path_gpu)
 			testing.expectf(t, false, "cmd_begin failed: %v", cmd_err)
 			return
 		}
@@ -1516,13 +1566,13 @@ lfm3_shortconv_tree_and_commit_match_sequential :: proc(t: ^testing.T) {
 		cmd_dispatch(&cmd, u32((d_inner+63)/64), 1, 1)
 		cmd_barrier_host_read(&cmd)
 		submit_err := cmd_end_and_submit(&cmd)
-		destroy_buffer(&gpu.ctx, &path_gpu)
+		destroy_buffer(gpu.ctx, &path_gpu)
 		if submit_err != .None {
 			testing.expectf(t, false, "shortconv_commit submit failed: %v", submit_err)
 			return
 		}
 
-		state_got, got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_state, len(init_state))
+		state_got, got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_state, len(init_state))
 		if !got_ok {
 			return
 		}
@@ -1559,23 +1609,23 @@ lfm3_run_swiglu :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 	defer delete(out_reference)
 	cpu.swiglu(out_reference, gate, up)
 
-	buffer_gate, gate_ok := lfm3_upload_f32(t, &gpu.ctx, gate)
+	buffer_gate, gate_ok := lfm3_upload_f32(t, gpu.ctx, gate)
 	if !gate_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_gate)
-	buffer_up, up_ok := lfm3_upload_f32(t, &gpu.ctx, up)
+	defer destroy_buffer(gpu.ctx, &buffer_gate)
+	buffer_up, up_ok := lfm3_upload_f32(t, gpu.ctx, up)
 	if !up_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_up)
+	defer destroy_buffer(gpu.ctx, &buffer_up)
 	zeros := make([]f32, count)
 	defer delete(zeros)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, zeros)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	defer destroy_buffer(gpu.ctx, &buffer_out)
 
 	params := Lfm3_Count_Params{count = u32(count)}
 	dispatching := lfm3_dispatch(
@@ -1592,7 +1642,7 @@ lfm3_run_swiglu :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, count)
+	out_got, out_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, count)
 	if !out_got_ok {
 		return
 	}
@@ -1602,6 +1652,7 @@ lfm3_run_swiglu :: proc(t: ^testing.T, n_tokens: int, seed: u32) {
 
 @(test)
 lfm3_swiglu_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_swiglu(t, 1, 0x5001)
 	lfm3_run_swiglu(t, 5, 0x5002)
 }
@@ -1633,22 +1684,22 @@ lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
 	defer delete(expected)
 	cpu.vec_add(expected, a, b)
 
-	buffer_a, a_ok := lfm3_upload_f32(t, &gpu.ctx, a)
+	buffer_a, a_ok := lfm3_upload_f32(t, gpu.ctx, a)
 	if !a_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_a)
-	buffer_b, b_ok := lfm3_upload_f32(t, &gpu.ctx, b)
+	defer destroy_buffer(gpu.ctx, &buffer_a)
+	buffer_b, b_ok := lfm3_upload_f32(t, gpu.ctx, b)
 	if !b_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_b)
+	defer destroy_buffer(gpu.ctx, &buffer_b)
 	buffer_out := buffer_a
 	out_ok := true
 	if alias_a == 0 {
 		zeros := make([]f32, count)
 		defer delete(zeros)
-		buffer_out, out_ok = lfm3_upload_f32(t, &gpu.ctx, zeros)
+		buffer_out, out_ok = lfm3_upload_f32(t, gpu.ctx, zeros)
 	}
 	if !out_ok {
 		return
@@ -1656,7 +1707,7 @@ lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
 	defer {
 		// The alias case shares buffer_a, which is destroyed by its own defer.
 		if alias_a == 0 {
-			destroy_buffer(&gpu.ctx, &buffer_out)
+			destroy_buffer(gpu.ctx, &buffer_out)
 		}
 	}
 
@@ -1676,7 +1727,7 @@ lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
 		return
 	}
 
-	out_got, out_got_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, count)
+	out_got, out_got_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, count)
 	if !out_got_ok {
 		return
 	}
@@ -1687,6 +1738,7 @@ lfm3_run_vec_add :: proc(t: ^testing.T, count: int, alias_a: u32, seed: u32) {
 
 @(test)
 lfm3_vec_add_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_vec_add(t, LFM3_N_EMBD, 0, 0x6001)
 	lfm3_run_vec_add(t, LFM3_N_EMBD, 1, 0x6002)
 	lfm3_run_vec_add(t, 5*LFM3_N_FF, 0, 0x6003)
@@ -1759,29 +1811,29 @@ lfm3_run_embed_q6_k :: proc(
 
 	buffer_blocks, blocks_ok := lfm3_upload_raw(
 		t,
-		&gpu.ctx,
+		gpu.ctx,
 		slice.to_bytes(blocks),
 	)
 	if !blocks_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_blocks)
+	defer destroy_buffer(gpu.ctx, &buffer_blocks)
 	buffer_ids, ids_ok := lfm3_upload_raw(
 		t,
-		&gpu.ctx,
+		gpu.ctx,
 		slice.to_bytes(token_ids),
 	)
 	if !ids_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_ids)
+	defer destroy_buffer(gpu.ctx, &buffer_ids)
 	zeros := make([]f32, len(expected))
 	defer delete(zeros)
-	buffer_out, out_ok := lfm3_upload_f32(t, &gpu.ctx, zeros)
+	buffer_out, out_ok := lfm3_upload_f32(t, gpu.ctx, zeros)
 	if !out_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &buffer_out)
+	defer destroy_buffer(gpu.ctx, &buffer_out)
 
 	params := Lfm3_Embed_Params {
 		n_tokens = u32(n_tokens),
@@ -1803,7 +1855,7 @@ lfm3_run_embed_q6_k :: proc(
 
 	out_got, out_got_ok := lfm3_download_f32(
 		t,
-		&gpu.ctx,
+		gpu.ctx,
 		&buffer_out,
 		len(expected),
 	)
@@ -1815,41 +1867,42 @@ lfm3_run_embed_q6_k :: proc(
 
 	indirect := "gather_q6_k_indirect.spv"
 	indirect_params := [4]u32{LFM3_N_EMBD, 2, 1, 0}
-	pipeline, pipeline_ok := qwen4_pipeline_create(t, &gpu.ctx, indirect, 4, size_of(indirect_params))
+	pipeline, pipeline_ok := qwen4_pipeline_create(t, gpu.ctx, indirect, 4, size_of(indirect_params))
 	if !pipeline_ok {
 		return
 	}
-	defer qwen4_pipeline_destroy(&gpu.ctx, &pipeline)
+	defer qwen4_pipeline_destroy(gpu.ctx, &pipeline)
 	candidates := [2][2]u32{{1, u32(vocab)}, {2, token_ids[0]}}
-	partials, partials_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(candidates[:]))
+	partials, partials_ok := lfm3_upload_raw(t, gpu.ctx, slice.to_bytes(candidates[:]))
 	if !partials_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &partials)
+	defer destroy_buffer(gpu.ctx, &partials)
 	slots := [2]u32{u32(vocab), u32(vocab)}
-	tokens, tokens_ok := lfm3_upload_raw(t, &gpu.ctx, slice.to_bytes(slots[:]))
+	tokens, tokens_ok := lfm3_upload_raw(t, gpu.ctx, slice.to_bytes(slots[:]))
 	if !tokens_ok {
 		return
 	}
-	defer destroy_buffer(&gpu.ctx, &tokens)
-	if !testing.expect_value(t, upload_bytes(&gpu.ctx, &buffer_out, slice.to_bytes(zeros)), Vk_Error.None) ||
-	   !qwen4_dispatch_single(t, &gpu.ctx, &pipeline, {&buffer_blocks, &partials, &buffer_out, &tokens},
+	defer destroy_buffer(gpu.ctx, &tokens)
+	if !testing.expect_value(t, upload_bytes(gpu.ctx, &buffer_out, slice.to_bytes(zeros)), Vk_Error.None) ||
+	   !qwen4_dispatch_single(t, gpu.ctx, &pipeline, {&buffer_blocks, &partials, &buffer_out, &tokens},
 		&indirect_params, size_of(indirect_params), u32(blocks_per_row)) {
 		return
 	}
-	indirect_row, indirect_ok := lfm3_download_f32(t, &gpu.ctx, &buffer_out, LFM3_N_EMBD)
+	indirect_row, indirect_ok := lfm3_download_f32(t, gpu.ctx, &buffer_out, LFM3_N_EMBD)
 	if !indirect_ok {
 		return
 	}
 	defer delete(indirect_row)
 	testing.expect(t, slice.equal(slice.to_bytes(indirect_row), slice.to_bytes(out_got[:LFM3_N_EMBD])))
-	if testing.expect_value(t, download_bytes(&gpu.ctx, &tokens, slice.to_bytes(slots[:])), Vk_Error.None) {
+	if testing.expect_value(t, download_bytes(gpu.ctx, &tokens, slice.to_bytes(slots[:])), Vk_Error.None) {
 		testing.expect_value(t, slots, [2]u32{u32(vocab), token_ids[0]})
 	}
 }
 
 @(test)
 lfm3_embed_q6_k_matches_cpu :: proc(t: ^testing.T) {
+	lfm3_share_context()
 	lfm3_run_embed_q6_k(t, 1, 128, 0x7001)
 	lfm3_run_embed_q6_k(t, 5, 128, 0x7002)
 }

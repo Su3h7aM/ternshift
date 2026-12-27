@@ -17,7 +17,7 @@ import "core:fmt"
 import "core:testing"
 import modeldir "../modeldir"
 
-// spec_test_init prepares an executor and a spec state against the Q4_K_S
+// spec_test_init prepares an executor and a spec state against the pinned
 // reference file. False means "skipped", never "failed": the executor init
 // prints its own skip reason.
 @(private)
@@ -28,11 +28,11 @@ spec_test_init :: proc(
 	max_seq: int = 1024,
 	disable_gate := false,
 ) -> bool {
-	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
-	if lfm3_vk_q4_k_s_path == "" {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return false
 	}
-	if !vk_test_executor_init(t, ex, lfm3_vk_q4_k_s_path, max_seq, 512, false) {
+	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, 512, false) {
 		return false
 	}
 	err := lfm3_vk_spec_init(spec, ex, 4096, 4, disable_gate = disable_gate)

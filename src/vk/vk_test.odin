@@ -442,6 +442,7 @@ vulkan_requires_core_api_1_2 :: proc(t: ^testing.T) {
 
 @(test)
 device_extension_lookup_reads_past_128_entries :: proc(t: ^testing.T) {
+	test_exclusive()
 	enumerate := vulkan.EnumerateDeviceExtensionProperties
 	defer vulkan.EnumerateDeviceExtensionProperties = enumerate
 	vulkan.EnumerateDeviceExtensionProperties = proc "system" (
@@ -465,6 +466,7 @@ device_extension_lookup_reads_past_128_entries :: proc(t: ^testing.T) {
 
 @(test)
 reusable_submission_retains_timeout_and_handles_device_loss :: proc(t: ^testing.T) {
+	test_exclusive()
 	wait_for_fences := vulkan.WaitForFences
 	queue_submit_fn := vulkan.QueueSubmit
 	defer vulkan.WaitForFences = wait_for_fences
@@ -542,6 +544,7 @@ compute_family_prefers_timestamps_then_universal :: proc(t: ^testing.T) {
 
 @(test)
 timeline_timeout_stops_borrowed_and_owner_submissions :: proc(t: ^testing.T) {
+	test_exclusive()
 	wait_semaphores := vulkan.WaitSemaphores
 	defer vulkan.WaitSemaphores = wait_semaphores
 	vulkan.WaitSemaphores = proc "system" (
@@ -563,6 +566,7 @@ timeline_timeout_stops_borrowed_and_owner_submissions :: proc(t: ^testing.T) {
 
 @(test)
 queued_work_waits_for_both_fences_under_one_deadline :: proc(t: ^testing.T) {
+	test_exclusive()
 	create_fence := vulkan.CreateFence
 	destroy_fence := vulkan.DestroyFence
 	queue_submit_fn := vulkan.QueueSubmit
@@ -605,6 +609,7 @@ queued_work_waits_for_both_fences_under_one_deadline :: proc(t: ^testing.T) {
 
 @(test)
 transfer_retirement_poll_failure_stops_owner_and_borrower :: proc(t: ^testing.T) {
+	test_exclusive()
 	get_counter := vulkan.GetSemaphoreCounterValue
 	defer vulkan.GetSemaphoreCounterValue = get_counter
 	vulkan.GetSemaphoreCounterValue = proc "system" (_: vulkan.Device, _: vulkan.Semaphore, _: ^u64) -> vulkan.Result {
@@ -625,6 +630,7 @@ transfer_retirement_poll_failure_stops_owner_and_borrower :: proc(t: ^testing.T)
 
 @(test)
 submission_sample_accumulates_only_gpu_timestamps :: proc(t: ^testing.T) {
+	test_exclusive()
 	query_results := vulkan.GetQueryPoolResults
 	defer vulkan.GetQueryPoolResults = query_results
 	vulkan.GetQueryPoolResults = proc "system" (
@@ -921,6 +927,7 @@ build_pipeline_once :: proc(t: ^testing.T, ctx: ^Compute_Context, spirv: []u32) 
 
 @(test)
 pipeline_cache_persists_and_is_not_rewritten_when_unchanged :: proc(t: ^testing.T) {
+	test_exclusive()
 	shader, shader_ok := load_test_shader()
 	if !shader_ok {
 		return
@@ -981,6 +988,7 @@ pipeline_cache_persists_and_is_not_rewritten_when_unchanged :: proc(t: ^testing.
 
 @(test)
 disabled_disk_cache_writes_nothing :: proc(t: ^testing.T) {
+	test_exclusive()
 	shader, shader_ok := load_test_shader()
 	if !shader_ok {
 		return
@@ -1015,6 +1023,7 @@ disabled_disk_cache_writes_nothing :: proc(t: ^testing.T) {
 
 @(test)
 corrupt_pipeline_cache_is_replaced_after_a_build :: proc(t: ^testing.T) {
+	test_exclusive()
 	shader, shader_ok := load_test_shader()
 	if !shader_ok {
 		return

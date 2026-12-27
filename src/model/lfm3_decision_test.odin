@@ -161,7 +161,7 @@ decision_test_goldens :: proc(t: ^testing.T, tok: ^tokenizer.Tokenizer, cfg: ^LF
 
 @(test)
 lfm3_decision_golden :: proc(t: ^testing.T) {
-	path := modeldir.d1_path()
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}
@@ -209,7 +209,7 @@ lfm3_decision_golden :: proc(t: ^testing.T) {
 
 @(test)
 lfm3_decision_typed_golden :: proc(t: ^testing.T) {
-	path := modeldir.d1_path()
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}

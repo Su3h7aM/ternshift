@@ -468,6 +468,7 @@ shader_device_supported_checks_limits_and_variable_pointers :: proc(t: ^testing.
 
 @(test)
 load_shader_validates_precompiled_fallback_and_retries_portable :: proc(t: ^testing.T) {
+	test_exclusive()
 	home, ok := make_cache_home(t)
 	if !ok {
 		return

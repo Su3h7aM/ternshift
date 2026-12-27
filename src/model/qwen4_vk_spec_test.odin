@@ -29,7 +29,6 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
-import modeldir "../modeldir"
 import "core:time"
 
 @(test)
@@ -876,13 +875,8 @@ test_qwen4_vk_spec_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_spec_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		testing.expectf(t, false, "full spec test model %s not found: set TERNSHIFT_MODEL_DIR", QWEN4_FULL_MODEL_REL)
-		return
-	}
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -1298,12 +1292,8 @@ test_qwen4_vk_prefill_verify_profiles_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_batch_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		return
-	}
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)

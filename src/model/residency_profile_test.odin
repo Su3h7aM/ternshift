@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:testing"
+import "../vk"
 
 // profile_test_dir returns a fresh scratch directory under $TMPDIR (or /tmp).
 @(private = "file")
@@ -177,6 +178,7 @@ residency_profile_load_rejects_bad_files :: proc(t: ^testing.T) {
 
 @(test)
 residency_profile_regenerates_rejected_mixed_heat :: proc(t: ^testing.T) {
+	vk.test_exclusive()
 	dir := profile_test_dir(t, "mixed-heat")
 	defer os.remove_all(dir)
 	old_cache, had_cache := os.lookup_env("XDG_CACHE_HOME", context.temp_allocator)

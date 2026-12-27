@@ -123,6 +123,8 @@ Gpu_Memory_Budget :: struct {
 // Not thread-safe: a context and everything created from it belong to the thread
 // that created it.
 Compute_Context :: struct {
+	// Holds the guard of test_guard.odin. Only test builds use it.
+	test_guarded:                bool,
 	library:                     dynlib.Library,
 	instance:                    vulkan.Instance,
 	physical_device:             vulkan.PhysicalDevice,
@@ -295,6 +297,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		return .Loader_Unavailable
 	}
 	ctx.library = library
+	test_guard_enter()
+	ctx.test_guarded = true
 
 	get_instance_proc_addr, found := dynlib.symbol_address(library, "vkGetInstanceProcAddr")
 	if !found {
@@ -355,6 +359,11 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	if ctx == nil {
 		return .None
+	}
+	guarded := ctx.test_guarded
+	ctx.test_guarded = false
+	defer if guarded {
+		test_guard_leave()
 	}
 	if ctx.trace_file != nil {
 		_ = os.flush(ctx.trace_file)

@@ -32,7 +32,7 @@ Inkling2_Real :: struct {
 inkling2_real_open :: proc(t: ^testing.T, real: ^Inkling2_Real, path := "") -> bool {
 	path := path
 	if path == "" {
-		path = modeldir.inkling2_path()
+		path = modeldir.path(.Inkling2)
 	}
 	if path == "" {
 		return false
@@ -109,7 +109,7 @@ inkling2_real_load_and_tokenize :: proc(t: ^testing.T) {
 
 @(test)
 inkling2_real_dspark_load :: proc(t: ^testing.T) {
-	draft_path := modeldir.inkling2_dspark_path()
+	draft_path := modeldir.path(.Inkling2_DSpark)
 	if draft_path == "" {
 		return
 	}
@@ -170,7 +170,7 @@ inkling2_real_vk_cpu_parity :: proc(t: ^testing.T) {
 // and dense formats differ, so it runs the same CPU checks and Vulkan parity.
 @(test)
 inkling2_real_iq2_s_vk_cpu_parity :: proc(t: ^testing.T) {
-	path := modeldir.inkling2_iq2_s_path()
+	path := modeldir.path(.Inkling2_IQ2_S)
 	if path == "" {
 		return
 	}

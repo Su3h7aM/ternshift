@@ -48,8 +48,8 @@ test_vk_submit_guard_lfm3_audio_paths :: proc(t: ^testing.T) {
 	if !#config(TERNSHIFT_MODEL_TESTS, false) {
 		return
 	}
-	model_path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	model_path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if model_path == "" || mmproj_path == "" {
 		fmt.println("skipping test_vk_submit_guard_lfm3_audio_paths: LFM3-Audio paths not configured")
 		return
@@ -170,8 +170,8 @@ test_vk_submit_guard_d1_and_vit_paths :: proc(t: ^testing.T) {
 	if !#config(TERNSHIFT_MODEL_TESTS, false) {
 		return
 	}
-	d1_path := modeldir.d1_path()
-	mmproj_path := modeldir.d1_mmproj_path()
+	d1_path := modeldir.path(.D1)
+	mmproj_path := modeldir.path(.D1_Mmproj)
 	if d1_path == "" || mmproj_path == "" {
 		fmt.println("skipping test_vk_submit_guard_d1_and_vit_paths: d1 paths not configured")
 		return

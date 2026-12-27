@@ -58,6 +58,7 @@ test_submit_budget_avoids_single_row_when_rows_fit :: proc(t: ^testing.T) {
 
 @(test)
 test_fence_timeout_preserves_pending_submission :: proc(t: ^testing.T) {
+	test_exclusive()
 	wait_for_fences := vulkan.WaitForFences
 	defer vulkan.WaitForFences = wait_for_fences
 	vulkan.WaitForFences = proc "system" (
@@ -118,6 +119,7 @@ test_submit_budget_bounded_slices_do_not_pin_at_floor :: proc(t: ^testing.T) {
 
 @(test)
 test_fail_fast_blocks_recording_and_submit_after_timeout_or_device_loss :: proc(t: ^testing.T) {
+	test_exclusive()
 	wait_for_fences := vulkan.WaitForFences
 	queue_submit_fn := vulkan.QueueSubmit
 	alloc_cmd := vulkan.AllocateCommandBuffers
@@ -240,6 +242,7 @@ captured_submit: Captured_Submit
 
 @(test)
 test_queue_submit_batch_merges_or_falls_back_transfer_wait :: proc(t: ^testing.T) {
+	test_exclusive()
 	saved_submit := vulkan.QueueSubmit
 	defer vulkan.QueueSubmit = saved_submit
 
@@ -384,6 +387,7 @@ host_reset_counters: Host_Reset_Counters
 
 @(test)
 test_host_query_reset_and_dispatch_counter_cap :: proc(t: ^testing.T) {
+	test_exclusive()
 	saved_host_reset := vulkan.ResetQueryPool
 	saved_cmd_reset := vulkan.CmdResetQueryPool
 	saved_ts := vulkan.CmdWriteTimestamp

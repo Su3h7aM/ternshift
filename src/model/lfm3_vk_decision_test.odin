@@ -117,7 +117,7 @@ test_lfm3_vk_decision_parity :: proc(t: ^testing.T) {
 // and reports the set's latency on both backends.
 @(test)
 test_lfm3_vk_decision_golden :: proc(t: ^testing.T) {
-	path := modeldir.d1_path()
+	path := modeldir.path(.D1)
 	if path == "" {
 		return
 	}
@@ -389,8 +389,8 @@ d1_image_body :: proc() -> string {
 test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
-	path := modeldir.d1_path()
-	mmproj_path := modeldir.d1_mmproj_path()
+	path := modeldir.path(.D1)
+	mmproj_path := modeldir.path(.D1_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}

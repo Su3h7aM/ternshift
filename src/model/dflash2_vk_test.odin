@@ -71,12 +71,12 @@ test_lfm3_dflash2_governor_runs_the_fastest_size :: proc(t: ^testing.T) {
 
 @(private)
 dflash2_find_draft_model :: proc() -> string {
-	return modeldir.find("LFM3-1.7B-DFlash2", ".gguf", 2)
+	return modeldir.path(.Lfm3_DFlash2)
 }
 
 @(test)
 test_lfm3_vk_dflash2_parity_and_sampling :: proc(t: ^testing.T) {
-	target_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
+	target_path := modeldir.path(.Lfm3)
 	if target_path == "" {
 		return
 	}

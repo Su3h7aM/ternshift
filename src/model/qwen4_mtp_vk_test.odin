@@ -568,12 +568,13 @@ qwen4_mtp_vk_test_close :: proc(model: ^Qwen4_Mtp_Vk_Test_Model) {
 @(private)
 qwen4_mtp_vk_test_model_path :: proc() -> string {
 	path := os.get_env("TERNSHIFT_TEST_QWEN4_MTP_MODEL", context.temp_allocator)
-	return path if path != "" else modeldir.resolve(QWEN4_FULL_MODEL_REL)
+	return path if path != "" else modeldir.path(.Qwen4)
 }
 
 @(private)
 qwen4_mtp_vk_test_ngram_path :: proc() -> string {
-	return os.get_env("TERNSHIFT_TEST_QWEN4_MTP_NGRAM", context.temp_allocator)
+	path := os.get_env("TERNSHIFT_TEST_QWEN4_MTP_NGRAM", context.temp_allocator)
+	return path if path != "" else modeldir.path(.Qwen4_Ngram)
 }
 
 @(private)

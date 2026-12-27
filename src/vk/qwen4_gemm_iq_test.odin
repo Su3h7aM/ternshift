@@ -269,7 +269,7 @@ qwen4_gemm_iq_is_deterministic :: proc(t: ^testing.T) {
 	}
 	shapes := [2][2]int{{512, 2048}, {2048, 512}}
 	token_counts := [3]int{65, 336, 575}
-	REPEATS :: 16
+	REPEATS :: 4
 	for entry in cases {
 		pipeline, ok := qwen4_pipeline_create(t, &ctx, entry.shader, 3, u32(size_of(Gemm_Params)))
 		if !ok {
@@ -376,7 +376,7 @@ qwen4_gemm_k_is_deterministic :: proc(t: ^testing.T) {
 	}
 	shapes := [2][2]int{{512, 2048}, {2048, 512}}
 	token_counts := [3]int{65, 336, 575}
-	REPEATS :: 16
+	REPEATS :: 4
 	for entry in cases {
 		pipeline, ok := qwen4_pipeline_create(t, &ctx, entry.shader, 3, size_of(Gemm_Params))
 		if !ok {

@@ -8,6 +8,8 @@ import "core:testing"
 // contents, on both the compute and the transfer queue.
 @(test)
 sparse_buffer_blocks_come_and_go :: proc(t: ^testing.T) {
+	// It compares the VRAM counter of the whole process.
+	test_exclusive()
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
 		fmt.printfln("skipping GPU test: %s", vk_error_string(err))

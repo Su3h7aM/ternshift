@@ -5,6 +5,7 @@ import "vendor:vulkan"
 
 @(test)
 transfer_stream_submit_retry :: proc(t: ^testing.T) {
+	test_exclusive()
 	reset, begin, end := vulkan.ResetCommandBuffer, vulkan.BeginCommandBuffer, vulkan.EndCommandBuffer
 	copy_buffer, submit, wait := vulkan.CmdCopyBuffer, vulkan.QueueSubmit, vulkan.WaitSemaphores
 	defer vulkan.ResetCommandBuffer, vulkan.BeginCommandBuffer, vulkan.EndCommandBuffer = reset, begin, end
@@ -68,6 +69,7 @@ transfer_stream_fault_preserves_pending_slot :: proc(t: ^testing.T) {
 
 @(test)
 transfer_stream_guards_deadlock_and_in_flight_slot :: proc(t: ^testing.T) {
+	test_exclusive()
 	ctx: Compute_Context
 	stream := Transfer_Stream{transfer_timeline = 1, compute_timeline = 2, slot_count = 2, slot_bytes = 4}
 	dst := Buffer{handle = 3, size = 4}

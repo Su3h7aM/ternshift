@@ -5,7 +5,7 @@
 #USAGE flag "--filter <text>" help="only tests whose name or file name contains this text"
 #USAGE flag "--list" help="print the selected packages and tests without running them"
 #USAGE flag "--asan" help="run under AddressSanitizer"
-#USAGE flag "--models" help="also run the integration tests that load real models (needs TERNSHIFT_MODEL_DIR); built with -o:speed"
+#USAGE flag "--models" help="also run the integration tests that load real models"
 #USAGE flag "--no-gpu-check" help="skip the GPU health preflight check (useful for CPU-only --filter runs)"
 #USAGE arg "[package]..." help="packages under src/ (http, vk, model, ...), or cli for src itself"
 set -euo pipefail
@@ -37,12 +37,11 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
   --list         print the selection and exit.
   --asan         run under AddressSanitizer (-debug -sanitize:address).
   --models       additionally run the integration tests that load real LFM3 and Qwen4 GGUFs
-                 on the GPU. Needs TERNSHIFT_MODEL_DIR. The suite is compiled with
-                 -o:speed -microarch:native (bounds checks stay on) because debug inference
-                 is far too slow; with --asan it stays -debug.
+                 on the GPU, one at a time. See `mise run models` for the files.
   --no-gpu-check skip the GPU health preflight check (also TERNSHIFT_SKIP_GPU_CHECK=1);
                  useful for CPU-only --filter runs in GPU packages.
-Tests run with ODIN_TEST_THREADS=1. Packages build and run in parallel (serially with
+Tests run on several threads, except with --models. A test that changes process state
+calls vk.test_exclusive(). Packages build and run in parallel (serially with
 --models); GPU packages always run one at a time. Logs: build/tests/.
 USAGE
 		exit 0
@@ -97,7 +96,7 @@ select_changed() {
 		src/*_test.odin) selected[$(dirname "$file")]=1 ;;
 		src/*) sources+=("$(dirname "$file")") ;;
 		# The compiler tests build the shader sources; vk embeds the result.
-		shaders/* | third_party/shokado/* | scripts/shaders | scripts/lib/shaders/*)
+		shaders/* | scripts/shaders | scripts/lib/shaders/*)
 			sources+=(src/vk)
 			for package in "${all_packages[@]}"; do
 				case "$package" in src/shokado*) selected[$package]=1 ;; esac
@@ -177,35 +176,21 @@ if ((list)); then
 fi
 echo "test: ${packages[*]}"
 
-flags="-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
+flags="-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:TERNSHIFT_RUNTIME_SHADERS=true"
 if [ "$asan" = 1 ]; then
 	flags="$flags -debug -sanitize:address"
-elif [ "$models" = 1 ]; then
-	flags="$flags -o:speed -microarch:native"
 else
 	flags="$flags -debug"
 fi
 if [ "$models" = 1 ]; then
-	if [ -z "${TERNSHIFT_MODEL_DIR:-}" ]; then
-		echo "test --models: set TERNSHIFT_MODEL_DIR to the directory holding the model trees" >&2
-		exit 2
-	fi
 	# shellcheck source=lib/machine-lock.sh
 	. scripts/lib/machine-lock.sh
 	machine_lock "test --models"
 	flags="$flags -define:TERNSHIFT_MODEL_TESTS=true"
 fi
-# vk and model spend most of their time in CPU reference code, so full runs optimize them.
-# -debug keeps ODIN_DEBUG and bounds checks stay on; thin LTO spreads code generation over
-# all cores and needs lld. A filtered run has few tests, so the faster debug build wins.
-heavy_flags=$flags
-if [ "$asan" = 0 ] && [ "$models" = 0 ] && [ -z "$filter" ]; then
-	if command -v ld.lld >/dev/null; then
-		heavy_flags="$flags -o:size -lto:thin"
-	else
-		echo "test: ld.lld not found; vk and model tests run unoptimized (slower)" >&2
-	fi
-fi
+# The CPU references need some optimization. -o:minimal keeps one module per package
+# file, so it compiles on all cores: seconds, where -o:size with LTO took a minute.
+if [ "$asan" = 0 ]; then flags="$flags -o:minimal -microarch:native"; fi
 
 # Only packages that reach src/vk embed shaders or use the GPU. They run one at a time:
 # some check GPU timings.
@@ -242,10 +227,11 @@ trap 'trap - INT TERM; kill 0' INT TERM
 
 # build_package PACKAGE [PREFIX]: PREFIX is a command that runs the compiler, such as nice.
 build_package() {
-	local package=$1 name=${1//\//_} package_flags=$flags
-	case "$package" in src/vk | src/model) package_flags=$heavy_flags ;; esac
+	local package=$1 name=${1//\//_} threads=$(($(nproc) / 2 > 1 ? $(nproc) / 2 : 1))
+	# A real model fills the memory of the card.
+	if [ "$models" = 1 ]; then threads=1; fi
 	# shellcheck disable=SC2086
-	${2:-} odin build "$package" -build-mode:test $package_flags ${names[$package]:+"-define:ODIN_TEST_NAMES=${names[$package]}"} \
+	${2:-} odin build "$package" -build-mode:test -define:ODIN_TEST_THREADS=$threads $flags ${names[$package]:+"-define:ODIN_TEST_NAMES=${names[$package]}"} \
 		-out:"$out/$name.bin" >"$out/$name.log" 2>&1
 }
 

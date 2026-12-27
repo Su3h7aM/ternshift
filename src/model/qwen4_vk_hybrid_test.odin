@@ -31,7 +31,6 @@ import "core:os"
 import "core:slice"
 import "core:sys/posix"
 import "core:testing"
-import modeldir "../modeldir"
 import "core:time"
 import "vendor:vulkan"
 import gguf "../gguf"
@@ -1861,12 +1860,8 @@ test_qwen4_vk_hybrid_argmax_matches_logits :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		return
-	}
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -1937,13 +1932,8 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		return
-	}
-
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -2014,8 +2004,8 @@ test_qwen4_vk_hybrid_full :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_profile_reset(&executor)
 
 	fixtures := [2]Qwen4_Full_Fixture {
-		{"c1", "qwen_hybrid_c1"},
-		{"c2", "qwen_hybrid_c2"},
+		{"c1", "qwen4_c1"},
+		{"c2", "qwen4_c2"},
 	}
 	reference_roots := [2]string{QWEN4_FULL_LOGITS_ROOT, QWEN4_FULL_CPU_REFERENCE_ROOT}
 	reference_labels := [2]string{"baseline", "cpu"}

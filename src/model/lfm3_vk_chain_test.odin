@@ -18,14 +18,14 @@ import modeldir "../modeldir"
 import vk "../vk"
 
 // Reference prompt fixture: the 24 tokens of testdata/baselines/prompts/c2.txt
-// (top-1 minus top-2 is 3.4), seeded the same way the executor benchmark does.
+// (top-1 minus top-2 is 0.45), seeded the same way the executor benchmark does.
 @(rodata)
 CHAIN_PROMPT_TOKENS := [24]u32 {
 	3162, 8474, 7946, 4673, 360, 1288, 316, 787, 316, 927, 229, 26,
 	3080, 8474, 7946, 21, 25, 17, 1510, 8474, 7946, 21, 26, 17,
 }
 
-// chain_test_init prepares an executor and a chain against the Q4_K_S
+// chain_test_init prepares an executor and a chain against the pinned
 // reference file. False means "skipped", never "failed": the executor init
 // prints its own skip reason.
 @(private)
@@ -36,11 +36,11 @@ chain_test_init :: proc(
 	max_seq: int = 64,
 	max_batch: int = LFM3_VK_GEMM_TILE,
 ) -> bool {
-	lfm3_vk_q4_k_s_path := modeldir.resolve(LFM3_VK_Q4_K_S_REL)
-	if lfm3_vk_q4_k_s_path == "" {
+	lfm3_path := modeldir.path(.Lfm3)
+	if lfm3_path == "" {
 		return false
 	}
-	if !vk_test_executor_init(t, ex, lfm3_vk_q4_k_s_path, max_seq, max_batch, false) {
+	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, max_batch, false) {
 		return false
 	}
 	err := lfm3_vk_chain_init(ex, chain)

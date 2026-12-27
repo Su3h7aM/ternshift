@@ -765,6 +765,7 @@ test_waited_count: int
 
 @(test)
 test_qwen4_vk_decode_graph_wait_drains_in_flight_stream_experts :: proc(t: ^testing.T) {
+	vk.test_exclusive()
 	layers: [1]Qwen4_Vk_Decode_Layer
 	layers[0].experts = {fence = 1, in_flight = true}
 	layers[0].stream_experts = {fence = 2, in_flight = true}

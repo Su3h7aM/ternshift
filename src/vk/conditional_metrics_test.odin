@@ -70,6 +70,7 @@ restore_recording :: proc(saved: Saved_Procs) {
 
 @(test)
 test_conditional_depth_tracks_begin_and_end :: proc(t: ^testing.T) {
+	test_exclusive()
 	saved := stub_recording()
 	defer restore_recording(saved)
 	predicate: Buffer
@@ -93,6 +94,7 @@ test_conditional_depth_tracks_begin_and_end :: proc(t: ^testing.T) {
 
 @(test)
 test_metrics_skip_timestamps_inside_conditional :: proc(t: ^testing.T) {
+	test_exclusive()
 	saved := stub_recording()
 	defer restore_recording(saved)
 	histogram: Latency_Histogram

@@ -33,8 +33,8 @@ test_weights_keep_gguf_dtype_lfm3_audio :: proc(t: ^testing.T) {
 	if !#config(TERNSHIFT_MODEL_TESTS, false) {
 		return
 	}
-	model_path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	model_path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if model_path == "" || mmproj_path == "" {
 		fmt.println("skipping test_weights_keep_gguf_dtype_lfm3_audio: paths not configured")
 		return
@@ -170,7 +170,7 @@ test_weights_keep_gguf_dtype_d1_vit :: proc(t: ^testing.T) {
 	if !#config(TERNSHIFT_MODEL_TESTS, false) {
 		return
 	}
-	mmproj_path := modeldir.d1_mmproj_path()
+	mmproj_path := modeldir.path(.D1_Mmproj)
 	if mmproj_path == "" {
 		fmt.println("skipping test_weights_keep_gguf_dtype_d1_vit: d1 mmproj path not configured")
 		return

@@ -12,7 +12,6 @@ import "core:os"
 import "core:slice"
 import "core:testing"
 import "vendor:vulkan"
-import modeldir "../modeldir"
 import "core:time"
 import gguf "../gguf"
 import cpu "../cpu"
@@ -2185,12 +2184,8 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 	if !qwen4_vk_hybrid_batch_full_enabled() {
 		return
 	}
-	qwen4_full_model_path := modeldir.resolve(QWEN4_FULL_MODEL_REL)
-	if qwen4_full_model_path == "" {
-		return
-	}
-	file, open_err := gguf.open(qwen4_full_model_path, .Auto)
-	if !testing.expectf(t, open_err == .None, "open %s: %v", qwen4_full_model_path, open_err) {
+	file := qwen4_test_open(t)
+	if file == nil {
 		return
 	}
 	defer gguf.close(file)
@@ -2235,7 +2230,7 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 	}
 	// c1/c2 parity: sequential M=1 reference per prompt (also warms the L1
 	// slabs), then the batched prefill against the llama.cpp artifacts.
-	fixtures := [2]Qwen4_Full_Fixture{{"c1", "qwen_hybrid_c1"}, {"c2", "qwen_hybrid_c2"}}
+	fixtures := [2]Qwen4_Full_Fixture{{"c1", "qwen4_c1"}, {"c2", "qwen4_c2"}}
 	for fixture in fixtures {
 		tokens_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, fixture.directory, QWEN4_FULL_REFERENCE_STEM)
 		tokens, tokens_ok := qwen4_read_i32_file(tokens_path)
@@ -2289,7 +2284,7 @@ test_qwen4_vk_hybrid_batch_full :: proc(t: ^testing.T) {
 		delete(tokens)
 	}
 	qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
-	c2_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, "qwen_hybrid_c2", QWEN4_FULL_REFERENCE_STEM)
+	c2_path := fmt.tprintf("%s/%s/%s-tokens.bin", QWEN4_FULL_LOGITS_ROOT, "qwen4_c2", QWEN4_FULL_REFERENCE_STEM)
 	c2_tokens, c2_ok := qwen4_read_i32_file(c2_path)
 	if !testing.expectf(t, c2_ok, "c2 tokens for verify/benchmarks") {
 		return

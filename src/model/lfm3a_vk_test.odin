@@ -21,7 +21,7 @@ Lfm3a_Vk_Fixture :: struct {
 
 @(private = "file")
 lfm3a_vk_fixture_open :: proc(t: ^testing.T, f: ^Lfm3a_Vk_Fixture) -> bool {
-	path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" {
 		return false
 	}
@@ -232,8 +232,8 @@ test_lfm3a_vk_codec_stream_matches_batch :: proc(t: ^testing.T) {
 // only the F16 encoder KV cache rounding between them.
 @(test)
 test_lfm3a_vk_encoder_matches_cpu :: proc(t: ^testing.T) {
-	path := modeldir.lfm3_audio_path()
-	mmproj_path := modeldir.lfm3_audio_mmproj_path()
+	path := modeldir.path(.Lfm3_Audio)
+	mmproj_path := modeldir.path(.Lfm3_Audio_Mmproj)
 	if path == "" || mmproj_path == "" {
 		return
 	}
