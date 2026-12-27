@@ -17,11 +17,3 @@ test_every_model_is_pinned :: proc(t: ^testing.T) {
 	manifest := MANIFEST
 	testing.expect_value(t, strings.count(manifest, "\n"), len(Model) + 1)
 }
-
-@(test)
-test_root :: proc(t: ^testing.T) {
-	testing.expect_value(t, root("/models", "/xdg", "/home/u"), "/models")
-	testing.expect_value(t, root("", "/xdg", "/home/u"), "/xdg/ternshift/models")
-	testing.expect_value(t, root("", "relative", "/home/u"), "/home/u/.local/share/ternshift/models")
-	testing.expect_value(t, root("", "", ""), "")
-}

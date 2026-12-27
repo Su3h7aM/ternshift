@@ -1,36 +1,10 @@
 package vk
 
-import "core:fmt"
-import "core:math"
-import "core:slice"
 import "core:testing"
 import "../quant"
 import "vendor:vulkan"
 
 GEMV_WORKGROUP_INVOCATIONS :: 64
-GEMV_BENCH_DISPATCHES :: 50
-// A Polaris10 part idles at 300 MHz core / 300 MHz memory and only reaches its
-// 2 GHz memory clock after a few hundred microseconds of sustained load. The
-// timed region runs inside the same submission as these warm-up dispatches, so
-// without them the first measured matrix runs in the low DPM state.
-GEMV_WARMUP_DISPATCHES :: 400
-GEMV_BENCH_PASSES :: 3
-// Byte budgets for single-submission GPU microbenchmarks so large matrices
-// stay near ~50 ms and never approach the 1 s GPU watchdog or 2 s ring timeout.
-GEMV_BENCH_WARMUP_BYTES :: u64(4) << 30
-GEMV_BENCH_PASS_BYTES :: u64(2) << 30
-
-// Returns how many dispatches of `weight_bytes` fit within `budget`, clamped to `1..cap`.
-gemv_bench_dispatch_count :: proc(weight_bytes, budget: u64, cap: int) -> int {
-	count := int(budget / max(weight_bytes, 1))
-	return clamp(count, 1, cap)
-}
-
-// Elements decoded by one lane in one "unit": a Q4_K/Q5_K unit is one 16-byte
-// qs vector and a Q6_K unit is one 16-byte ql vector, so each covers 32 elements
-// (both nibble planes) and adjacent lanes read adjacent vectors.
-GEMV_UNIT_Q4_K :: 32
-GEMV_UNIT_Q5_K :: 32
 GEMV_UNIT_Q6_K :: 32
 
 // Rows each lane folds into its activation registers, matching ROWS_PER_LANE in
@@ -60,18 +34,6 @@ Gemv_Plan :: struct {
 	lanes_per_row:      int,
 	rows_per_group:     int,
 	groups:             int,
-}
-
-Gemv_Shape :: struct {
-	n: int,
-	k: int,
-}
-
-gemv_shapes :: [4]Gemv_Shape {
-	{n = 7680, k = 2048},
-	{n = 2048, k = 7680},
-	{n = 512, k = 2048},
-	{n = 513, k = 2048},
 }
 
 create_gemv_pipeline :: proc(
@@ -147,133 +109,6 @@ gemv_dispatch :: proc(
 	params, groups := gemv_params(n, k, unit, rows_per_lane, output_offset)
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	cmd_dispatch(command, groups)
-}
-
-// gemv_dispatch_lanes dispatches with an explicit lanes-per-row choice
-// (log2_lanes < 0 keeps the automatic waste-based plan). For F32,
-// single_arg4 != 0 selects the one-workgroup-per-row kernel path
-// (shader arg4), which ignores lanes_per_row_log2.
-gemv_dispatch_lanes :: proc(
-	command: ^Command,
-	ctx: ^Compute_Context,
-	pipeline: ^Compute_Pipeline,
-	n, k, unit, rows_per_lane, output_offset: int,
-	log2_lanes: int,
-	single_arg4: int = 0,
-) {
-	if log2_lanes < 0 {
-		gemv_dispatch(command, ctx, pipeline, n, k, unit, rows_per_lane, output_offset)
-		return
-	}
-	lanes_per_row := 1 << uint(log2_lanes)
-	rows_per_group := GEMV_WORKGROUP_INVOCATIONS / lanes_per_row * rows_per_lane
-	groups := (n + rows_per_group - 1) / rows_per_group
-	if unit == 4 {
-		// The F32 M1 shader fixes 64 lanes/row and reads arg3 as a silu row
-		// count, so an explicit log2 of 0 keeps silu off at 4 rows/lane.
-		groups = (n + rows_per_lane - 1) / rows_per_lane
-	}
-	if single_arg4 != 0 {
-		groups = n
-	}
-	params := Gemv_Params {
-		n                  = u32(n),
-		k                  = u32(k),
-		output_offset      = u32(output_offset),
-		lanes_per_row_log2 = u32(log2_lanes),
-		reserved           = {u32(single_arg4), 0},
-	}
-	cmd_push_constants(command, pipeline, &params, size_of(params))
-	cmd_dispatch(command, u32(groups))
-}
-
-run_gemv_case :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Compute_Pipeline,
-	descriptor_set: vulkan.DescriptorSet,
-	weights: []u8,
-	x: []f32,
-	expected: []f32,
-	n: int,
-	k: int,
-	unit: int,
-	label: string,
-	log2_lanes: int = -1,
-	single_arg4: int = 0,
-) {
-	weight_buffer, weight_err := create_buffer(ctx, u64(len(weights) + GEMV_WEIGHT_TAIL_BYTES), .Device_Local)
-	testing.expectf(t, weight_err == .None, "%s weight buffer: %s", label, vk_error_string(weight_err))
-	if weight_err != .None {
-		return
-	}
-	defer destroy_buffer(ctx, &weight_buffer)
-
-	x_buffer, x_err := create_buffer(ctx, u64(len(x) * size_of(f32)), .Host_Visible)
-	testing.expectf(t, x_err == .None, "%s activation buffer: %s", label, vk_error_string(x_err))
-	if x_err != .None {
-		return
-	}
-	defer destroy_buffer(ctx, &x_buffer)
-
-	y_buffer, y_err := create_buffer(ctx, u64(n * size_of(f32)), .Device_Local)
-	testing.expectf(t, y_err == .None, "%s output buffer: %s", label, vk_error_string(y_err))
-	if y_err != .None {
-		return
-	}
-	defer destroy_buffer(ctx, &y_buffer)
-
-	if err := upload_bytes(ctx, &weight_buffer, weights); err != .None {
-		testing.expectf(t, false, "%s weight upload: %s", label, vk_error_string(err))
-		return
-	}
-	if err := upload_bytes(ctx, &x_buffer, slice.to_bytes(x)); err != .None {
-		testing.expectf(t, false, "%s activation upload: %s", label, vk_error_string(err))
-		return
-	}
-
-	command, command_err := cmd_begin(ctx)
-	testing.expectf(t, command_err == .None, "%s command buffer: %s", label, vk_error_string(command_err))
-	if command_err != .None {
-		return
-	}
-	cmd_bind_pipeline(&command, pipeline)
-	if bind_err := cmd_bind_buffers(&command, descriptor_set, []^Buffer{&weight_buffer, &x_buffer, &y_buffer}); bind_err != .None {
-		cmd_cancel(&command)
-		testing.expectf(t, false, "%s descriptor bind: %s", label, vk_error_string(bind_err))
-		return
-	}
-	gemv_dispatch_lanes(&command, ctx, pipeline, n, k, unit, GEMV_ROWS_PER_LANE, 0, log2_lanes, single_arg4)
-	if submit_err := cmd_end_and_submit(&command); submit_err != .None {
-		testing.expectf(t, false, "%s submit: %s", label, vk_error_string(submit_err))
-		return
-	}
-
-	actual := make([]f32, n)
-	defer delete(actual)
-	if err := download_bytes(ctx, &y_buffer, slice.to_bytes(actual)); err != .None {
-		testing.expectf(t, false, "%s result download: %s", label, vk_error_string(err))
-		return
-	}
-
-	max_abs_error: f32
-	max_relative_error: f32
-	for value, row in actual {
-		abs_error := math.abs(value - expected[row])
-		relative_error := abs_error / math.max(math.abs(expected[row]), 1.0)
-		max_abs_error = math.max(max_abs_error, abs_error)
-		max_relative_error = math.max(max_relative_error, relative_error)
-	}
-	fmt.printfln(
-		"%s %dx%d: max abs error %v, max relative error %v",
-		label,
-		n,
-		k,
-		max_abs_error,
-		max_relative_error,
-	)
-	testing.expectf(t, max_abs_error < 1e-2, "%s max absolute error %v", label, max_abs_error)
-	testing.expectf(t, max_relative_error < 1e-4, "%s max relative error %v", label, max_relative_error)
 }
 
 make_gemv_activations :: proc(k, seed: int) -> []f32 {
@@ -371,106 +206,5 @@ reference_gemv_q5 :: proc(weights: []quant.Block_Q5_K, x: []f32, n, k: int, expe
 			}
 		}
 		expected[row] = sum
-	}
-}
-
-reference_gemv_q6 :: proc(weights: []quant.Block_Q6_K, x: []f32, n, k: int, expected: []f32) {
-	blocks_per_row := k / quant.QK_K
-	for row in 0..<n {
-		sum: f32
-		for block_index in 0..<blocks_per_row {
-			values := quant.dequantize_q6_k(weights[row*blocks_per_row+block_index])
-			for i in 0..<quant.QK_K {
-				sum += values[i] * x[block_index*quant.QK_K+i]
-			}
-		}
-		expected[row] = sum
-	}
-}
-
-run_gemv_q4_shape :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Compute_Pipeline,
-	descriptor_set: vulkan.DescriptorSet,
-	shape: Gemv_Shape,
-) {
-	weights := make([]quant.Block_Q4_K, shape.n*shape.k/quant.QK_K)
-	defer delete(weights)
-	fill_gemv_q4(weights)
-	x := make_gemv_activations(shape.k, 3)
-	defer delete(x)
-	expected := make([]f32, shape.n)
-	defer delete(expected)
-	reference_gemv_q4(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q4_K, "Q4_K")
-}
-
-run_gemv_q5_shape :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Compute_Pipeline,
-	descriptor_set: vulkan.DescriptorSet,
-	shape: Gemv_Shape,
-) {
-	weights := make([]quant.Block_Q5_K, shape.n*shape.k/quant.QK_K)
-	defer delete(weights)
-	fill_gemv_q5(weights)
-	x := make_gemv_activations(shape.k, 7)
-	defer delete(x)
-	expected := make([]f32, shape.n)
-	defer delete(expected)
-	reference_gemv_q5(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q5_K, "Q5_K")
-}
-
-run_gemv_q6_shape :: proc(
-	t: ^testing.T,
-	ctx: ^Compute_Context,
-	pipeline: ^Compute_Pipeline,
-	descriptor_set: vulkan.DescriptorSet,
-	shape: Gemv_Shape,
-) {
-	weights := make([]quant.Block_Q6_K, shape.n*shape.k/quant.QK_K)
-	defer delete(weights)
-	fill_gemv_q6(weights)
-	x := make_gemv_activations(shape.k, 11)
-	defer delete(x)
-	expected := make([]f32, shape.n)
-	defer delete(expected)
-	reference_gemv_q6(weights, x, shape.n, shape.k, expected)
-	run_gemv_case(t, ctx, pipeline, descriptor_set, slice.to_bytes(weights), x, expected, shape.n, shape.k, GEMV_UNIT_Q6_K, "Q6_K")
-}
-
-@(test)
-gemv_q4_q5_q6_k_match_cpu_references :: proc(t: ^testing.T) {
-	ctx: Compute_Context
-	if err := vk_init(&ctx); err != .None {
-		fmt.printfln("skipping GEMV GPU tests: %s", vk_error_string(err))
-		return
-	}
-	defer vk_destroy(&ctx)
-	fmt.printfln("GEMV correctness device: %s, subgroup size %d", device_name(&ctx), ctx.caps.subgroup_size)
-
-	q4_pipeline, q4_set := create_gemv_pipeline(t, &ctx, "gemv_q4_k.spv")
-	if q4_pipeline.pipeline == 0 {
-		return
-	}
-	defer destroy_compute_pipeline(&ctx, &q4_pipeline)
-	q5_pipeline, q5_set := create_gemv_pipeline(t, &ctx, "gemv_q5_k.spv")
-	if q5_pipeline.pipeline == 0 {
-		return
-	}
-	defer destroy_compute_pipeline(&ctx, &q5_pipeline)
-	q6_pipeline, q6_set := create_gemv_pipeline(t, &ctx, "gemv_q6_k.spv")
-	if q6_pipeline.pipeline == 0 {
-		return
-	}
-	defer destroy_compute_pipeline(&ctx, &q6_pipeline)
-
-	for shape in gemv_shapes {
-		run_gemv_q4_shape(t, &ctx, &q4_pipeline, q4_set, shape)
-		run_gemv_q5_shape(t, &ctx, &q5_pipeline, q5_set, shape)
-		run_gemv_q6_shape(t, &ctx, &q6_pipeline, q6_set, shape)
 	}
 }

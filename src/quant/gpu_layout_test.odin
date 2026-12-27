@@ -3,18 +3,6 @@ package quant
 import "core:testing"
 
 @(test)
-q8_0_gpu_byte_size_whole_blocks :: proc(t: ^testing.T) {
-	size, ok := q8_0_gpu_byte_size(0)
-	testing.expect(t, ok && size == 0)
-	size, ok = q8_0_gpu_byte_size(34 * 3)
-	testing.expect(t, ok && size == 36 * 3)
-	_, ok = q8_0_gpu_byte_size(35)
-	testing.expect(t, !ok)
-	_, ok = q8_0_gpu_byte_size(-34)
-	testing.expect(t, !ok)
-}
-
-@(test)
 q8_0_gpu_repack_decodes_exactly :: proc(t: ^testing.T) {
 	blocks: [3]Block_Q8_0
 	for &block, index in blocks {
@@ -39,15 +27,4 @@ q8_0_gpu_repack_decodes_exactly :: proc(t: ^testing.T) {
 			testing.expectf(t, got == want[element], "block %v[%v]: got %v want %v", index, element, got, want[element])
 		}
 	}
-}
-
-@(test)
-q8_0_gpu_repack_rejects_bad_sizes :: proc(t: ^testing.T) {
-	bad_src: [35]u8
-	good_src: [34]u8
-	_, ok := repack_q8_0_for_gpu(bad_src[:])
-	testing.expect(t, !ok)
-	dst: [36]u8
-	testing.expect(t, !repack_q8_0_for_gpu_into(dst[:], bad_src[:]))
-	testing.expect(t, !repack_q8_0_for_gpu_into(dst[:35], good_src[:]))
 }

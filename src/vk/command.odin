@@ -44,15 +44,18 @@ cmd_slice_layers :: proc(total_layers, preferred, max_slices: int) -> int {
 	return max(cap, minimum)
 }
 
-// cmd_record_layer notes one layer recorded into `command`. In debug builds it
-// warns when a single submission exceeds `cap` (defaults to
-// MAX_LAYERS_PER_SUBMIT).
+// cmd_record_layer notes one layer recorded into `command`. A submission with too
+// many layers can hang the GPU and the desktop with it. When a submission exceeds
+// `cap` (default MAX_LAYERS_PER_SUBMIT), a test build fails the test and a debug
+// build prints a warning.
 cmd_record_layer :: proc(command: ^Command, cap := MAX_LAYERS_PER_SUBMIT, label := "") {
 	if command == nil {
 		return
 	}
 	command.layer_count += 1
-	when ODIN_DEBUG {
+	when ODIN_TEST {
+		fmt.assertf(cap <= 0 || command.layer_count <= cap, "submit %q exceeded the layer cap (%d > %d)", label, command.layer_count, cap)
+	} else when ODIN_DEBUG {
 		if cap > 0 && command.layer_count == cap + 1 {
 			fmt.eprintfln("vk: submit %q exceeded layer cap (%d > %d)", label, command.layer_count, cap)
 		}

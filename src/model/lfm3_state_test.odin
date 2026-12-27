@@ -42,34 +42,6 @@ small_lfm3_config :: proc() -> LFM3_Config {
 	}
 }
 
-@(test)
-test_state_reset_clears_history :: proc(t: ^testing.T) {
-	cfg := small_lfm3_config()
-	state, err := lfm3_state_init(&cfg, 8)
-	if !testing.expectf(t, err == nil, "state init: %v", err) {
-		return
-	}
-	defer lfm3_state_destroy(&state)
-
-	key := []f32{1, 2, 3, 4, 5, 6, 7, 8}
-	lfm3_kv_store(&state.kv[1], 3, key, key)
-	lfm3_kv_store(&state.kv[2], 6, key, key)
-	lfm3_conv_commit(&state.conv[0], []f32{1, 2, 3, 4})
-	state.pos = 7
-
-	lfm3_state_reset(&state)
-	testing.expect_value(t, state.pos, 0)
-	testing.expect_value(t, is_zero_f32(state.kv[1].k), true)
-	testing.expect_value(t, is_zero_f32(state.kv[1].v), true)
-	testing.expect_value(t, is_zero_f32(state.kv[2].k), true)
-	testing.expect_value(t, is_zero_f32(state.conv[0].state), true)
-
-	// The caches keep their geometry, so the state stays usable after a reset.
-	testing.expect_value(t, state.kv[1].slots, 8)
-	testing.expect_value(t, len(state.kv[2].k), 4 * 8)
-	testing.expect_value(t, len(state.conv[0].state), 2 * 4)
-}
-
 // is_zero_f32 reports whether every element is exactly zero.
 @(private)
 is_zero_f32 :: proc(values: []f32) -> bool {

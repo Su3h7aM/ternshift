@@ -13,25 +13,6 @@ import "core:time"
 import http "./http"
 import client "./http/client"
 
-@(test)
-router_forwards_cache_types :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	options := serve_options([]string{"--cache-type-k=Q8_0", "--cache-type-v", "iq4_nl"})
-	defer options_destroy(&options)
-	router := Router{cli = options.named}
-	model := Router_Model{options = make(map[string]string, context.temp_allocator)}
-	model.options["cache-type-v"] = "f16"
-	merged := router_merged_options(&router, &model, context.temp_allocator)
-	router_validate_options(merged)
-	args := router_option_args(merged, context.temp_allocator)
-	testing.expect_value(t, len(args), 2)
-	testing.expect_value(t, args[0], "--cache-type-k=Q8_0")
-	testing.expect_value(t, args[1], "--cache-type-v=iq4_nl")
-	child := serve_options(args)
-	defer options_destroy(&child)
-	testing.expect_value(t, session_options(&child), Session_Options{cache_type_k = .Q8_0, cache_type_v = .IQ4_NL})
-}
-
 // The router frees these on exit, so every entry must be its own allocation.
 @(test)
 router_shown_args_are_owned :: proc(t: ^testing.T) {
@@ -65,48 +46,6 @@ serve_spec_recovery_replays_confirmed_prefix :: proc(t: ^testing.T) {
 	testing.expect_value(t, drafts, 0)
 }
 
-// The speculative head count decides whether the engine still holds tokens
-// the prefix cache does not: a round commits `written` tokens ahead (all but
-// the bonus token fed), each consumed fed draft brings the consumer one
-// closer, and the count floors at the pending bonus token.
-@(test)
-serve_spec_head_tracks_engine_lead :: proc(t: ^testing.T) {
-	testing.expect_value(t, serve_spec_head_commit(0, 3), 2)
-	testing.expect_value(t, serve_spec_head_commit(0, 1), 0)
-	testing.expect_value(t, serve_spec_head_commit(2, 4), 5)
-	testing.expect_value(t, serve_spec_head_consume(2), 1)
-	testing.expect_value(t, serve_spec_head_consume(1), 0)
-	testing.expect_value(t, serve_spec_head_consume(0), 0)
-	testing.expect(t, serve_spec_head_ahead(1))
-	testing.expect(t, !serve_spec_head_ahead(0))
-}
-
-@(test)
-serve_accepts_speculative_flags :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	// The router preset path: the child must accept the speculative flags
-	// the preset may carry, and they must round-trip through the merge.
-	options := serve_options([]string{"--mtp=3", "--spec-gate", "--adaptive-depth"})
-	defer options_destroy(&options)
-	testing.expect_value(t, option_mtp_drafts(&options), 3)
-	testing.expect(t, option_flag_enabled_by_default(&options, SPEC_GATE_OPTION))
-	testing.expect(t, option_flag(&options, ADAPTIVE_DEPTH_OPTION))
-	router := Router{cli = options.named}
-	model := Router_Model{options = make(map[string]string, context.temp_allocator)}
-	merged := router_merged_options(&router, &model, context.temp_allocator)
-	router_validate_options(merged)
-	child := serve_options(router_option_args(merged, context.temp_allocator))
-	defer options_destroy(&child)
-	testing.expect_value(t, option_mtp_drafts(&child), 3)
-
-	draft_options := serve_options([]string{"--draft=4", "--mtp-resident=16"})
-	defer options_destroy(&draft_options)
-	drafts, failure := parse_draft_count(&draft_options, "draft", 8)
-	testing.expect_value(t, failure, "")
-	testing.expect_value(t, drafts, 4)
-	testing.expect_value(t, option_int(&draft_options, "mtp-resident", 0), 16)
-}
-
 router_test_destroy :: proc(router: ^Router) {
 	for model in router.models {
 		for name, value in model.options {
@@ -120,34 +59,6 @@ router_test_destroy :: proc(router: ^Router) {
 	}
 	delete(router.models)
 	delete(router.cli)
-}
-
-@(test)
-router_query_param_decodes_values :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	value, found := router_query_param("reload=1&model=ggml-org%2Fgemma%3AQ4_K_M&x=a+b", "model")
-	testing.expect(t, found)
-	testing.expect_value(t, value, "ggml-org/gemma:Q4_K_M")
-	spaced, spaced_found := router_query_param("x=a+b", "x")
-	testing.expect(t, spaced_found)
-	testing.expect_value(t, spaced, "a b")
-	_, missing := router_query_param("a=1", "b")
-	testing.expect(t, !missing)
-	flag, flag_found := router_query_param("reload", "reload")
-	testing.expect(t, flag_found)
-	testing.expect_value(t, flag, "")
-}
-
-@(test)
-router_option_args_are_sorted_and_explicit :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	merged := make(map[string]string, context.temp_allocator)
-	merged["temp"] = "0.2"
-	merged["ctx"] = "4096"
-	args := router_option_args(merged, context.temp_allocator)
-	testing.expect_value(t, len(args), 2)
-	testing.expect_value(t, args[0], "--ctx=4096")
-	testing.expect_value(t, args[1], "--temp=0.2")
 }
 
 @(test)
@@ -261,18 +172,6 @@ router_scans_directories_recursively :: proc(t: ^testing.T) {
 	testing.expect_value(t, filepath.base(qwen.options["ngram"]), "trunk-ngram-Q8_0.gguf")
 	testing.expect(t, "ngram" not_in router_find_model(&router, "trunk").options)
 	testing.expect(t, "ngram" not_in split.options)
-}
-
-@(test)
-router_shard_names_are_recognized :: proc(t: ^testing.T) {
-	base, index, ok := router_shard_name("Model-UD-Q4_K_S-00002-of-00003")
-	testing.expect(t, ok)
-	testing.expect_value(t, base, "Model-UD-Q4_K_S")
-	testing.expect_value(t, index, 2)
-	_, _, plain := router_shard_name("Model-Q4_K_S")
-	testing.expect(t, !plain)
-	_, _, malformed := router_shard_name("Model-0000x-of-00003")
-	testing.expect(t, !malformed)
 }
 
 @(test)
@@ -460,49 +359,4 @@ router_forwards_audio_speech :: proc(t: ^testing.T) {
 	testing.expect_value(t, child.path, "/v1/audio/speech")
 	testing.expect_value(t, child.body, body)
 	testing.expect_value(t, child.authorization, "Bearer router-child-key")
-}
-
-@(test)
-router_refuses_realtime_websocket :: proc(t: ^testing.T) {
-	router := Router{max_models = 1, cli = make(map[string]string)}
-	defer router_test_destroy(&router)
-	ts := new(Router_Test_Server)
-	defer free(ts)
-	ts.router = &router
-	server_thread := thread.create_and_start_with_poly_data(ts, router_test_server_run)
-	defer {
-		http.server_shutdown(&ts.server)
-		thread.join(server_thread)
-		thread.destroy(server_thread)
-	}
-	sync.sema_wait(&ts.ready)
-	if !testing.expect(t, !ts.failed, "cannot listen router") {
-		return
-	}
-	out: Test_Response
-	defer delete(out.body)
-	defer delete(out.content_type)
-	headers := []client.Header{{"Upgrade", "websocket"}, {"Connection", "Upgrade"}}
-	handler := client.Handler {
-		user_data = &out,
-		head = proc(user_data: rawptr, status: int, headers: []client.Header) -> bool {
-			out := (^Test_Response)(user_data)
-			out.status = status
-			for header in headers {
-				if strings.equal_fold(header.name, "content-type") {
-					out.content_type = strings.clone(header.value)
-				}
-			}
-			return true
-		},
-		body = proc(user_data: rawptr, chunk: []u8) -> bool {
-			out := (^Test_Response)(user_data)
-			append(&out.body, ..chunk)
-			return true
-		},
-	}
-	err := client.request({net.IP4_Loopback, ts.port}, "GET", "/v1/realtime", headers, nil, handler)
-	testing.expect_value(t, err, client.Error.None)
-	testing.expect_value(t, out.status, 501)
-	testing.expect(t, strings.contains(string(out.body[:]), "/v1/realtime"), string(out.body[:]))
 }

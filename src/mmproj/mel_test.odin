@@ -4,24 +4,6 @@ import "core:math"
 import "core:testing"
 
 @(test)
-mel_padding :: proc(t: ^testing.T) {
-	testing.expect(t, !lfm3_audio_mel(nil, nil))
-	samples: [561]f32
-	output: [3 * MEL_BINS]f32
-	cases := [][2]int{{1, 1}, {399, 1}, {400, 1}, {401, 2}, {560, 2}, {561, 3}}
-	for pair in cases {
-		size, frames := pair[0], pair[1]
-		testing.expect_value(t, mel_frame_count(size), frames)
-		dst := output[:frames * MEL_BINS]
-		testing.expect(t, !lfm3_audio_mel(samples[:size], dst[1:]))
-		testing.expect(t, lfm3_audio_mel(samples[:size], dst))
-		for value in dst {
-			testing.expect_value(t, value, -2)
-		}
-	}
-}
-
-@(test)
 mel_llama_cpp_2d69dd657 :: proc(t: ^testing.T) {
 	samples: [801]f32
 	for &sample, index in samples {

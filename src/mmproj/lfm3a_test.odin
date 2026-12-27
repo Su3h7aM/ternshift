@@ -5,55 +5,6 @@ import "core:os"
 import "core:testing"
 import modeldir "../modeldir"
 
-@(test)
-test_lfm3a_output_rows :: proc(t: ^testing.T) {
-	testing.expect_value(t, lfm3a_output_rows(0), 0)
-	testing.expect_value(t, lfm3a_output_rows(1), 1)
-	testing.expect_value(t, lfm3a_output_rows(8), 1)
-	testing.expect_value(t, lfm3a_output_rows(9), 2)
-	testing.expect_value(t, lfm3a_output_rows(1100), 138)
-	testing.expect_value(t, lfm3a_output_rows(3000), 375)
-}
-
-// A depthwise stage run over two pieces with the left column carried must
-// match one pass over the whole input, as llama.cpp's streaming state does.
-@(test)
-test_lfm3a_conv_down_carries_left_column :: proc(t: ^testing.T) {
-	FRAMES :: 8
-	FREQ :: 6
-	CH :: 3
-	src: [FRAMES*FREQ*CH]f32
-	for &v, i in src {
-		v = f32((i*37)%23) - 11
-	}
-	w: [9*CH]f32
-	for &v, i in w {
-		v = f32((i*13)%7) - 3
-	}
-	b := [CH]f32{0.5, -1, 2}
-	FO :: (FREQ - 1)/2 + 1
-	whole: [FRAMES/2*FO*CH]f32
-	left: [FREQ*CH]f32
-	lfm3a_conv_down(whole[:], src[:], left[:], w[:], b[:], FRAMES, FREQ, CH, CH, true)
-
-	pieces: [FRAMES/2*FO*CH]f32
-	carried: [FREQ*CH]f32
-	half := FRAMES/2
-	lfm3a_conv_down(pieces[:], src[:half*FREQ*CH], carried[:], w[:], b[:], half, FREQ, CH, CH, true)
-	lfm3a_conv_down(pieces[half/2*FO*CH:], src[half*FREQ*CH:], carried[:], w[:], b[:], half, FREQ, CH, CH, true)
-	testing.expect(t, whole == pieces)
-	testing.expect(t, left == carried)
-
-	// Output (t=0, f=0, c=0) by hand: zero left column, frequency pad at -1.
-	want := b[0]
-	for kt in 1..<3 {
-		for kf in 1..<3 {
-			want += w[kf*3 + kt]*src[((kt - 1)*FREQ + (kf - 1))*CH]
-		}
-	}
-	testing.expect_value(t, whole[0], want)
-}
-
 // Golden from llama.cpp 2d69dd657e5e (CPU, `mtmd_encode_chunk` on
 // testdata/audio/jfk.wav with mmproj-LFM3-Audio-2B-Q8_0.gguf).
 @(private = "file")

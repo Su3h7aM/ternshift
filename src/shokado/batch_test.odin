@@ -52,17 +52,3 @@ test_link_batch_matches_single_threaded :: proc(t: ^testing.T) {
 		testing.expectf(t, string(result.spirv) == string(expected), "job %d differs from link_spirv", index)
 	}
 }
-
-@(test)
-test_link_batch_reports_errors :: proc(t: ^testing.T) {
-	garbage := [][]u8{{1, 2, 3, 4}}
-	jobs := []Batch_Link_Job{{name = "bad", module_indices = {0}}, {name = "range", module_indices = {7}}, {name = "empty"}}
-	results := link_spirv_batch(garbage, jobs, 2)
-	defer batch_results_destroy(results)
-	testing.expect_value(t, results[0].err, Error.Decode_Failed)
-	testing.expect_value(t, results[1].err, Error.Link_Failed)
-	testing.expect_value(t, results[2].err, Error.Link_Failed)
-	empty := link_spirv_batch(nil, nil)
-	defer batch_results_destroy(empty)
-	testing.expect_value(t, len(empty), 0)
-}

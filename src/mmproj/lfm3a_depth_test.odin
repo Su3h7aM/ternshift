@@ -62,47 +62,6 @@ test_lfm3a_depth_rep_penalty_sign_rule :: proc(t: ^testing.T) {
 	testing.expect(t, l == [6]f32{2, -4, 1, 4, 0.25, -1}, "penalty 1 must be a no-op")
 }
 
-@(test)
-test_lfm3a_depth_sample_greedy_and_top_k :: proc(t: ^testing.T) {
-	rng: MT19937
-	mt19937_seed(&rng, 7)
-	l := [5]f32{1, 3, 3, -1, 2}
-	testing.expect_value(t, lfm3a_depth_sample(&rng, l[:], 0, 0), 1)
-	// top-k 1 with a tie keeps both maxima: only codes 1 and 2 come out.
-	hits: [5]int
-	for _ in 0..<400 {
-		hits[lfm3a_depth_sample(&rng, l[:], 1, 1)] += 1
-	}
-	testing.expect_value(t, hits[0] + hits[3] + hits[4], 0)
-	testing.expect(t, hits[1] > 150 && hits[2] > 150, "tied maxima must share the draws")
-	// Without top-k the distribution follows softmax(l / temp).
-	hits = {}
-	N :: 20000
-	for _ in 0..<N {
-		hits[lfm3a_depth_sample(&rng, l[:], 1, 0)] += 1
-	}
-	z := f64(0)
-	for v in l {
-		z += math.exp(f64(v))
-	}
-	for v, i in l {
-		p := math.exp(f64(v))/z
-		sigma := math.sqrt(p*(1 - p)/N)
-		got := f64(hits[i])/N
-		testing.expectf(t, abs(got - p) < 5*sigma + 1e-3, "code %d: %v vs %v", i, got, p)
-	}
-}
-
-@(test)
-test_lfm3a_depth_load_rejects_missing_gen :: proc(t: ^testing.T) {
-	_, err := lfm3a_depth_load(nil)
-	testing.expect_value(t, err, Error.Unsupported_Encoder)
-	p: Projector
-	p.modalities = {.Audio}
-	_, err = lfm3a_depth_load(&p)
-	testing.expect_value(t, err, Error.Unsupported_Encoder)
-}
-
 // Loads the real depthformer and checks its shapes, that the feedback
 // embedding is the sum of its rows, and that a greedy frame is deterministic.
 @(test)

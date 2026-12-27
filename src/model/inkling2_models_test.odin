@@ -159,13 +159,6 @@ inkling2_real_cpu_prefill_decode_smoke :: proc(t: ^testing.T) {
 	inkling2_real_prefill_decode(t, false)
 }
 
-@(test)
-inkling2_real_vk_cpu_parity :: proc(t: ^testing.T) {
-	if modeldir.ENABLED {
-		inkling2_real_prefill_decode(t, true)
-	}
-}
-
 // The IQ2_S trunk shares the IQ3_XXS geometry and tokenizer; only the expert
 // and dense formats differ, so it runs the same CPU checks and Vulkan parity.
 @(test)

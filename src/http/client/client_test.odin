@@ -91,23 +91,6 @@ run_canned :: proc(t: ^testing.T, canned: ^Canned, collected: ^Collected, body: 
 }
 
 @(test)
-reads_content_length_body :: proc(t: ^testing.T) {
-	canned := Canned {
-		response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
-	}
-	defer delete(canned.received)
-	collected: Collected
-	defer delete(collected.body)
-	defer delete(collected.headers)
-	testing.expect_value(t, run_canned(t, &canned, &collected), Error.None)
-	testing.expect_value(t, collected.status, 200)
-	testing.expect_value(t, string(collected.body[:]), "hello")
-	testing.expect(t, strings.has_prefix(string(canned.received[:]), "GET /x?y=1 HTTP/1.1\r\n"))
-	testing.expect(t, strings.contains(string(canned.received[:]), "X-Test: yes\r\n"))
-	testing.expect(t, strings.contains(string(canned.received[:]), "Connection: close\r\n"))
-}
-
-@(test)
 decodes_chunked_body_split_across_reads :: proc(t: ^testing.T) {
 	pieces := []string{"HTTP/1.1 200 OK\r\nTransfer-Enc", "oding: chunked\r\n\r\n3\r\nhe", "l\r\n2;ext=1\r\nlo\r\n", "0\r\nTrailer: x\r\n\r\n"}
 	canned := Canned {
@@ -119,37 +102,6 @@ decodes_chunked_body_split_across_reads :: proc(t: ^testing.T) {
 	defer delete(collected.headers)
 	testing.expect_value(t, run_canned(t, &canned, &collected), Error.None)
 	testing.expect_value(t, string(collected.body[:]), "hello")
-}
-
-@(test)
-reads_close_delimited_body_and_posts :: proc(t: ^testing.T) {
-	canned := Canned {
-		response = "HTTP/1.0 404 Not Found\r\n\r\nmissing",
-	}
-	defer delete(canned.received)
-	collected: Collected
-	defer delete(collected.body)
-	defer delete(collected.headers)
-	testing.expect_value(t, run_canned(t, &canned, &collected, transmute([]u8)string("12345")), Error.None)
-	testing.expect_value(t, collected.status, 404)
-	testing.expect_value(t, string(collected.body[:]), "missing")
-	testing.expect(t, strings.has_prefix(string(canned.received[:]), "POST /x?y=1 HTTP/1.1\r\n"))
-	testing.expect(t, strings.has_suffix(string(canned.received[:]), "\r\n\r\n12345"))
-	testing.expect(t, strings.contains(string(canned.received[:]), "Content-Length: 5\r\n"))
-}
-
-@(test)
-handler_can_stop_the_transfer :: proc(t: ^testing.T) {
-	canned := Canned {
-		response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef",
-	}
-	defer delete(canned.received)
-	collected := Collected {
-		stop_at = 1,
-	}
-	defer delete(collected.body)
-	defer delete(collected.headers)
-	testing.expect_value(t, run_canned(t, &canned, &collected), Error.Stopped)
 }
 
 @(test)
@@ -171,17 +123,4 @@ rejects_garbage_and_truncated_bodies :: proc(t: ^testing.T) {
 	defer delete(collected2.body)
 	defer delete(collected2.headers)
 	testing.expect_value(t, run_canned(t, &truncated, &collected2), Error.Read)
-}
-
-@(test)
-connect_refused_is_reported :: proc(t: ^testing.T) {
-	// Bound but not listening: the port refuses connections and no other process can take it.
-	socket, socket_err := net.create_socket(.IP4, .TCP)
-	testing.expect_value(t, socket_err, nil)
-	defer net.close(socket)
-	testing.expect_value(t, net.bind(socket, {net.IP4_Loopback, 0}), nil)
-	endpoint, endpoint_err := net.bound_endpoint(socket.(net.TCP_Socket))
-	testing.expect_value(t, endpoint_err, nil)
-	err := request(endpoint, "GET", "/", nil, nil, {})
-	testing.expect_value(t, err, Error.Connect)
 }

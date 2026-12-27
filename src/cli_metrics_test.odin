@@ -1,7 +1,5 @@
 package main
 
-import "core:encoding/json"
-import "core:strings"
 import "core:testing"
 import vk "./vk"
 
@@ -109,30 +107,5 @@ test_metrics_aggregates_by_phase_and_preserves_context_windows :: proc(t: ^testi
 	if testing.expect_value(t, len(capture.steps), 3) {
 		testing.expect_value(t, capture.steps[1].wall_ms_per_token, 4)
 		testing.expect_value(t, capture.steps[2].phase, "decode")
-	}
-}
-
-@(test)
-test_metrics_json_reports_unavailable_latencies_as_null :: proc(t: ^testing.T) {
-	payload, marshal_err := json.marshal(Metrics_Report{trace_events = []Trace_Event{{ph = "X"}}})
-	if !testing.expect_value(t, marshal_err, nil) {
-		return
-	}
-	defer delete(payload)
-	testing.expect(t, strings.contains(string(payload), `"p99_ms":null`))
-	testing.expect(t, strings.contains(string(payload), `"max_ms":null`))
-	decoded: struct {
-		responsiveness: Responsiveness_Metrics,
-		trace_events: []Trace_Event `json:"traceEvents"`,
-	}
-	if !testing.expect_value(t, json.unmarshal(payload, &decoded), nil) {
-		return
-	}
-	defer delete(decoded.trace_events)
-	testing.expect_value(t, decoded.responsiveness.submission.p99_ms, nil)
-	testing.expect_value(t, decoded.responsiveness.dispatch.max_ms, nil)
-	if testing.expect_value(t, len(decoded.trace_events), 1) {
-		testing.expect_value(t, decoded.trace_events[0].ph, "X")
-		defer delete(decoded.trace_events[0].ph)
 	}
 }

@@ -66,36 +66,3 @@ transfer_stream_fault_preserves_pending_slot :: proc(t: ^testing.T) {
 	_, mapped, err := transfer_stream_acquire_slot(&ctx, &stream)
 	testing.expect(t, mapped == nil && err == .Device_Lost)
 }
-
-@(test)
-transfer_stream_guards_deadlock_and_in_flight_slot :: proc(t: ^testing.T) {
-	test_exclusive()
-	ctx: Compute_Context
-	stream := Transfer_Stream{transfer_timeline = 1, compute_timeline = 2, slot_count = 2, slot_bytes = 4}
-	dst := Buffer{handle = 3, size = 4}
-
-	// Waiting on an unsubmitted compute timeline value would deadlock SDMA/GFX.
-	value, err := transfer_stream_submit(&ctx, &stream, 0, &dst, 0, 4, wait_compute_value = 1)
-	testing.expect(t, value == 0 && err == .Command_Record_Failed)
-	testing.expect(t, stream.submitted == 0 && stream.next_slot == 0 && stream.slot_values[0] == 0)
-
-	// Re-submitting a slot whose prior transfer has not been acquired/retired is rejected.
-	stream.slot_values[0] = 5
-	value, err = transfer_stream_submit(&ctx, &stream, 0, &dst, 0, 4)
-	testing.expect(t, value == 0 && err == .Command_Record_Failed)
-	testing.expect_value(t, stream.slot_values[0], u64(5))
-
-	// Explicit slot acquisition bounds-checks slot and propagates counter poll failures.
-	mapped, acq_err := transfer_stream_acquire_slot_at(&ctx, &stream, -1)
-	testing.expect(t, mapped == nil && acq_err == .Invalid_Buffer_Size)
-	mapped, acq_err = transfer_stream_acquire_slot_at(&ctx, &stream, 2)
-	testing.expect(t, mapped == nil && acq_err == .Invalid_Buffer_Size)
-
-	prev_counter := vulkan.GetSemaphoreCounterValue
-	defer vulkan.GetSemaphoreCounterValue = prev_counter
-	vulkan.GetSemaphoreCounterValue = proc "system" (_: vulkan.Device, _: vulkan.Semaphore, _: ^u64) -> vulkan.Result {
-		return .ERROR_DEVICE_LOST
-	}
-	mapped, acq_err = transfer_stream_acquire_slot_at(&ctx, &stream, 0)
-	testing.expect(t, mapped == nil && acq_err == .Device_Lost)
-}

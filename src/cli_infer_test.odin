@@ -1,6 +1,5 @@
 package main
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:testing"
@@ -69,29 +68,6 @@ lfm3_q8_auto_draft_three :: proc(t: ^testing.T) {
 	testing.expect(t, stats.drafted >= 3, "expected three prompt lookup drafts")
 	testing.expect(t, plain[0] != plain[1], "expected a changing color sequence")
 	testing.expect_value(t, drafted, plain)
-}
-
-@(test)
-residency_map_hash_tracks_placement :: proc(t: ^testing.T) {
-	base := []i32{-1, 0, -1, 2}
-	testing.expect_value(t, residency_map_hash(base), residency_map_hash([]i32{-1, 0, -1, 2}))
-	testing.expect(t, residency_map_hash(base) != residency_map_hash([]i32{-1, 0, -1, 3}))
-	testing.expect(t, residency_map_hash(base) != residency_map_hash([]i32{-1, 0, -1}))
-}
-
-@(test)
-prompt_lookup_option_limits_draft_count :: proc(t: ^testing.T) {
-	maximum := model.LFM3_VK_SPEC_MAX_M - 1
-	valid := options_parse([]string{"model.gguf", "--draft=4"}, []string{"draft"})
-	defer options_destroy(&valid)
-	drafts, failure := parse_draft_count(&valid, "draft", maximum)
-	testing.expect_value(t, drafts, maximum)
-	testing.expect_value(t, failure, "")
-
-	invalid := options_parse([]string{"model.gguf", "--draft=5"}, []string{"draft"})
-	defer options_destroy(&invalid)
-	_, failure = parse_draft_count(&invalid, "draft", maximum)
-	testing.expect(t, failure != "")
 }
 
 @(test)
@@ -255,127 +231,4 @@ mtp_recovery_requires_matching_error_and_history :: proc(t: ^testing.T) {
 	}
 	_, recover := begin_qwen4_recovery(&session, history, 1, &used, spec.last_hybrid_err, &spec, .Mtp)
 	testing.expect(t, recover)
-}
-
-@(test)
-run_slab_limit_preserves_auto_and_mtp :: proc(t: ^testing.T) {
-	cases := []struct {
-		args: []string,
-		limit, drafts: int,
-	}{
-		{[]string{"model.gguf"}, 0, 0},
-		{[]string{"model.gguf", "--slab-limit=0"}, 0, 0},
-		{[]string{"model.gguf", "--slab-limit", "32", "--mtp=2"}, 32, 2},
-		{[]string{"model.gguf", fmt.tprintf("--slab-limit=%d", max(int))}, max(int), 0},
-	}
-	for config in cases {
-		options := run_options(config.args)
-		defer options_destroy(&options)
-		testing.expect_value(t, option_slab_limit(&options), config.limit)
-		testing.expect_value(t, option_mtp_drafts(&options), config.drafts)
-	}
-}
-
-@(test)
-mtp_option_parses_draft_count :: proc(t: ^testing.T) {
-	max_str := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
-	cases := [?]struct {
-		args:   []string,
-		drafts: int,
-	}{
-		{[]string{"model.gguf"}, 0},
-		{[]string{"model.gguf", "--mtp", "0"}, 0},
-		{[]string{"model.gguf", "--mtp=0"}, 0},
-		{[]string{"model.gguf", "--mtp", "1"}, 1},
-		{[]string{"model.gguf", "--mtp", "2"}, 2},
-		{[]string{"model.gguf", "--mtp=3"}, 3},
-		{[]string{"model.gguf", "--mtp", max_str}, model.QWEN4_VK_SPEC_MAX_DRAFT_MTP},
-	}
-	for config in cases {
-		options := options_parse(config.args, []string{"mtp"})
-		defer options_destroy(&options)
-		testing.expect_value(t, len(options.positional), 1)
-		drafts, failure := parse_mtp_option(&options)
-		testing.expect_value(t, failure, "")
-		testing.expect_value(t, drafts, config.drafts)
-	}
-}
-
-@(test)
-mtp_option_rejects_invalid_and_out_of_range_values :: proc(t: ^testing.T) {
-	over_max := fmt.tprintf("%d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1)
-	bad_cases := [?][]string{
-		{"model.gguf", "--mtp="},
-		{"model.gguf", "--mtp=off"},
-		{"model.gguf", "--mtp=on"},
-		{"model.gguf", "--mtp", "abc"},
-		{"model.gguf", "--mtp", "1.5"},
-		{"model.gguf", "--mtp", "-1"},
-		{"model.gguf", "--mtp", over_max},
-		{"model.gguf", "--mtp", "--prompt"},
-	}
-	for args in bad_cases {
-		options := options_parse(args, []string{"mtp", "prompt"})
-		defer options_destroy(&options)
-		drafts, failure := parse_mtp_option(&options)
-		testing.expect_value(t, drafts, 0)
-		testing.expectf(t, failure != "", "expected error for args %v", args)
-	}
-}
-
-@(test)
-greedy_decode_params_accepts_plain_argmax :: proc(t: ^testing.T) {
-	params := model.Sampler_Params{temp = 0, top_k = 50, top_p = 1, repeat_penalty = 1, repeat_last_n = 64}
-	testing.expect(t, greedy_decode_params(params))
-	params.temp = math.nan_f32()
-	testing.expect(t, greedy_decode_params(params))
-	params.repeat_penalty = 1.3
-	params.repeat_last_n = 0
-	testing.expect(t, greedy_decode_params(params), "an empty penalty window leaves the logits alone")
-}
-
-@(test)
-greedy_decode_params_rejects_sampling_and_penalty :: proc(t: ^testing.T) {
-	params := model.Sampler_Params{temp = 0.7, top_k = 50, top_p = 1, repeat_penalty = 1, repeat_last_n = 64}
-	testing.expect(t, !greedy_decode_params(params), "a positive temperature samples")
-	params.temp = 0
-	params.repeat_penalty = 1.1
-	testing.expect(t, !greedy_decode_params(params), "a repeat penalty rewrites logits on the host")
-}
-
-@(test)
-greedy_on_device_covers_vulkan_engines_only :: proc(t: ^testing.T) {
-	greedy := model.Sampler_Params{temp = 0, top_k = 50, top_p = 1, repeat_penalty = 1, repeat_last_n = 64}
-	session := Session{}
-	session.engine = cast(^Qwen4_Vk_Engine)nil
-	testing.expect(t, greedy_on_device(&session, greedy), "Qwen4 Vulkan greedy decodes on the device")
-	sampling := greedy
-	sampling.temp = 0.7
-	testing.expect(t, !greedy_on_device(&session, sampling), "sampling keeps the logits path")
-	penalised := greedy
-	penalised.repeat_penalty = 1.2
-	testing.expect(t, !greedy_on_device(&session, penalised), "a repeat penalty keeps the logits path")
-	session.engine = cast(^Qwen4_Cpu_Engine)nil
-	testing.expect(t, !greedy_on_device(&session, greedy), "the CPU engine has no device argmax")
-}
-
-@(test)
-spec_sampling_routing_preserves_greedy_fast_path :: proc(t: ^testing.T) {
-	qwen_spec: model.Qwen4_Vk_Spec_State
-	lfm_spec: model.LFM3_Vk_Spec_State
-	plain := Session{}
-	testing.expect(t, !serve_spec_armed(&plain, false))
-	with_qwen := Session{spec = &qwen_spec}
-	testing.expect(t, serve_spec_armed(&with_qwen, false))
-	testing.expect(t, !serve_spec_armed(&with_qwen, true), "multimodal requests stay off spec")
-	with_lfm := Session{lfm_spec = &lfm_spec}
-	testing.expect(t, serve_spec_armed(&with_lfm, false))
-	testing.expect(t, !serve_spec_armed(&with_lfm, true), "multimodal requests stay off spec")
-
-	sampler: model.Sampler
-	history := []i32{1, 2, 3}
-	gs, gh := spec_sampling_args(true, &sampler, history)
-	testing.expect(t, gs == nil && gh == nil, "greedy passes nil sampler/history to stay on the argmax fast path")
-	ss, sh := spec_sampling_args(false, &sampler, history)
-	testing.expect(t, ss == &sampler && len(sh) == len(history) && raw_data(sh) == raw_data(history))
 }

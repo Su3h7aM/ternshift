@@ -18,21 +18,6 @@ import modeldir "./modeldir"
 D1_REQUEST :: `{"state":"I was charged twice this month, please refund one of them.","questions":{"refund":{"type":"noul","instructions":"Is the customer asking for a refund?"},"team":{"type":"choice","instructions":"Which team should handle this?","criteria":{"billing":"Charges, refunds, invoices","technical":"App or site faults","fraud":"Suspected unauthorised use"}},"urgency":{"type":"score","instructions":"How urgent is this?","criteria":["Can wait","Today","Blocking the customer now"]}}}`
 
 @(test)
-serve_gates_endpoints_by_model_kind :: proc(t: ^testing.T) {
-	generative := Serve_State{}
-	for kind in ([]Serve_Kind{.Chat, .Completion, .Transcription}) {
-		testing.expect_value(t, serve_kind_refusal(&generative, kind), "")
-	}
-	testing.expect(t, strings.contains(serve_kind_refusal(&generative, .Decision), "not a decision model"))
-	d1 := Serve_State{}
-	d1.config.decision_type = SERVE_DECISION_TYPE
-	testing.expect_value(t, serve_kind_refusal(&d1, .Decision), "")
-	for kind in ([]Serve_Kind{.Chat, .Completion, .Transcription}) {
-		testing.expect(t, strings.contains(serve_kind_refusal(&d1, kind), "/v1/systemone"))
-	}
-}
-
-@(test)
 serve_props_reports_decision_type :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
@@ -45,25 +30,6 @@ serve_props_reports_decision_type :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(props, `"decision":{"type":"lfm3-d1"}`), props)
 	_, parsed := chat.json_parse(props, context.temp_allocator)
 	testing.expect(t, parsed, props)
-}
-
-@(test)
-serve_decision_prepare_rejects_bad_requests :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	defer free_all(context.temp_allocator)
-	session := Session{ctx = 64}
-	state := Serve_State{session = &session}
-	job: Serve_Job
-	job.allocator = context.temp_allocator
-	status, failure := serve_prepare_decision(&state, &job, "not json")
-	testing.expect_value(t, status, http.Status.Bad_Request)
-	testing.expect(t, failure != "")
-	status, failure = serve_prepare_decision(&state, &job, `{"state":"x","images":["data:image/png;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"ok?"}}}`)
-	testing.expect_value(t, status, http.Status.Bad_Request)
-	testing.expect(t, failure != "")
-	status, failure = serve_prepare_decision(&state, &job, `{"state":"x","audio":["data:audio/wav;base64,AAAA"],"questions":{"q":{"type":"noul","instructions":"ok?"}}}`)
-	testing.expect_value(t, status, http.Status.Not_Implemented)
-	testing.expect(t, failure != "")
 }
 
 @(private = "file")

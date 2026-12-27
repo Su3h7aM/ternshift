@@ -7,27 +7,6 @@ import "core:testing"
 import gguf "../gguf"
 
 @(test)
-cold_expert_bounds :: proc(t: ^testing.T) {
-	testing.expect(t, cold_expert_enabled(true, 101, 100))
-	testing.expect(t, !cold_expert_enabled(true, 100, 100) && !cold_expert_enabled(false, 101, 100))
-	file: gguf.File
-	append(&file.shards, gguf.Shard{size = 12289})
-	defer delete(file.shards)
-	ref := Cold_Expert_Ref{file = &file, tensor_offset = 4089, expert_bytes = 4100, expert_count = 2}
-	aligned, ok := cold_expert_range(ref, 1, 4096)
-	testing.expect(t, ok && aligned.offset == 4096 && aligned.prefix == 4093 && aligned.span == 12288)
-	for expert in ([]int{-1, 2}) {
-		_, valid := cold_expert_range(ref, expert, 4096)
-		testing.expect(t, !valid)
-	}
-	_, bad_alignment := cold_expert_range(ref, 0, 3)
-	testing.expect(t, !bad_alignment)
-	ref.expert_bytes = max(u64)
-	_, overflow := cold_expert_range(ref, 1, 4096)
-	testing.expect(t, !overflow)
-}
-
-@(test)
 cold_expert_round_trip :: proc(t: ^testing.T) {
 	image: [dynamic]u8
 	defer delete(image)

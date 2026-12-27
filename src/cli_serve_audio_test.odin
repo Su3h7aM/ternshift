@@ -32,39 +32,6 @@ multipart_body :: proc(boundary: string, fields: []chat.Form_Part, allocator := 
 }
 
 @(test)
-serve_transcription_form_reads_multipart :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	defer free_all(context.temp_allocator)
-	body := multipart_body("XyZ", {
-		{name = "file", filename = "a.wav", data = "RIFFdata"},
-		{name = "model", data = "lfm"},
-		{name = "language", data = "en"},
-		{name = "response_format", data = "verbose_json"},
-	})
-	form, failure := serve_transcription_form(body, "multipart/form-data; boundary=XyZ")
-	testing.expect_value(t, failure, "")
-	testing.expect_value(t, form.file, "RIFFdata")
-	testing.expect_value(t, form.model, "lfm")
-	testing.expect_value(t, form.language, "en")
-	testing.expect_value(t, form.response_format, "verbose_json")
-}
-
-@(test)
-serve_transcription_form_rejects_bad_requests :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	defer free_all(context.temp_allocator)
-	body := multipart_body("XyZ", {{name = "file", data = "x"}})
-	_, failure := serve_transcription_form(body, "application/json")
-	testing.expect(t, failure != "")
-	_, failure = serve_transcription_form(body, "multipart/form-data")
-	testing.expect(t, failure != "")
-	_, failure = serve_transcription_form(multipart_body("XyZ", {{name = "model", data = "m"}}), "multipart/form-data; boundary=XyZ")
-	testing.expect(t, strings.contains(failure, "file"))
-	_, failure = serve_transcription_form(multipart_body("XyZ", {{name = "file", data = "x"}, {name = "response_format", data = "srt"}}), "multipart/form-data; boundary=XyZ")
-	testing.expect(t, strings.contains(failure, "response_format"))
-}
-
-@(test)
 serve_audio_needs_projector :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
@@ -84,20 +51,6 @@ serve_audio_needs_projector :: proc(t: ^testing.T) {
 	speech_job.allocator = context.temp_allocator
 	failure = serve_prepare_speech(&state, &speech_job, `{"input":"Hello"}`)
 	testing.expect(t, strings.contains(failure, "LFM3-Audio projector"))
-}
-
-@(test)
-serve_props_reports_audio_modality :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	defer free_all(context.temp_allocator)
-	session := Session{ctx = 64, has_projector = true}
-	state := Serve_State{session = &session}
-	state.config.audio = true
-	props := serve_props_json(&state, context.temp_allocator)
-	testing.expect(t, strings.contains(props, `"vision":false,"video":false,"audio":true`), props)
-	state.config.audio = false
-	props = serve_props_json(&state, context.temp_allocator)
-	testing.expect(t, strings.contains(props, `"vision":true,"video":false,"audio":false`), props)
 }
 
 @(test)

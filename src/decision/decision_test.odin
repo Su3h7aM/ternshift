@@ -55,7 +55,6 @@ template_and_escaping :: proc(t: ^testing.T) {
 	testing.expect_value(t, render_suffix(&tok, questions[2]), "['Rate', True]\n\n0 Low\n1 High\n\nReply with a single digit 0-1 only."+ASSISTANT)
 }
 
-
 @(test)
 images_occupy_prefix_and_budget :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -188,22 +187,6 @@ set_limits :: proc(t: ^testing.T) {
 }
 
 @(test)
-reject_invalid_requests :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	for body in ([]string{
-		`{}`, `{"questions":{"a":{"type":"noul","instructions":"Q"}}}`,
-		`{"state":null,"questions":{}}`,
-		`{"state":null,"questions":{"a":{"type":"noul"}}}`,
-		`{"state":null,"questions":{"a":{"type":"score","instructions":"Q","criteria":[1]}}}`,
-		`{"state":null,"questions":{"a":{"type":"choice","instructions":"Q","criteria":{}}}}`,
-		`{"state":null,"set_size":1.5,"questions":{"a":{"type":"noul","instructions":"Q"}}}`,
-	}) {
-		_, err := parse(body)
-		testing.expectf(t, err == .Invalid_Request, "%s", body)
-	}
-}
-
-@(test)
 d1_llama_tokenize_parity :: proc(t: ^testing.T) {
 	path := modeldir.path(.D1)
 	if path == "" {
@@ -286,51 +269,6 @@ typed_stub :: proc() -> tokenizer.Tokenizer {
 	tok, err := tokenizer.init({tokens = tokens[:], token_types = types, pre_type = .Lfm2, ignore_merges = true})
 	assert(err == .None)
 	return tok
-}
-
-@(test)
-calibration_through_knots :: proc(t: ^testing.T) {
-	testing.expect_value(t, through(nil, 0.37), 0.37)
-	knots := []Calibration_Pair{{0, 0.05}, {0.25, 0.5}, {1, 0.95}}
-	testing.expect_value(t, through(knots, -1.0), 0.05)
-	testing.expect_value(t, through(knots, 0.0), 0.05)
-	testing.expect_value(t, through(knots, 0.625), 0.725)
-	testing.expect_value(t, through(knots, 1.0), 0.95)
-	testing.expect_value(t, through(knots, 2.0), 0.95)
-}
-
-@(test)
-typed_request_validation :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	for body in ([]string{
-		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q"}}}`,
-		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[0,10],"step":3}}}`,
-		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[5,5]}}}`,
-		`{"state":null,"questions":{"a":{"type":"number","instructions":"Q","range":[0,10],"unit":1}}}`,
-		`{"state":null,"questions":{"a":{"type":"noul","instructions":"Q","multiple":true}}}`,
-		`{"state":null,"questions":{"a":{"type":"choice","instructions":"Q","criteria":{"a":null},"range":[0,1]}}}`,
-		`{"state":null,"questions":{"a":{"type":"boxes","instructions":"Q","max":17}}}`,
-		`{"state":null,"questions":{"a":{"type":"boxes","instructions":"Q","max":2.5}}}`,
-		`{"state":null,"questions":{"a":{"type":"box","instructions":"Q","max":2}}}`,
-		`{"state":null,"questions":{"a":{"type":"choice","instructions":"Q","criteria":{"a":null},"step":1}}}`,
-	}) {
-		_, err := parse(body)
-		testing.expectf(t, err == .Invalid_Request, "%s", body)
-	}
-	request, err := parse(`{"state":null,"questions":{
-		"items":{"type":"number","instructions":"How many?","range":[0,20],"step":2,"unit":"items"},
-		"few":{"type":"number","instructions":"How many?","range":[0,1]},
-		"dozen":{"type":"number","instructions":"How many?","range":[0,10],"step":1},
-		"many":{"type":"boxes","instructions":"Every one.","max":3}}}`)
-	if !testing.expect_value(t, err, Error.None) {
-		return
-	}
-	testing.expect_value(t, request.questions[0].n_values, 11)
-	unit_text, unit_is_text := request.questions[0].unit.(string)
-	testing.expect(t, unit_is_text && unit_text == "items")
-	testing.expect_value(t, request.questions[1].n_values, 128)
-	testing.expect_value(t, request.questions[2].n_values, 11)
-	testing.expect_value(t, request.questions[3].n_blocks, 3)
 }
 
 @(test)

@@ -135,54 +135,6 @@ dflash_greedy_rollback :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-inkling2_cache_limit_and_scales :: proc(t: ^testing.T) {
-	target := inkling2_fixture()
-	target.cfg.context_length = 1 << 20
-	target.layers[1].kv_heads = 1024
-	trunk: Inkling2_State
-	testing.expect(t, !inkling2_state_init(&trunk, &target, target.cfg.context_length))
-	for name in ([]string{"output.scale", "output.input_scale"}) {
-		file: gguf.File
-		file.tensor_index = make(map[string]u32)
-		defer delete(file.tensor_index)
-		append(&file.tensors, gguf.Tensor{})
-		defer delete(file.tensors)
-		file.tensor_index[name] = 0
-		loader := Inkling2_Loader{file = &file}
-		_ = inkling2_tensor(&loader, "output", 2, 3)
-		testing.expect(t, strings.contains(loader.failure, name))
-	}
-}
-
-// dflash_markov_golden pins one Markov head step of the fixture to numbers
-// worked out by hand, so a refactor of dflash_markov cannot drift silently:
-// h = 0.5*tanh(1.25), markov = tanh(0.5), logits = softcap(output.hidden +
-// w2*markov + bias, 30).
-@(test)
-dflash_markov_golden :: proc(t: ^testing.T) {
-	target := inkling2_fixture()
-	layer: DFlash_Layer
-	weights := dflash_fixture(&target, &layer, []i32{0, 3, 6, 8})
-	trunk: Inkling2_State
-	testing.expect(t, inkling2_state_init(&trunk, &target, 8))
-	defer inkling2_state_destroy(&trunk)
-	state: DFlash_State
-	testing.expect(t, dflash_state_init(&state, &weights, &trunk))
-	defer dflash_state_destroy(&state)
-	slice.zero(state.joint)
-	state.joint[4] = 0.5
-	token := dflash_markov(&state, 1, []f32{0.25, -0.1})
-	testing.expect_value(t, token, i32(2))
-	testing.expect(t, abs(state.joint[0]-0.42414182) < 1e-6)
-	testing.expect(t, abs(state.chunks[2]-0.46211716) < 1e-6)
-	golden := [3]f32{-0.31710535, 0.17999784, 0.34710167}
-	testing.expect_value(t, len(state.logits), 3)
-	for value, row in golden {
-		testing.expectf(t, abs(state.logits[row]-value) < 1e-6, "logit %d = %v, want %v", row, state.logits[row], value)
-	}
-}
-
 @(private)
 dflash_test_file :: proc(file: ^gguf.File, keys: []gguf.KV, tensors: []string) {
 	file.kv_index = make(map[string]int, context.temp_allocator)

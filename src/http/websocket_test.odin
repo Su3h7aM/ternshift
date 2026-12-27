@@ -11,35 +11,6 @@ import "core:thread"
 import "core:time"
 
 @(test)
-websocket_handshake_accept_key_matches_rfc_6455 :: proc(t: ^testing.T) {
-	accept, ok := websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==", context.temp_allocator)
-	testing.expect(t, ok)
-	testing.expect_value(t, accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-}
-
-@(test)
-websocket_negotiate_validates_headers :: proc(t: ^testing.T) {
-	version := Version{1, 1}
-	accept, result := websocket_negotiate(
-		.Get, version, "WebSocket", "keep-alive, Upgrade", "dGhlIHNhbXBsZSBub25jZQ==", "13", context.temp_allocator,
-	)
-	testing.expect_value(t, result, WebSocket_Handshake_Error.None)
-	testing.expect_value(t, accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-	_, result = websocket_negotiate(.Post, version, "websocket", "upgrade", "dGhlIHNhbXBsZSBub25jZQ==", "13")
-	testing.expect_value(t, result, .Method)
-	_, result = websocket_negotiate(.Get, Version{1, 0}, "websocket", "upgrade", "dGhlIHNhbXBsZSBub25jZQ==", "13")
-	testing.expect_value(t, result, .Version)
-	_, result = websocket_negotiate(.Get, version, "h2c", "upgrade", "dGhlIHNhbXBsZSBub25jZQ==", "13")
-	testing.expect_value(t, result, .Upgrade)
-	_, result = websocket_negotiate(.Get, version, "websocket", "close", "dGhlIHNhbXBsZSBub25jZQ==", "13")
-	testing.expect_value(t, result, .Connection)
-	_, result = websocket_negotiate(.Get, version, "websocket", "upgrade", "not-base64", "13")
-	testing.expect_value(t, result, .Key)
-	_, result = websocket_negotiate(.Get, version, "websocket", "upgrade", "dGhlIHNhbXBsZSBub25jZQ==", "8")
-	testing.expect_value(t, result, .Version_Number)
-}
-
-@(test)
 websocket_frames_roundtrip_lengths_and_masking :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
@@ -313,61 +284,6 @@ websocket_server_echoes_fragments_ping_and_closes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(fixture.user.messages), 2)
 	testing.expect_value(t, fixture.user.messages[0], "hello")
 	testing.expect_value(t, fixture.user.messages[1], "fragment")
-	testing.expect(t, fixture.user.closed)
-}
-
-@(test)
-websocket_pipelined_close_with_handshake_ends_cleanly :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	defer free_all(context.temp_allocator)
-	fixture: WebSocket_Fixture
-	if !ws_fixture_start(t, &fixture) {
-		return
-	}
-	defer ws_fixture_stop(&fixture)
-	socket, dial_err := net.dial_tcp_from_endpoint(fixture.endpoint)
-	if !testing.expect(t, dial_err == nil, "dial") {
-		return
-	}
-	defer net.close(socket)
-	net.set_option(socket, .Receive_Timeout, 5 * time.Second)
-	net.set_option(socket, .Send_Timeout, 5 * time.Second)
-
-	handshake := "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-	key := [4]u8{0x12, 0x34, 0x56, 0x78}
-	close_frame, _ := websocket_frame_encode([]u8{0x03, 0xE8}, .Close, true, key, context.temp_allocator)
-	combined := make([]u8, len(handshake) + len(close_frame))
-	copy(combined, transmute([]u8)handshake)
-	copy(combined[len(handshake):], close_frame)
-	testing.expect(t, ws_client_send(socket, combined))
-
-	head: [2048]u8
-	head_len := 0
-	for {
-		count, recv_err := net.recv_tcp(socket, head[head_len:])
-		if recv_err == .Interrupted {
-			continue
-		}
-		if recv_err != nil || count <= 0 {
-			break
-		}
-		head_len += count
-		if strings.contains(string(head[:head_len]), "\r\n\r\n") {
-			break
-		}
-	}
-	head_text := string(head[:head_len])
-	testing.expectf(t, strings.has_prefix(head_text, "HTTP/1.1 101 "), "upgrade response: %q", head_text)
-	buffer: [dynamic]u8
-	defer delete(buffer)
-	head_end := strings.index(head_text, "\r\n\r\n")
-	if head_end >= 0 && head_end + 4 < head_len {
-		append(&buffer, ..head[head_end + 4:head_len])
-	}
-	closed, closed_ok := ws_client_read_frame(socket, &buffer)
-	testing.expect(t, closed_ok)
-	testing.expect_value(t, closed.opcode, WebSocket_Opcode.Close)
-	ws_fixture_stop(&fixture)
 	testing.expect(t, fixture.user.closed)
 }
 

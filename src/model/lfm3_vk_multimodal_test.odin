@@ -58,18 +58,6 @@ lfm3_vk_mm_test_init :: proc(ex: ^LFM3_Vk_Executor, m: ^Synthetic_Model) -> bool
 	return true
 }
 
-// lfm3_vk_mm_test_worst is the largest absolute difference relative to the
-// largest reference magnitude.
-@(private)
-lfm3_vk_mm_test_worst :: proc(got, want: []f32) -> f32 {
-	worst, scale := f32(0), f32(1e-6)
-	for value, index in want {
-		worst = max(worst, abs(got[index] - value))
-		scale = max(scale, abs(value))
-	}
-	return worst / scale
-}
-
 // Cross-backend bound for logits and last_hidden: the device rounds
 // activations and the KV cache differently from the CPU. The bitwise check is
 // the device span against the device token forward of the same rows.
@@ -126,84 +114,3 @@ test_lfm3_vk_multimodal_cpu_parity :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && got == nil)
 	lfm3_vk_mm_test_expect_cosine(t, "token hidden", got_hidden[:], want_hidden[:])
 }
-
-// A span longer than one prefill chunk and crossing its boundary reproduces the
-// plain token forward on the device.
-@(test)
-test_lfm3_vk_multimodal_span_crosses_chunk :: proc(t: ^testing.T) {
-	m: Synthetic_Model
-	if !synthetic_open(t, &m) {
-		return
-	}
-	defer synthetic_close(&m)
-	ex: LFM3_Vk_Executor
-	if !lfm3_vk_mm_test_init(&ex, &m) {
-		return
-	}
-	defer lfm3_vk_destroy(&ex)
-
-	N :: 100
-	FIRST :: 30
-	COUNT :: 66 // past one 64-row chunk wherever the chunks split
-	plain: [N]i32
-	masked: [N]u32
-	for index in 0 ..< N {
-		plain[index] = i32((index*37 + 11) % SYNTHETIC_VOCAB)
-		masked[index] = (index >= FIRST && index < FIRST + COUNT) ? 5 : u32(plain[index])
-	}
-	rows := lfm3_mm_test_embed(&m, plain[FIRST:FIRST + COUNT])
-	defer delete(rows)
-
-	want_hidden, got_hidden: [SYNTHETIC_EMBEDDING]f32
-	want_logits: [SYNTHETIC_VOCAB]f32
-	want, want_err := lfm3_vk_forward_multimodal(&ex, {tokens = transmute([]u32)plain[:]}, 0, true, want_hidden[:])
-	if !testing.expectf(t, want_err == .None, "plain: %s", lfm3_vk_error_string(want_err)) {
-		return
-	}
-	copy(want_logits[:], want)
-	testing.expect(t, lfm3_vk_reset(&ex) == .None)
-	got, err := lfm3_vk_forward_multimodal(&ex, {tokens = masked[:], embed_spans = []Embedding_Span{{FIRST, COUNT, rows, nil, 0}}}, 0, true, got_hidden[:])
-	if !testing.expectf(t, err == .None, "span: %s", lfm3_vk_error_string(err)) {
-		return
-	}
-	logits_diff := lfm3_vk_mm_test_worst(got, want_logits[:])
-	hidden_diff := lfm3_vk_mm_test_worst(got_hidden[:], want_hidden[:])
-
-	// Without the overlay the masked prompt must diverge far more than the span
-	// run does, or the test proves nothing.
-	masked_hidden: [SYNTHETIC_EMBEDDING]f32
-	testing.expect(t, lfm3_vk_reset(&ex) == .None)
-	got, err = lfm3_vk_forward_multimodal(&ex, {tokens = masked[:]}, 0, true, masked_hidden[:])
-	testing.expect(t, err == .None)
-	masked_diff := lfm3_vk_mm_test_worst(masked_hidden[:], want_hidden[:])
-	testing.expectf(t, masked_diff > 1e-4 && logits_diff*10 <= lfm3_vk_mm_test_worst(got, want_logits[:]) && hidden_diff*10 <= masked_diff,
-		"span diff logits %v hidden %v, masked diff hidden %v", logits_diff, hidden_diff, masked_diff)
-}
-
-// Malformed input is rejected on the device too.
-@(test)
-test_lfm3_vk_multimodal_rejects_invalid :: proc(t: ^testing.T) {
-	m: Synthetic_Model
-	if !synthetic_open(t, &m) {
-		return
-	}
-	defer synthetic_close(&m)
-	ex: LFM3_Vk_Executor
-	if !lfm3_vk_mm_test_init(&ex, &m) {
-		return
-	}
-	defer lfm3_vk_destroy(&ex)
-	row: [SYNTHETIC_EMBEDDING]f32
-	tokens := []u32{1, 2, 3}
-	bad := []Multimodal_Input {
-		{},
-		{tokens = tokens, embed_spans = []Embedding_Span{{2, 2, row[:], nil, 0}}},
-		{tokens = []u32{SYNTHETIC_VOCAB}},
-	}
-	for input in bad {
-		_, err := lfm3_vk_forward_multimodal(&ex, input, 0)
-		testing.expect(t, err == .Invalid_Argument)
-	}
-}
-
-

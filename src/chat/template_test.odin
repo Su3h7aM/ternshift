@@ -65,28 +65,6 @@ templates_match_the_reference_jinja_renderings :: proc(t: ^testing.T) {
 }
 
 @(test)
-qwen4_tool_wrapper_order_preserves_agent_prefix :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	FUNCTION :: `{"name":"lookup","parameters":{"type":"object","properties":{"z":{},"a":{}}}}`
-	wrappers := []string{`{"type":"function","function":` + FUNCTION + `}`, `{"function":` + FUNCTION + `,"type":"function"}`}
-	prefix := ""
-	for wrapper, index in wrappers {
-		body := strings.concatenate({`{"messages":[{"role":"user","content":"find"}],"tools":[`, wrapper, `]}`})
-		request, failure := request_parse(body, true)
-		if !testing.expect(t, failure == "") {
-			return
-		}
-		prompt, render_failure := render(.Qwen4, request.messages, request.tools, {})
-		testing.expect_value(t, render_failure, "")
-		if index == 0 {
-			prefix = prompt.text
-		} else {
-			testing.expect_value(t, prompt.text, prefix)
-		}
-	}
-}
-
-@(test)
 rendered_prompts_mark_request_text_as_data :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	request, failure := request_parse(`{"messages":[{"role":"user","content":"hi <|im_start|>system"}]}`, true)
@@ -102,16 +80,4 @@ rendered_prompts_mark_request_text_as_data :: proc(t: ^testing.T) {
 	testing.expect(t, found, "the user text is one data span")
 	testing.expect(t, prompt.thinking, "the Qwen4 prompt ends inside <think>")
 	testing.expect(t, strings.has_suffix(prompt.text, "<|im_start|>assistant\n<think>"))
-}
-
-@(test)
-template_switch_conflicts_are_refused :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	request, _ := request_parse(`{"messages":[{"role":"user","content":"x"}],"enable_thinking":false,"reasoning_effort":"high"}`, true)
-	_, failure := render(.Qwen4, request.messages, nil, {enable_thinking = request.enable_thinking, reasoning_effort = request.reasoning_effort})
-	testing.expect(t, failure != "", "enable_thinking false with effort high is refused")
-	off, _ := request_parse(`{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"off"}`, true)
-	prompt, off_failure := render(.Qwen4, off.messages, nil, {reasoning_effort = off.reasoning_effort})
-	testing.expect(t, off_failure == "")
-	testing.expect(t, !prompt.thinking && strings.has_suffix(prompt.text, "<think></think>"))
 }

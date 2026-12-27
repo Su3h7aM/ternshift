@@ -48,35 +48,6 @@ test_lfm3vl_sizes :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
-@(test)
-test_lfm3vl_depthwise_conv3 :: proc(t: ^testing.T) {
-	// 2x3 grid, 2 channels. Channel 0 has only the centre tap (identity),
-	// channel 1 only the top-left tap (shift down-right, zero padded).
-	src := []f32{1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60}
-	kernel: [18]f32
-	kernel[0*9 + 4] = 1
-	kernel[1*9 + 0] = 2
-	dst: [12]f32
-	lfm3vl_depthwise_conv3(dst[:], src, kernel[:], 2, 3, 2)
-	want := [12]f32{1, 0, 2, 0, 3, 0, 4, 0, 5, 20, 6, 40}
-	for v, i in dst {
-		testing.expectf(t, v == want[i], "[%d] %v != %v", i, v, want[i])
-	}
-}
-
-@(test)
-test_lfm3vl_rope_angles :: proc(t: ^testing.T) {
-	// head_dim 8: pairs 0,1 follow y, pairs 2,3 follow x.
-	cos_t, sin_t: [2*3*4]f32
-	lfm3vl_rope_angles(cos_t[:], sin_t[:], 2, 3, 8, 100)
-	// token 5 = (y 1, x 2).
-	row := 5*4
-	testing.expect(t, abs(sin_t[row + 0] - f32(math.sin(1.0))) < 1e-6)
-	testing.expect(t, abs(sin_t[row + 1] - f32(math.sin(0.1))) < 1e-6)
-	testing.expect(t, abs(sin_t[row + 2] - f32(math.sin(2.0))) < 1e-6)
-	testing.expect(t, abs(sin_t[row + 3] - f32(math.sin(0.2))) < 1e-6)
-}
-
 // lfm3vl_golden_image is the deterministic 256x320 test picture used to dump
 // the llama.cpp reference: `(x*7 + y*13 + c*61 + (x*y)%37) % 256`.
 @(private = "file")

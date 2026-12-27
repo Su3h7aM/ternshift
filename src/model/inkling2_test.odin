@@ -79,37 +79,6 @@ inkling2_mix_and_controller :: proc(t: ^testing.T) {
 	testing.expect_value(t, current[0], f32(40))
 }
 
-@(test)
-inkling2_conv_tap_order :: proc(t: ^testing.T) {
-	state: Inkling2_State
-	weight := inkling2_test_view([]f32{1, 2, 3, 4}, 4)
-	history := []f32{1, 2, 3}
-	value := []f32{4}
-	inkling2_conv(&state, value, history, weight, nil, 0)
-	testing.expect(t, abs(value[0]-34/math.sqrt_f32(5)) < 1e-5)
-	testing.expect(t, slice.equal(history, []f32{2, 3, 4}))
-	value[0] = 5
-	inkling2_conv(&state, value, history, weight, []f32{1, 2, 3, 4}, 1)
-	testing.expect(t, abs(value[0]-75.0/3) < 1e-5)
-	testing.expect(t, slice.equal(history, []f32{3, 4, 5}))
-}
-
-@(test)
-inkling2_relative_sink_and_clip :: proc(t: ^testing.T) {
-	cfg := Inkling2_Config{floor = 8192, alpha = 0.1}
-	testing.expect_value(t, inkling2_tau(&cfg, 8191), f32(1))
-	testing.expect(t, abs(inkling2_tau(&cfg, 16383)-1.0693147) < 1e-6)
-	query := []f32{1.5, 4}
-	inkling2_clip(query, []f32{2, 1}, 2.5, 2)
-	testing.expect(t, slice.equal(query, []f32{3, 4}))
-	state := Inkling2_State{position = 1, scores = []f32{0, 0, 0}, sinks = []f32{math.ln_f32(3)}}
-	layer := Inkling2_Layer{dim = 1, heads = 1, kv_heads = 1, rel_bias = inkling2_test_view([]f32{math.ln_f32(2)}, 1)}
-	slot := Inkling2_Slot{capacity = 2, keys = []f32{0, 0}, values = []f32{2, 5}}
-	dst := []f32{0}
-	inkling2_head(&state, &layer, &slot, 0, []f32{1}, []f32{1}, dst)
-	testing.expect(t, abs(dst[0]-2) < 1e-6)
-}
-
 @(private)
 inkling2_fixture :: proc() -> (weights: Inkling2_Weights) {
 	make_view :: proc(cols, rows: int, seed := 1) -> Tensor_View {

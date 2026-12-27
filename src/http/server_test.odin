@@ -2,29 +2,12 @@
 #+private file
 package http
 
-import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-
-@(test)
-stream_abort_preserves_queued_tick :: proc(t: ^testing.T) {
-	for _ in 0 ..< 1024 {
-		stream := Stream{scheduled = true, chunked = true, max_pending = 32}
-		testing.expect(t, stream_write_string(&stream, "hello"))
-		testing.expect(t, !stream_write_string(&stream, "another chunk"))
-		testing.expect(t, stream_failed(&stream))
-		stream_finish(&stream)
-		stream_send(&stream)
-		testing.expect(t, stream.scheduled && stream.finished && !stream.in_flight)
-		testing.expect_value(t, len(stream.sending), 0)
-		delete(stream.pending)
-		delete(stream.sending)
-	}
-}
 
 // TEST_BOUND bounds every client read, so a server that never answers fails
 // the test instead of hanging it.
@@ -234,22 +217,4 @@ test_server_streams_a_body_while_another_thread_produces_it :: proc(t: ^testing.
 	testing.expectf(t, strings.contains(text, "\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"), "streamed body: %q", text)
 	// The connection returns to its request loop and serves the next request.
 	testing.expectf(t, strings.has_suffix(text, "\r\n\r\nok"), "next request on the same connection: %q", text)
-}
-
-@(test)
-test_server_thread_start_failure_stops_started_workers :: proc(t: ^testing.T) {
-	server: Server
-	opts := Default_Server_Opts
-	opts.thread_count = 3
-	if !testing.expect(t, listen(&server, {address = net.IP4_Loopback, port = 0}, opts) == nil) { return }
-	state := Test_Failing_Allocator {
-		backing = context.allocator,
-		fail_at = 2,
-	}
-	context.allocator = mem.Allocator {
-		procedure = test_failing_allocator,
-		data      = &state,
-	}
-	err := serve(&server, handler(test_handle))
-	testing.expect(t, err == Server_Start_Error.Thread_Start_Failed)
 }

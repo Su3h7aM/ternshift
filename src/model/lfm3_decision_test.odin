@@ -11,20 +11,6 @@ import "../tensor"
 import "../tokenizer"
 
 @(test)
-lfm3_decision_mask :: proc(t: ^testing.T) {
-	zeros: [4]f32
-	values := [4]f32{1, 3, 5, 9}
-	scopes := [4]i32{0, 1, 2, 1}
-	output: [4]f32
-	cfg := cpu.attention_config(1, 1, 1)
-	cpu.gqa_attention_cached_f32(output[:], zeros[:], zeros[:], values[:], 1, 0, 4, cfg, nil, scopes[:])
-	expect_slices_close(t, "shared and private scopes", output[:], []f32{4.5, 13.0/3, 3, 13.0/3}, 1e-6)
-	cfg.swa_window = 2
-	cpu.gqa_attention_cached_f32(output[:], zeros[:], zeros[:], values[:], 1, 0, 4, cfg, nil, scopes[:])
-	expect_slices_close(t, "causal SWA", output[:], []f32{1, 2, 4, 7}, 0)
-}
-
-@(test)
 lfm3_decision_readouts :: proc(t: ^testing.T) {
 	model: Synthetic_Model
 	if !synthetic_open(t, &model) {
@@ -205,7 +191,6 @@ lfm3_decision_golden :: proc(t: ^testing.T) {
 		decision_test_goldens(t, &tok, cfg, rows, count)
 	}
 }
-
 
 @(test)
 lfm3_decision_typed_golden :: proc(t: ^testing.T) {

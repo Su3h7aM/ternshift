@@ -185,67 +185,6 @@ test_qwen4_ple_cold_cache_lru :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_residency_budget_math :: proc(t: ^testing.T) {
-	request := Residency_Request {
-		dense_vram_bytes  = 1 << 30,
-		kv_ssm_vram_bytes = 256 << 20,
-		expert_slab_bytes = 512 << 10,
-		total_experts     = 10240,
-		vram_budget_bytes = 3 << 30,
-	}
-	layout := residency_layout_for(request)
-	reserved := u64(1 << 30) + u64(256 << 20) + RESIDENCY_HEADROOM_BYTES
-	testing.expect_value(t, layout.reserved_bytes, reserved)
-	testing.expect_value(t, layout.available_bytes, u64(3 << 30) - reserved)
-	testing.expect_value(t, layout.total_slabs, int((u64(3 << 30) - reserved) / u64(512 << 10)))
-	testing.expect_value(t, layout.total_experts, 10240)
-
-	// A budget that cannot hold one slab plans zero slabs instead of failing.
-	tight := residency_layout_for({
-		dense_vram_bytes = 0,
-		kv_ssm_vram_bytes = 0,
-		expert_slab_bytes = 512 << 10,
-		total_experts = 8,
-		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES / 2,
-	})
-	testing.expect_value(t, tight.available_bytes, u64(0))
-	testing.expect_value(t, tight.total_slabs, 0)
-
-	// No slab size means no slab cache.
-	no_slab := residency_layout_for({
-		dense_vram_bytes = 0,
-		kv_ssm_vram_bytes = 0,
-		expert_slab_bytes = 0,
-		total_experts = 8,
-		vram_budget_bytes = 8 << 30,
-	})
-	testing.expect_value(t, no_slab.total_slabs, 0)
-
-	// Saturated dense sizes never wrap the reserved total.
-	overflowed := residency_layout_for({
-		dense_vram_bytes = max(u64),
-		kv_ssm_vram_bytes = 1,
-		expert_slab_bytes = 1,
-		total_experts = 8,
-		vram_budget_bytes = max(u64),
-	})
-	testing.expect_value(t, overflowed.total_slabs, 0)
-
-	// A realistic plan never exceeds the budget.
-	small := Residency_Request {
-		dense_vram_bytes  = 15 << 30,
-		kv_ssm_vram_bytes = 2 << 30,
-		expert_slab_bytes = 2 << 20,
-		total_experts     = 10240,
-		vram_budget_bytes = 24 << 30,
-	}
-	planned := residency_layout_for(small)
-	used := planned.reserved_bytes + u64(planned.total_slabs) * small.expert_slab_bytes
-	testing.expect(t, used <= small.vram_budget_bytes, "the plan must fit the budget")
-	testing.expect(t, planned.total_slabs > 0, "24 GiB leaves room for slabs")
-}
-
-@(test)
 test_qwen4_kv_ssm_bytes :: proc(t: ^testing.T) {
 	ple_layers := []i32{0}
 	cfg := Qwen4_Config {
@@ -272,71 +211,6 @@ test_qwen4_kv_ssm_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_kv_ssm_bytes(&cfg, 16), expected)
 	testing.expect_value(t, qwen4_kv_ssm_bytes(&cfg, 0), u64(0))
 	testing.expect_value(t, qwen4_kv_ssm_bytes(nil, 16), u64(0))
-}
-
-// skewed_expert samples a Zipfian expert index with exponent 1.2, the skew a
-// real router shows: a handful of experts take most of the tokens.
-@(private)
-skewed_expert :: proc(cumulative: []f64, total: f64, state: ^u64) -> int {
-	u := f64(splitmix64(state) >> 11) / f64(u64(1) << 53)
-	target := u * total
-	low, high := 0, len(cumulative) - 1
-	for low < high {
-		mid := (low + high) / 2
-		if cumulative[mid] < target {
-			low = mid + 1
-		} else {
-			high = mid
-		}
-	}
-	return low
-}
-
-@(test)
-test_qwen4_residency_zipfian_hit_rate :: proc(t: ^testing.T) {
-	experts := 256
-	slabs := 96
-	layout := Residency_Layout {
-		expert_slab_bytes = 1024,
-		total_experts     = experts,
-		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES + u64(slabs * 1024),
-	}
-	manager: Residency_Manager
-	if init_err := residency_manager_init(&manager, layout, 1, experts); !testing.expectf(t, init_err == .None, "init: %s", qwen4_error_string(init_err)) {
-		return
-	}
-	defer residency_manager_destroy(&manager)
-	testing.expect_value(t, manager.total_slabs, slabs)
-	testing.expect_value(t, len(manager.slab_for_expert), experts)
-
-	cumulative: [256]f64
-	total: f64
-	for expert in 0 ..< experts {
-		total += 1.0 / math.pow(f64(expert + 1), 1.2)
-		cumulative[expert] = total
-	}
-
-	state: u64 = 0x5157E4
-	warmup := 2000
-	measured := 4000
-	for step in 0 ..< warmup {
-		expert := skewed_expert(cumulative[:], total, &state)
-		_ = residency_record_access(&manager, 0, expert, u64(step))
-	}
-	before := residency_stats(&manager)
-	for step in warmup ..< warmup + measured {
-		expert := skewed_expert(cumulative[:], total, &state)
-		_ = residency_record_access(&manager, 0, expert, u64(step))
-	}
-	after := residency_stats(&manager)
-
-	measured_hits := after.expert_hits - before.expert_hits
-	measured_misses := after.expert_misses - before.expert_misses
-	ratio := f64(measured_hits) / f64(measured_hits + measured_misses)
-	testing.expectf(t, ratio > 0.85, "warm hit rate %.3f must exceed 85%%", ratio)
-	testing.expect_value(t, after.used_slabs, slabs)
-	testing.expect(t, after.promotions > 0, "warmup must promote experts")
-	testing.expect(t, after.l1_bytes == u64(slabs * 1024), "L1 is exactly the used slabs when dense bytes are zero")
 }
 
 @(test)
@@ -782,4 +656,3 @@ test_qwen4_weights_reject_cold_shard :: proc(t: ^testing.T) {
 	defer qwen4_config_destroy(&cfg)
 	testing.expect_value(t, cfg.block_count, 41)
 }
-

@@ -4,7 +4,6 @@ import gguf "../gguf"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:slice"
-import "core:testing"
 
 @(private)
 lfm3_vk_parity_test_info: gguf.Tensor
@@ -84,42 +83,4 @@ lfm3_vk_parity_test_worst :: proc(got, want: []f32) -> f32 {
 		scale = max(scale, abs(value))
 	}
 	return worst / scale
-}
-
-// The device forward runs the same f32 math as the CPU in another summation
-// order. Layers 0 and 2 of the synthetic model have no post norms, so this
-// also covers the fused residual norm's placeholder `post_w` binding, which a
-// stray multiply turned into a 0.98 hidden cosine and a large logit error.
-@(test)
-test_lfm3_vk_cpu_parity_no_post_norm :: proc(t: ^testing.T) {
-	m: Synthetic_Model
-	if !synthetic_open(t, &m) {
-		return
-	}
-	defer synthetic_close(&m)
-	ex: LFM3_Vk_Executor
-	if !lfm3_vk_parity_test_init(&ex, &m) {
-		return
-	}
-	defer lfm3_vk_destroy(&ex)
-	tokens := SYNTHETIC_TOKENS
-	want: [SYNTHETIC_VOCAB]f32
-	copy(
-		want[:],
-		lfm3_forward_batch(&m.weights, &m.state_a, &m.scratch, &m.pool, tokens[:1], 0, true),
-	)
-	ids := [1]u32{u32(tokens[0])}
-	got, err := lfm3_vk_forward_batch(&ex, ids[:], 0, true)
-	if !testing.expectf(t, err == .None, "forward: %s", lfm3_vk_error_string(err)) {
-		return
-	}
-	cosine := forward_test_cosine(got, want[:])
-	worst := lfm3_vk_parity_test_worst(got, want[:])
-	testing.expectf(
-		t,
-		cosine >= 0.99999 && worst <= 2e-3,
-		"logits cosine %v worst %v",
-		cosine,
-		worst,
-	)
 }

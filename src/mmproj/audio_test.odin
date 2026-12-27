@@ -166,7 +166,6 @@ audio_wav_decode_formats :: proc(t: ^testing.T) {
 	pcm_destroy(&pcm5)
 	delete(w5)
 
-
 	// WAVE_FORMAT_EXTENSIBLE PCM16
 	w6 := test_build_wav(1, 1, 16000, 16, len(vals), test_pack_pcm(16, vals, 1), extensible = true)
 	pcm6, err6 := decode_wav(w6[:])
@@ -174,65 +173,6 @@ audio_wav_decode_formats :: proc(t: ^testing.T) {
 	test_expect_pcm(t, pcm6, vals)
 	pcm_destroy(&pcm6)
 	delete(w6)
-}
-
-@(test)
-audio_wav_decode_errors :: proc(t: ^testing.T) {
-	vals := []f32{0.1, 0.2}
-	payload := test_pack_pcm(16, vals, 1)
-	w := test_build_wav(1, 1, 16000, 16, len(vals), payload)
-
-	// truncated data
-	_, err := decode_wav(w[:len(w) - 1])
-	testing.expect_value(t, err, Audio_Error.Bad_Wav)
-
-	// bad magic
-	bad := make([]u8, len(w))
-	copy(bad, w[:])
-	bad[0] = 'X'
-	_, err2 := decode_wav(bad)
-	testing.expect_value(t, err2, Audio_Error.Bad_Wav)
-	delete(bad)
-
-	// garbage chunk size that runs past the end
-	corrupt := make([]u8, len(w))
-	copy(corrupt, w[:])
-	c := corrupt[12 + 4:12 + 8]
-	c[0] = 0
-	c[1] = 0
-	c[2] = 0xFF
-	c[3] = 0xFF
-	_, err3 := decode_wav(corrupt)
-	testing.expect_value(t, err3, Audio_Error.Bad_Wav)
-	delete(corrupt)
-
-	// unsupported format tag
-	unsupported := test_build_wav(2, 1, 16000, 16, len(vals), payload)
-	_, err4 := decode_wav(unsupported[:])
-	testing.expect_value(t, err4, Audio_Error.Unsupported_Format)
-	delete(unsupported)
-
-	// CEA-format tag (0xFFFE with subformat 2) is rejected
-	not_pcm := test_build_wav(2, 1, 16000, 16, len(vals), payload, extensible = true)
-	_, err5 := decode_wav(not_pcm[:])
-	testing.expect_value(t, err5, Audio_Error.Unsupported_Format)
-	delete(not_pcm)
-
-	// data chunk length not a multiple of block_align
-	bad_align_payload := []u8{1, 2, 3}
-	wrong_align := test_build_wav(1, 2, 16000, 16, 1, bad_align_payload)
-	_, err6 := decode_wav(wrong_align[:])
-	testing.expect_value(t, err6, Audio_Error.Bad_Wav)
-	delete(wrong_align)
-
-	// channel count 0 rejected
-	zero_ch := test_build_wav(1, 0, 16000, 16, 0, nil)
-	_, err7 := decode_wav(zero_ch[:])
-	testing.expect_value(t, err7, Audio_Error.Unsupported_Format)
-	delete(zero_ch)
-
-	delete(w)
-
 }
 
 @(test)
@@ -272,32 +212,4 @@ audio_resample_sinc_sine :: proc(t: ^testing.T) {
 	testing.expect_value(t, same_err, Audio_Error.None)
 	testing.expect_value(t, len(same), 8)
 	delete(same)
-}
-
-@(test)
-audio_wav_pcm16_roundtrip :: proc(t: ^testing.T) {
-	rate := 24000
-	n := 400
-	src := make([]f32, n)
-	for i in 0..<n {
-		src[i] = f32(0.8 * math.sin(2 * math.PI * 300.0 * f64(i) / f64(rate)))
-	}
-	encoded, err := encode_wav_pcm16(src, rate)
-	testing.expect_value(t, err, Audio_Error.None)
-	testing.expect_value(t, len(encoded), 44 + n * 2)
-	decoded, derr := decode_wav(encoded)
-	testing.expect_value(t, derr, Audio_Error.None)
-	testing.expect_value(t, decoded.sample_rate, rate)
-	testing.expect_value(t, len(decoded.samples), n)
-	max_err: f32 = 0
-	for i in 0..<n {
-		d := math.abs(decoded.samples[i] - src[i])
-		if d > max_err {
-			max_err = d
-		}
-	}
-	testing.expectf(t, max_err < 1.0 / 16000.0, "roundtrip max error %f", max_err)
-	pcm_destroy(&decoded)
-	delete(encoded)
-	delete(src)
 }

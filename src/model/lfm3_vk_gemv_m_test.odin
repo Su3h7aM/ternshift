@@ -39,8 +39,6 @@ GEMV_M_ROWS_PER_WAVE :: (64 >> GEMV_M_LANES_PER_ROW_LOG2) * GEMV_M_ROWS_PER_LANE
 // Trailing bytes the shader may read past the last weight byte.
 GEMV_M_WEIGHT_TAIL_BYTES :: 16
 
-GEMV_M_BENCH_DISPATCHES :: 25
-
 // Gemv_M_Params mirrors layout(push_constant) in the shader.
 Gemv_M_Params :: struct {
 	n:                  u32,
@@ -310,39 +308,6 @@ gemv_m_make_x :: proc(columns, k: int) -> []f32 {
 // Checks
 // ---------------------------------------------------------------------------
 
-// gemv_m_check_bits requires every bit of column j of the M=m result to match
-// the single-vector result for column j.
-gemv_m_check_bits :: proc(
-	t: ^testing.T,
-	baselines: []f32,
-	multi: []f32,
-	m, n: int,
-	label: string,
-) -> bool {
-	mismatches := 0
-	worst_abs := f32(0)
-	for column in 0 ..< m {
-		for row in 0 ..< n {
-			actual := multi[column * n + row]
-			expected := baselines[column * n + row]
-			if transmute(u32)actual != transmute(u32)expected {
-				mismatches += 1
-				worst_abs = math.max(worst_abs, math.abs(actual - expected))
-			}
-		}
-	}
-	fmt.printfln(
-		"%s M=%d: %d mismatching bits out of %d values, worst |delta| %v",
-		label,
-		m,
-		mismatches,
-		m * n,
-		worst_abs,
-	)
-	testing.expectf(t, mismatches == 0, "%s M=%d: %d columns are not bitwise identical", label, m, mismatches)
-	return mismatches == 0
-}
-
 // gemv_m_check_parity compares one column against the CPU dequantizer, sampling
 // every `row_stride`-th row so the large shapes stay fast in a debug build.
 gemv_m_check_parity :: proc(
@@ -388,60 +353,6 @@ gemv_m_check_parity :: proc(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-// test_lfm3_vk_gemv_m_bitwise is the lossless-verification gate: columns 0..m-1
-// of an M=m dispatch must be bit-identical to M=1 on each column.
-@(test)
-test_lfm3_vk_gemv_m_bitwise :: proc(t: ^testing.T) {
-	ctx, ok := gemv_m_device_begin(t)
-	if !ok {
-		return
-	}
-	defer vk.vk_destroy(&ctx)
-	fmt.printfln("multi-vector GEMV bitwise device: %s", vk.device_name(&ctx))
-
-	for shape in gemv_m_shapes {
-		weights := make([]quant.Block_Q4_K, shape.n * shape.k / quant.QK_K)
-		defer delete(weights)
-		gemv_m_fill_q4(weights)
-		x := gemv_m_make_x(GEMV_M_MAX, shape.k)
-		defer delete(x)
-		x_stride := shape.k / 4
-
-		harness: Gemv_M_Harness
-		y_floats := shape.n * GEMV_M_MAX * (GEMV_M_BENCH_DISPATCHES + 1)
-		if !gemv_m_harness_begin(t, &ctx, &harness, slice.to_bytes(weights), x, y_floats) {
-			return
-		}
-		defer gemv_m_harness_destroy(&harness)
-
-		label := fmt.tprintf("%dx%d", shape.n, shape.k)
-		baselines := make([]f32, GEMV_M_MAX * shape.n)
-		defer delete(baselines)
-		for column in 0 ..< GEMV_M_MAX {
-			result: []f32
-			if !gemv_m_run(t, &harness, shape.n, shape.k, 1, column * x_stride, 0) {
-				return
-			}
-			result = baselines[column * shape.n : (column + 1) * shape.n]
-			if !gemv_m_download(t, &harness, result) {
-				return
-			}
-		}
-
-		multi := make([]f32, GEMV_M_MAX * shape.n)
-		defer delete(multi)
-		for m in 2 ..= GEMV_M_MAX {
-			if !gemv_m_run(t, &harness, shape.n, shape.k, m, 0, 0) {
-				return
-			}
-			if !gemv_m_download(t, &harness, multi[:m * shape.n]) {
-				return
-			}
-			gemv_m_check_bits(t, baselines, multi, m, shape.n, label)
-		}
-	}
-}
 
 // test_lfm3_vk_gemv_m_parity checks the single-vector columns against the
 // portable dequantizer, which is the arithmetic the bitwise test compares

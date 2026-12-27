@@ -25,8 +25,8 @@ while (($#)); do
 	-h | --help)
 		cat <<'USAGE'
 usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--list] [--asan] [--models] [--no-gpu-check]
-  (default)      every package: CPU kernels, parsers, Vulkan tests on any Vulkan device
-                 (a software ICD such as lavapipe works); no model files needed.
+  (default)      every package: CPU kernels, parsers, Vulkan tests on a real GPU;
+                 no model files needed.
   package...     only these packages, named by their path under src/: http, chat, vk, model,
                  shokado/link, ... A name includes its subpackages (http runs http/client too).
                  `cli` is src itself.
@@ -37,7 +37,9 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
   --list         print the selection and exit.
   --asan         run under AddressSanitizer (-debug -sanitize:address).
   --models       additionally run the integration tests that load real LFM3 and Qwen4 GGUFs
-                 on the GPU, one at a time. See `mise run models` for the files.
+                 on the GPU, one at a time. See `mise run models` for the files. Without
+                 --filter it also fails if a real model keeps the GPU busy for more than
+                 100 ms in one submission: long submissions hang the desktop.
   --no-gpu-check skip the GPU health preflight check (also TERNSHIFT_SKIP_GPU_CHECK=1);
                  useful for CPU-only --filter runs in GPU packages.
 Tests run on several threads, except with --models. A test that changes process state
@@ -281,6 +283,8 @@ else
 	done
 	wait
 fi
+
+if [ "$models" = 1 ] && [ -z "$filter" ]; then scripts/lib/gpu-ceiling.sh || echo "GPU submission ceiling" >>"$out/failed"; fi
 
 if [ -f "$out/failed" ]; then
 	echo "test: failed packages (logs in $out):" >&2

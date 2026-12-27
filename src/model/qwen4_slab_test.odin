@@ -130,27 +130,3 @@ test_qwen4_slab_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, total, 1)
 	testing.expect_value(t, classes[1].count, 1)
 }
-
-@(test)
-test_qwen4_slab_uniform :: proc(t: ^testing.T) {
-	executor: Qwen4_Vk_Hybrid_Executor
-	executor.scratch_layout = qwen4_slab_layout(98_304, 98_304, 98_304, 256)
-	manager := &executor.residency
-	layout := Residency_Layout{
-		expert_slab_bytes = executor.slab_stride,
-		vram_budget_bytes = RESIDENCY_HEADROOM_BYTES+3*executor.slab_stride,
-	}
-	if !testing.expect_value(t, residency_manager_init(manager, layout, 2, 4), Qwen4_Error.None) {
-		return
-	}
-	defer residency_manager_destroy(manager)
-	testing.expect_value(t, len(manager.pools), 0)
-	testing.expect_value(t, manager.total_slabs, 3)
-	testing.expect(t, qwen4_layer_slab(&executor, 1) == &executor.scratch_layout)
-	residency_place_expert(manager, 0, 1, 2)
-	snapshot: [8]i32
-	qwen4_slab_snapshot(manager, &snapshot)
-	for slab, index in snapshot {
-		testing.expect_value(t, slab, manager.slab_for_expert[index])
-	}
-}

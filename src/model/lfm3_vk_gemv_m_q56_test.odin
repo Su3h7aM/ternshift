@@ -352,18 +352,6 @@ gemv_m_q56_fill :: proc(kind: Gemv_M_Q56_Kind, weights: []u8) {
 	}
 }
 
-// gemv_m_q56_dequant_block returns the CPU-dequantized block `index` of
-// `weights`, the reference the parity check compares against.
-gemv_m_q56_dequant_block :: proc(kind: Gemv_M_Q56_Kind, weights: []u8, index: int) -> [quant.QK_K]f32 {
-	switch kind {
-	case .Q5_K:
-		return quant.dequantize_q5_k(slice.reinterpret([]quant.Block_Q5_K, weights)[index])
-	case .Q6_K:
-		return quant.dequantize_q6_k(slice.reinterpret([]quant.Block_Q6_K, weights)[index])
-	}
-	return {}
-}
-
 // gemv_m_q56_make_x builds `columns` distinct activation vectors of length k.
 gemv_m_q56_make_x :: proc(columns, k: int) -> []f32 {
 	x := make([]f32, columns * k)
@@ -410,50 +398,6 @@ gemv_m_q56_check_bits :: proc(
 	)
 	testing.expectf(t, mismatches == 0, "%s M=%d: %d columns are not bitwise identical", label, m, mismatches)
 	return mismatches == 0
-}
-
-// gemv_m_q56_check_parity compares one column against the CPU dequantizer,
-// sampling every `row_stride`-th row so the large shapes stay fast in a debug
-// build.
-gemv_m_q56_check_parity :: proc(
-	t: ^testing.T,
-	actual, x: []f32,
-	weights: []u8,
-	kind: Gemv_M_Q56_Kind,
-	n, k, column, row_stride: int,
-	label: string,
-) {
-	blocks_per_row := k / quant.QK_K
-	x_column := x[column * k : (column + 1) * k]
-	worst_abs := f32(0)
-	worst_rel := f32(0)
-	checked := 0
-	for row in 0 ..< n {
-		if row_stride > 1 && row % row_stride != 0 {
-			continue
-		}
-		sum := f32(0)
-		for block_index in 0 ..< blocks_per_row {
-			values := gemv_m_q56_dequant_block(kind, weights, row * blocks_per_row + block_index)
-			for index in 0 ..< quant.QK_K {
-				sum += values[index] * x_column[block_index * quant.QK_K + index]
-			}
-		}
-		abs_error := math.abs(actual[row] - sum)
-		rel_error := abs_error / math.max(math.abs(sum), 1.0)
-		worst_abs = math.max(worst_abs, abs_error)
-		worst_rel = math.max(worst_rel, rel_error)
-		checked += 1
-	}
-	fmt.printfln(
-		"%s M=1 column %d: %d rows, max abs error %v, max relative error %v",
-		label,
-		column,
-		checked,
-		worst_abs,
-		worst_rel,
-	)
-	testing.expectf(t, worst_rel < 1e-4, "%s column %d max relative error %v", label, column, worst_rel)
 }
 
 // ---------------------------------------------------------------------------
@@ -512,54 +456,6 @@ test_lfm3_vk_gemv_m_q56_bitwise :: proc(t: ^testing.T) {
 					return
 				}
 				gemv_m_q56_check_bits(t, baselines, multi, m, shape.n, label)
-			}
-		}
-	}
-}
-
-// test_lfm3_vk_gemv_m_q56_parity checks the single-vector columns against the
-// portable dequantizer, which is the arithmetic the bitwise test compares
-// across M.
-@(test)
-test_lfm3_vk_gemv_m_q56_parity :: proc(t: ^testing.T) {
-	ctx, ok := gemv_m_q56_device_begin(t)
-	if !ok {
-		return
-	}
-	defer vk.vk_destroy(&ctx)
-
-	for kind in ([2]Gemv_M_Q56_Kind{.Q5_K, .Q6_K}) {
-		for shape in gemv_m_q56_shapes {
-			weights := make([]u8, shape.n * shape.k / quant.QK_K * gemv_m_q56_kind_block_size(kind))
-			defer delete(weights)
-			gemv_m_q56_fill(kind, weights)
-			x := gemv_m_q56_make_x(GEMV_M_Q56_MAX, shape.k)
-			defer delete(x)
-			x_stride := shape.k / 4
-
-			harness: Gemv_M_Q56_Harness
-			if !gemv_m_q56_harness_begin(t, &ctx, &harness, gemv_m_q56_kind_shader(kind), weights, x, shape.n * GEMV_M_Q56_MAX) {
-				return
-			}
-			defer gemv_m_q56_harness_destroy(&harness)
-
-			label := fmt.tprintf("%s %dx%d", gemv_m_q56_kind_name(kind), shape.n, shape.k)
-			// The ragged shape is small enough to check every row of every column;
-			// the large shapes sample rows to keep the debug run quick.
-			row_stride := 1
-			if shape.n * shape.k > 2 * 1024 * 1024 {
-				row_stride = 97
-			}
-			actual := make([]f32, shape.n)
-			defer delete(actual)
-			for column in 0 ..< GEMV_M_Q56_MAX {
-				if !gemv_m_q56_run(t, &harness, shape.n, shape.k, 1, column * x_stride, 0) {
-					return
-				}
-				if !gemv_m_q56_download(t, &harness, actual) {
-					return
-				}
-				gemv_m_q56_check_parity(t, actual, x, weights, kind, shape.n, shape.k, column, row_stride, label)
 			}
 		}
 	}

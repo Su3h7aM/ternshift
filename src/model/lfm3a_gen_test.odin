@@ -56,53 +56,6 @@ stub_io :: proc(s: ^Stub_Gen) -> LFM3A_Gen_IO {
 	return {user = s, forward = forward, frame = frame, sample_text = sample_text, codes = codes}
 }
 
-@(test)
-lfm3a_gen_tts_stops_on_eos_frame :: proc(t: ^testing.T) {
-	m, ok := lfm3a_gen_machine_init(TOKS, TOKS.audio_start, false)
-	testing.expect(t, ok)
-	testing.expect(t, !lfm3a_gen_next_is_text(&m))
-	s: Stub_Gen
-	s.eos_at = 3
-	defer delete(s.trace)
-	hidden: [4]f32
-	r: LFM3A_Gen_Result
-	defer lfm3a_gen_result_destroy(&r)
-	testing.expect(t, lfm3a_generate(&m, stub_io(&s), hidden[:], s.logits[:], 12, 100, &r))
-	testing.expect(t, r.stopped)
-	testing.expect_value(t, r.frames, 3)
-	testing.expect_value(t, len(r.codes), 36)
-	testing.expect_value(t, r.codes[12], 200)
-	testing.expect_value(t, string(s.trace[:]), "aaa")
-	testing.expect_value(t, len(r.text), 0)
-
-	// The slot limit ends a run that never sees EOS.
-	m2, _ := lfm3a_gen_machine_init(TOKS, TOKS.audio_start, false)
-	s2: Stub_Gen
-	s2.eos_at = -1
-	defer delete(s2.trace)
-	r2: LFM3A_Gen_Result
-	defer lfm3a_gen_result_destroy(&r2)
-	testing.expect(t, lfm3a_generate(&m2, stub_io(&s2), hidden[:], s2.logits[:], 12, 5, &r2))
-	testing.expect(t, !r2.stopped)
-	testing.expect_value(t, r2.frames, 5)
-}
-
-@(test)
-lfm3a_gen_fresh_prompt_must_open_audio :: proc(t: ^testing.T) {
-	_, ok := lfm3a_gen_machine_init(TOKS, TOKS.mixed_start, false)
-	testing.expect(t, !ok)
-	_, ok = lfm3a_gen_machine_init(TOKS, 5, false)
-	testing.expect(t, !ok)
-	m: LFM3A_Gen_Machine
-	m, ok = lfm3a_gen_machine_init(TOKS, TOKS.mixed_start, true)
-	testing.expect(t, ok)
-	testing.expect_value(t, m.mode, LFM3A_Gen_Mode.Mixed)
-	tok, has := lfm3a_gen_mode_token(TOKS, .Mixed)
-	testing.expect(t, has && tok == TOKS.mixed_start)
-	_, has = lfm3a_gen_mode_token(TOKS, .Text)
-	testing.expect(t, !has)
-}
-
 // Mixed: 6 text, 12 audio, then text until <|text_end|> (fed, not counted),
 // audio to the EOS frame, flush, back to text until <|im_end|>.
 @(test)

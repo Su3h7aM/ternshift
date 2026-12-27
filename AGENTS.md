@@ -6,7 +6,7 @@ Odin and Vulkan inference engine. `mise tasks` lists the commands, `--help` expl
 - `mise run ab`, `versus`, `eval`, `speed` and `test --models` take the whole machine. Run them once, at the end of a thread, after the user says the machine is free. Subagents never run them.
 - Weights run as stored. Never gain speed or fix a path by changing a weight's value, precision or format unless the user passed a flag for it. Padding and reordering are fine.
 - Every quant format keeps working on CPU and Vulkan, if only through the generic path. Extend a shared kernel instead of adding a model-specific or format-specific one, unless a measurement recorded in the commit shows the shared one cannot be as fast.
-- Never record a whole model in one GPU submission: long submissions hang the ring. Slice with `vk.cmd_slice_layers`.
+- Never record a whole model in one GPU submission: long submissions hang the ring. Slice with `vk.cmd_slice_layers`. A hang can crash the machine of a user: never remove a test of submission limits, timeouts or device loss without a stronger one.
 - Judge quality by PPL, KLD, top-1 and task evals, not bitwise parity. A slowdown is acceptable only when it buys a much larger gain elsewhere. Report before and after with the profile and decode mode (plain, `--mtp N`, `--draft N`).
 - Test behavior, not procedures. If the test of a feature uses A and B, do not test A and B alone. Use the fewest tests that prove the behavior, make them fast and safe to run in parallel, and keep benchmarks out.
 - Write everything in the repository in Simplified Technical English (ASD-STE100).

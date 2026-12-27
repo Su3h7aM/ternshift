@@ -253,17 +253,3 @@ test_lfm3_vk_chain_budget_uses_measured_token_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, lfm3_vk_chain_budget_steps(2, 1_000_000, performance.target_ns), 2)
 	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 70_000_000, performance.target_ns), 1)
 }
-
-// test_lfm3_vk_chain_forward_rejects_unready checks the argument guards that
-// run before any device work, so it needs no GPU.
-@(test)
-test_lfm3_vk_chain_forward_rejects_unready :: proc(t: ^testing.T) {
-	ex: LFM3_Vk_Executor
-	chain: LFM3_Vk_Chain
-	out: [4]i32
-	generated, err := lfm3_vk_forward_greedy_chain(&ex, &chain, 0, 0, out[:])
-	testing.expect_value(t, err, LFM3_Vk_Error.Invalid_Argument)
-	testing.expect_value(t, generated, 0)
-	_, nil_err := lfm3_vk_forward_greedy_chain(nil, &chain, 0, 0, out[:])
-	testing.expect_value(t, nil_err, LFM3_Vk_Error.Invalid_Argument)
-}

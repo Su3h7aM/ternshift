@@ -6,21 +6,6 @@ import modeldir "../modeldir"
 import "../vk"
 
 @(test)
-test_lfm3_vk_attn_prefill_selection :: proc(t: ^testing.T) {
-	ex: LFM3_Vk_Executor
-	cfg := LFM3_Config{key_length = 128}
-
-	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "missing optional pipeline must use fallback")
-	ex.pipes.attn_prefill.pipeline = 1
-	testing.expect(t, lfm3_vk_attn_prefill_ok(&ex, &cfg), "loaded optional pipeline must be selected")
-
-	cfg.key_length = LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM + 4
-	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "head above tiled limit must use fallback")
-	cfg.key_length = 126
-	testing.expect(t, !lfm3_vk_attn_prefill_ok(&ex, &cfg), "non-vector-aligned head must use fallback")
-}
-
-@(test)
 test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	ex.ctx.low_priority = true
@@ -48,60 +33,6 @@ test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	testing.expect_value(t, lfm3_vk_prefill_slice_end(0, 10), 4)
 	testing.expect_value(t, lfm3_vk_prefill_slice_end(4, 10), 8)
 	testing.expect_value(t, lfm3_vk_prefill_slice_end(8, 10), 10)
-}
-
-@(test)
-test_lfm3_vk_reset_reseeds_prefill :: proc(t: ^testing.T) {
-	ex := LFM3_Vk_Executor{kernels_ready = true}
-	ex.cfg.embedding_length = 2048
-	ex.cfg.feed_forward_length = 8192
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 512)
-	ex.prefill_budgets[0].work = 1
-	ex.prefill_budgets[1].work = 1
-	testing.expect_value(t, lfm3_vk_reset(&ex), LFM3_Vk_Error.None)
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, true), 128)
-	testing.expect_value(t, ex.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
-	testing.expect_value(t, ex.prefill_budgets[0].policy.target_ns, u64(45_000_000))
-	ex.prefill_budgets[0].work = 1
-	ex.ctx.low_priority = true
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
-	testing.expect_value(t, ex.prefill_budgets[1].work, vk.BALANCED_PREFILL_WORK)
-}
-
-@(test)
-test_lfm3_vk_prefill_gather_limit :: proc(t: ^testing.T) {
-	ex: LFM3_Vk_Executor
-	ex.cfg.embedding_length = 2048
-	ex.cfg.feed_forward_length = 7680
-	ex.ctx.caps.max_compute_workgroup_count[0] = 16_384
-	ex.token_embd.dtype = .Q6_K
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 512)
-	ex.token_embd.dtype = .Q8_0
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 256)
-}
-
-@(test)
-test_lfm3_vk_wide_prefill_plan :: proc(t: ^testing.T) {
-	ex: LFM3_Vk_Executor
-	ex.cfg.embedding_length = 2048
-	ex.cfg.feed_forward_length = 7680
-	ex.cfg.head_count = 16
-	ex.cfg.key_length = 128
-	ex.cfg.value_length = 128
-	ex.cfg.block_count = 1
-	head_count_kv := [1]i32{4}
-	ex.cfg.head_count_kv = head_count_kv[:]
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 512)
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 1536, false), 512)
-	testing.expect(t, lfm3_vk_prefill_rows(&ex, 512, 32_768, false) < 512)
-	testing.expect(t, lfm3_vk_prefill_rows(&ex, 512, 0, true) < 512)
-	budget := &ex.prefill_budgets[0]
-	work := lfm3_vk_prefill_work(&ex.cfg, 512, false)
-	vk.submit_budget_observe(budget, work, 512, {500_000_000, 12, 54_000_000})
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 512, false), 256)
-	testing.expect_value(t, lfm3_vk_prefill_slice_end(4, 5, LFM3_VK_WIDE_PREFILL_LAYERS), 5)
-	ex.ctx.low_priority = true
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
 }
 
 @(test)

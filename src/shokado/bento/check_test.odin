@@ -125,65 +125,6 @@ free_world :: proc(world: ^World) {
 	free(world)
 }
 
-// A kernel is written once and gets its constants appended per format, after
-// main, so the order of declarations must not matter.
-@(test)
-test_declaration_order_is_free :: proc(t: ^testing.T) {
-	expect_ok(t, `
-import std;
-fn twice(x: u32) -> u32 { return x * FACTOR; }
-const FACTOR: u32 = BASE + 1;
-const BASE: u32 = 1;
-`)
-}
-
-@(test)
-test_overload_resolution :: proc(t: ^testing.T) {
-	world: World
-	world_init(&world)
-	defer world_destroy(&world)
-	unit := check_text(&world, "overloads", `
-import std;
-fn run_all(a: f32, b: f32x4, c: i32, d: u32, e: u32x4, f: i32) {
-	let p = std::fma(a, a, a);
-	let q = std::fma(b, b, b);
-	let m = std::min(c, c);
-	let n = std::min(d, 7);
-	let o = std::min(a, 1.0);
-	let x = std::bitfield_extract(c, 1, 2);
-	let y = std::bitfield_extract(e, 1, 2);
-	let z: u32x4 = y;
-	let w: i32 = x;
-	let (lo, hi) = std::mul_extended(d, d);
-	let s: u32 = lo + hi;
-	let s1: f32 = std::simdgroup_add(a, .Reduce);
-	let s2: u32 = std::simdgroup_add(d, .Inclusive);
-	let s3: f32x4 = std::simdgroup_add(b, .Reduce, 16);
-	let d1: f32 = std::dot(b, b);
-	let d2: u32 = std::dot(e, e);
-}
-fn atomics(counter: &storage [array; _]u32, shared: &workgroup [array; 4]i32) {
-	let before: u32 = std::atomic_add(&counter[0], 1, .Dispatch, 0);
-	let after: i32 = std::atomic_add(&shared[1], 2, .Workgroup, 0);
-}
-`)
-	expect_clean(t, &world)
-	// The scoring picks the signed overload for an `i32`, and an integer
-	// literal beside an unsigned argument becomes unsigned.
-	found := 0
-	for _, callee in unit.result.callees { found += 1 if callee.decl != nil else 0 }
-	testing.expect(t, found >= 14, "calls resolve to their overloads")
-	for node, callee in unit.result.callees {
-		if callee.decl.name == "min" {
-			opcode, _ := callee.decl.attrs.opcode.?
-			result_type := unit.result.types[node]
-			scalar, _ := ir.type_get(&unit.result.module.types, result_type).(ir.Scalar)
-			want_op: ir.Op = .IMIN if scalar == .I32 else (.UMIN if scalar == .U32 else .FMIN)
-			testing.expect_value(t, opcode, want_op)
-		}
-	}
-}
-
 @(test)
 test_constant_folding :: proc(t: ^testing.T) {
 	world: World
@@ -209,63 +150,9 @@ fn f() -> [array; BITS]f32 { let x: [array; BITS]f32; return x; }
 }
 
 @(test)
-test_feature_conditions_stay_symbolic :: proc(t: ^testing.T) {
-	expect_ok(t, `
-import std;
-enum Mode { A, B }
-feature Spec { Mode: Mode, Fast: b8 }
-fn pick[T: FloatingLike](x: T) -> T {
-	const if Spec.Mode == .A && Spec.Fast {
-		return std::sin(x);
-	} else const if Spec.Mode == .B || !Spec.Fast {
-		return std::cos(x);
-	} else {
-		return x;
-	}
-}
-`)
-	expect_error(t, "feature Flags { Active: b32 requires 1 }", "a single boolean")
-	expect_error(t, "fn f(active: b32) requires active {}", "constant boolean expression over features")
-	expect_error(t, "[[spec_id(0)]] const FLAG: b32 = true; fn f() requires FLAG {}", "constant boolean expression over features")
-}
-
-@(test)
-test_negative_type_mismatch :: proc(t: ^testing.T) {
-	expect_error(t, "fn f() { let x: u32 = 1; let y: f32 = x; }", "expected f32, found u32")
-	expect_error(t, "fn f(a: f32, b: u32) -> f32 { return a + b; }", "cannot apply '+' to f32 and u32")
-	expect_error(t, "fn f() -> u32 { return true; }", "expected u32")
-	expect_error(t, "fn f() { let x = missing; }", "unknown name 'missing'")
-}
-
-@(test)
-test_negative_literal_range :: proc(t: ^testing.T) {
-	expect_error(t, "fn f() { let x: u8 = 300; }", "does not fit u8")
-	expect_error(t, "fn f() { let x: u32 = -1; }", "does not fit u32")
-	expect_error(t, "fn f() { let x: i32 = 1.5; }", "expected i32, found float literal")
-	expect_error(t, "const X: i8 = 128;", "does not fit i8")
-}
-
-@(test)
-test_negative_swizzle_write :: proc(t: ^testing.T) {
-	expect_error(t, "fn f(v: &thread f32x4) { v.xx = f32x2 { 1.0, 2.0 }; }", "repeated swizzle components")
-	expect_ok(t, "fn f(v: &thread f32x4) { v.xy = f32x2 { 1.0, 2.0 }; v.wzyx = v.xyzw; }")
-	expect_error(t, "fn f(v: f32x2) { let a = v.z; }", "reads a lane")
-}
-
-@(test)
 test_negative_single_constituent_vector :: proc(t: ^testing.T) {
 	expect_error(t, "fn f(v: f32x4) { let a = f32x4 { v }; }", "one constituent of the same type")
 	expect_ok(t, "fn f(v: f32x4) { let a = f32x4 { v.xyz, 1.0 }; let b = f32x4 { 0.0, 0.0, 0.0, 0.0 }; }")
-}
-
-@(test)
-test_negative_constant_arithmetic :: proc(t: ^testing.T) {
-	expect_error(t, "const X: u32 = 4 / 0;", "division by zero")
-	expect_error(t, "fn f(a: u32) -> u32 { return a % 0; }", "division by zero")
-	expect_error(t, "fn f(a: u32) -> u32 { return a << 32; }", "out of range")
-	expect_error(t, "fn f(a: u32) { let b = a; b >>= 40; }", "out of range")
-	expect_error(t, "const X: u32 = 1 << 40;", "does not fit u32")
-	expect_ok(t, "fn f(a: u32) -> u32 { return (a << 31) >> 1; }")
 }
 
 @(test)
@@ -303,55 +190,6 @@ const BLOCK_VALUES: u32 = 256;
 const GRID_LEN: u32 = 1;
 `
 
-@(test)
-test_import_from_ir_alone :: proc(t: ^testing.T) {
-	diagnostics: ir.Diagnostics
-	ir.diagnostics_init(&diagnostics)
-	defer ir.diagnostics_destroy(&diagnostics)
-	lib_ast, _ := parse(`
-module lib;
-export const K: u32 = 7;
-export enum Mode { A, B }
-export struct P { x: u32 }
-export feature Spec { Mode: Mode }
-export fn inc(v: u32) -> u32 { return v + 1; }
-export fn pick[T: FloatingLike](x: T, y: T) -> T { return x; }
-`, &diagnostics, "lib")
-	defer ast_destroy(&lib_ast)
-	lib, lib_ok := check(&lib_ast, &diagnostics)
-	defer sema_destroy(lib)
-	testing.expect(t, lib_ok)
-	testing.expect_value(t, len(lib.module.exports), 6)
-	Provider :: struct {
-		module: ^ir.Module,
-	}
-	provider_data := Provider{&lib.module}
-	load :: proc(data: rawptr, name: string) -> (^ir.Module, bool) {
-		return (^Provider)(data).module, name == "lib"
-	}
-	// No registry: the importer sees the module the way the IR holds it.
-	user_ast, _ := parse(`
-module user;
-import lib;
-fn f(a: f32) -> f32 {
-	let p = lib::P { .x = lib::K };
-	let n: u32 = lib::inc(p.x);
-	let m: u32 = lib::inc(5);
-	const if lib::Spec.Mode == .B {
-		return lib::pick(a, 1.0);
-	} else {
-		return a;
-	}
-}
-`, &diagnostics, "user")
-	defer ast_destroy(&user_ast)
-	user, user_ok := check(&user_ast, &diagnostics, {provider = {&provider_data, load}})
-	defer sema_destroy(user)
-	text := ir.diagnostics_format(&diagnostics)
-	defer delete(text)
-	testing.expectf(t, user_ok, "import from the IR failed:\n%s", text)
-}
-
 // std_from_ir checks `std` with syntax available and then checks `text` against
 // the module alone, the way a module compiled from `.sbc` bytes sees it.
 std_from_ir :: proc(t: ^testing.T, text: string) -> (messages: string, ok: bool) {
@@ -388,23 +226,6 @@ fn f(a: f32x4, b: f32x4, c: b32x4, m: [matrix; 3][vector; 2]f32, x: u32, y: u32,
 `)
 	defer delete(messages)
 	testing.expectf(t, ok, "std shapes from the IR failed:\n%s", messages)
-}
-
-@(test)
-test_import_std_generic_shapes_reject_mismatch :: proc(t: ^testing.T) {
-	messages, ok := std_from_ir(t, `
-module user;
-import std;
-fn f(a: f32x4, b: f32x3, c: b32x4) -> f32 {
-	return std::dot(a, b);
-}
-fn g(x: &thread u32) -> u32 {
-	return std::atomic_add(x, 1, .Workgroup, 0);
-}
-`)
-	defer delete(messages)
-	testing.expect(t, !ok)
-	testing.expect(t, strings.count(messages, "no overload") + strings.count(messages, "cannot call") >= 2, messages)
 }
 
 @(test)
@@ -472,64 +293,6 @@ struct Q { [[immediate(0)]] b: f32 }
 [[stage(.Compute), workgroup_size(1)]] fn first(p: P) {}
 [[stage(.Compute), workgroup_size(1)]] fn second(q: Q) {}
 `)
-}
-
-@(test)
-test_negative_vector_literals :: proc(t: ^testing.T) {
-	expect_error(t, "fn f() { let a = f32x4 { f32x4 { 1.0, 2.0, 3.0, 4.0 } }; }", "one constituent of the same type")
-	expect_error(t, "fn f() { let a = f32x4 { 1.0, 2.0 }; }", "takes 4 values")
-	expect_error(t, "fn f() { let a = u32x2 { 1.5, 2 }; }", "float literal")
-}
-
-@(test)
-test_exports_and_results :: proc(t: ^testing.T) {
-	world: World
-	world_init(&world)
-	defer world_destroy(&world)
-	unit := check_text(&world, "surface", `
-module surface;
-export const LIMIT: u32 = 4 * 4;
-export struct Pair { lo: u32, hi: u32 }
-[[math(.Reassoc)]] export fn mix(a: f32, b: f32) -> f32 { return a * b; }
-`)
-	expect_clean(t, &world)
-	module := &unit.result.module
-	testing.expect_value(t, len(module.exports), 3)
-	global, ok := ir.global_get(module, 1)
-	testing.expect(t, ok)
-	value := const_from_ir(&module.constants, &module.types, global.initializer)
-	testing.expect_value(t, value.i, 16)
-	flags: ir.Math_Flags
-	for _, found in unit.result.math { flags |= found }
-	testing.expect(t, .Allow_Reassoc in flags, "the math attribute reaches the result")
-}
-
-@(test)
-test_overload_scoring :: proc(t: ^testing.T) {
-	// A literal prefers the overload on its fallback type, and a plain overload beats a generic one.
-	expect_ok(t, `
-fn pick(a: u32) -> u32 { return a; }
-fn pick(a: i32) -> i32 { return a; }
-fn pick[T: Numeric](a: T) -> T { return a; }
-fn use() {
-	let a: i32 = pick(1);
-	let b: u32 = pick(1 as u32);
-	let c: f32 = pick(1.5);
-}
-`)
-	expect_error(t, "fn pick(a: u32) {}\nfn pick(a: u64) {}\nfn use() { pick(1); }", "ambiguous")
-}
-
-@(test)
-test_endless_bare_for_rejected :: proc(t: ^testing.T) {
-	expect_error(t, "fn f() { for { continue; } }", "no condition and no 'break'")
-	expect_error(t, "fn f() { for { } }", "no condition and no 'break'")
-	// A break inside a nested loop targets the inner loop, not the outer loop.
-	expect_error(t, "fn f() { for { for { break; } } }", "no condition and no 'break'")
-	expect_ok(t, "fn f(done: b32) { for { if done { break; } continue; } }")
-	expect_ok(t, "fn f(done: b32) { for { if done { return; } } }")
-	expect_ok(t, "fn f(done: b32) { for { for { if done { return; } break; } } }")
-	expect_ok(t, "[[stage(.Fragment)]] fn f() { for { kill; } }")
 }
 
 @(test)

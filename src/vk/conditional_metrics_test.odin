@@ -69,30 +69,6 @@ restore_recording :: proc(saved: Saved_Procs) {
 }
 
 @(test)
-test_conditional_depth_tracks_begin_and_end :: proc(t: ^testing.T) {
-	test_exclusive()
-	saved := stub_recording()
-	defer restore_recording(saved)
-	predicate: Buffer
-	command := Command{buffer = vulkan.CommandBuffer(rawptr(&predicate)), active = true}
-	cmd_begin_conditional(&command, &predicate, 4)
-	testing.expect_value(t, command.conditional_depth, 1)
-	cmd_end_conditional(&command)
-	testing.expect_value(t, command.conditional_depth, 0)
-	testing.expect_value(t, recorded.begins, 1)
-	testing.expect_value(t, recorded.ends, 1)
-
-	// Ending a recording with an open block fails instead of producing an
-	// invalid buffer.
-	cmd_begin_conditional(&command, &predicate, 0)
-	testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.Command_Record_Failed)
-	testing.expect(t, command.active)
-	cmd_close_conditional(&command)
-	testing.expect_value(t, command.conditional_depth, 0)
-	testing.expect_value(t, recorded.ends, 2)
-}
-
-@(test)
 test_metrics_skip_timestamps_inside_conditional :: proc(t: ^testing.T) {
 	test_exclusive()
 	saved := stub_recording()

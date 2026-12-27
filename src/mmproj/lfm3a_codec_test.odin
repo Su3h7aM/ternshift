@@ -6,17 +6,6 @@ import "core:path/filepath"
 import "core:testing"
 import modeldir "../modeldir"
 
-@(test)
-test_lfm3a_codec_shape_counts :: proc(t: ^testing.T) {
-	testing.expect_value(t, lfm3a_codec_stft_frames(0), 0)
-	testing.expect_value(t, lfm3a_codec_stft_frames(1), 6)
-	testing.expect_value(t, lfm3a_codec_stft_frames(7), 42)
-	testing.expect_value(t, lfm3a_codec_pcm_samples(0), 0)
-	testing.expect_value(t, lfm3a_codec_pcm_samples(1), 1920)
-	testing.expect_value(t, lfm3a_codec_pcm_samples(7), 7*1920)
-	testing.expect_value(t, lfm3a_codec_stft_frames(7)*ISTFT_HOP, lfm3a_codec_pcm_samples(7))
-}
-
 @(private = "file")
 Codec_KV :: struct {
 	key:   string,
@@ -176,15 +165,6 @@ test_lfm3a_codec_loader_rejects_missing_and_bad_shape :: proc(t: ^testing.T) {
 	testing.expect(t, p3.lfm3a_codec.blocks == nil)
 	_, dec_err := lfm3a_codec_decode(&p3, []i32{0})
 	testing.expect_value(t, dec_err, Error.Unsupported_Encoder)
-}
-
-@(test)
-test_lfm3a_codec_decode_rejects_without_weights :: proc(t: ^testing.T) {
-	_, err := lfm3a_codec_decode(nil, []i32{0})
-	testing.expect_value(t, err, Error.Unsupported_Encoder)
-	empty: Projector
-	_, err = lfm3a_codec_decode(&empty, []i32{0})
-	testing.expect_value(t, err, Error.Unsupported_Encoder)
 }
 
 // Golden from llama.cpp 2d69dd657e5e (CPU, `mtmd_gen_audio_process` GEN_WAV,

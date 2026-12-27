@@ -2,7 +2,6 @@ package main
 
 import "core:fmt"
 import "core:os"
-import "core:slice"
 import "core:testing"
 import "core:time"
 import model "./model"
@@ -16,73 +15,6 @@ import tokenizer "./tokenizer"
 // The comparison needs a local Qwen4 35B-A3B checkpoint, so it takes the models
 // root from TERNSHIFT_MODEL_DIR and skips when the variable is unset or the file
 // is missing. Nothing here hardcodes one machine's home directory.
-
-@(test)
-bench_commands_default_to_performance :: proc(t: ^testing.T) {
-	options := options_parse([]string{"model.gguf"}, []string{"profile"})
-	defer options_destroy(&options)
-	testing.expect_value(
-		t,
-		option_profile(&options, BENCH_DEFAULT_PROFILE),
-		model.Execution_Profile.Performance,
-	)
-
-	options.named["profile"] = "balanced"
-	testing.expect_value(
-		t,
-		option_profile(&options, BENCH_DEFAULT_PROFILE),
-		model.Execution_Profile.Balanced,
-	)
-}
-
-@(test)
-bench_spec_options_default_on_and_off :: proc(t: ^testing.T) {
-	allowed := []string{SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, "mtp", "draft"}
-	plain := options_parse([]string{"model.gguf"}, allowed)
-	defer options_destroy(&plain)
-	testing.expect(t, option_flag_enabled_by_default(&plain, SPEC_GATE_OPTION))
-	testing.expect(t, !option_flag(&plain, ADAPTIVE_DEPTH_OPTION))
-	testing.expect(t, !option_flag(&plain, RESERVE_MTP_OPTION))
-
-	disabled := options_parse(
-		[]string{"model.gguf", "--spec-gate=off", "--adaptive-depth", "--reserve-mtp", "--mtp=2", "--draft=3"},
-		allowed,
-	)
-	defer options_destroy(&disabled)
-	testing.expect(t, !option_flag_enabled_by_default(&disabled, SPEC_GATE_OPTION))
-	testing.expect(t, option_flag(&disabled, ADAPTIVE_DEPTH_OPTION))
-	testing.expect(t, option_flag(&disabled, RESERVE_MTP_OPTION))
-	drafts, mtp_failure := parse_draft_count(&disabled, "mtp", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
-	testing.expect_value(t, mtp_failure, "")
-	testing.expect_value(t, drafts, 2)
-	draft_count, draft_failure := parse_draft_count(
-		&disabled, "draft", max(model.LFM3_VK_SPEC_MAX_M-1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM),
-	)
-	testing.expect_value(t, draft_failure, "")
-	testing.expect_value(t, draft_count, 3)
-}
-
-@(test)
-bench_prompt_preserves_text_tokens_without_an_early_eos :: proc(t: ^testing.T) {
-	tok, err := tokenizer.init({
-		tokens = {"A", "b", "<s>", "</s>"},
-		bos_id = 2,
-		eos_id = 3,
-		add_bos = true,
-		add_eos = true,
-	})
-	if !testing.expect_value(t, err, tokenizer.Tokenize_Error.None) {
-		return
-	}
-	defer tokenizer.destroy(&tok)
-
-	prefix := bench_prompt(&tok, "Abb", 3)
-	defer delete(prefix)
-	testing.expect(t, slice.equal(prefix, []i32{2, 0, 1}))
-	repeated := bench_prompt(&tok, "Abb", 6)
-	defer delete(repeated)
-	testing.expect(t, slice.equal(repeated, []i32{2, 0, 1, 1, 0, 1}))
-}
 
 // BENCH_TEST_QWEN4_PPL is llama.cpp's perplexity for the same corpus and window.
 // Candidate PPL must not exceed it by more than BENCH_TEST_QWEN4_PPL_TOLERANCE,

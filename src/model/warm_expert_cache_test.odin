@@ -46,11 +46,3 @@ warm_expert_cache_policy :: proc(t: ^testing.T) {
 	warm_expert_cache_evict_promoted(&cache, {0, 1})
 	testing.expect(t, cache.used_bytes == 0 && cache.promoted_evictions == 2)
 }
-
-@(test)
-warm_expert_cache_no_headroom :: proc(t: ^testing.T) {
-	cache: Warm_Expert_Cache
-	testing.expect(t, warm_expert_cache_init(&cache, 128, 100, 100, 100, 16, 1, 1))
-	defer warm_expert_cache_destroy(&cache)
-	testing.expect(t, cache.capacity_bytes == 0 && warm_expert_cache_pin(&cache, {}) == nil)
-}

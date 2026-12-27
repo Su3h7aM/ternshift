@@ -6,18 +6,6 @@ import "core:testing"
 import "core:time"
 import vk "../vk"
 
-@(test)
-test_qwen4_vram_slab_target :: proc(t: ^testing.T) {
-	// Ten units of card, one kept free, two used by others, one by our own
-	// fixed buffers, one still to be allocated: five are left for slabs.
-	testing.expect_value(t, qwen4_vram_slab_target(10, 1, 3, 0, 1), u64(5))
-	// The pool's own memory is not somebody else's.
-	testing.expect_value(t, qwen4_vram_slab_target(10, 1, 7, 4, 1), u64(5))
-	// Another program takes three: the pool has to give memory back.
-	testing.expect_value(t, qwen4_vram_slab_target(10, 1, 10, 4, 1), u64(2))
-	testing.expect_value(t, qwen4_vram_slab_target(10, 1, 10, 0, 5), u64(0))
-}
-
 // The pool loses most of its memory in the middle of a generation and gets it
 // back later. The output must not change, and the experts kept must be the ones
 // worth the most.

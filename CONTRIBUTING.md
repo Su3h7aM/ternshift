@@ -14,7 +14,7 @@ mise run test cpu quant   # packages that need no GPU
 mise run test             # everything that needs no model file
 ```
 
-GPU tests run on any Vulkan 1.2 device, including the lavapipe software driver. `--no-gpu-check` skips the driver preflight for CPU-only packages. No test needs a file from someone else's machine: `mise run models` lists the real models some tests use and downloads the ones you ask for.
+GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many of them exceed the submission time limit. `--no-gpu-check` skips the driver preflight for CPU-only packages. No test needs a file from someone else's machine: `mise run models` lists the real models some tests use and downloads the ones you ask for.
 
 ## Pull requests
 

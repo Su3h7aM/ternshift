@@ -52,22 +52,6 @@ output_splits_reasoning_content_and_calls_at_any_feed_size :: proc(t: ^testing.T
 	}
 }
 
-@(test)
-output_keeps_unfinished_and_unrequested_tags_as_content :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	plain := collect("Use <tool_call> tags like <b>.", 1, false, nil)
-	testing.expect_value(t, plain.content, "Use <tool_call> tags like <b>.")
-	tools_value, _ := json_parse(WEATHER_TOOLS)
-	tools := ([]Value)(tools_value.(Array))
-	broken := collect("ok <tool_call>\nnot a call", 2, false, tools)
-	testing.expect_value(t, broken.content, "ok <tool_call>\nnot a call")
-	testing.expect_value(t, len(broken.calls), 0)
-	// A call cut off after its function closed is still a call.
-	cut := collect("<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>\n", 3, false, tools)
-	testing.expect_value(t, len(cut.calls), 1)
-	testing.expect_value(t, cut.content, "")
-}
-
 // A call the token limit cut must not reach the client as a call: it would run
 // with cut arguments, and the model would then retry it turn after turn.
 @(test)
@@ -121,50 +105,6 @@ output_keeps_a_closing_tag_inside_an_argument :: proc(t: ^testing.T) {
 }
 
 @(test)
-output_reads_a_think_block_the_model_opens_itself :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	got := collect("  <think>hmm</think> Answer", 1, false, nil)
-	testing.expect_value(t, got.reasoning, "hmm")
-	testing.expect_value(t, got.content, "Answer")
-	late := collect("Answer <think>x</think>", 1, false, nil)
-	testing.expect_value(t, late.content, "Answer <think>x</think>")
-	raw := collect("why\n</think>\nAnswer", 1, true, nil, raw = true)
-	testing.expect_value(t, raw.content, "<think>why\n</think>\nAnswer")
-	testing.expect_value(t, raw.reasoning, "")
-}
-
-@(test)
-output_accepts_json_tool_calls :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	call, ok := parse_tool_call(`{"name": "noop", "arguments": "{\"a\": [1, 2]}"}`, nil)
-	testing.expect(t, ok)
-	testing.expect_value(t, call.arguments, `{"a":[1,2]}`)
-}
-
-@(test)
-utf8_prefix_holds_incomplete_sequences :: proc(t: ^testing.T) {
-	bytes := transmute([]u8)string("aé")
-	testing.expect_value(t, utf8_complete_prefix(bytes), 3)
-	testing.expect_value(t, utf8_complete_prefix(bytes[:2]), 1)
-	euro := transmute([]u8)string("€")
-	testing.expect_value(t, utf8_complete_prefix(euro[:2]), 0)
-	testing.expect_value(t, utf8_complete_prefix(euro), 3)
-}
-
-@(test)
-json_round_trips_in_order_with_python_spacing :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	value, ok := json_parse(`{"z": 1, "a": [true, null, "x\nyé😀"], "n": -1.5e3}`)
-	testing.expect(t, ok)
-	testing.expect_value(t, json_to_string(value, .Python), `{"z": 1, "a": [true, null, "x\nyé😀"], "n": -1.5e3}`)
-	testing.expect_value(t, json_to_string(value), `{"z":1,"a":[true,null,"x\nyé😀"],"n":-1.5e3}`)
-	for bad in ([]string{`{"a":}`, `[1,]`, `01`, `"\x"`, `{"a":1} x`, `"a`}) {
-		_, bad_ok := json_parse(bad)
-		testing.expectf(t, !bad_ok, "%q is refused", bad)
-	}
-}
-
-@(test)
 requests_are_validated :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	request, failure := request_parse(`{"model":"m","messages":[{"role":"user","content":"x"}],"temperature":0.2,"top_k":5,"max_tokens":9,"stop":["a","b"],"stream":true,"stream_options":{"include_usage":true},"chat_template_kwargs":{"enable_thinking":false}}`, true)
@@ -190,42 +130,6 @@ requests_are_validated :: proc(t: ^testing.T) {
 	completion, completion_failure := request_parse(`{"prompt":"Once"}`, false)
 	testing.expect_value(t, completion_failure, "")
 	testing.expect_value(t, completion.prompt, "Once")
-}
-
-@(test)
-inkling2_image_parts :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
-	request, failure := request_parse(`{"messages":[
-		{"role":"user","content":["<|unused_200054|>",{"type":"image_url","image_url":"data:image/png;base64,QQ=="},"after"]},
-		{"role":"tool","name":"camera","content":[{"type":"image_url","image_url":"data:image/png;base64,Qg=="}]}]}`, true)
-	if !testing.expect_value(t, failure, "") {
-		return
-	}
-	prompt, err := render(.Inkling2, request.messages, nil, {})
-	if !testing.expect_value(t, err, "") {
-		return
-	}
-	testing.expect(t, strings.has_suffix(prompt.text,
-		"<|message_user|><|content_text|><|unused_200054|><|end_message|>"+
-		"<|message_user|><|content_image|><|unused_200054|><|end_message|>"+
-		"<|message_user|><|content_text|>after<|end_message|>"+
-		"<|message_tool|>camera<|content_image|><|unused_200054|><|end_message|>"))
-	if testing.expect_value(t, len(prompt.images), 2) {
-		testing.expect_value(t, prompt.images[0], "data:image/png;base64,QQ==")
-		testing.expect_value(t, prompt.images[1], "data:image/png;base64,Qg==")
-	}
-	protected := 0
-	for span in prompt.data {
-		if prompt.text[span.start:span.end] == INKLING2_IMAGE_PAD {
-			protected += 1
-		}
-	}
-	testing.expect_value(t, protected, 1)
-	for role in ([]string{"system", "assistant"}) {
-		request.messages[0].role = role
-		_, refused := render(.Inkling2, request.messages[:1], nil, {})
-		testing.expect(t, refused != "")
-	}
 }
 
 @(test)

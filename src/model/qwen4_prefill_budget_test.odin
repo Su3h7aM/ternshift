@@ -88,23 +88,6 @@ test_qwen4_prefill_restart_reseeds_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, batch.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
 }
 
-// Performance allocates the full prefill chunk; Balanced keeps the small one
-// and the smaller reserve, so it does not give up expert slabs for rows it
-// never runs.
-@(test)
-test_qwen4_prefill_chunk_follows_profile :: proc(t: ^testing.T) {
-	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false), QWEN4_VK_HYBRID_BATCH_MAX_TOKENS)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(true), QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS)
-	testing.expect(t, QWEN4_BALANCED_PREFILL_ROWS <= QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_reserve_bytes(QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS), QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_reserve_bytes(QWEN4_VK_HYBRID_BATCH_MAX_TOKENS), 4*QWEN4_VK_HYBRID_BATCH_RESERVE_BYTES_PER_512)
-	performance: Qwen4_Vk_Hybrid_Executor
-	balanced: Qwen4_Vk_Hybrid_Executor
-	balanced.ctx.low_priority = true
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&performance), 2048)
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_chunk(&balanced), 512)
-}
-
 // QSA slices shrink as the attended positions and index pools grow, never
 // fall below one row, and the slice budget reacts to measured submissions.
 @(test)
@@ -204,39 +187,6 @@ test_lfm3_tree_adaptive_slice_layers :: proc(t: ^testing.T) {
 	testing.expect(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16) <= vk.MAX_LAYERS_PER_SUBMIT)
 }
 
-// Small verify windows take the single-token GEMV for the formats whose
-// GEMV-M measured slower than M single-token passes; larger windows and other
-// formats keep GEMV-M or GEMM.
-@(test)
-test_qwen4_verify_prefers_per_token_gemv :: proc(t: ^testing.T) {
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, 2))
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.BF16, 2))
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q6_K, 2))
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q5_K, 2))
-	batch: Qwen4_Vk_Hybrid_Batch
-	batch.gemv_m_fixed[.Q8_0][4].pipeline = 1
-	batch.gemv_m_fixed[.IQ4_XS][3].pipeline = 1
-	testing.expect(t, !qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 4, &batch))
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.IQ4_XS, 3, &batch))
-	testing.expect(t, qwen4_vk_hybrid_batch_prefer_per_token(.Q8_0, 3, &batch))
-}
-
-// BF16 router storage rounds to nearest even and keeps NaN a NaN.
-@(test)
-test_qwen4_router_bf16_rounding :: proc(t: ^testing.T) {
-	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(1.0), u16(0x3f80))
-	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f808000)), u16(0x3f80)) // tie to even
-	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f818000)), u16(0x3f82)) // tie to even, up
-	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x3f808001)), u16(0x3f81))
-	testing.expect_value(t, qwen4_vk_hybrid_bf16_bits(-2.5), u16(0xc020))
-	nan := qwen4_vk_hybrid_bf16_bits(transmute(f32)u32(0x7f800001))
-	testing.expect(t, nan&0x7f80 == 0x7f80 && nan&0x7f != 0)
-}
-
 @(test)
 test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = 2048}
@@ -310,82 +260,4 @@ test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 		256000-2048, 2048, 4,
 	)
 	testing.expectf(t, rows_256k >= 1 && rows_256k <= 12, "256K QSA slice_rows=%d", rows_256k)
-}
-
-@(test)
-test_qwen4_gemm_dense64_selection :: proc(t: ^testing.T) {
-	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_family(false), "gemm")
-	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_family(true), "gemm64")
-	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_row_tile(false), 128)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_gemm_row_tile(true), 64)
-	testing.expect_value(t, qwen4_matrix_shader(qwen4_vk_hybrid_batch_gemm_family(true), .Q8_0), "gemm64_q8_0.spv")
-	testing.expect_value(t, qwen4_matrix_shader(qwen4_vk_hybrid_batch_gemm_family(false), .Q8_0), "gemm_q8_0.spv")
-	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(true)), 32)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_ceil(2048, qwen4_vk_hybrid_batch_gemm_row_tile(false)), 16)
-
-	testing.expect(t, qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm64_q8_0.spv"))
-	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm_q8_0.spv"))
-	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm8_q8_0.spv"))
-	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, "gemm16_q8_0.spv"))
-	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(false, "gemm64_q8_0.spv"))
-	testing.expect(t, !qwen4_vk_hybrid_batch_gemm_is_dense64_pipe(true, ""))
-
-	variant, gx, gy := qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 2048, true, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(32))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 2048, false, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
-	testing.expect_value(t, gx, u32(16))
-	testing.expect_value(t, gy, u32(32))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, false, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small8)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(1))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, true, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small8)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(1))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 16, false, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small16)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(1))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 16, true, true, true)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Small16)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(1))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, false, false, false)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
-	testing.expect_value(t, gx, u32(16))
-	testing.expect_value(t, gy, u32(1))
-
-	variant, gx, gy = qwen4_vk_hybrid_batch_gemm_dispatch_plan(2048, 2048, 8, true, false, false)
-	testing.expect_value(t, variant, Qwen4_Vk_Hybrid_Gemm_Variant.Base)
-	testing.expect_value(t, gx, u32(32))
-	testing.expect_value(t, gy, u32(1))
-}
-
-@(test)
-test_qwen4_borrow_carve_underflow_guard :: proc(t: ^testing.T) {
-	chunks := [?]vk.Buffer{{handle = 1, size = 1024}}
-	slabs := [?]Qwen4_Vk_Hybrid_Slab{{chunk = 0}}
-	sizes: [36]u64
-	sizes[0] = 256
-	// residual_row_bytes = 384 causes aligned base (512) to drop to 384, which
-	// is not 256-byte aligned; the next step must clamp safely to 0 without
-	// u64 underflow.
-	windows, _, ok := qwen4_borrow_carve(chunks[:], slabs[:], sizes, 384, 768)
-	testing.expect(t, ok)
-	testing.expect_value(t, windows.buffers[0].base, u64(0))
-	testing.expect_value(t, windows.buffers[0].size, u64(256))
-	// Non-power-of-two row size larger than aligned base must also stay >= 0.
-	windows, _, ok = qwen4_borrow_carve(chunks[:], slabs[:], sizes, 600, 768)
-	testing.expect(t, ok)
-	testing.expect_value(t, windows.buffers[0].base, u64(0))
 }

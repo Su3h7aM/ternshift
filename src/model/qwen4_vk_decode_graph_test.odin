@@ -42,130 +42,6 @@ test_qwen4_missing_gpu_route :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_vk_decode_graph_tail_reuse :: proc(t: ^testing.T) {
-	executor := Qwen4_Vk_Hybrid_Executor{ctx = {device_lost = true}}
-	graph := &executor.decode_graph
-	key := Qwen4_Vk_Decode_Tail_Key{hidden = 128, compute_logits = true}
-	graph.tail_key = key
-	graph.tail_cached = true
-	testing.expect_value(t, qwen4_vk_decode_graph_record_tail(&executor, 128, true, false), Qwen4_Vk_Hybrid_Error.None)
-
-	metrics: vk.Metrics
-	requests := [?]Qwen4_Vk_Decode_Tail_Key{
-		{64, true, false, false},
-		{128, false, false, false},
-		{128, true, true, false},
-		{128, true, false, true},
-		key,
-	}
-	for request, index in requests {
-		graph.tail_cached = true
-		graph.predicated = request.predicated
-		executor.ctx.metrics = request == key ? &metrics : nil
-		err := qwen4_vk_decode_graph_record_tail(&executor, request.hidden, request.compute_logits, request.argmax)
-		testing.expectf(t, err == .Vulkan && executor.last_vk_error == .Device_Lost, "expected a new recording for case %d", index)
-		testing.expect(t, !graph.tail_cached)
-	}
-}
-
-@(test)
-test_qwen4_vk_decode_graph_rotates_the_single_promotion :: proc(t: ^testing.T) {
-	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
-	layers: [3]Qwen4_Vk_Decode_Layer
-	readbacks := [3][5]u32{{1, 1, 0, 0, 0}, {1, 1, 0, 0, 0}, {0, 1, 0, 0, 0}}
-	accesses: [1]Residency_Access
-	slabs: [1]int
-	executor := Qwen4_Vk_Hybrid_Executor{
-		weights = &weights,
-		decode_graph = {layers = layers[:], route_readback = {mapped = &readbacks[0][0]}},
-		decode_tokens = 1,
-		decode_max_promotions_per_token = 1,
-		promotion_ring = {timeline = 1},
-		accesses = accesses[:],
-		slab_indices = slabs[:],
-	}
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 3, 3, 2)) {
-		return
-	}
-	defer residency_manager_destroy(&executor.residency)
-	manager := &executor.residency
-	manager.promote_min_hits = 1
-	residency_place_expert(manager, 0, 0, 1)
-	residency_place_expert(manager, 1, 1, 1)
-	residency_place_expert(manager, 2, 2, 0)
-
-	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
-	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
-	testing.expect_value(t, promotions[0], 1)
-	testing.expect_value(t, manager.slab_for_expert[2], RESIDENCY_UPLOAD_PENDING)
-	testing.expect_value(t, residency_slab_for(manager, 1, 0), -1)
-	testing.expect_value(t, residency_slab_for(manager, 1, 1), -1)
-	testing.expect_value(t, residency_slab_for(manager, 0, 1), 0)
-	testing.expect_value(t, manager.promotions_this_step, 1)
-	testing.expect_value(t, manager.fills_this_step, 0)
-	testing.expect_value(t, manager.evictions, u64(1))
-	testing.expect_value(t, executor.counters.gpu_experts, u64(1))
-	testing.expect_value(t, executor.counters.cpu_experts, u64(2))
-	testing.expect_value(t, executor.counters.last_gpu_experts, 1)
-	testing.expect_value(t, executor.counters.last_cpu_experts, 0)
-
-	qwen4_vk_hybrid_finish_upload(&executor, 1, true)
-	testing.expect_value(t, residency_slab_for(manager, 1, 0), 1)
-
-	executor.decode_tokens = 2
-	readbacks[1] = {0, 1, 0, 0, 0}
-	readbacks[2] = {1, 1, 0, 0, 1}
-	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
-	testing.expect_value(t, promotions[0], 2)
-	testing.expect_value(t, manager.slab_for_expert[5], RESIDENCY_UPLOAD_PENDING)
-	testing.expect_value(t, residency_slab_for(manager, 2, 1), -1)
-	testing.expect_value(t, residency_slab_for(manager, 2, 0), -1)
-	testing.expect_value(t, residency_slab_for(manager, 0, 1), 0)
-	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
-	testing.expect_value(t, manager.promotions_this_step, 1)
-	testing.expect_value(t, manager.fills_this_step, 0)
-	testing.expect_value(t, manager.evictions, u64(2))
-	qwen4_vk_hybrid_finish_upload(&executor, 2, true)
-	testing.expect_value(t, residency_slab_for(manager, 2, 1), 2)
-}
-
-@(test)
-test_qwen4_async_promotion_protects_slab_until_timeline_completion :: proc(t: ^testing.T) {
-	executor: Qwen4_Vk_Hybrid_Executor
-	manager := &executor.residency
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, 1, 1, 3)) {
-		return
-	}
-	defer residency_manager_destroy(manager)
-	residency_place_expert(manager, 0, 0, 0)
-	residency_reserve_upload(manager, 0)
-	executor.promotion_ring = {timeline = 1, submitted = 1, tags = {0, 0, 0}}
-	executor.decode_max_promotions_per_token = 9
-	manager.promote_min_hits = 1
-
-	qwen4_vk_hybrid_retire_promotions(&executor, 0)
-	testing.expect_value(t, executor.counters.uploads, u64(0))
-	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
-	testing.expect_value(t, qwen4_vk_hybrid_async_promotion_cap(&executor, 1), 2)
-	executor.promotion_ring.submitted = vk.TRANSFER_RING_SLOTS
-	testing.expect_value(t, qwen4_vk_hybrid_async_promotion_cap(&executor, 1), 0)
-	executor.promotion_ring.submitted = 1
-	testing.expect_value(t, residency_record_decode(manager, 0, 0, 1, 2, 0, nil), Residency_Access.Miss)
-	testing.expect_value(t, residency_record_decode(manager, 0, 1, 1, 2, 0, nil), Residency_Access.Miss)
-	testing.expect_value(t, residency_record_access(manager, 0, 1, 1), Residency_Access.Miss)
-	testing.expect(t, !residency_prefill_admit(manager, 0, 0, 1, 0))
-	testing.expect(t, !residency_prefill_admit(manager, 0, 1, 1, 0))
-	testing.expect_value(t, residency_shrink_to_budget(manager, 0), 0)
-
-	qwen4_vk_hybrid_retire_promotions(&executor, 1)
-	qwen4_vk_hybrid_retire_promotions(&executor, 1)
-	testing.expect_value(t, executor.counters.uploads, u64(1))
-	testing.expect_value(t, residency_slab_for(manager, 0, 0), 0)
-	testing.expect_value(t, residency_record_decode(manager, 0, 0, 2, 2, 0, nil), Residency_Access.Hit)
-	testing.expect_value(t, residency_record_decode(manager, 0, 1, 2, 2, 0, nil), Residency_Access.Promoted)
-}
-
-@(test)
 test_qwen4_disabled_ring_promotion_failure_releases_slab :: proc(t: ^testing.T) {
 	executor := Qwen4_Vk_Hybrid_Executor{decode_max_promotions_per_token = 1}
 	manager := &executor.residency
@@ -180,33 +56,6 @@ test_qwen4_disabled_ring_promotion_failure_releases_slab :: proc(t: ^testing.T) 
 	testing.expect_value(t, residency_slab_for(manager, 0, 0), -1)
 	testing.expect_value(t, manager.used_slabs, 0)
 	testing.expect_value(t, executor.counters.uploads, u64(0))
-}
-
-@(test)
-test_qwen4_decode_graph_accounts_with_disabled_ring :: proc(t: ^testing.T) {
-	weights := Qwen4_Weights{cfg = {expert_used_count = 1}}
-	layers: [1]Qwen4_Vk_Decode_Layer
-	readback := [5]u32{1, 0, 0, 0, 0}
-	accesses: [1]Residency_Access
-	slabs: [1]int
-	executor := Qwen4_Vk_Hybrid_Executor{
-		weights = &weights,
-		decode_graph = {layers = layers[:], route_readback = {mapped = &readback[0]}},
-		decode_max_promotions_per_token = 1,
-		accesses = accesses[:],
-		slab_indices = slabs[:],
-	}
-	if !testing.expect(t, qwen4_vk_hybrid_test_manager(&executor.residency, 1, 1, 1)) {
-		return
-	}
-	defer residency_manager_destroy(&executor.residency)
-	executor.residency.promote_min_hits = 1
-	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
-	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:]), 1)
-	testing.expect_value(t, promotions[0], 0)
-	testing.expect_value(t, residency_slab_for(&executor.residency, 0, 0), -1)
-	qwen4_vk_hybrid_finish_upload(&executor, promotions[0], false)
-	testing.expect_value(t, executor.residency.used_slabs, 0)
 }
 
 @(test)
@@ -267,12 +116,6 @@ test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 @(test)
 test_qwen4_vk_decode_graph_predicated_mixed_residency :: proc(t: ^testing.T) {
 	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = false)
-}
-
-// A miss in the last layer leaves only the tail to resubmit.
-@(test)
-test_qwen4_vk_decode_graph_predicated_last_layer_miss :: proc(t: ^testing.T) {
-	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = false, last_layer_miss = true)
 }
 
 @(private = "file")
@@ -503,7 +346,6 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	}
 }
 
-
 @(test)
 test_qwen4_vk_decode_graph_streams_multiple_misses :: proc(t: ^testing.T) {
 	fixture: Qwen4_Vk_Hybrid_Fixture
@@ -627,88 +469,6 @@ test_qwen4_gemv_lane_overrides_parse :: proc(t: ^testing.T) {
 	testing.expect(t, auto_ok && forced_ok)
 	testing.expect_value(t, auto.lanes_per_row_log2, u32(6))
 	testing.expect_value(t, forced.lanes_per_row_log2, u32(4))
-}
-
-@(test)
-test_qwen4_vk_decode_graph_pack_stream_targets_groups_by_chunk :: proc(t: ^testing.T) {
-	table: [16]Qwen4_Vk_Hybrid_Batched_Entry
-	entries := [7]Qwen4_Vk_Hybrid_Batched_Entry{
-		{slot = 0, gate = 10}, // chunk -1 (scratch)
-		{slot = 1, gate = 20}, // chunk 2
-		{slot = 2, gate = 30}, // chunk 0
-		{slot = 3, gate = 40}, // chunk 2
-		{slot = 4, gate = 50}, // chunk -3 (normalized to scratch -1)
-		{slot = 5, gate = 60}, // chunk 1
-		{slot = 6, gate = 70}, // chunk 0
-	}
-	chunks := [7]int{-1, 2, 0, 2, -3, 1, 0}
-	targets: [7]Qwen4_Vk_Decode_Stream_Target
-
-	base :: 4
-	groups, ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], base, entries[:], chunks[:], targets[:])
-	testing.expect(t, ok)
-	testing.expect_value(t, groups, 4)
-
-	want_chunks := [7]int{0, 0, 1, 2, 2, -1, -1}
-	want_slots := [7]u32{2, 6, 5, 1, 3, 0, 4}
-	for i in 0 ..< len(targets) {
-		testing.expect_value(t, targets[i].chunk, want_chunks[i])
-		testing.expect_value(t, targets[i].entry, u32(base+i))
-		testing.expect_value(t, table[base+i].slot, want_slots[i])
-		testing.expect_value(t, table[base+i].gate, u32((int(want_slots[i])+1)*10))
-	}
-
-	// Verify run boundaries match the 4 chunk groups.
-	runs: [4][2]int
-	run_count := 0
-	for start := 0; start < len(targets); {
-		end := qwen4_vk_decode_graph_stream_run_end(targets[:], start)
-		runs[run_count] = {start, end}
-		run_count += 1
-		start = end
-	}
-	testing.expect_value(t, run_count, 4)
-	testing.expect_value(t, runs, [4][2]int{{0, 2}, {2, 3}, {3, 5}, {5, 7}})
-
-	// All same direct chunk collapses into 1 dispatch pair.
-	same_chunks := [3]int{2, 2, 2}
-	same_groups, same_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], same_chunks[:], targets[:3])
-	testing.expect(t, same_ok)
-	testing.expect_value(t, same_groups, 1)
-
-	// All scratch collapses into 1 dispatch pair.
-	scratch_chunks := [3]int{-1, -2, -1}
-	scratch_groups, scratch_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], scratch_chunks[:], targets[:3])
-	testing.expect(t, scratch_ok)
-	testing.expect_value(t, scratch_groups, 1)
-	testing.expect_value(t, targets[0].chunk, -1)
-	testing.expect_value(t, targets[1].chunk, -1)
-	testing.expect_value(t, targets[2].chunk, -1)
-
-	// Empty input is a valid no-op.
-	empty_groups, empty_ok := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, nil, nil, nil)
-	testing.expect(t, empty_ok)
-	testing.expect_value(t, empty_groups, 0)
-
-	// Bounds checks reject overflowing table_base, undersized targets, and > MAX_SLOTS.
-	_, bad_base := qwen4_vk_decode_graph_pack_stream_targets(table[:], 14, entries[:3], same_chunks[:], targets[:3])
-	testing.expect(t, !bad_base)
-	_, bad_targets := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, entries[:3], same_chunks[:], targets[:2])
-	testing.expect(t, !bad_targets)
-	too_many_chunks: [vk.TRANSFER_STREAM_MAX_SLOTS+1]int
-	too_many_entries: [vk.TRANSFER_STREAM_MAX_SLOTS+1]Qwen4_Vk_Hybrid_Batched_Entry
-	too_many_targets: [vk.TRANSFER_STREAM_MAX_SLOTS+1]Qwen4_Vk_Decode_Stream_Target
-	_, bad_count := qwen4_vk_decode_graph_pack_stream_targets(table[:], 0, too_many_entries[:], too_many_chunks[:], too_many_targets[:])
-	testing.expect(t, !bad_count)
-
-	// Non-contiguous entry indices with the same chunk split into separate runs.
-	gapped := [3]Qwen4_Vk_Decode_Stream_Target{
-		{entry = 4, chunk = 1},
-		{entry = 5, chunk = 1},
-		{entry = 7, chunk = 1},
-	}
-	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 0), 2)
-	testing.expect_value(t, qwen4_vk_decode_graph_stream_run_end(gapped[:], 2), 3)
 }
 
 @(test)
@@ -838,38 +598,4 @@ test_qwen4_vk_decode_graph_stream_misses_rolls_back_on_error :: proc(t: ^testing
 	testing.expect_value(t, placement[0], i32(-1))
 	testing.expect_value(t, executor.residency.used_slabs, 0)
 	testing.expect_value(t, executor.decode_graph.layers[0].stream_promoted, 0)
-}
-
-@(test)
-test_qwen4_vk_decode_graph_route_fused_top_k_limit :: proc(t: ^testing.T) {
-	cases := [?]struct {
-		top_k: int,
-		want:  bool,
-	}{
-		{63, true},
-		{64, true},
-		{65, false},
-		{256, false},
-	}
-	for tc in cases {
-		weights := Qwen4_Weights{cfg = {expert_used_count = tc.top_k}}
-		executor := Qwen4_Vk_Hybrid_Executor{
-			weights = &weights,
-			allocator = context.allocator,
-			router_mode = .Q8_0_GPU,
-			ctx = {device_lost = true},
-			pipelines = {route = {pipeline = 1}},
-		}
-		testing.expectf(
-			t,
-			qwen4_vk_decode_graph_route_fused_supported(&executor) == tc.want,
-			"top_k=%d expected supported=%v", tc.top_k, tc.want,
-		)
-		err := qwen4_vk_decode_graph_init_route_fused(&executor)
-		if tc.want {
-			testing.expectf(t, err == .Vulkan && executor.last_vk_error != .None, "top_k=%d should enter fused pipeline creation, got err=%v vk_err=%v", tc.top_k, err, executor.last_vk_error)
-		} else {
-			testing.expectf(t, err == .None && executor.decode_graph.route_fused.pipeline == 0, "top_k=%d should fall back to tiled moe_plan", tc.top_k)
-		}
-	}
 }

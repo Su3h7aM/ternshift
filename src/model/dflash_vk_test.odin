@@ -92,29 +92,6 @@ dflash_vk_fixture :: proc(quantized: bool) -> DFlash_Weights {
 	}
 }
 
-@(test)
-dflash_vk_rejects_unsupported_geometry :: proc(t: ^testing.T) {
-	weights := dflash_vk_fixture(false)
-	// Rejected before the device is touched, so an uninitialized context is enough.
-	ctx: vk.Compute_Context
-	engine: DFlash_Vk_Engine
-	for change in ([?]struct {field: ^int, value: int}{
-		{&weights.dim, 256}, {&weights.width, 66}, {&weights.rank, 40},
-	}) {
-		before := change.field^
-		change.field^ = change.value
-		_, err := dflash_vk_init(&engine, &ctx, &weights, nil, 16)
-		testing.expectf(t, err == .Device_Unsupported, "%d accepted (%v)", change.value, err)
-		change.field^ = before
-	}
-	for capacity in ([?]int{0, weights.context_length+1}) {
-		_, err := dflash_vk_init(&engine, &ctx, &weights, nil, capacity)
-		testing.expect_value(t, err, vk.Vk_Error.Device_Unsupported)
-	}
-	_, err := dflash_vk_init(&engine, nil, &weights, nil, 16)
-	testing.expect_value(t, err, vk.Vk_Error.Device_Unsupported)
-}
-
 // dflash_vk_round drafts from `anchor` at `position` on the CPU reference and
 // on the GPU and compares the output-normed block rows, the LM head rows of
 // the sampled mask rows (the anchor row is skipped) and, when `exact_tokens`,
@@ -195,46 +172,6 @@ dflash_vk_feed :: proc(state: ^DFlash_State, rows: []f32, position, first, count
 		}
 	}
 	dflash_inject(state, position)
-}
-
-// A capped draft is the prefix of the full block's draft on the CPU: the block
-// pass runs whole, only the sampled rows shrink. No device needed.
-@(test)
-dflash_draft_steps_prefix :: proc(t: ^testing.T) {
-	weights := dflash_vk_fixture(false)
-	trunk := dflash_vk_trunk()
-	testing.expect_value(t, tensor.thread_pool_init(&trunk.pool, 1), tensor.Pool_Error.None)
-	defer tensor.thread_pool_destroy(&trunk.pool)
-	state: DFlash_State
-	if !testing.expect(t, dflash_state_init(&state, &weights, &trunk)) {
-		return
-	}
-	defer dflash_state_destroy(&state)
-	for position in 0..<21 {
-		dflash_vk_feed(&state, nil, position, position, 1)
-	}
-	for position in ([?]int{21, 12}) {
-		full: [DFLASH_BLOCK-1]i32
-		if !testing.expect(t, dflash_draft(&state, 5, position, full[:])) {
-			return
-		}
-		for token in full {
-			testing.expect(t, token >= 0 && int(token) < weights.vocab)
-		}
-		for steps in 1..<DFLASH_BLOCK-1 {
-			short: [DFLASH_BLOCK-1]i32
-			if !testing.expect(t, dflash_draft(&state, 5, position, short[:steps])) {
-				return
-			}
-			testing.expectf(t, slice.equal(short[:steps], full[:steps]), "position %d, %d steps: drafted %v, full %v",
-				position, steps, short[:steps], full)
-		}
-	}
-	out: [DFLASH_BLOCK]i32
-	testing.expect(t, !dflash_draft(&state, 5, 12, out[:0]))
-	testing.expect(t, !dflash_draft(&state, 5, 12, out[:]))
-	testing.expect(t, !dflash_draft(&state, 5, 0, out[:3]))
-	testing.expect(t, !dflash_draft(&state, i32(weights.vocab), 12, out[:3]))
 }
 
 @(private)

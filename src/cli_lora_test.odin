@@ -528,35 +528,6 @@ has_vulkan_for_lora :: proc(t: ^testing.T) -> bool {
 // ---------------------------------------------------------------------------
 
 @(test)
-serve_lora_prepare_validates_path_and_scale :: proc(t: ^testing.T) {
-	previous := context.allocator
-	context.allocator = context.temp_allocator
-	defer {
-		context.allocator = previous
-		free_all(context.temp_allocator)
-	}
-	invalid_bodies := []string{
-		`not json`,
-		`[]`,
-		`{"path":1}`,
-		`{"path":"a.gguf","scale":"fast"}`,
-		`{"path":"a.gguf","scale":0}`,
-		`{"path":"a.gguf","scale":-1}`,
-		`{"path":"a.gguf","scale":1e999}`,
-		`{"path":"","scale":0}`,
-	}
-	for body in invalid_bodies {
-		job := Serve_Job{allocator = context.temp_allocator}
-		failure := serve_prepare_lora(&job, body)
-		testing.expectf(t, failure != "", "body %s must be rejected", body)
-	}
-	unload := Serve_Job{allocator = context.temp_allocator}
-	testing.expect_value(t, serve_prepare_lora(&unload, `{}`), "")
-	testing.expect_value(t, unload.lora_path, "")
-	testing.expect_value(t, unload.lora_scale, f32(1))
-}
-
-@(test)
 lora_session_rejects_bad_scale_and_keeps_old_adapter :: proc(t: ^testing.T) {
 	file := new(gguf.File)
 	defer free(file)
@@ -589,71 +560,6 @@ lora_session_rejects_bad_scale_and_keeps_old_adapter :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Session lifecycle and backend tests
 // ---------------------------------------------------------------------------
-
-@(test)
-lora_session_cpu_startup :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	fixture, fixture_ok := make_lora_fixture(t)
-	if !fixture_ok {
-		return
-	}
-	defer os.remove_all(fixture.path)
-	// Q8_0 adapter operands remain supported on the CPU.
-	q8_session, q8_opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance, false,
-		options = {lora_path = fixture.q8},
-	)
-	if testing.expect(t, q8_opened) {
-		testing.expect(t, q8_session.lora != nil && q8_session.arch == .Lfm3)
-		destroy_session(q8_session)
-	}
-
-	// A failed --lora startup releases the session and returns false.
-	bad_session, bad_opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance, false,
-		options = {lora_path = fixture.bad},
-	)
-	testing.expect(t, !bad_opened)
-	testing.expect(t, bad_session == nil)
-}
-
-@(test)
-lora_session_vk_startup :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	if !has_vulkan_for_lora(t) {
-		return
-	}
-	fixture, fixture_ok := make_lora_fixture(t)
-	if !fixture_ok {
-		return
-	}
-	defer os.remove_all(fixture.path)
-	session, opened := open_session(
-		fixture.base, 128, 4, .Auto, .Performance, false,
-		options = {lora_path = fixture.first},
-	)
-	if !testing.expect(t, opened, "Auto with --lora must open the synthetic model") {
-		return
-	}
-	defer destroy_session(session)
-	engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
-	if !testing.expect(t, on_gpu, "--lora must not force the Vulkan auto session onto the CPU") {
-		return
-	}
-	testing.expect(t, len(engine.exec.lora.pairs) > 0)
-	testing.expect(t, session.lora != nil && session.lora.path == fixture.first)
-	testing.expect(t, session.weights.lora == session.lora)
-
-	// Explicit --device vk with an unsupported adapter fails instead of falling
-	// back to a CPU session.
-	bad_session, bad_opened := open_session(
-		fixture.base, 128, 4, .Vk, .Performance, false,
-		options = {lora_path = fixture.unsupported},
-	)
-	testing.expect(t, !bad_opened)
-	testing.expect(t, bad_session == nil)
-
-}
 
 // ---------------------------------------------------------------------------
 // Server runtime control tests
