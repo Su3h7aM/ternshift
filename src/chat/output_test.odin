@@ -92,6 +92,34 @@ output_returns_a_call_cut_by_the_token_limit_as_content :: proc(t: ^testing.T) {
 	}
 }
 
+// A value may hold the closing tag, for example when the model writes a file about
+// tool calls. The call must neither end there nor lose the rest of the value.
+@(test)
+output_keeps_a_closing_tag_inside_an_argument :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	tools_value, _ := json_parse(WEATHER_TOOLS)
+	tools := ([]Value)(tools_value.(Array))
+	head := "<tool_call>\n<function=get_weather>\n<parameter=city>\nends with </tool_call> here"
+	whole := strings.concatenate({head, "\n</parameter>\n</function>\n</tool_call>"})
+	for step in ([]int{1, 5, len(whole)}) {
+		got := collect(whole, step, false, tools)
+		if testing.expectf(t, len(got.calls) == 1, "step %d: %d calls", step, len(got.calls)) {
+			testing.expect_value(t, got.calls[0].arguments, `{"city":"ends with </tool_call> here"}`)
+		}
+		testing.expect_value(t, got.content, "")
+	}
+	parser: Output_Parser
+	output_parser_init(&parser, false, false, tools, true, context.temp_allocator)
+	output_parser_feed(&parser, head)
+	delta := output_parser_finish(&parser, truncated = true)
+	testing.expect_value(t, len(output_parser_calls(&parser)), 0)
+	testing.expect_value(t, delta.content, head)
+
+	// Without the inner closing tags the first `</tool_call>` still ends the call.
+	loose := collect("<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</tool_call>", 4, false, tools)
+	testing.expect_value(t, len(loose.calls), 1)
+}
+
 @(test)
 output_reads_a_think_block_the_model_opens_itself :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

@@ -211,9 +211,13 @@ output_parser_step :: proc(parser: ^Output_Parser, final: bool) -> Delta {
 				consumed = len(text) - keep
 			}
 		case .Tool_Call:
-			at := strings.index(text, TOOL_CALL_CLOSE)
+			at := tool_call_end(text)
 			if at < 0 && !final {
 				break
+			}
+			if at < 0 && !parser.truncated {
+				// The model forgot a closing tag inside the call.
+				at = strings.index(text, TOOL_CALL_CLOSE)
 			}
 			block := at >= 0 ? text[:at] : text
 			cut := at < 0 && parser.truncated && !tool_call_closed(block)
@@ -298,6 +302,25 @@ partial_suffix :: proc(text, tag: string) -> int {
 		}
 	}
 	return 0
+}
+
+// tool_call_end returns the index of the `</tool_call>` that ends the block at the
+// start of `text`, or -1. The same tag inside a parameter value is text the
+// tool must receive, such as the content of a file about this syntax.
+@(private)
+tool_call_end :: proc(text: string) -> int {
+	from := 0
+	for {
+		at := strings.index(text[from:], TOOL_CALL_CLOSE)
+		if at < 0 {
+			return -1
+		}
+		at += from
+		if strings.last_index(text[:at], "<parameter=") <= strings.last_index(text[:at], "</parameter>") {
+			return at
+		}
+		from = at + len(TOOL_CALL_CLOSE)
+	}
 }
 
 // tool_call_closed reports whether the text of an unclosed `<tool_call>` block
