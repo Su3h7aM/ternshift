@@ -61,9 +61,9 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `spec` compares the rounds with the plain steps of the same trace. With fewer than 8 of these, give `--plain FILE`, a trace of the same model and prompt with no speculation, made with the same load on the machine.
 - `summary` shows the run record and the minimum, mean and maximum of each GPU state plot. `spec --plain` warns when the model, prompt hash or device differ between the two traces.
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
-- `experts` has no hits and misses for Inkling2 prefill and no counts for the experts of the Qwen4 drafter.
-- `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) is the cost of the timestamps and is in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - `requests` reads the `serve.request` messages of `serve`; the times agree with the response `timings` fields.
+- `experts` has no counts for the experts of the Qwen4 drafter.
+- `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
 
 ## Adding a test model

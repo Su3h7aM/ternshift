@@ -892,7 +892,14 @@ void Pool( Reader& r, const Options& o )
         plotted = true;
     }
     const char* const names[3] = { "prefill", "decode", "other" };
-    if( o.json ) printf( "{\"inline_fallbacks_measured\":%s,\"jobs_with_no_dispatch\":%zu,\"phases\":[", plotted ? "true" : "false", lost );
+    if( dispatches.empty() )
+    {
+        if( o.json ) printf( "{\"pool_work\":false,\"inline_fallbacks_measured\":%s,\"jobs_with_no_dispatch\":%zu,\"phases\":[]}\n", plotted ? "true" : "false", lost );
+        else puts( "The thread pool had no work in this trace: no pool.dispatch zones." );
+        Warn( r.worker, r.openZones );
+        return;
+    }
+    if( o.json ) printf( "{\"pool_work\":true,\"inline_fallbacks_measured\":%s,\"jobs_with_no_dispatch\":%zu,\"phases\":[", plotted ? "true" : "false", lost );
     else puts( "phase\tdispatches\tsingle_job\tinline_fallbacks\tdispatch_ms\tjoin_ms\tjoin_mean_ms\timbalance_ms\timbalance_mean_ms\timbalance_p95_ms\twake_mean_ms\twake_p95_ms" );
     size_t n = 0;
     for( int i = 0; i < 3; i++ )
@@ -905,7 +912,6 @@ void Pool( Reader& r, const Options& o )
             plotted ? std::to_string( int64_t( t.fallbacks ) ).c_str() : "-", t.duration.total, t.join.total, t.join.Mean(), t.imbalance.total, t.imbalance.Mean(), t.imbalance.P95(), t.wake.Mean(), t.wake.P95() );
     }
     if( o.json ) printf( "]}\n" );
-    else if( dispatches.empty() ) puts( "No pool.dispatch zones in the trace." );
     else if( lost ) printf( "%zu worker jobs are in no dispatch\n", lost );
     Warn( r.worker, r.openZones );
 }
@@ -1548,7 +1554,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         for( auto& l : records.lost ) printf( "Lost: %s\n", l.c_str() );
     }
     if( lostShapes ) printf( "Lost shapes: %zu dispatches have no shape and no bytes: the trace reached the limit of source locations.\n", lostShapes );
-    if( skipped ) printf( "Skipped: %zu dispatches in conditional blocks that did not run, %.3f ms (in uncovered_ms)\n", skipped, Ms( skippedTime ) );
+    if( skipped ) printf( "Skipped: %zu dispatches in conditional blocks that did not run, %.3f ms of zones (in uncovered_ms; their timestamp writes and barriers are also in uncovered_ms)\n", skipped, Ms( skippedTime ) );
     if( !k.empty() )
     {
         if( shapes ) printf( "\nPeaks: %.1f GB/s (%s), %.1f GFLOP/s (%s). Rates and headroom_ms use time_ms. Bytes: %.1f%% of busy_ms, %.1f%% in kernels without copies.\n", peak.gbs, o.peak ? "given" : "best seen", peak.gflops, o.peakGflops ? "given" : "best seen", busy ? 100 * withBytes / busy : 0, busy ? 100 * kernelBytes / busy : 0 );

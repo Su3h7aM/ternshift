@@ -517,6 +517,13 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 		ink_vk_submit(engine) or_return
 		return ink_vk_stage_routes(engine, visit)
 	}
+	when tracy.ENABLED {
+		if engine.tokens > 1 {
+			routes := u64(engine.tokens*layer.used)
+			ink_trace_chunk_routes += routes
+			ink_trace_chunk_hits += routes
+		}
+	}
 	if engine.batch_end == 0 {
 		engine.batch_first = visit
 	}
@@ -568,30 +575,43 @@ ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, s
 ink_vk_chunk_embedded :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score, greedy, last_only: bool) -> vk.Vk_Error {
 	tracy.zone("inkling2.record")
 	capture := engine.host.tap != nil || engine.host.draft != nil || engine.dflash_ready
-	for visit := 0; visit < engine.visits; {
-		if engine.tokens == 1 {
-			completed := ink_vk_decode_layers(engine, visit, capture, score, greedy) or_return
-			visit += completed
-		} else {
-			ink_vk_batch_layer(engine, visit) or_return
-			visit += 1
+	{
+		tracy.zone("inkling2.layers")
+		for visit := 0; visit < engine.visits; {
+			if engine.tokens == 1 {
+				completed := ink_vk_decode_layers(engine, visit, capture, score, greedy) or_return
+				visit += completed
+			} else {
+				ink_vk_batch_layer(engine, visit) or_return
+				visit += 1
+			}
 		}
 	}
 	injected := false
 	if engine.command.active {
-		ink_vk_output(engine, score, greedy, last_only, capture) or_return
-		if capture && engine.dflash_ready {
-			dflash_vk_inject_cmd(&engine.dflash, &engine.command, engine.captures, engine.host.position, len(tokens)) or_return
-			injected = true
+		{
+			tracy.zone("inkling2.output")
+			ink_vk_output(engine, score, greedy, last_only, capture) or_return
+			if capture && engine.dflash_ready {
+				tracy.zone("inkling2.capture")
+				dflash_vk_inject_cmd(&engine.dflash, &engine.command, engine.captures, engine.host.position, len(tokens)) or_return
+				injected = true
+			}
 		}
-		ink_vk_submit(engine) or_return
+		{
+			tracy.zone("inkling2.submit")
+			ink_vk_submit(engine) or_return
+		}
 	}
 	if capture {
-		if engine.dflash_ready && !injected {
-			dflash_vk_inject(&engine.dflash, engine.captures, engine.host.position, len(tokens)) or_return
-		}
-		if engine.host.tap != nil || (engine.host.draft != nil && !engine.dflash_ready) {
-			ink_vk_read_taps(engine)
+		{
+			tracy.zone("inkling2.capture")
+			if engine.dflash_ready && !injected {
+				dflash_vk_inject(&engine.dflash, engine.captures, engine.host.position, len(tokens)) or_return
+			}
+			if engine.host.tap != nil || (engine.host.draft != nil && !engine.dflash_ready) {
+				ink_vk_read_taps(engine)
+			}
 		}
 	}
 	host := &engine.host

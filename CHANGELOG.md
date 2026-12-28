@@ -19,6 +19,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - A Tracy trace has a zone for each GPU submission, dispatch, copy and fill, and the CPU zones `gpu.submit` and `gpu.wait`.
 - A Tracy trace records each submitted batch, the GPU work that it could not time, and the error between the GPU and host clocks. The `file` field of a GPU zone gives the workgroups and, when known, the shape and the bytes.
 - A Tracy trace times each GPU dispatch, also the expert dispatches of the Qwen4 `--mtp` verify pass and those in conditional blocks (Inkling 2 decode). The summary counts dispatches that a predicate skipped apart, as `Skipped` (JSON key `skipped`), and not as busy time. The zones `conditional ...` are gone.
+- Tracy captures of Inkling 2 record the expert hits and misses of prefill, the weight bytes of the expert kernels, and zones inside `inkling2.record`. `experts` shows the data and `pool` says when the thread pool had no work.
 - `mise run trace --report` has `--within NAME`, which limits `summary` and `zones` to the CPU zones with that name. The CPU table marks the zones that wait.
 - `mise run trace` captures a run with no window and prints a summary of the GPU and CPU times, and reads saved traces.
 - Tracy captures show CPU zones for important host work, thread names and expert I/O.

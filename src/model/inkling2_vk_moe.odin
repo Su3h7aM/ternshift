@@ -186,7 +186,10 @@ ink_vk_expert_rows :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, 
 	name := down ? engine.expert[view.dtype] : engine.expert_rows[view.dtype]
 	input := down ? engine.activated : engine.branch
 	output := down ? engine.down : engine.gate_up
-	vk.cmd_describe_dispatch(&engine.command, u32(rows), u32(view.cols))
+	when tracy.ENABLED {
+		vk.cmd_describe_dispatch(&engine.command, u32(rows), u32(view.cols), 0,
+			u64(count)*u64(expert_slice_bytes(view)))
+	}
 	return ink_vk_dispatch(engine, name, {buffer, input, output, engine.plans},
 		{u32(rows), u32(view.cols), 0, u32(view.cols), 6, u32(rows)}, (rows+3)/4, count,
 		indirect_offset = indirect ? 12*int(down) : -1)
@@ -246,6 +249,16 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 	}
 	copy(slice.from_ptr((^i32)(engine.wave.mapped), cfg.experts), locations)
 	engine.bucket_pending = true
+	when tracy.ENABLED {
+		active := 0
+		for location, expert in locations {
+			if location >= 0 && counts[expert] > 0 {
+				active += 1
+			}
+		}
+		return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer,
+			active_experts = active)
+	}
 	return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer)
 }
 
@@ -256,7 +269,7 @@ ink_vk_grouped_batch :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer
 
 @(private)
 ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buffer, rows: int,
-	grouped: bool, previous, output_buffer: ^vk.Buffer, visit := -1) -> vk.Vk_Error {
+	grouped: bool, previous, output_buffer: ^vk.Buffer, visit := -1, active_experts := 0) -> vk.Vk_Error {
 	cfg := &engine.weights.cfg
 	layer := &engine.weights.layers[physical]
 	cache := &engine.cache[physical]
@@ -291,7 +304,11 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 			input := stage == 0 ? engine.branch : engine.activated
 			output := stage == 0 ? engine.gate_up : engine.down
 			width := stage == 0 ? 2*layer.hidden : cfg.width
-			vk.cmd_describe_dispatch(&engine.command, u32(width), u32(view.cols))
+			// With all experts in VRAM the host does not know the active set: no bytes.
+			when tracy.ENABLED {
+				vk.cmd_describe_dispatch(&engine.command, u32(width), u32(view.cols), 0,
+					u64(active_experts)*u64(expert_slice_bytes(view)))
+			}
 			ink_vk_dispatch(engine, engine.grouped[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
 				{u32(width), u32(view.cols), u32(stage)*stride, 0, 0}, 1, indirect_offset = 12*stage) or_return
 		} else {
@@ -332,6 +349,16 @@ ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int, update_heat
 	}
 	residency := slice.from_ptr((^i32)(engine.residency.mapped), engine.visits*experts)
 	mirror := residency[visit*experts:][:experts]
+	when tracy.ENABLED {
+		if engine.tokens > 1 {
+			ink_trace_chunk_routes += u64(len(ids))
+			for count, id in counts[:experts] {
+				if count > 0 && mirror[id] >= 0 {
+					ink_trace_chunk_hits += u64(count)
+				}
+			}
+		}
+	}
 	changed := false
 	misses: [256]int
 	missing, resident := 0, 0

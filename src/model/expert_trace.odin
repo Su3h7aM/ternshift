@@ -62,21 +62,28 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 	}
 }
 
-// Inkling2 counts the routes of its decode visits only. A chunk of more than one
-// prompt token has promotions and evictions, but no hits and no misses.
+when tracy.ENABLED {
+	// The routes of the chunks. The counters of the engine have only the decode
+	// visits, and bench prints them.
+	@(private)
+	ink_trace_chunk_routes, ink_trace_chunk_hits: u64
+}
+
+// Inkling2 counts the routes of its decode visits and its prefill and verify
+// chunks.
 @(private, disabled = !tracy.ENABLED)
 ink_vk_trace_experts :: proc(engine: ^Inkling2_Vk_Engine, rows: int, prefill: bool) {
 	when tracy.ENABLED {
 		last := &engine.expert_trace
-		hits := expert_delta(&last.hits, engine.resident_hits)
-		misses := expert_delta(&last.misses, engine.total_routes - engine.resident_hits)
+		hits := expert_delta(&last.hits, engine.resident_hits + ink_trace_chunk_hits)
+		misses := expert_delta(&last.misses, engine.total_routes - engine.resident_hits + ink_trace_chunk_routes - ink_trace_chunk_hits)
 		if prefill {
 			tracy.plot("moe.prefill_tokens", f64(rows))
 		} else {
 			tracy.plot("moe.tokens", f64(rows))
-			tracy.plot("moe.hits", hits)
-			tracy.plot("moe.misses", misses)
 		}
+		tracy.plot("moe.hits", hits)
+		tracy.plot("moe.misses", misses)
 		tracy.plot("moe.promotions", expert_delta(&last.promotions, engine.expert_fills))
 		tracy.plot("moe.evictions", expert_delta(&last.evictions, engine.expert_evictions))
 		tensor.pool_trace_sample()

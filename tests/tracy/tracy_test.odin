@@ -371,6 +371,8 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(requests, want), "no %q in:\n%s", want, requests)
 	}
+	nopool, _ := run(t, {report, "pool", cut})
+	testing.expectf(t, strings.contains(nopool, "The thread pool had no work"), "pool:\n%s", nopool)
 	short, _ := run(t, {report, "summary", cut})
 	testing.expectf(t, strings.has_prefix(short, "INCOMPLETE: no trace.end") && strings.contains(short, "1 open zones"), "cut run:\n%s", short)
 	// The outer zone gives one row for each window, with one id.
