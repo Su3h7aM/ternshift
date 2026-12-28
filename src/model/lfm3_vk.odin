@@ -1686,6 +1686,7 @@ lfm3_vk_upload_slot_to :: proc(
 	slot: Tensor_Slot,
 	release_mapped := false,
 ) -> LFM3_Vk_Error {
+	vk.copy_scope("copy.weights_upload")
 	if len(slot.data) == 0 {
 		return .None
 	}
@@ -1806,6 +1807,8 @@ lfm3_vk_upload_weights :: proc(
 	options: LFM3_Vk_Options,
 	loc := #caller_location,
 ) -> LFM3_Vk_Error {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Weights)
 	// Only the scalar geometry is copied: the per-layer slices stay owned by the
 	// caller's `LFM3_Weights`, and every per-layer fact the executor needs (kind
 	// and KV head count) is copied into `ex.layers` below.
@@ -2032,6 +2035,7 @@ lfm3_vk_layout_state :: proc(ex: ^LFM3_Vk_Executor) {
 // buffers and allocates every descriptor set of the graph.
 @(private)
 lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	vk.mem_use(.Compute)
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length
@@ -2614,6 +2618,7 @@ lfm3_vk_build_descriptors :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 // built when `options.score_batch` asked for it.
 @(private)
 lfm3_vk_build_score :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
+	vk.mem_use(.Compute)
 	if ex.score_batch <= 0 {
 		return .None
 	}
@@ -3285,6 +3290,8 @@ lfm3_vk_kv_budget_warn :: proc(ex: ^LFM3_Vk_Executor, bytes: u64, rows: int) {
 // forwards, so the old buffer is idle when it is copied and destroyed.
 @(private)
 lfm3_vk_ensure_kv_capacity :: proc(ex: ^LFM3_Vk_Executor, needed: int) -> LFM3_Vk_Error {
+	vk.copy_scope("copy.kv_grow")
+	vk.mem_use(.Kv)
 	if needed <= ex.kv_capacity || ex.state_bytes == 0 {
 		return .None
 	}
@@ -4084,6 +4091,7 @@ lfm3_vk_set_lora :: proc(
 	adapter: ^LoRA_Adapter,
 	allocator := context.allocator,
 ) -> (failure: string) {
+	vk.mem_use(.Weights)
 	if ex == nil || ex.ctx.device == nil {
 		return fmt.aprintf("LFM3 Vulkan executor is not initialized", allocator = allocator)
 	}
@@ -5791,6 +5799,7 @@ lfm3_vk_run_step :: proc(
 	prerecord: bool = true,
 ) -> LFM3_Vk_Error {
 	tracy.zone("lfm3.step", u64(pos))
+	defer vk.mem_sample(&ex.ctx)
 	slot := ex.active_slot
 	if prefill {
 		ex.prefill_timing[0].duration = {}

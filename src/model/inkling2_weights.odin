@@ -128,7 +128,8 @@ inkling2_tensor :: proc(loader: ^Inkling2_Loader, role: string, cols: int, rows 
 }
 
 inkling2_weights_load :: proc(file: ^gguf.File) -> (weights: Inkling2_Weights, failure: string) {
-	tracy.zone("load.inkling2_weights")
+	zone := tracy.zone("load.inkling2_weights")
+	trace_file_bytes(zone, file)
 	arch, _ := gguf.get_string(file, "general.architecture")
 	if arch != INKLING2_ARCHITECTURE && arch != INKLING2_LOOP_ARCHITECTURE {
 		return {}, "unsupported Inkling2 architecture"

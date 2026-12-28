@@ -1002,7 +1002,8 @@ qwen4_weights_load :: proc(
 	weights: Qwen4_Weights,
 	err: Qwen4_Error,
 ) {
-	tracy.zone("load.qwen4_weights")
+	zone := tracy.zone("load.qwen4_weights")
+	trace_file_bytes(zone, file)
 	if file == nil {
 		return {}, .Missing_Tensor
 	}

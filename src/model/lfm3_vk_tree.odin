@@ -241,6 +241,7 @@ lfm3_vk_tree_init :: proc(
 	state: LFM3_Vk_Tree_State,
 	err: LFM3_Vk_Error,
 ) {
+	vk.mem_use(.Compute)
 	if ex == nil || !ex.kernels_ready {
 		return {}, .Invalid_Argument
 	}

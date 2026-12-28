@@ -659,6 +659,8 @@ bench_pass_impl :: proc(
 		when timed {
 			tracy.zone("bench.prefill")
 		}
+		vk.mem_sample()
+		defer vk.mem_sample()
 		started := time.tick_now()
 		logits := prefill_tokens(session, prompt, 0)
 		pp_seconds = seconds_since(started)
@@ -675,6 +677,13 @@ bench_pass_impl :: proc(
 	{
 		when timed {
 			tracy.zone("bench.decode")
+		}
+		vk.mem_sample()
+		defer vk.mem_sample()
+		// The reader gives the transfer bytes for each of these tokens.
+		when timed && tracy.ENABLED {
+			count: [40]u8
+			tracy.message(fmt.bprintf(count[:], "decode.tokens n=%d", gen_tokens))
 		}
 		tg_started := time.tick_now()
 		if session.dflash.target != nil && gen_tokens > 0 {

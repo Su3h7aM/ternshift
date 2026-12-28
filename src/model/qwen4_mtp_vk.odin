@@ -935,6 +935,7 @@ qwen4_mtp_vk_run_step :: proc(
 	if state == nil || !state.ready || (skip_argmax && logits_out == nil) {
 		return {}, .Invalid_Argument
 	}
+	defer vk.mem_sample(&state.ctx)
 	dims := state.dims
 	if (packed_embedding == nil && len(next_embedding) != dims.width) ||
 	   (packed_embedding != nil && (state.gpu.active == 0 || len(packed_embedding) != tensor.dtype_byte_size(.IQ4_NL, dims.width))) ||
@@ -1706,6 +1707,7 @@ mtp_alloc :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, size: u64, kind: 
 // staging chunk, then zeroes the quantized tail word.
 @(private)
 mtp_upload :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, bytes: []u8) {
+	vk.copy_scope("copy.weights_upload")
 	if state.err != .None {
 		return
 	}
@@ -1749,6 +1751,7 @@ mtp_gpu_view_bytes :: proc(view: Tensor_View) -> u64 {
 // through the staging chunk, then zeroes the quantized tail word.
 @(private)
 mtp_upload_q8_raw :: proc(state: ^Qwen4_Mtp_Vk_State, dst: ^vk.Buffer, raw: []u8) {
+	vk.copy_scope("copy.weights_upload")
 	if state.err != .None {
 		return
 	}
@@ -1805,6 +1808,7 @@ qwen4_mtp_vk_upload :: proc(
 	weights: ^Qwen4_Mtp_Weights,
 	options: Qwen4_Mtp_Vk_Options,
 ) -> Qwen4_Mtp_Vk_Error {
+	vk.mem_use(.Drafter)
 	b := &state.bufs
 	block := &state.block
 	mtp_alloc(state, &b.staging, QWEN4_MTP_VK_STAGING_CHUNK_BYTES, .Staging)
@@ -1979,6 +1983,7 @@ mtp_drop_tensor_pages :: proc(view: Tensor_View) {
 
 @(private)
 qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool, loc := #caller_location) -> Qwen4_Mtp_Vk_Error {
+	vk.mem_use(.Drafter)
 	d := state.dims
 	b := &state.bufs
 	pool_cap := max(1, state.capacity/d.kpool)
@@ -2145,6 +2150,8 @@ qwen4_mtp_vk_cache_row_bytes :: proc(dims: Qwen4_Mtp_Vk_Dims) -> u64 {
 // untouched and `state.err` describes the failure.
 @(private)
 qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) -> Qwen4_Mtp_Vk_Error {
+	vk.copy_scope("copy.kv_grow")
+	vk.mem_use(.Drafter)
 	if state == nil || !state.ready || needed <= state.capacity {
 		return .None
 	}
@@ -2423,7 +2430,7 @@ mtp_copy_for_host :: proc(cmd: ^vk.Command, src, dst: vk.Buffer, size: u64) {
 	}
 	vulkan.CmdPipelineBarrier(cmd.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
 	region := vulkan.BufferCopy{size = vulkan.DeviceSize(size)}
-	vk.gpu_zone(cmd.ctx, cmd.buffer, "copy_to_host", size)
+	vk.gpu_zone(cmd.ctx, cmd.buffer, "copy.mtp_readback", size)
 	vulkan.CmdCopyBuffer(cmd.buffer, src.handle, dst.handle, 1, &region)
 }
 
@@ -2744,6 +2751,8 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	token_embd: Tensor_View,
 	start_pos: int,
 ) -> Qwen4_Mtp_Vk_Error {
+	vk.copy_scope("copy.hidden_readback")
+	vk.mem_use(.Drafter)
 	tracy.zone("qwen4.mtp_prefill")
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
@@ -3117,6 +3126,7 @@ mtp_kv_batch_capable :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
 // Any allocation failure cleanly unwinds and falls back to the per-token path.
 @(private)
 mtp_kv_batch_allocate :: proc(state: ^Qwen4_Mtp_Vk_State) {
+	vk.mem_use(.Drafter)
 	kb := &state.kv_batch
 	rows := kb.rows
 	if rows <= 0 {

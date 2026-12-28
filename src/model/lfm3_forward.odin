@@ -4,6 +4,7 @@ import "core:mem"
 import cpu "../cpu"
 import tensor "../tensor"
 import tracy "../tracy"
+import vk "../vk"
 
 @(private)
 PREFILL_TOKEN_BLOCK :: 128
@@ -331,6 +332,7 @@ forward_pass :: proc(
 	verify: ^LFM3_Cpu_DFlash2_State = nil,
 ) -> (logits: []f32, err: cpu.Matmul_Error) {
 	tracy.zone("lfm3.forward")
+	defer vk.mem_sample()
 	cfg := &w.cfg
 	count := len(tokens)
 	embedding := cfg.embedding_length

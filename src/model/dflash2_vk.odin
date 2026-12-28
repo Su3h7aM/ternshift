@@ -1016,6 +1016,7 @@ dflash2_vk_upload_conv_base :: proc(eng: ^DFlash2_Vk_Engine, view: Tensor_View) 
 
 @(private)
 dflash2_vk_upload_weights :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
+	vk.copy_scope("copy.weights_upload")
 	w := eng.weights
 	dflash2_vk_kernels(eng, eng.target_output_dtype) or_return
 

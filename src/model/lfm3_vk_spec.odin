@@ -332,6 +332,7 @@ lfm3_vk_spec_init :: proc(
 ) -> (
 	err: LFM3_Vk_Error,
 ) {
+	vk.mem_use(.Compute)
 	if s == nil || exec == nil || !exec.kernels_ready {
 		return .Invalid_Argument
 	}

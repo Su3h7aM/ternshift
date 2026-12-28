@@ -57,7 +57,7 @@ ple_io_read :: proc(
 	rows: []i32,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> bool {
-	tracy.zone("io.ple_read")
+	zone := tracy.zone("io.ple_read")
 	state := &scratch.io
 	width := table.row_bytes
 	depth := min(PLE_IO_DEPTH, scratch.max_tokens)
@@ -65,6 +65,7 @@ ple_io_read :: proc(
 	   width > max(int) / depth || u64(rows[len(rows)-1]) >= table.info.nbytes / u64(width) {
 		return false
 	}
+	tracy.zone_bytes(zone, u64(width * len(rows)))
 	if len(state.raw) < width * depth {
 		raw, err := make([]u8, width * depth, scratch.allocator)
 		if err != nil {

@@ -105,6 +105,7 @@ qwen4_read_gdn_layer :: proc(ctx: ^vk.Compute_Context, src, dst: ^vk.Buffer, off
 		sType = .MEMORY_BARRIER, srcAccessMask = {.MEMORY_WRITE}, dstAccessMask = {.TRANSFER_READ},
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.ALL_COMMANDS}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
+	vk.copy_scope("copy.diagnostic_readback")
 	qwen4_vk_hybrid_cmd_copy_raw(&command, src, offset, dst, 0, size)
 	vk.cmd_barrier_host_read(&command)
 	return vk.cmd_end_and_submit(&command)

@@ -32,6 +32,38 @@ cut := tracy.Source_Location{"cut", "main", "main.odin", 1, 0}
 
 main :: proc() {
 	when tracy.ENABLED {
+		if len(os.args) > 1 && os.args[1] == "mem" {
+			// Synthetic memory and transfer records.
+			{
+				tracy.zone("bench.prefill")
+				tracy.memory_alloc(0x1000, 3 << 20, "vram")
+				tracy.memory_alloc(0x2000, 1 << 20, "vram")
+				tracy.message("mem.before pool=vram bytes=1048576")
+				tracy.message("mem.use what=weights pool=vram bytes=3145728")
+				tracy.plot("mem.page_faults_major", 7)
+			}
+			tracy.memory_free(0x2000, "vram")
+			{
+				tracy.zone("bench.decode")
+				time.sleep(time.Millisecond)
+				tracy.message("decode.tokens n=2")
+				read := tracy.zone("io.expert_read")
+				tracy.zone_bytes(read, 4096)
+			}
+			@(static) submit := tracy.Source_Location{"submit", "decode", "gpu", 0, 0}
+			@(static) copy := tracy.Source_Location{"copy.expert_upload", "decode", "gpu bytes=2000", 0, 0}
+			name :: "compute"
+			tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 0, type = 2})
+			tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&copy)), query_id = 1, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = 2, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = 3, ctx = 0})
+			for t, id in ([]i64{0, 1000, 2000, 3000}) {
+				tracy.___tracy_emit_gpu_time_serial({gpu_time = t, query_id = u16(id), ctx = 0})
+			}
+			tracy.exit(0)
+		}
 		if len(os.args) > 1 {
 			// A run that stops early: an open zone and no end mark.
 			z := tracy.___tracy_emit_zone_begin(&cut, 1)
@@ -199,6 +231,29 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}
 
 	cut := fmt.tprintf("%s/cut.tracy", dir)
+	records := fmt.tprintf("%s/memory.tracy", dir)
+	if !record(t, capture, program, records, "mem") {
+		return
+	}
+	memory, _ := run(t, {report, "memory", records, "--json"})
+	for want in ([]string {
+		`"name":"vram","peak_bytes":5242880,"final_bytes":4194304,"before_connection_bytes":1048576,"allocs":2,"frees":1,"at_use_bytes":5242880,"unnamed_bytes":2097152,"use":{"weights":3145728}`,
+		`"bytes":3145728,`,
+		`"zone":"bench.prefill"`,
+		`"name":"before_first_prefill"`,
+	}) {
+		testing.expectf(t, strings.contains(memory, want), "no %q in:\n%s", want, memory)
+	}
+	transfers, _ := run(t, {report, "transfers", records, "--json"})
+	for want in ([]string {
+		`"decode_tokens":2,"gpu_copies_without_bytes":0`,
+		`"direction":"host->GPU","purpose":"copy.expert_upload","count":1,"bytes":2000,"ms":0.001000,"gb_s":2.000,`,
+		`"direction":"file->host","purpose":"io.expert_read","count":1,"bytes":4096,`,
+		`"decode_bytes_per_token":2048,`,
+	}) {
+		testing.expectf(t, strings.contains(transfers, want), "no %q in:\n%s", want, transfers)
+	}
+
 	if !record(t, capture, program, trace) || !record(t, capture, program, cut, "cut") {
 		return
 	}

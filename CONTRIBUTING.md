@@ -39,6 +39,8 @@ mise run trace --report FILE.tracy tokens                  # GPU time and plot s
 mise run trace --report FILE.tracy plots --name qwen4      # one row for each plot sample
 mise run trace --report FILE.tracy experts                 # hit rate, misses, promotions and prefetch for each token
 mise run trace --report FILE.tracy pool                    # pool imbalance, wake delay and join time
+mise run trace --report FILE.tracy memory                  # pools, use by purpose, largest allocations, faults
+mise run trace --report FILE.tracy transfers               # bytes, rate and time with no compute of each copy
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
@@ -47,6 +49,7 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `busy_ms`: one or more dispatches run. `uncovered_ms`: inside a command buffer, but in no timed dispatch. `idle_ms`: between command buffers.
 - `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`.
 - A GPU duration is not the isolated cost of a shader: it can include the end of earlier work.
+- A copy with a name that ends in `upload` is host to GPU, one with `readback` GPU to host. Name new copies with `vk.copy_scope`, and the purpose of new allocations with `vk.mem_use`.
 - `logical_GB/s` is the weight or copy bytes divided by the duration. It is not hardware traffic.
 - An idle gap is `waiting` (work was submitted and did not run), `not-submitted` or `partly`.
 - A summary that starts with `INCOMPLETE` does not hold the whole run. `Coverage` counts the buffers, zones, untimed dispatches and missing results.

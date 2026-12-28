@@ -114,6 +114,7 @@ lfm3_vk_chain_init :: proc(
 ) -> (
 	err: LFM3_Vk_Error,
 ) {
+	vk.mem_use(.Compute)
 	if ex == nil || chain == nil {
 		return .Invalid_Argument
 	}
@@ -360,6 +361,7 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 	if ex == nil || chain == nil {
 		return 0, .Invalid_Argument
 	}
+	defer vk.mem_sample(&ex.ctx)
 	if !ex.kernels_ready || !chain.ready {
 		return 0, .Invalid_Argument
 	}

@@ -305,6 +305,7 @@ qwen4_mtp_gpu_rank :: proc(router: Tensor_View, row: []f32, scores: []f32, heat:
 
 @(private)
 qwen4_mtp_gpu_upload :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp_Weights, router, shared_gate: []f32) -> Qwen4_Mtp_Vk_Error {
+	vk.copy_scope("copy.weights_upload")
 	gpu := &state.gpu
 	dims := state.dims
 	bank := gpu.bank

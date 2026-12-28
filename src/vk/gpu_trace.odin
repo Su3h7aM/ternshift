@@ -157,7 +157,7 @@ cmd_describe_dispatch :: proc(command: ^Command, rows: u32 = 0, cols: u32 = 0, b
 @(deferred_in = gpu_zone_end)
 gpu_zone :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string, bytes: u64 = 0) {
 	when tracy.ENABLED {
-		trace_transfer_begin(ctx, buffer, name, bytes)
+		trace_transfer_begin(ctx, buffer, scoped_copy_name(name), bytes)
 	}
 }
 

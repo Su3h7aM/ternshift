@@ -761,6 +761,7 @@ lfm3a_vk_alloc_activations :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 // lfm3a_vk_init_audio attaches the LFM3-Audio encoder to an initialized LFM3
 // Vulkan executor. Re-initializing releases the previous encoder first.
 lfm3a_vk_init_audio :: proc(ex: ^LFM3_Vk_Executor, projector: ^mmproj.Projector) -> LFM3_Vk_Error {
+	vk.mem_use(.Encoder)
 	if ex == nil || !ex.kernels_ready || projector == nil || .Audio not_in projector.modalities ||
 	   projector.audio.projector_type != .LFM3A || projector.lfm3a.blocks == nil {
 		return .Invalid_Argument

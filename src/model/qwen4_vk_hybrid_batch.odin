@@ -1629,6 +1629,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	state: ^Qwen4_State,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Compute)
 	cfg := &executor.weights.cfg
 	max_tok := executor.borrow_windows.tokens if batch.borrowed else qwen4_vk_hybrid_resident_chunk(executor)
 	batch.max_tokens = max_tok
@@ -1848,6 +1849,7 @@ qwen4_vk_hybrid_batch_grouped_region :: proc(slot, projection: int) -> u64 {
 // grouped path off when no grouped pipeline loaded.
 @(private)
 qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Compute)
 	layout: ^vk.Compute_Pipeline
 	for &pipeline in batch.grouped_pipes {
 		if pipeline.pipeline != 0 {
@@ -3008,12 +3010,14 @@ qwen4_vk_hybrid_batch_project :: proc(
 	} else {
 		for token in 0 ..< tokens {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_rows")
 			qwen4_vk_hybrid_cmd_copy_raw(command, batch_act, u64(token*cols)*size_of(f32), single_act, 0, u64(cols)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, kernel, single_set, rows, cols, 0); err != .None {
 				return err
 			}
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_rows")
 			qwen4_vk_hybrid_cmd_copy_raw(command, single_out, 0, batch_out, u64(token*rows)*size_of(f32), u64(rows)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
@@ -3248,14 +3252,17 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	} else {
 		for token in 0 ..< tokens {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.hyper_connection")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.normed_down_b, u64(token*hidden)*size_of(f32), &tb.normed_down, 0, u64(hidden)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, mixer.down_kernel, mixer.down_single, down_rows, hidden, 0); err != .None {
 				return err
 			}
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.hyper_connection")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &tb.proj, 0, &batch.proj_low_b, u64(token*low)*size_of(f32), u64(low)*size_of(f32))
 			if mixer.has_inject {
+				vk.copy_scope("copy.hyper_connection")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &tb.proj, u64(low)*size_of(f32), &batch.inject_b, u64(token*streams)*size_of(f32), u64(streams)*size_of(f32))
 			}
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
@@ -3348,7 +3355,9 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				offset := u64(layer_data.rec_slot)*history.layer_stride
 				tail := u64(tokens-2)
 				qwen4_vk_hybrid_cmd_copy_begin(command)
+				vk.copy_scope("copy.gdn_history")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_conv_in_b, history.input_row, &history.gdn_inputs, offset, tail*history.input_row)
+				vk.copy_scope("copy.gdn_history")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_beta_b, history.beta_row, &history.gdn_inputs, offset+history.beta_offset, tail*history.beta_row)
 				qwen4_vk_hybrid_cmd_copy_end(command, false)
 			}
@@ -3382,6 +3391,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				vk.cmd_push_constants(command, pipeline, &conv0, u32(size_of(conv0)))
 				vk.cmd_dispatch(command, n_qk+n_v, 1)
 				qwen4_vk_hybrid_cmd_copy_begin(command)
+				vk.copy_scope("copy.state_snapshot")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, &snap.conv, u64(layer_data.rec_slot)*bind.conv_stride, u64(conv_elems)*size_of(f32))
 				qwen4_vk_hybrid_cmd_copy_end(command, false)
 				vk.cmd_bind_pipeline(command, pipeline)
@@ -3473,13 +3483,17 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			vk.cmd_dispatch(command, u32(cfg.head_count))
 			if segment == 0 {
 				qwen4_vk_hybrid_cmd_copy_begin(command)
+				vk.copy_scope("copy.state_snapshot")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), &snap.recurrent, u64(layer_data.rec_slot*rec_elems)*size_of(f32), u64(rec_elems)*size_of(f32))
+				vk.copy_scope("copy.state_snapshot")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &bind.conv, u64(layer_data.rec_slot)*bind.conv_stride, &snap.conv, u64(layer_data.rec_slot)*bind.conv_stride, u64(conv_elems)*size_of(f32))
 				if tokens > 2 {
 					history := &batch.verify_state
 					offset := u64(layer_data.rec_slot)*history.layer_stride
 					tail := u64(tokens-2)
+					vk.copy_scope("copy.gdn_history")
 					qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_conv_in_b, history.input_row, &history.gdn_inputs, offset, tail*history.input_row)
+					vk.copy_scope("copy.gdn_history")
 					qwen4_vk_hybrid_cmd_copy_raw(command, &batch.gdn_beta_b, history.beta_row, &history.gdn_inputs, offset+history.beta_offset, tail*history.beta_row)
 				}
 				qwen4_vk_hybrid_cmd_copy_end(command, false)
@@ -3634,6 +3648,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	} else {
 		qwen4_vk_hybrid_cmd_copy_begin(command)
 		idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, tokens, idx_dim)
+		vk.copy_scope("copy.qsa_index")
 		qwen4_vk_hybrid_cmd_copy_raw(command, &batch.idx_k_b, 0, &bind.idx_raw, idx_offset, idx_bytes)
 		qwen4_vk_hybrid_cmd_copy_end(command, false)
 	}
@@ -4205,8 +4220,10 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 		for entry_index in 0 ..< count {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
 			if executor.hadamard_enabled {
+				vk.copy_scope("copy.moe_input")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_mixed_rot_b, u64(entry_index*width)*size_of(f32), &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
 			} else {
+				vk.copy_scope("copy.moe_rows")
 				qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_in_b, u64(entry_index*width)*size_of(f32), &executor.buffers.input, 0, u64(width)*size_of(f32))
 			}
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
@@ -4252,6 +4269,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 				return err
 			}
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_rows")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &executor.buffers.expert_outputs, 0, &batch.moe_bucket_b, u64(entry_index*width)*size_of(f32), u64(width)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
@@ -4277,7 +4295,7 @@ qwen4_vk_hybrid_batch_gather_bucket_rows :: proc(
 	row_bytes := vulkan.DeviceSize(width)*size_of(f32)
 	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
 	src_buf := &batch.moe_mixed_rot_b if batch.moe_mixed_rot_b.handle != 0 else &batch.ffn_mixed_b
-	vk.gpu_zone(command.ctx, command.buffer, "gather_rows", u64(len(entries))*u64(row_bytes))
+	vk.gpu_zone(command.ctx, command.buffer, "copy.moe_gather", u64(len(entries))*u64(row_bytes))
 	for start := 0; start < len(entries); start += len(regions) {
 		part := entries[start:min(start+len(regions), len(entries))]
 		for entry, index in part {
@@ -4303,6 +4321,7 @@ qwen4_vk_hybrid_batch_scatter_bucket_rows :: proc(
 ) {
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	row_bytes := u64(width)*size_of(f32)
+	vk.copy_scope("copy.moe_rows")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.moe_bucket_b, 0, &batch.moe_out_b, u64(gpu_offset)*row_bytes, u64(bucket.count)*row_bytes)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 }
@@ -4396,11 +4415,12 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	base: u64,
 	clear_padding := true,
 ) -> Qwen4_Vk_Hybrid_Error {
-	tracy.zone("qwen4.expert_stage", u64(layer))
+	zone := tracy.zone("qwen4.expert_stage", u64(layer))
 	payload, ok := qwen4_vk_hybrid_batch_expert_payload(executor, layer, expert)
 	if !ok {
 		return .Unsupported_Weights
 	}
+	tracy.zone_bytes(zone, u64(len(payload[0]) + len(payload[1]) + len(payload[2])))
 	offsets := [3]u64{0, executor.up_offset, executor.down_offset}
 	capacities := [3]u64{executor.gate_capacity, executor.up_capacity, executor.down_capacity}
 	block := &executor.weights.blocks[layer]
@@ -4550,6 +4570,7 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	// bucket's transfer; the transfer write then precedes its GEMMs.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_batch_host_to_transfer(command)
+	vk.copy_scope("copy.expert_upload")
 	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &batch.offload_scratch, 0, executor.slab_stride)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 	if indexed {
@@ -4886,6 +4907,7 @@ qwen4_vk_hybrid_batch_record_promoted :: proc(
 	slab := &executor.slabs[int(bucket.slab_index)]
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_batch_host_to_transfer(command)
+	vk.copy_scope("copy.expert_upload")
 	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &executor.slab_pool[slab.chunk], slab.offset, bytes)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 	return .None
@@ -6447,6 +6469,7 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 			) or_return
 		} else {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_rows")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &batch.ffn_mixed_b, 0, &batch.moe_mixed_rot_b, 0, u64(tokens*cfg.embedding_length)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
@@ -6458,6 +6481,7 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 @(private)
 qwen4_vk_hybrid_batch_record_ffn_readback :: proc(command: ^vk.Command, batch: ^Qwen4_Vk_Hybrid_Batch, rows, width: int) {
 	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vk.copy_scope("copy.activation")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.ffn_mixed_b, 0, &batch.ffn_read_b, 0, u64(rows*width)*size_of(f32))
 }
 
@@ -6478,8 +6502,10 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 	width := cfg.embedding_length
 	res_read_src_offset, res_read_bytes, _ := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens, cfg.hc_count*width)
 	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vk.copy_scope("copy.activation")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &batch.res_b, res_read_src_offset, &batch.res_read_b, 0, res_read_bytes)
 	if snap != nil && snap.conv_sz > 0 && snap.recurrent.size >= snap.recurrent_sz + snap.conv_sz {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(command, &snap.recurrent, snap.recurrent_sz, &snap.conv, 0, snap.conv_sz)
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, true)
@@ -7316,6 +7342,7 @@ qwen4_vk_hybrid_snapshot_alloc_buffer :: proc(
 	src_size: u64,
 	sz: ^u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Kv)
 	if src_size == 0 {
 		return .None
 	}
@@ -7497,12 +7524,15 @@ qwen4_vk_hybrid_snapshot_copy_all :: proc(
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(&command)
 	if rec_sz > 0 && src_rec.handle != 0 && dst_rec.handle != 0 {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(&command, src_rec, 0, dst_rec, 0, rec_sz)
 	}
 	if conv_sz > 0 && src_conv.handle != 0 && dst_conv.handle != 0 {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(&command, src_conv, 0, dst_conv, 0, conv_sz)
 	}
 	if ple_sz > 0 && src_ple.handle != 0 && dst_ple.handle != 0 {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(&command, src_ple, 0, dst_ple, 0, ple_sz)
 	}
 	qwen4_vk_hybrid_cmd_copy_end(&command, false)

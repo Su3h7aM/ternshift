@@ -539,7 +539,8 @@ lfm3_weights_load :: proc(
 	weights: LFM3_Weights,
 	err: LFM3_Error,
 ) {
-	tracy.zone("load.lfm3_weights")
+	zone := tracy.zone("load.lfm3_weights")
+	trace_file_bytes(zone, file)
 	if file == nil {
 		return {}, .Missing_Tensor
 	}

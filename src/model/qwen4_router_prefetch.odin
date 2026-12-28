@@ -235,6 +235,7 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 		return .None
 	}
 	bytes := qwen4_layer_slab(executor, target).slab_stride
+	vk.copy_scope("copy.prefetch_upload")
 	if err := vk.transfer_ring_submit(
 		&executor.ctx, ring, &executor.slab_pool[slab.chunk], slab.offset, QWEN4_PREFETCH_TAG, target, bytes,
 	); err != .None {

@@ -222,6 +222,7 @@ qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> 
 qwen4_vk_decode_graph_init :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	vk.mem_use(.Compute)
 	graph := &executor.decode_graph
 	if graph.ready != 0 {
 		return .None
@@ -900,6 +901,7 @@ qwen4_vk_decode_graph_record_stream_experts :: proc(
 			) or_return
 		} else {
 			qwen4_vk_hybrid_cmd_copy_begin(&command)
+			vk.copy_scope("copy.moe_input")
 			qwen4_vk_hybrid_cmd_copy_raw(&command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(cfg.embedding_length)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(&command, false)
 		}

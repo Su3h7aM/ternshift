@@ -94,6 +94,9 @@ when ENABLED {
 		___tracy_emit_zone_value :: proc(ctx: Zone_Context, value: u64) ---
 		// The server reads plot and frame names later: they must stay valid.
 		___tracy_emit_plot :: proc(name: cstring, value: f64) ---
+		// A pool name must stay valid and have one address.
+		___tracy_emit_memory_alloc_named :: proc(ptr: rawptr, size: uint, name: cstring) ---
+		___tracy_emit_memory_free_named :: proc(ptr: rawptr, name: cstring) ---
 		___tracy_emit_logString :: proc(severity: i8, color, callstack_depth: i32, size: uint, text: [^]u8) ---
 		___tracy_emit_frame_mark :: proc(name: cstring) ---
 		___tracy_emit_frame_mark_start :: proc(name: cstring) ---
@@ -246,6 +249,31 @@ thread_name :: proc "contextless" (name: string) {
 plot :: proc "contextless" ($name: cstring, value: f64) {
 	when ENABLED {
 		___tracy_emit_plot(name, value)
+	}
+}
+
+// Memory events of a named pool. `name` is the same pointer at each call.
+@(disabled = !ENABLED)
+memory_alloc :: proc "contextless" (ptr: u64, size: u64, name: cstring) {
+	when ENABLED {
+		___tracy_emit_memory_alloc_named(rawptr(uintptr(ptr)), uint(size), name)
+	}
+}
+
+@(disabled = !ENABLED)
+memory_free :: proc "contextless" (ptr: u64, name: cstring) {
+	when ENABLED {
+		___tracy_emit_memory_free_named(rawptr(uintptr(ptr)), name)
+	}
+}
+
+// Gives a zone the text "bytes=N": the size of the data that it reads or copies.
+@(disabled = !ENABLED)
+zone_bytes :: proc "contextless" (z: Zone, bytes: u64) {
+	when ENABLED {
+		context = runtime.default_context()
+		text: [32]u8
+		zone_text(z, fmt.bprintf(text[:], "bytes=%d", bytes))
 	}
 }
 

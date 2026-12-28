@@ -83,6 +83,7 @@ qwen4_vk_verify_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tok
 qwen4_vk_verify_graph_init :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, loc := #caller_location,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	vk.mem_use(.Compute)
 	batch := executor.batch
 	graph := &batch.verify_graph
 	if graph.ready != 0 {

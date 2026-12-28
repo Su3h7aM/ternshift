@@ -656,6 +656,7 @@ lfm3a_vk_assign_codec :: proc(
 
 @(private)
 lfm3a_vk_upload_speech_weights :: proc(ex: ^LFM3A_Vk_Engine, depth: ^mmproj.LFM3A_Depth) -> vk.Vk_Error {
+	vk.copy_scope("copy.weights_upload")
 	slots := make([dynamic]Tensor_Slot, 0, 256, ex.allocator)
 	defer delete(slots)
 	cursor := u64(0)

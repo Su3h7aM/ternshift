@@ -2278,6 +2278,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 			) or_return
 		} else {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_input")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
@@ -2404,6 +2405,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 			) or_return
 		} else {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
+			vk.copy_scope("copy.moe_input")
 			qwen4_vk_hybrid_cmd_copy_raw(command, &executor.buffers.input, 0, &executor.buffers.moe_input, 0, u64(width)*size_of(f32))
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
@@ -3130,6 +3132,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		executor.weights != weights {
 		return nil, .Invalid_Argument
 	}
+	defer vk.mem_sample(&executor.ctx)
 	cfg := &weights.cfg
 	if pos < 0 || pos >= state.max_seq || int(token_id) < 0 || int(token_id) >= cfg.vocab_size ||
 		scratch.max_cols < state.hidden {
@@ -3309,6 +3312,7 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 	cfg := &executor.weights.cfg
 	tb := &executor.trunk_buffers
 	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vk.copy_scope("copy.residual_readback")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.res_hc, 0, &tb.res_readback, 0, u64(hidden)*size_of(f32))
 	qwen4_vk_hybrid_cmd_copy_end(command, true)
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.res_hc})
@@ -3458,6 +3462,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 		executor.weights != weights {
 		return nil, .Invalid_Argument
 	}
+	defer vk.mem_sample(&executor.ctx)
 	if pos < 0 || pos >= state.max_seq || int(token_id) < 0 || int(token_id) >= weights.cfg.vocab_size ||
 		scratch.max_cols < state.hidden {
 		return nil, .Invalid_Argument
@@ -4090,6 +4095,7 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 // pool: the experts run on the CPU. The GPU must be idle.
 @(private)
 qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	vk.mem_use(.Expert_Slabs)
 	manager := &executor.residency
 	if len(executor.sparse_slabs) > 0 {
 		vk_error := executor.last_vk_error
@@ -4890,6 +4896,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	loc := #caller_location,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Compute)
 	weights := executor.weights
 	cfg := &weights.cfg
 	layers, layers_err := make([]Qwen4_Vk_Hybrid_Layer, cfg.trunk_block_count, executor.allocator, loc)
@@ -5119,6 +5126,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		class := qwen4_slab_pool(executor, first)
 		count := min(slabs_per_chunk, class.first+class.count-first)
 		if len(executor.sparse_slabs) > 0 {
+			vk.mem_use(.Expert_Slabs)
 			sparse, err := vk.create_sparse_buffer(
 				&executor.ctx, class.slab_stride*u64(count), executor.allocator, executor.vram_follow.block_bytes,
 			)
@@ -5150,6 +5158,8 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 
 @(private)
 qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Weights)
 	cfg := &executor.weights.cfg
 	for &block, index in executor.weights.blocks {
 		layer_data := &executor.layers[index]
@@ -5267,6 +5277,8 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 
 @(private)
 qwen4_vk_hybrid_upload_hadamard_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Weights)
 	h := &executor.weights.cfg.hadamard
 	zero := [1]f32{1.0}
 	if err := qwen4_vk_hybrid_upload_chunked(executor, &executor.buffers.hadamard_dummy_signs, 0, mem.slice_to_bytes(zero[:]), u64(size_of(f32))); err != .None {
@@ -5405,6 +5417,7 @@ qwen4_vk_hybrid_upload_scaled_f32 :: proc(
 	view: Tensor_View,
 	scale: f32,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.weights_upload")
 	values := qwen4_f32_tensor(view)
 	capacity := executor.transfer_capacity/size_of(f32)
 	if capacity <= 0 {
@@ -5463,6 +5476,7 @@ qwen4_vk_hybrid_upload_q8_trunk :: proc(
 	view: Tensor_View,
 	padded: u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.weights_upload")
 	gpu, ok := quant.q8_0_gpu_byte_size(len(view.data))
 	if !ok || u64(gpu) > padded || executor.transfer_capacity < quant.Q8_0_GPU_BLOCK_BYTES {
 		return .Unsupported_Weights
@@ -5541,6 +5555,8 @@ qwen4_vk_hybrid_upload_and_reclaim :: proc(
 // from the same source view before its pages are handed back.
 @(private)
 qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Weights)
 	cfg := &executor.weights.cfg
 	streams := cfg.hc_count
 	for &block, index in executor.weights.blocks {
@@ -6192,6 +6208,7 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 // caches). It runs once at init; recording never touches descriptor writes.
 @(private)
 qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Compute)
 	if !executor.trunk_enabled {
 		return .None
 	}
@@ -6501,6 +6518,7 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	loc := #caller_location,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Compute)
 	if !executor.trunk_enabled {
 		return .None
 	}
@@ -6671,6 +6689,7 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	layer, expert, slab: int,
 	defer_copy := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.expert_upload")
 	tracy.zone("qwen4.expert_upload", u64(layer))
 	if slab < 0 || slab >= len(executor.slabs) {
 		return .Invalid_Argument
@@ -6896,6 +6915,7 @@ qwen4_vk_hybrid_record_pending_uploads :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.expert_upload")
 	for index in 0 ..< executor.pending_upload_count {
 		slab := executor.pending_upload_slabs[index]
 		if slab < 0 || slab >= len(executor.slabs) {
@@ -7074,6 +7094,7 @@ qwen4_vk_hybrid_reset_or_upload_bytes :: proc(
 	src: []byte,
 	size: u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.state_upload")
 	if size%4 == 0 && dst_offset%4 == 0 && mem.check_zero(src) {
 		if err := vk.zero_buffer(&executor.ctx, dst, dst_offset, size); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -7093,6 +7114,7 @@ qwen4_vk_hybrid_reset_or_upload_kv :: proc(
 	src: []u16,
 	dtype: quant.KV_Cache_Type,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.state_upload")
 	cfg := &executor.weights.cfg
 	dim := cfg.head_count_kv*cfg.key_length
 	row_size := int(qwen4_vk_hybrid_kv_row_size(cfg, dtype))
@@ -7126,6 +7148,7 @@ qwen4_vk_hybrid_reset_or_upload_f16 :: proc(
 	src: []u16,
 	element_bytes: u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.state_upload")
 	if element_bytes == size_of(u16) {
 		return qwen4_vk_hybrid_reset_or_upload_bytes(executor, dst, dst_offset, slice.to_bytes(src), u64(len(src))*size_of(u16))
 	}
@@ -7233,6 +7256,7 @@ qwen4_vk_hybrid_copy_kv_prefix :: proc(
 	new_k_stride, new_v_stride, new_idx_stride, new_pool_stride: u64,
 	old_capacity, filled: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.kv_grow")
 	if filled <= 0 || old_k.handle == 0 || new_k.handle == 0 {
 		return .None
 	}
@@ -7299,6 +7323,7 @@ qwen4_vk_hybrid_vram_free :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> (free:
 // valid prefix rows (`state.pos` at the crossing).
 @(private)
 qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, needed, filled: int) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Kv)
 	bind := &executor.trunk_bind
 	if !bind.bound || needed <= bind.max_seq {
 		return .None
@@ -7557,6 +7582,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	state: ^Qwen4_State,
 	force_sync: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.mem_use(.Kv)
 	executor.verify_epoch += 1
 	if !executor.trunk_enabled || state == nil {
 		return .Unsupported_Weights
@@ -8415,6 +8441,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	} else {
 		qwen4_vk_hybrid_cmd_copy_begin(command)
 		idx_offset, idx_bytes := qwen4_vk_hybrid_batch_qsa_idx_copy(layer_data.attn_slot, bind.idx_raw_stride, pos, 1, idx_dim)
+		vk.copy_scope("copy.qsa_index")
 		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.idx_k_buf, 0, &bind.idx_raw, idx_offset, idx_bytes)
 		qwen4_vk_hybrid_cmd_copy_end(command, false)
 	}
@@ -8639,8 +8666,10 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		{.TRANSFER_WRITE, .SHADER_READ, .SHADER_WRITE}, {.TRANSFER_WRITE},
 		{.TRANSFER, .COMPUTE_SHADER}, {.TRANSFER},
 	)
+	vk.copy_scope("copy.ffn_readback")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &tb.ffn_readback, 0, u64(cfg.embedding_length)*size_of(f32))
 	if copy_expert_input {
+		vk.copy_scope("copy.moe_input")
 		qwen4_vk_hybrid_cmd_copy_raw(command, &tb.ffn_mixed, 0, &executor.buffers.input, 0, u64(cfg.embedding_length)*size_of(f32))
 		qwen4_vk_hybrid_cmd_copy_end(command, false)
 	}

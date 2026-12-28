@@ -251,6 +251,8 @@ dfv_state :: proc(engine: ^DFlash_Vk_Engine, trunk_logits: ^vk.Buffer) -> vk.Vk_
 // and the inject-only mixed rows. Only buffers owned by the draft are counted.
 dflash_vk_init :: proc(engine: ^DFlash_Vk_Engine, ctx: ^vk.Compute_Context, weights: ^DFlash_Weights,
 	output: ^vk.Buffer, capacity: int, trunk_logits: ^vk.Buffer = nil) -> (vram_bytes: u64, err: vk.Vk_Error) {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Drafter)
 	width, dim := weights.width, weights.dim
 	if ctx == nil || capacity < 1 || capacity > weights.context_length || len(weights.layers) == 0 ||
 	   len(weights.target_layers) == 0 || width%4 != 0 || dim%4 != 0 || dim > 128 || weights.output.cols != width ||

@@ -183,7 +183,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 					case "gpu.wait": append(&waits, [2]i64{start, end})
 					}
 				}
-				copies += int(field[0] == "gpu" && field[3] == "one-shot-copy" && field[4] == "copy" && duration > 0)
+				copies += int(field[0] == "gpu" && field[3] == "one-shot-copy" && strings.has_prefix(field[4], "copy.") && duration > 0)
 				continue
 			}
 			if field[0] != "gpu" || field[5] != "experts" {

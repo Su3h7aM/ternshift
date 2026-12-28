@@ -207,6 +207,7 @@ lfm3_vk_dflash2_init :: proc(
 ) -> (
 	failure: string,
 ) {
+	vk.mem_use(.Drafter)
 	if state == nil {
 		return "missing DFlash2 state destination"
 	}

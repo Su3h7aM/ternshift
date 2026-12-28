@@ -152,10 +152,13 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 		command.buffer, {.COMPUTE_SHADER, .TRANSFER}, {.TRANSFER}, {}, 1, &before_copy, 0, nil, 0, nil,
 	)
 	if len(history.gdn_sets) > 0 {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(&command, &snap.recurrent, 0, &bind.recurrent, 0, snap.recurrent_sz)
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(&command, &snap.conv, 0, &bind.conv, 0, snap.conv_sz)
 	}
 	if bind.ple_conv.size > 0 {
+		vk.copy_scope("copy.state_snapshot")
 		qwen4_vk_hybrid_cmd_copy_raw(
 			&command, &history.ple_history, u64(accepted-1)*bind.ple_conv.size, &bind.ple_conv, 0, bind.ple_conv.size,
 		)

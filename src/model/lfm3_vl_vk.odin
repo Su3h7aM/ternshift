@@ -492,6 +492,7 @@ vision_vk_build_descriptors :: proc(v: ^Vision_Vk) -> LFM3_Vk_Error {
 
 @(private)
 vision_vk_ensure_capacity :: proc(v: ^Vision_Vk, needed: int) -> LFM3_Vk_Error {
+	vk.mem_use(.Encoder)
 	if needed <= v.cap_tokens && v.act_buffer.handle != 0 {
 		return .None
 	}
@@ -535,6 +536,7 @@ vision_vk_init :: proc(
 	initial_tokens := VISION_VK_DEFAULT_PATCH_TOKENS,
 	allocator := context.allocator,
 ) -> (err: LFM3_Vk_Error) {
+	vk.mem_use(.Encoder)
 	if v == nil || ctx == nil || projector == nil || .Vision not_in projector.modalities ||
 	   projector.vision.projector_type != .LFM3VL || projector.lfm3vl.blocks == nil {
 		return .Invalid_Argument

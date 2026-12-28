@@ -6,6 +6,7 @@ import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
+import vk "../vk"
 
 // qwen4_f32_tensor borrows an F32 tensor payload as float words. The loader only
 // accepts F32 for the norm, gate and scale tensors this is used on, so a
@@ -259,6 +260,7 @@ qwen4_forward_token :: proc(
 	residency: ^Residency_Manager = nil,
 ) -> (logits: []f32, ok: bool) {
 	tracy.zone("qwen4.token", u64(pos))
+	defer vk.mem_sample()
 	ensure(weights != nil && state != nil && scratch != nil, "Qwen4 forward needs weights, state and scratch")
 	ensure(pos >= 0 && pos < state.max_seq, "Qwen4 position is outside the state")
 	ensure(int(token_id) >= 0 && int(token_id) < weights.cfg.vocab_size, "Qwen4 token id is outside the vocabulary")

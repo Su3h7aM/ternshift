@@ -1,5 +1,6 @@
 package vk
 
+import "../tracy"
 import "core:mem"
 import "vendor:vulkan"
 
@@ -63,6 +64,9 @@ create_sparse_buffer :: proc(
 		return {}, found ? .Memory_Allocate_Failed : .Device_Unsupported
 	}
 	sparse.blocks = blocks
+	when tracy.ENABLED {
+		sparse.trace.use = mem_current_use
+	}
 	return sparse, .None
 }
 
@@ -92,6 +96,9 @@ sparse_set_backed :: proc(ctx: ^Compute_Context, sparse: ^Sparse_Buffer, indices
 				sType           = .MEMORY_ALLOCATE_INFO,
 				allocationSize  = vulkan.DeviceSize(sparse_block_size(sparse, index)),
 				memoryTypeIndex = sparse.memory_type,
+			}
+			when tracy.ENABLED {
+				mem_use(sparse.trace.use)
 			}
 			ctx.last_result = allocate_buffer_memory(ctx, block, &allocate)
 			if ctx.last_result != .SUCCESS {

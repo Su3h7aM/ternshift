@@ -25,8 +25,8 @@ const char* const usage =
     "usage: tracy-report zones FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
     "       tracy-report plots FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
     "       tracy-report tokens FILE [--name ZONE] [--within NAME]    (ZONE: qwen4.vk_token)\n"
-    "       tracy-report experts FILE [--within NAME] [--json]\n"
-    "       tracy-report pool FILE [--within NAME] [--json]\n"
+    "       tracy-report experts|pool|transfers FILE [--within NAME] [--json]\n"
+    "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
 
 struct Options
@@ -1217,13 +1217,339 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
     for( size_t i = 0; i < un; i++ ) printf( "%zu x %s\n", untimed[i].second, untimed[i].first.c_str() );
 }
 
+// The memory and transfer reports. The engine sends the mem.* and decode.tokens
+// messages, the mem.* plots and the "bytes=N" texts that they read.
+
+struct Message
+{
+    int64_t time;
+    std::string text;
+};
+
+std::vector<Message> Messages( tracy::Worker& worker, const std::string& kind )
+{
+    std::vector<Message> r;
+    for( auto& m : worker.GetMessages() )
+    {
+        std::string text = Clean( worker.GetString( m->ref ) );
+        if( text.compare( 0, kind.size() + 1, kind + " " ) == 0 ) r.push_back( { m->time, std::move( text ) } );
+    }
+    return r;
+}
+
+bool InPrefill( const std::string& name ) { return name == "bench.prefill" || name == "serve.prefill"; }
+bool InDecode( const std::string& name ) { return name == "bench.decode" || name == "serve.decode_token"; }
+
+struct Allocation
+{
+    std::string pool, zone;
+    int64_t size, start, end; // end -1: not freed
+    uint64_t tid;
+    int64_t zoneTime = INT64_MAX;
+};
+
+struct MemoryPool
+{
+    int64_t before = 0, peak = 0, peakAt = 0, final = 0, allocs = 0, frees = 0;
+    int64_t atUse = 0, useSum = 0, useAt = -1; // at the largest sum of mem.use
+    std::map<std::string, int64_t> use;
+    std::vector<std::pair<int64_t, int64_t>> sizes; // time, size from then on
+    int64_t At( int64_t time ) const
+    {
+        auto it = std::upper_bound( sizes.begin(), sizes.end(), std::make_pair( time, INT64_MAX ) );
+        return it == sizes.begin() ? before : ( it - 1 )->second;
+    }
+};
+
+struct Phase
+{
+    const char* name;
+    Intervals windows;
+    double ms = 0, rssEnd = 0, rssPeak = 0, major = 0, minor = 0;
+};
+
+double MiB( double bytes ) { return bytes / ( 1 << 20 ); }
+
+void Memory( Reader& r, const Options& o )
+{
+    auto& worker = r.worker;
+    std::map<std::string, MemoryPool> pools;
+    std::vector<Allocation> allocations;
+    for( auto& [name, data] : worker.GetMemNameMap() )
+    {
+        if( name == 0 ) continue;
+        const std::string pool = Clean( worker.GetString( name ) );
+        for( auto& ev : data->data )
+        {
+            allocations.push_back( { pool, "-", int64_t( ev.Size() ), ev.TimeAlloc(), ev.TimeFree(), worker.DecompressThread( ev.ThreadAlloc() ) } );
+        }
+    }
+    for( auto& m : Messages( worker, "mem.before" ) ) pools[Field( m.text, "pool" )].before = atoll( Field( m.text, "bytes" ).c_str() );
+    std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> changes;
+    for( auto& a : allocations )
+    {
+        auto& p = pools[a.pool];
+        p.allocs++;
+        changes[a.pool].emplace_back( a.start, a.size );
+        if( a.end >= 0 )
+        {
+            p.frees++;
+            changes[a.pool].emplace_back( a.end, -a.size );
+        }
+    }
+    for( auto& [name, p] : pools )
+    {
+        auto& list = changes[name];
+        // At one time, frees go first.
+        std::sort( list.begin(), list.end() );
+        p.peak = p.final = p.before;
+        for( auto& [time, delta] : list )
+        {
+            p.final += delta;
+            p.sizes.emplace_back( time, p.final );
+            if( p.final > p.peak ) { p.peak = p.final; p.peakAt = time; }
+        }
+    }
+
+    // One sample of the engine sends its mem.use messages together.
+    const auto uses = Messages( worker, "mem.use" );
+    std::map<std::string, std::map<std::string, int64_t>> state;
+    for( size_t i = 0; i < uses.size(); i++ )
+    {
+        state[Field( uses[i].text, "pool" )][Field( uses[i].text, "what" )] = atoll( Field( uses[i].text, "bytes" ).c_str() );
+        if( i + 1 < uses.size() && uses[i + 1].time - uses[i].time < 100000 ) continue;
+        for( auto& [name, what] : state )
+        {
+            auto& p = pools[name];
+            int64_t sum = 0;
+            for( auto& [_, bytes] : what ) sum += bytes;
+            if( p.useAt >= 0 && sum <= p.useSum ) continue;
+            p.useSum = sum;
+            p.useAt = uses[i].time;
+            p.atUse = p.At( uses[i].time );
+            p.use = what;
+        }
+    }
+
+    const size_t top = std::min( o.top ? o.top : 10, allocations.size() );
+    std::partial_sort( allocations.begin(), allocations.begin() + top, allocations.end(), []( auto& a, auto& b ) { return a.size != b.size ? a.size > b.size : a.start < b.start; } );
+    allocations.resize( top );
+    Phase phases[3] = { { "before_first_prefill", {} }, { "prefill", {} }, { "decode", {} } };
+    r.Walk( [&]( const Zone& z ) {
+        if( z.gpu ) return;
+        if( InPrefill( z.name ) ) phases[1].windows.emplace_back( z.rawStart, z.rawEnd );
+        if( InDecode( z.name ) ) phases[2].windows.emplace_back( z.rawStart, z.rawEnd );
+        // The innermost zone of the thread at the time of the allocation.
+        for( auto& a : allocations )
+        {
+            if( z.tid == a.tid && z.rawStart <= a.start && a.start < z.rawEnd && z.rawEnd - z.rawStart < a.zoneTime )
+            {
+                a.zone = z.name;
+                a.zoneTime = z.rawEnd - z.rawStart;
+            }
+        }
+    } );
+    std::map<std::string, std::vector<std::pair<int64_t, double>>> plots;
+    Plots( worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name.compare( 0, 4, "mem." ) == 0 ) plots[name].emplace_back( time, value );
+    } );
+    // A plot has a sample only when the value changes. The sample at the start of
+    // a zone comes a moment after the start.
+    auto at = [&]( const char* name, int64_t time ) {
+        double value = 0;
+        for( auto& [t, v] : plots[name] )
+        {
+            if( t > time ) break;
+            value = v;
+        }
+        return value;
+    };
+    double card = 0;
+    for( auto& [_, v] : plots["mem.vram_card_bytes"] ) card = std::max( card, v );
+    for( auto& p : phases ) p.windows = Merge( std::move( p.windows ) );
+    if( !phases[1].windows.empty() ) phases[0].windows = { { 0, phases[1].windows.front().first } };
+    for( auto& p : phases )
+    {
+        for( auto& [s, e] : p.windows )
+        {
+            const bool load = &p == &phases[0];
+            const int64_t from = load ? 0 : s + 100000;
+            p.ms += Ms( e - s );
+            p.major += at( "mem.page_faults_major", e + ( load ? 100000 : 0 ) ) - ( load ? 0 : at( "mem.page_faults_major", from ) );
+            p.minor += at( "mem.page_faults_minor", e + ( load ? 100000 : 0 ) ) - ( load ? 0 : at( "mem.page_faults_minor", from ) );
+            p.rssEnd = at( "mem.rss_bytes", e + ( load ? 100000 : 0 ) );
+            p.rssPeak = std::max( p.rssPeak, p.rssEnd );
+            for( auto& [t, v] : plots["mem.rss_bytes"] ) if( t >= s && t < e ) p.rssPeak = std::max( p.rssPeak, v );
+        }
+    }
+
+    if( o.json )
+    {
+        printf( "{\"pools\":[" );
+        size_t n = 0;
+        for( auto& [name, p] : pools )
+        {
+            printf( "%s{\"name\":%s,\"peak_bytes\":%" PRId64 ",\"final_bytes\":%" PRId64 ",\"before_connection_bytes\":%" PRId64 ",\"allocs\":%" PRId64 ",\"frees\":%" PRId64 ",\"at_use_bytes\":%" PRId64 ",\"unnamed_bytes\":%" PRId64 ",\"use\":{",
+                n++ ? "," : "", Json( name ).c_str(), p.peak, p.final, p.before, p.allocs, p.frees, p.atUse, p.atUse - p.useSum );
+            size_t u = 0;
+            for( auto& [what, bytes] : p.use ) printf( "%s%s:%" PRId64, u++ ? "," : "", Json( what ).c_str(), bytes );
+            printf( "}}" );
+        }
+        printf( "],\"card_peak_bytes\":%.0f,\"largest\":[", card );
+        for( size_t i = 0; i < allocations.size(); i++ )
+        {
+            auto& a = allocations[i];
+            printf( "%s{\"pool\":%s,\"bytes\":%" PRId64 ",\"at_ms\":%.3f,\"freed_ms\":%.3f,\"zone\":%s}", i ? "," : "", Json( a.pool ).c_str(), a.size, Ms( a.start ), a.end < 0 ? -1 : Ms( a.end ), Json( a.zone ).c_str() );
+        }
+        printf( "],\"phases\":[" );
+        n = 0;
+        for( auto& p : phases )
+        {
+            if( p.windows.empty() ) continue;
+            printf( "%s{\"name\":\"%s\",\"ms\":%.3f,\"rss_end_bytes\":%.0f,\"rss_peak_bytes\":%.0f,\"major_faults\":%.0f,\"minor_faults\":%.0f}", n++ ? "," : "", p.name, p.ms, p.rssEnd, p.rssPeak, p.major, p.minor );
+        }
+        printf( "]}\n" );
+        return;
+    }
+    if( pools.empty() ) puts( "The trace has no memory event (no Vulkan allocation, or an older build)." );
+    else puts( "pool\tpeak_MiB\tat_ms\tfinal_MiB\tbefore_connection_MiB\tallocs\tfrees" );
+    for( auto& [name, p] : pools ) printf( "%s\t%.2f\t%.1f\t%.2f\t%.2f\t%" PRId64 "\t%" PRId64 "\n", name.c_str(), MiB( p.peak ), Ms( p.peakAt ), MiB( p.final ), MiB( p.before ), p.allocs, p.frees );
+    if( card > 0 ) printf( "Card (all processes), largest sample: %.2f MiB\n", MiB( card ) );
+    puts( "\nUse by purpose, at the largest sum of mem.use (share: of the pool at that time)\npool\tuse\tMiB\tshare%" );
+    for( auto& [name, p] : pools )
+    {
+        std::vector<std::pair<std::string, int64_t>> rows( p.use.begin(), p.use.end() );
+        std::stable_sort( rows.begin(), rows.end(), []( auto& a, auto& b ) { return a.second > b.second; } );
+        rows.emplace_back( "(no name)", p.atUse - p.useSum );
+        for( auto& [what, bytes] : rows )
+        {
+            if( bytes == 0 && what != "(no name)" ) continue;
+            printf( "%s\t%s\t%.2f\t%.1f\n", name.c_str(), what.c_str(), MiB( bytes ), p.atUse ? 100.0 * bytes / p.atUse : 0 );
+        }
+        if( p.useAt >= 0 ) printf( "%s\ttotal at %.1f ms\t%.2f\t100.0\n", name.c_str(), Ms( p.useAt ), MiB( p.atUse ) );
+    }
+    puts( "\nLargest allocations (freed_ms -1: not freed; zone: of the CPU)\nMiB\tpool\tat_ms\tfreed_ms\tzone" );
+    for( auto& a : allocations ) printf( "%.2f\t%s\t%.1f\t%.1f\t%s\n", MiB( a.size ), a.pool.c_str(), Ms( a.start ), a.end < 0 ? -1 : Ms( a.end ), a.zone.c_str() );
+    puts( "\nProcess (page faults in the phase; before_first_prefill holds the load and the warm-up)\nphase\tms\trss_end_MiB\trss_peak_MiB\tmajor_faults\tminor_faults" );
+    for( auto& p : phases )
+    {
+        if( !p.windows.empty() ) printf( "%s\t%.1f\t%.1f\t%.1f\t%.0f\t%.0f\n", p.name, p.ms, MiB( p.rssEnd ), MiB( p.rssPeak ), p.major, p.minor );
+    }
+}
+
+// The direction of a GPU copy comes from its name.
+const char* CopyDirection( const std::string& name )
+{
+    if( EndsWith( name, "upload" ) || name == "copy.patch" || name == "update" ) return "host->GPU";
+    if( EndsWith( name, "readback" ) || name == "copy.logits" || name == "copy.readout" || name == "copy.hidden" ) return "GPU->host";
+    if( name == "copy" ) return "unknown";
+    return "GPU->GPU";
+}
+
+struct Flow
+{
+    bool gpu;
+    Intervals pieces;
+    int64_t bytes, time;
+    bool decode = false;
+};
+
+struct FlowStat
+{
+    int64_t count = 0, bytes = 0, time = 0, overlap = 0, decodeBytes = 0;
+};
+
+void Transfers( Reader& r, const Options& o )
+{
+    std::map<std::pair<std::string, std::string>, std::vector<Flow>> flows; // direction, purpose
+    Intervals compute, decode;
+    size_t decodeZones = 0, noBytes = 0;
+    r.Walk( [&]( const Zone& z ) {
+        if( z.pieces.empty() ) return;
+        if( !z.gpu )
+        {
+            if( InDecode( z.name ) )
+            {
+                decode.insert( decode.end(), z.pieces.begin(), z.pieces.end() );
+                if( z.name == "serve.decode_token" ) decodeZones++;
+            }
+            const auto bytes = Field( " " + z.text, "bytes" );
+            if( bytes.empty() ) return;
+            const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" ? "file->host"
+                : z.name == "io.cold_expert" ? "file or RAM->host" : "host->host";
+            flows[{ direction, z.name }].push_back( { false, z.pieces, atoll( bytes.c_str() ), z.duration } );
+            return;
+        }
+        // A depth-0 GPU zone is a command buffer.
+        if( z.depth == 0 ) return;
+        if( z.name.compare( 0, 4, "copy" ) == 0 || z.name == "fill" || z.name == "update" )
+        {
+            const auto bytes = Field( z.file, "bytes" );
+            if( bytes.empty() ) noBytes++;
+            flows[{ CopyDirection( z.name ), z.name }].push_back( { true, z.pieces, atoll( bytes.c_str() ), z.duration } );
+        }
+        else if( z.leaf ) compute.insert( compute.end(), z.pieces.begin(), z.pieces.end() );
+    } );
+    compute = Merge( std::move( compute ) );
+    decode = Merge( std::move( decode ) );
+    int64_t tokens = 0;
+    for( auto& m : Messages( r.worker, "decode.tokens" ) )
+    {
+        if( !Clip( decode, m.time, m.time ).empty() && !decode.empty() ) tokens += atoll( Field( m.text, "n" ).c_str() );
+    }
+    if( tokens == 0 ) tokens = decodeZones;
+
+    std::vector<std::pair<std::pair<std::string, std::string>, FlowStat>> rows;
+    for( auto& [key, list] : flows )
+    {
+        FlowStat s;
+        for( auto& f : list )
+        {
+            s.count++;
+            s.bytes += f.bytes;
+            s.time += f.time;
+            for( auto& [from, to] : f.pieces ) s.overlap += Covered( compute, from, to );
+            if( !decode.empty() && !Clip( decode, f.pieces.front().first, f.pieces.front().first ).empty() ) s.decodeBytes += f.bytes;
+        }
+        rows.emplace_back( key, s );
+    }
+    // The time with no compute work can delay the run.
+    std::stable_sort( rows.begin(), rows.end(), []( auto& a, auto& b ) { return a.second.time - a.second.overlap > b.second.time - b.second.overlap; } );
+    // A load zone maps its file and does not read it, thus it has no rate.
+    auto rate = []( const std::string& purpose, const FlowStat& s ) { return purpose.compare( 0, 5, "load." ) == 0 || !s.time ? 0.0 : double( s.bytes ) / s.time; };
+    if( o.json )
+    {
+        printf( "{\"decode_tokens\":%" PRId64 ",\"gpu_copies_without_bytes\":%zu,\"transfers\":[", tokens, noBytes );
+        for( size_t i = 0; i < rows.size(); i++ )
+        {
+            auto& [key, s] = rows[i];
+            printf( "%s{\"direction\":%s,\"purpose\":%s,\"count\":%" PRId64 ",\"bytes\":%" PRId64 ",\"ms\":%.6f,\"gb_s\":%.3f,\"decode_bytes_per_token\":%.0f,\"overlap_ms\":%.6f,\"alone_ms\":%.6f}",
+                i ? "," : "", Json( key.first ).c_str(), Json( key.second ).c_str(), s.count, s.bytes, Ms( s.time ), rate( key.second, s ),
+                tokens ? double( s.decodeBytes ) / tokens : 0, Ms( s.overlap ), Ms( s.time - s.overlap ) );
+        }
+        printf( "]}\n" );
+        return;
+    }
+    printf( "Transfers by alone_ms: the time with no GPU compute work, a possible delay. overlap_ms: during compute. decode tokens: %" PRId64 "\n", tokens );
+    puts( "direction\tpurpose\tcount\tMiB\tms\tGB/s\tdecode_KiB/token\toverlap_ms\talone_ms" );
+    for( auto& [key, s] : rows )
+    {
+        printf( "%s\t%s\t%" PRId64 "\t%.2f\t%.3f\t", key.first.c_str(), key.second.c_str(), s.count, MiB( s.bytes ), Ms( s.time ) );
+        if( const double v = rate( key.second, s ); v > 0 ) printf( "%.3f\t", v ); else printf( "-\t" );
+        if( tokens ) printf( "%.1f\t", s.decodeBytes / 1024.0 / tokens ); else printf( "-\t" );
+        printf( "%.3f\t%.3f\n", Ms( s.overlap ), Ms( s.time - s.overlap ) );
+    }
+    if( noBytes ) printf( "%zu GPU copies have no size.\n", noBytes );
+}
+
 }
 
 int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
-    const bool report = command == "experts" || command == "pool";
+    const bool memory = command == "memory";
+    const bool report = memory || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -1238,8 +1564,8 @@ int main( int argc, char** argv )
         if( v && !summary && !report && a == "--name" ) o.name = v;
         else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
         else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
-        else if( v && *v && a == "--within" && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && summary && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && *v && a == "--within" && !memory && ( summary || o.within.empty() ) ) o.within.push_back( v );
+        else if( v && ( summary || memory ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -1256,7 +1582,7 @@ int main( int argc, char** argv )
             return 1;
         }
         const bool plots = command == "plots" || command == "tokens" || report;
-        const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) );
+        const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) | ( memory ? tracy::EventType::Memory : 0 ) );
         auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };
         // One summary for each --within, so that the file is read only once.
@@ -1273,6 +1599,11 @@ int main( int argc, char** argv )
             else if( command == "plots" ) PrintPlots( reader, o );
             else if( command == "experts" ) Experts( reader, o );
             else if( command == "pool" ) Pool( reader, o );
+            else if( command == "memory" || command == "transfers" )
+            {
+                memory ? Memory( reader, o ) : Transfers( reader, o );
+                Warn( reader.worker, reader.openZones );
+            }
             else Tokens( reader, o );
         }
     }

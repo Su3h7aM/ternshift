@@ -298,6 +298,8 @@ ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := f
 
 @(private)
 ink_vk_weights :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
+	vk.copy_scope("copy.weights_upload")
+	vk.mem_use(.Weights)
 	weights := engine.weights
 	for view in ([3]Tensor_View{weights.embedding_norm, weights.output_norm, weights.output_query}) {
 		ink_vk_upload(engine, view) or_return
@@ -353,6 +355,7 @@ ink_vk_swa_capacity :: proc(capacity, window: int) -> int {
 
 @(private)
 ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error {
+	vk.mem_use(.Kv)
 	weights := engine.weights
 	cfg := &weights.cfg
 	width := cfg.width
@@ -483,6 +486,7 @@ ink_vk_layer_full_resident :: proc(cache: ^Inkling2_Vk_Cache) -> bool {
 
 @(private)
 ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
+	vk.mem_use(.Expert_Slabs)
 	weights := engine.weights
 	experts := weights.cfg.experts
 	engine.cache = make([]Inkling2_Vk_Cache, len(weights.layers))

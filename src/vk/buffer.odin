@@ -47,7 +47,11 @@ ledger_release :: proc(usage: ^VRAM_Usage, bytes: u64) {
 allocate_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer, info: ^vulkan.MemoryAllocateInfo) -> vulkan.Result {
 	heap := ctx.memory_properties.memoryTypes[info.memoryTypeIndex].heapIndex
 	if .DEVICE_LOCAL not_in ctx.memory_properties.memoryHeaps[heap].flags {
-		return vulkan.AllocateMemory(ctx.device, info, nil, &buffer.memory)
+		result := vulkan.AllocateMemory(ctx.device, info, nil, &buffer.memory)
+		if result == .SUCCESS {
+			mem_trace_alloc(buffer, u64(info.allocationSize), .Host_Visible)
+		}
+		return result
 	}
 	sync.mutex_lock(&ledger_mutex)
 	defer sync.mutex_unlock(&ledger_mutex)
@@ -59,11 +63,14 @@ allocate_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer, info: ^vu
 	if result == .SUCCESS {
 		buffer.vram_bytes = bytes
 		ledger_add(&ledger, bytes)
+		mem_trace_alloc(buffer, bytes, .Vram)
 	}
 	return result
 }
 
 free_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
+	// Before FreeMemory: another thread can get the same handle after it.
+	mem_trace_free(buffer)
 	vulkan.FreeMemory(ctx.device, buffer.memory, nil)
 	if buffer.vram_bytes > 0 {
 		sync.mutex_lock(&ledger_mutex)
@@ -105,6 +112,8 @@ Buffer :: struct {
 	// Property flags of the memory type the allocation landed in.
 	memory_flags: vulkan.MemoryPropertyFlags,
 	vram_bytes: u64,
+	// Of mem_trace.odin. It has no size without tracy.
+	trace: Buffer_Trace,
 }
 
 // Direction of a staged host/device transfer.
@@ -342,7 +351,7 @@ copy_buffer_range :: proc(
 		size      = vulkan.DeviceSize(size),
 	}
 	{
-		gpu_zone(ctx, command, "copy", size)
+		gpu_zone(ctx, command, transfer_name(dst, src), size)
 		vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
 	}
 

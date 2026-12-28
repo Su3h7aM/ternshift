@@ -844,6 +844,7 @@ qwen4_vk_lora_upload_storage :: proc(
 	bytes: []u8,
 	dst_offset: u64 = 0,
 ) -> vk.Vk_Error {
+	vk.copy_scope("copy.lora_upload")
 	if len(bytes) == 0 {
 		return .None
 	}
