@@ -316,11 +316,13 @@ builds_dir=$AB_OUT/builds
 mkdir -p "$builds_dir"
 
 ARM_NAMES=(reference candidate)
-ARM_BINS=(); ARM_SHADERS=(); ARM_LABELS=()
+ARM_BINS=(); ARM_SHADERS=(); ARM_LABELS=(); ARM_TRACY_BINS=()
 ab_resolve_arm reference "$REFERENCE_REV" "$REFERENCE_BIN" "$REFERENCE_SHADERS" "$builds_dir"
 ARM_BINS+=("$ARM_BIN"); ARM_SHADERS+=("$ARM_SHADER"); ARM_LABELS+=("$ARM_LABEL")
+ab_resolve_tracy "$ARM_BIN"; ARM_TRACY_BINS+=("$ARM_TRACY")
 ab_resolve_arm candidate "$CANDIDATE_REV" "$CANDIDATE_BIN" "$CANDIDATE_SHADERS" "$builds_dir"
 ARM_BINS+=("$ARM_BIN"); ARM_SHADERS+=("$ARM_SHADER"); ARM_LABELS+=("$ARM_LABEL")
+ab_resolve_tracy "$ARM_BIN"; ARM_TRACY_BINS+=("$ARM_TRACY")
 
 cases_json=$(ab_cases_json "$AB_QUICK" "$AB_REPS" frozen)
 suite=quick; [ "$AB_QUICK" = true ] || suite=full

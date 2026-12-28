@@ -13,6 +13,7 @@ usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
 The first form builds build/ternshift-tracy when its sources changed, runs it under tracy-capture,
 saves the trace and prints the summary on stderr. It exits with the code of ternshift.
 TRACE_MEMORY_PERCENT (default 25) limits the memory of the capture, in percent of the RAM.
+TERNSHIFT_TRACE_BIN runs another Tracy build and builds nothing.
 USAGE
 }
 die() { echo "trace: $*" >&2; exit "${2:-1}"; }
@@ -49,7 +50,8 @@ done
 (($#)) || { usage >&2; exit 2; }
 
 "$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
-binary=$root/build/ternshift-tracy
+binary=${TERNSHIFT_TRACE_BIN:-$root/build/ternshift-tracy}
+if [ -n "${TERNSHIFT_TRACE_BIN:-}" ]; then build=false; fi
 if $build; then
 	if [ ! -x "$binary" ] || [ -n "$(find "$root/src" "$root/shaders" "$root/scripts/build" "$root/scripts/tracy-lib" -newer "$binary" -print -quit)" ]; then
 		{ "$root/scripts/bento-lib" && "$root/scripts/build" --tracy; } >&2 || die "build failed"

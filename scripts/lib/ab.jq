@@ -113,10 +113,15 @@ def ab_kernel_diff($ref; $cand):
   {prefill: ab_kernel_phase($ref.prefill; $cand.prefill),
    decode: ab_kernel_phase($ref.decode; $cand.decode)};
 
-# {name: ms_per_token} map from a --metrics-json capture, one phase.
-def ab_kernel_map($phase):
-  ((if $phase == "prefill" then (.prefill_shaders // []) else (.decode_shaders // []) end)
-   | map({key: .name, value: .ms_per_token}) | from_entries);
+# {name: ms_per_token} map of one phase, from `trace summary --json --by phase`.
+# A GPU phase whose name starts with "prefill" is prefill; all others are decode.
+def ab_kernel_map($phase; $tokens):
+  if ($tokens // 0) <= 0 then {}
+  else (.kernels // [])
+    | map(select((.phase | startswith("prefill")) == ($phase == "prefill")))
+    | group_by(.name)
+    | map({key: .[0].name, value: ((map(.attr_ms) | add) / $tokens)}) | from_entries
+  end;
 
 # Arm GPU aggregate over accepted timed records.
 def ab_gpu_summary($arm):

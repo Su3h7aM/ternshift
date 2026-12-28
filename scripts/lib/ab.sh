@@ -7,6 +7,7 @@
 # AB_COOL_TARGET_C, AB_COOL_TIMEOUT_S, AB_TIMEOUT_S, AB_BUILD_TIMEOUT_S,
 # AB_OUT, AB_LFM, AB_QWEN, AB_NGRAM.
 # ARM_NAMES / ARM_BINS / ARM_SHADERS / ARM_LABELS: indexed arrays per arm.
+# ARM_TRACY_BINS: the Tracy build of each arm, empty when the arm has none.
 
 AB_LIB=${AB_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 AB_ROOT=${AB_ROOT:-$(cd "$AB_LIB/../.." && pwd)}
@@ -76,7 +77,7 @@ ab_render_plan() { # QUICK REPS DECODE_TOKENS THREADS REFERENCE_LABEL CANDIDATE_
 	done < <(jq -r '.[] | [.key, .ctx, .reps] | @tsv' <<<"$cases_json")
 	local profile_runs=0
 	profile_runs=$((2 * legs)); total=$((total + profile_runs))
-	printf '%-44s %-6s %-10s %s\n' "profile-vk breakdown (2K, per model)" "" "1" "$profile_runs"
+	printf '%-44s %-6s %-10s %s\n' "trace breakdown (2K, per model)" "" "1" "$profile_runs"
 	printf '%-44s %-6s %-10s %s\n' "qwen4 2K plain auto" "3392" "1" "2"; total=$((total + 2))
 	echo "total timed runs: $total (plus warmups and the residency seed run)"
 }
@@ -319,6 +320,22 @@ ab_resolve_arm() {
 	printf '%s\n' "$commit" >"$dest/.ab-built"
 }
 
+# ab_resolve_tracy BIN -> sets ARM_TRACY. Only an arm that ab built from a commit
+# with src/tracy gets a Tracy build; it uses the client library of this checkout.
+ab_resolve_tracy() {
+	local dest=${1%/build/ternshift}
+	ARM_TRACY=
+	[ -f "$dest/.ab-built" ] && [ -d "$dest/src/tracy" ] || return 0
+	ARM_TRACY=$dest/build/ternshift-tracy
+	[ ! -x "$ARM_TRACY" ] || return 0
+	"$AB_ROOT/scripts/tracy-lib" >&2 || ab_die "cannot build the Tracy tools"
+	ln -sfn "$AB_ROOT/build/tracy" "$dest/build/tracy"
+	local commit; commit=$(cat "$dest/.ab-built")
+	(cd "$dest" && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift-tracy -o:speed -lto:thin -microarch:native -no-bounds-check \
+		-define:TERNSHIFT_TRACY=true "-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=false" \
+		"-define:TERNSHIFT_BUILD_FLAGS=$AB_BUILD_FLAGS") || ab_die "Tracy build failed for $commit"
+}
+
 # ---- one engine run -------------------------------------------------------------
 ab_prepare_output() {
 	local path
@@ -376,12 +393,15 @@ ab_run_once() {
 	esac
 	if [ "$model" = qwen4 ] && [ -n "$AB_NGRAM" ]; then cmd+=(--ngram "$AB_NGRAM"); fi
 	if [ "$model" = qwen4 ] && [ "$residency" = frozen ]; then cmd+=(--freeze-residency); fi
-	if [ "$profile" = true ]; then cmd+=(--profile-vk); fi
 	local cache_home
 	local -a envs=("TERNSHIFT_SHADER_DIR=$shaders")
 	cache_home=$(ab_arm_cache "$arm" "$residency") || { AB_FAULT="cannot prepare cache for $arm"; return 1; }
 	envs+=("MESA_SHADER_CACHE_DIR=$cache_home")
 	envs+=("XDG_CACHE_HOME=$cache_home")
+	if [ "$profile" = true ]; then
+		envs+=("TERNSHIFT_TRACE_BIN=${ARM_TRACY_BINS[$arm_i]}")
+		cmd=(env -u MISE_ORIGINAL_CWD -u MISE_TASK_NAME "$AB_ROOT/scripts/trace" -o "$AB_OUT/runs/$stem.tracy" -- "${cmd[@]:1}")
+	fi
 	local radeontop_log=$AB_OUT/runs/$stem.radeontop.log top_pid=
 	rm -f "$radeontop_log"
 	if [ "$timed" = true ] && command -v radeontop >/dev/null 2>&1; then
@@ -413,10 +433,14 @@ ab_run_once() {
 		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_SCLK" "$AB_SET_MCLK" "$max_temp" "$AB_COOL_TARGET_C")
 		throttled=$(jq -r '.throttled // false' <<<"$gpu_json")
 	fi
-	# The report leaves out the kernel tables while this is null.
-	local kernels_json=null
 	local rates acceptance residency_json
 	rates=$(ab_parse_rate "$AB_OUT/runs/$stem.err")
+	local kernels_json=null
+	if [ "$profile" = true ] && [ -f "$AB_OUT/runs/$stem.tracy" ]; then
+		kernels_json=$("$AB_ROOT/scripts/trace" --report "$AB_OUT/runs/$stem.tracy" summary --json --by phase |
+			jq -c -L "$AB_LIB" --argjson rates "$rates" '
+				include "ab"; {prefill: ab_kernel_map("prefill"; $rates.prompt_tokens), decode: ab_kernel_map("decode"; $rates.decode_tokens)}') || kernels_json=null
+	fi
 	acceptance=$(ab_parse_acceptance "$AB_OUT/runs/$stem.err" "$mode")
 	residency_json=$(ab_parse_residency "$AB_OUT/runs/$stem.err")
 	jq -cn --arg case_key "$key" --arg model "$model" --argjson nominal "$nominal" \
@@ -581,7 +605,9 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL CASES_JSON SEED_NEE
 		ab_timed_case "$auto" || aborted=$AB_FAULT
 	fi
 	# per-kernel breakdown: one instrumented run per arm, 2K per model (A/B only)
-	if [ -z "$aborted" ]; then
+	if [ -z "$aborted" ] && { [ -z "${ARM_TRACY_BINS[0]:-}" ] || [ -z "${ARM_TRACY_BINS[1]:-}" ]; }; then
+		echo "kernel tables skipped: an arm has no Tracy build"
+	elif [ -z "$aborted" ]; then
 		local model residency pcase i
 		for model in lfm3 qwen4; do
 			residency=auto; [ "$model" = qwen4 ] && residency=frozen
@@ -590,7 +616,7 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL CASES_JSON SEED_NEE
 				 residency: $r, reps: 1, informational: false,
 				 key: "\($m) 2K plain \($r)"}')
 			for i in "${!ARM_NAMES[@]}"; do
-				ab_run_once "$i" "$pcase" "$model profile-vk" false true "$AB_DECODE_TOKENS" true || { aborted=$AB_FAULT; break 2; }
+				ab_run_once "$i" "$pcase" "$model trace" false true "$AB_DECODE_TOKENS" true || { aborted=$AB_FAULT; break 2; }
 			done
 		done
 	fi
