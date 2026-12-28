@@ -39,7 +39,7 @@ To compare with llama.cpp on your machine, run `mise run versus`.
 ## Why Ternshift?
 
 - **Models larger than your GPU memory.** The busiest parts of the model stay on the GPU. The rest stays in RAM and runs on the CPU.
-- **Your desktop stays usable.** The default profile keeps GPU work short and leaves memory for your other programs.
+- **Your desktop stays usable.** The default priority keeps GPU work short and lets your other programs go first.
 - **Your weights are not changed.** Ternshift never lowers the precision of a model unless you ask for it.
 - **Faster answers with speculative decoding.** The engine guesses several tokens, then checks each one with the full model.
 - **Works with your tools.** The built-in server speaks the OpenAI API.
@@ -111,7 +111,7 @@ These are the options you will use most:
 | Option | Meaning |
 |---|---|
 | `--device auto\|vk\|cpu` | Where to run. `auto` prefers the GPU. |
-| `--profile balanced\|performance` | `balanced` keeps the desktop responsive. `performance` uses the whole machine. |
+| `--prio low\|high` | `low` lets other programs go first. `high` does not. Speed on a free machine and memory use are about the same. |
 | `--ctx N` | Context size, in tokens |
 | `--max-tokens N` | Maximum length of the answer |
 | `--temp`, `--top-k`, `--top-p`, `--seed` | Sampling |

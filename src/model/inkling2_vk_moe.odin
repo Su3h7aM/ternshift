@@ -126,8 +126,7 @@ ink_vk_decode_layers :: proc(engine: ^Inkling2_Vk_Engine, first: int, capture, s
 }
 
 // ink_vk_decode_chain_limit is the most visits one decode submission may chain
-// under the profile's submit policy (Balanced when the context runs at low
-// priority). The budget counts work in layer visits and starts at the full
+// under the submit policy of the run's priority. The budget counts work in layer visits and starts at the full
 // chain; GPU timings above the target shrink it.
 @(private)
 ink_vk_decode_chain_limit :: proc(engine: ^Inkling2_Vk_Engine) -> int {

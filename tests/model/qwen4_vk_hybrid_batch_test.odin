@@ -24,9 +24,8 @@ qwen4_vk_hybrid_batch_reserve_bytes :: proc(tokens: int) -> u64 {
 
 @(test)
 test_qwen4_batch_device_budget :: proc(t: ^testing.T) {
-	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false, (5 << 30)-1), 512)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(false, 5 << 30), 2048)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(true, 8 << 30), 512)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens((5 << 30)-1), 512)
+	testing.expect_value(t, qwen4_vk_hybrid_batch_chunk_tokens(5 << 30), 2048)
 	ratios := [1]i32{16}
 	weights := Qwen4_Weights{cfg = {
 		embedding_length = 2048, hc_count = 4, hc_low_rank = 64,
@@ -39,7 +38,6 @@ test_qwen4_batch_device_budget :: proc(t: ^testing.T) {
 	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, slab_stride = 1152 << 10, hadamard_enabled = true}
 	for budget in ([?]u64{2560 << 20, 3328 << 20, 8 << 30}) {
 		executor.plan_budget_bytes = budget
-		executor.ctx.low_priority = budget == 2560 << 20
 		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(8192, 0, budget)
 		tokens := qwen4_vk_hybrid_prefill_chunk(&executor)
 		slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, budget)
@@ -897,23 +895,23 @@ test_qwen4_prefill_expert_group_limits :: proc(t: ^testing.T) {
 		bucket.count = 7
 	}
 	group_count :: qwen4_vk_hybrid_batch_prefill_expert_group_count
-	testing.expect_value(t, group_count(nil, 1, offloaded = false, balanced = true), 0)
-	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 8)
-	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, balanced = false), 9)
+	testing.expect_value(t, group_count(nil, 1, offloaded = false, low_priority = true), 0)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, low_priority = true), 8)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, low_priority = false), 9)
 
 	buckets[0].count = 65
-	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 7)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, low_priority = true), 7)
 	buckets[0].count = 512
-	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 1)
-	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, balanced = false), 1)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, low_priority = true), 1)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = false, low_priority = false), 1)
 
 	buckets[0].count = 32
 	buckets[1].count = 32
 	buckets[0].promoted = true
 	buckets[2].promoted = true
-	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, balanced = true), 2)
-	testing.expect_value(t, group_count(buckets[:], 1, offloaded = true, balanced = true), 1)
-	testing.expect_value(t, group_count(buckets[:], 2, offloaded = true, balanced = false), 2)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = false, low_priority = true), 2)
+	testing.expect_value(t, group_count(buckets[:], 1, offloaded = true, low_priority = true), 1)
+	testing.expect_value(t, group_count(buckets[:], 2, offloaded = true, low_priority = false), 2)
 }
 
 @(test)

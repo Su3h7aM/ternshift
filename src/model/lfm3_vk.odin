@@ -180,17 +180,16 @@ LFM3_VK_ARGMAX_PER_THREAD :: 4
 LFM3_VK_ATTN_PREFILL_TILE :: 32
 
 @(private)
-LFM3_VK_PERFORMANCE_PREFILL_TOKENS :: LFM3_VK_MAX_BATCH
-LFM3_VK_BALANCED_PREFILL_TOKENS :: 64
-LFM3_VK_BALANCED_PREFILL_LAYERS :: 4
-LFM3_VK_BALANCED_GENERATION_LAYERS :: 3
-LFM3_VK_BALANCED_GENERATION_TARGET_NS :: 15_000_000
+LFM3_VK_PREFILL_SEED_ROWS_LOW :: 64
+LFM3_VK_PREFILL_LAYERS :: 4
+LFM3_VK_GENERATION_LAYERS_LOW :: 3
+LFM3_VK_GENERATION_TARGET_NS_LOW :: 15_000_000
+LFM3_VK_GENERATION_TARGET_NS_HIGH :: 45_000_000
 LFM3_VK_WIDE_PREFILL_LAYERS :: 2
-LFM3_VK_PERFORMANCE_PREFILL_LAYERS :: 8
+LFM3_VK_TREE_LAYERS_HIGH :: 8
 LFM3_VK_PASS_SLICE_MAX :: 16
-LFM3_VK_PERFORMANCE_PASS_LAYERS :: 4
+LFM3_VK_PASS_LAYERS_HIGH :: 4
 LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT :: 2048
-LFM3_VK_PREFILL_DISPATCH_WORK :: u64(1) << 31
 
 // LFM3_VK_ATTN_PREFILL_MAX_HEAD_DIM is the widest head the tiled prefill kernel
 // handles: its Q tile is staged as head_dim / 4 vec4s per row against
@@ -263,9 +262,9 @@ lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
 // `kv_initial_rows` (0 selects min(max_seq, max(4096, 2 * max_batch))) and grows
 // on demand, keeping its cached prefix, until it reaches `max_seq`.
 //
-// `low_priority` asks the driver for a low global queue priority, the Balanced
-// policy on a machine that also runs a compositor. It is ignored when the driver
-// has no global-priority extension.
+// `low_priority` keeps each GPU submission short and asks the driver for a low
+// global queue priority, for a machine that also runs a compositor. The driver
+// ignores the queue priority when it has no global-priority extension.
 //
 // `score_batch` enables the all-rows logits scorer and is the deepest batch one
 // `lfm3_vk_forward_batch_logits` call accepts. It costs `score_batch * vocab_size`
@@ -5814,8 +5813,8 @@ lfm3_vk_prefill_work :: proc(cfg: ^LFM3_Config, visible: int, score_rows: bool) 
 
 @(private)
 lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_rows: bool) -> int {
-	balanced := ex.ctx.low_priority
-	cap_rows := balanced ? LFM3_VK_BALANCED_PREFILL_TOKENS : LFM3_VK_PERFORMANCE_PREFILL_TOKENS
+	low_priority := ex.ctx.low_priority
+	cap_rows := LFM3_VK_MAX_BATCH
 	if ex.max_batch > 0 {
 		cap_rows = min(cap_rows, ex.max_batch)
 	}
@@ -5825,14 +5824,15 @@ lfm3_vk_prefill_rows :: proc(ex: ^LFM3_Vk_Executor, requested, pos: int, score_r
 		cap_rows = min(cap_rows, max(1, limit / blocks))
 	}
 	request := min(requested, cap_rows)
-	policy := vk.submit_policy(balanced)
+	policy := vk.submit_policy(low_priority)
 	if ex.prefill_budgets[1].policy != policy {
-		seed := balanced ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
-		class_max := balanced ? LFM3_VK_PREFILL_DISPATCH_WORK : vk.PERFORMANCE_PREFILL_WORK * 8
+		seed := vk.prefill_seed_work(low_priority)
+		class_max := vk.PREFILL_WORK_HIGH * 8
 		ex.prefill_budgets = {vk.submit_budget_init(policy, seed, class_max), vk.submit_budget_init(policy, seed, class_max)}
 		generation_policy := policy
-		generation_policy.target_ns = balanced ? LFM3_VK_BALANCED_GENERATION_TARGET_NS : 45_000_000
-		generation_seed := u64(cap_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT, false)
+		generation_policy.target_ns = low_priority ? LFM3_VK_GENERATION_TARGET_NS_LOW : LFM3_VK_GENERATION_TARGET_NS_HIGH
+		seed_rows := low_priority ? min(cap_rows, LFM3_VK_PREFILL_SEED_ROWS_LOW) : cap_rows
+		generation_seed := u64(seed_rows) * lfm3_vk_prefill_work(&ex.cfg, LFM3_VK_GENERATION_PREFILL_SEED_CONTEXT, false)
 		ex.prefill_budgets[0] = vk.submit_budget_init(generation_policy, generation_seed, class_max)
 	}
 	work := lfm3_vk_prefill_work(&ex.cfg, pos + request, score_rows)
@@ -5876,7 +5876,7 @@ lfm3_vk_recorded_matches :: proc(
 }
 
 @(private)
-lfm3_vk_prefill_slice_end :: proc(first_layer, block_count: int, layers := LFM3_VK_BALANCED_PREFILL_LAYERS) -> int {
+lfm3_vk_prefill_slice_end :: proc(first_layer, block_count: int, layers := LFM3_VK_PREFILL_LAYERS) -> int {
 	return min(first_layer + layers, block_count)
 }
 
@@ -5910,9 +5910,9 @@ lfm3_vk_run_step :: proc(
 		// slice is still executing on the GPU (zero GPU-idle gaps).
 		prev_slot := -1
 		prev_first_layer := 0
-		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
+		slice_layers := LFM3_VK_PREFILL_LAYERS
 		if score_rows == 0 {
-			slice_layers = ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_WIDE_PREFILL_LAYERS
+			slice_layers = ex.ctx.low_priority ? LFM3_VK_GENERATION_LAYERS_LOW : LFM3_VK_WIDE_PREFILL_LAYERS
 		}
 		slice_layers = vk.cmd_slice_layers(ex.cfg.block_count, slice_layers, ex.cfg.block_count)
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {

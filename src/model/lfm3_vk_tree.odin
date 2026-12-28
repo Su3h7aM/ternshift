@@ -88,7 +88,7 @@ LFM3_Vk_Tree_State :: struct {
 	ds_argmax:              vulkan.DescriptorSet,
 
 	ready:                  bool,
-	// Adaptive slice sizing for Performance mode: starts at 8 layers and
+	// Adaptive slice sizing at high priority: starts at 8 layers and
 	// halves toward 1 whenever context grows or observed GPU slice time > 150 ms.
 	slice_layers_cap:       int,
 	last_max_gpu_ns:        u64,
@@ -97,9 +97,9 @@ LFM3_Vk_Tree_State :: struct {
 @(private)
 lfm3_vk_tree_slice_layers :: proc(s: ^LFM3_Vk_Tree_State, ex: ^LFM3_Vk_Executor, pos, tokens: int) -> int {
 	if ex.ctx.low_priority {
-		return vk.cmd_slice_layers(ex.cfg.block_count, LFM3_VK_BALANCED_GENERATION_LAYERS, ex.cfg.block_count)
+		return vk.cmd_slice_layers(ex.cfg.block_count, LFM3_VK_GENERATION_LAYERS_LOW, ex.cfg.block_count)
 	}
-	cap := LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+	cap := LFM3_VK_TREE_LAYERS_HIGH
 	if s != nil && s.slice_layers_cap > 0 {
 		cap = min(cap, s.slice_layers_cap)
 	}
@@ -119,12 +119,12 @@ lfm3_vk_tree_observe_slice :: proc(s: ^LFM3_Vk_Tree_State, max_gpu_ns: u64) {
 	}
 	s.last_max_gpu_ns = max_gpu_ns
 	if s.slice_layers_cap <= 0 {
-		s.slice_layers_cap = LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+		s.slice_layers_cap = LFM3_VK_TREE_LAYERS_HIGH
 	}
 	if max_gpu_ns > LFM3_VK_TREE_ADAPTIVE_SPLIT_NS {
 		s.slice_layers_cap = max(s.slice_layers_cap / 2, 1)
 	} else if max_gpu_ns < LFM3_VK_TREE_ADAPTIVE_RECOVER_NS {
-		s.slice_layers_cap = min(s.slice_layers_cap * 2, LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+		s.slice_layers_cap = min(s.slice_layers_cap * 2, LFM3_VK_TREE_LAYERS_HIGH)
 	}
 }
 
@@ -728,7 +728,7 @@ lfm3_vk_tree_record_slice :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 
-	layer_cap := ex.ctx.low_priority ? vk.MAX_LAYERS_PER_SUBMIT : LFM3_VK_PERFORMANCE_PREFILL_LAYERS
+	layer_cap := ex.ctx.low_priority ? vk.MAX_LAYERS_PER_SUBMIT : LFM3_VK_TREE_LAYERS_HIGH
 	for layer_index in first_layer ..< end_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3_tree")
 		vk.cmd_trace_layer(command, layer_index)

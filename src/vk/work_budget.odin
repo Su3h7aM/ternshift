@@ -2,8 +2,14 @@ package vk
 
 import "core:math/bits"
 
-BALANCED_PREFILL_WORK :: u64(1) << 29
-PERFORMANCE_PREFILL_WORK :: u64(1) << 31
+PREFILL_WORK_LOW :: u64(1) << 29
+PREFILL_WORK_HIGH :: u64(1) << 31
+
+// prefill_seed_work is the work of the first prefill submission, before the
+// measured times change it.
+prefill_seed_work :: proc(low_priority: bool) -> u64 {
+	return low_priority ? PREFILL_WORK_LOW : PREFILL_WORK_HIGH
+}
 
 // Largest byte range one blocking copy or fill submission may move. At
 // PCIe transfer rates this is a few milliseconds of GPU work, far below the
@@ -21,8 +27,10 @@ Submit_Policy :: struct {
 	watchdog_ns: u64,
 }
 
-submit_policy :: proc(balanced: bool) -> Submit_Policy {
-	if balanced {
+// submit_policy is the length of one GPU submission. The GPU cannot stop a
+// submission that runs, so a run at low priority keeps them short.
+submit_policy :: proc(low_priority: bool) -> Submit_Policy {
+	if low_priority {
 		return {16_000_000, 33_000_000, SUBMIT_TIMEOUT_NS}
 	}
 	return {50_000_000, 100_000_000, SUBMIT_TIMEOUT_NS}

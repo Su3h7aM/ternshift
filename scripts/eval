@@ -353,7 +353,7 @@ run_batch() { # BATCH_INDEX ITEMS_JSON CTX -> $workdir/batch-N.jsonl (header fir
 		. "$LIB/eval-llama.sh"
 		MODEL=$MODEL NGRAM=$NGRAM THREADS=$THREADS LLAMA_CPU_MOE=$LLAMA_CPU_MOE LLAMA_SERVER=$LLAMA_SERVER run_llama_batch "$file" "$ctx" >"$workdir/batch-$index.jsonl"
 	else
-		local -a command=("$BINARY" infer-batch "$MODEL" --ctx "$ctx" --device vk --profile performance --accuracy "$ACCURACY")
+		local -a command=("$BINARY" infer-batch "$MODEL" --ctx "$ctx" --device vk --prio high --accuracy "$ACCURACY")
 		[ -z "$NGRAM" ] || command+=(--ngram "$NGRAM")
 		[ -z "$THREADS" ] || command+=(--threads "$THREADS")
 		began=$(date +%s.%N)

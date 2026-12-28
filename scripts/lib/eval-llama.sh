@@ -151,7 +151,7 @@ run_llama_batch() {
 	jq -cn --arg name "$name" --argjson ctx "$n_ctx" --argjson threads "$threads" --arg commit "$commit" --arg version "$version" \
 		--argjson command "$(printf '%s\n' "${cmd[@]}" | jq -R . | jq -cs .)" --argjson seed "$LLAMA_SEED" --argjson load "$load_seconds" \
 		--argjson wall "$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.6f", b - a }')" \
-		'{model_name: $name, ctx: $ctx, device: "vk", profile: "performance", threads: $threads,
+		'{model_name: $name, ctx: $ctx, device: "vk", prio: "high", threads: $threads,
 		  build_commit: (if $commit == "" then null else $commit end), version: $version, command: $command,
 		  seed: $seed, load_seconds: $load, wall_seconds: $wall}'
 	cat "$results"

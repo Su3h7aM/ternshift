@@ -1046,7 +1046,7 @@ lfm3a_vk_encode_mel_device :: proc(
 		// downsampler, bounded layer slices, and projector, chained behind one
 		// fence wait so the GPU scheduler sees short submissions.
 		max_layer_slices := LFM3_VK_PASS_SLICE_MAX - 2
-		preferred := ex.ctx.low_priority ? LFM3_VK_BALANCED_GENERATION_LAYERS : LFM3_VK_PERFORMANCE_PASS_LAYERS
+		preferred := ex.ctx.low_priority ? LFM3_VK_GENERATION_LAYERS_LOW : LFM3_VK_PASS_LAYERS_HIGH
 		slice_layers := vk.cmd_slice_layers(a.n_layer, preferred, max_layer_slices)
 		submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
 		ended := 0

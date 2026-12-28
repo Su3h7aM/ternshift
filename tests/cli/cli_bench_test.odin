@@ -50,7 +50,7 @@ test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
 		BENCH_TEST_QWEN4_CTX,
 		8,
 		.Vk,
-		.Performance,
+		.High,
 		ngram_path = ngram,
 	)
 	if !testing.expect(t, opened, "Qwen4 Vulkan session must open") {

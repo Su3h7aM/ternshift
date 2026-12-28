@@ -15,7 +15,7 @@ INKLING2_VK_PREFILL_CHUNK :: 256
 // Most layer visits one decode submission chains. Each visit adds routing,
 // attention and resident-expert dispatches, so a long chain is one long GPU
 // submission; `decode_budget` shortens it further when timings exceed the
-// profile's target.
+// priority's target.
 INKLING2_VK_DECODE_CHAIN :: 16
 INKLING2_VK_DECODE_CHAIN_MIN :: 4
 INKLING2_VK_DECODE_CHAIN_INIT :: 6
@@ -593,8 +593,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 	limit := min(available, budget)
 	if budget == 0 {
 		snapshot := Linux_Resource_Snapshot{vram_total_bytes = memory.device_local_size_bytes, vram_used_bytes = memory.device_local_usage_bytes}
-		profile: Execution_Profile = low_priority ? .Balanced : .Performance
-		limit = min(available, os_profile_compute_budget(profile, snapshot).vram_budget_bytes)
+		limit = min(available, os_resource_compute_budget(low_priority ? .Low : .High, snapshot).vram_budget_bytes)
 	}
 	if limit <= RESIDENCY_HEADROOM_BYTES {
 		return .Memory_Allocate_Failed

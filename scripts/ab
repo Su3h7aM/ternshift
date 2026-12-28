@@ -39,7 +39,7 @@ usage: scripts/ab [--quick|--full] [--reference REV|--candidate REV]
        scripts/ab --self-test   check the logic without a GPU
 
 Compares two revisions on the fixed matrix under matched conditions:
-Performance profile, warmed page cache, GPU edge cooled to target (default 60 C) before
+High priority, warmed page cache, GPU edge cooled to target (default 60 C) before
 every timed run, alternating arm order, radeontop per run, kernel-log
 watchdog. Each timed Qwen4 pair must have the same frozen expert slab
 map. Each arm also runs once with automatic residency. Writes ab-report.md

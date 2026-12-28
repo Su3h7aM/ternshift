@@ -2736,7 +2736,7 @@ mtp_prefill_rows :: proc(state: ^Qwen4_Mtp_Vk_State, remaining: int, row_work: u
 	budget := &state.kv_prefill_budget
 	policy := vk.submit_policy(state.ctx.low_priority)
 	if budget.class_max == 0 || budget.policy != policy || budget.class_max != row_work*u64(max_rows) {
-		seed := state.ctx.low_priority ? vk.BALANCED_PREFILL_WORK : vk.PERFORMANCE_PREFILL_WORK
+		seed := vk.prefill_seed_work(state.ctx.low_priority)
 		budget^ = vk.submit_budget_init(policy, seed, row_work * u64(max_rows))
 	}
 	return vk.submit_budget_rows(budget^, min(remaining, max_rows), 0, row_work)

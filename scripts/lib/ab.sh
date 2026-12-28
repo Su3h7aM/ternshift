@@ -60,7 +60,7 @@ ab_render_plan() { # QUICK REPS DECODE_TOKENS THREADS REFERENCE_LABEL CANDIDATE_
 	local cases_json
 	cases_json=$(ab_cases_json "$quick" "$reps" frozen)
 	{
-		echo "ternshift A/B plan ($([ "$quick" = true ] && echo quick || echo full)): Performance profile, $AB_BUILD_FLAGS, $threads threads"
+		echo "ternshift A/B plan ($([ "$quick" = true ] && echo quick || echo full)): high priority, $AB_BUILD_FLAGS, $threads threads"
 		echo "reference: $ref"
 		echo "candidate: $cand"
 		echo "models: $*"
@@ -290,6 +290,11 @@ ab_wait_cool() { # -> prints start temp or empty; returns 1 on timeout/fault
 }
 
 # ---- arms ---------------------------------------------------------------------
+# A binary from before `--prio` has the same setting as `--profile performance`.
+ab_high_priority() { # BIN -> options
+	if [[ $("$1" --help 2>&1) == *'--prio '* ]]; then echo --prio high; else echo --profile performance; fi
+}
+
 ab_git_commit() { git -C "$AB_ROOT" rev-parse --verify "${1}^{commit}" 2>/dev/null; }
 
 # ab_resolve_arm NAME REV BIN SHADERS BUILDS_DIR -> sets ARM_BIN ARM_SHADERS ARM_LABEL
@@ -383,7 +388,7 @@ ab_run_once() {
 	prompt_file=$(ab_prompt_file "$AB_OUT" "$model" "$nominal")
 	prompt=$(cat "$prompt_file")
 	local model_path=$AB_LFM; [ "$model" = qwen4 ] && model_path=$AB_QWEN
-	local -a cmd=("$bin" run "$model_path" --device vk --profile performance
+	local -a cmd=("$bin" run "$model_path" --device vk $(ab_high_priority "$bin")
 		--threads "$AB_THREADS" --ctx "$ctx" --prompt "$prompt" --temp 0 --seed 1
 		--max-tokens $((decode + 1)))
 	case "$mode" in
@@ -401,7 +406,7 @@ ab_run_once() {
 	if [ "$profile" = true ]; then
 		envs+=("TERNSHIFT_TRACE_BIN=${ARM_TRACY_BINS[$arm_i]}" TRACE_SUMMARY=0)
 		# bench has the zones bench.prefill and bench.decode, which leave out the load and the warm-up.
-		cmd=("$bin" bench "$model_path" --device vk --profile performance --threads "$AB_THREADS"
+		cmd=("$bin" bench "$model_path" --device vk --threads "$AB_THREADS"
 			--file "$prompt_file" --pp "$nominal" --tg "$decode" --reps "$profile_reps")
 		if [ "$model" = qwen4 ] && [ -n "$AB_NGRAM" ]; then cmd+=(--ngram "$AB_NGRAM"); fi
 		if [ "$model" = qwen4 ] && [ "$residency" = frozen ]; then cmd+=(--freeze-residency); fi
@@ -564,7 +569,7 @@ ab_seed_residency() { # reference arm index
 	local seed_home=${AB_CACHE_ROOT:?}/residency-seed
 	mkdir "$seed_home" || { AB_FAULT="cannot create seed cache"; return 1; }
 	local prompt; prompt=$(cat "$(ab_prompt_file "$AB_OUT" qwen4 2048)")
-	local -a cmd=("${ARM_BINS[$i]}" run "$AB_QWEN" --device vk --profile performance
+	local -a cmd=("${ARM_BINS[$i]}" run "$AB_QWEN" --device vk $(ab_high_priority "${ARM_BINS[$i]}")
 		--threads "$AB_THREADS" --ctx 3392 --prompt "$prompt" --temp 0 --seed 1
 		--max-tokens $((AB_DECODE_TOKENS + 1)))
 	[ -n "$AB_NGRAM" ] && cmd+=(--ngram "$AB_NGRAM")
@@ -645,7 +650,7 @@ ab_execute() { # SUITE_LABEL REFERENCE_LABEL CANDIDATE_LABEL CASES_JSON SEED_NEE
 		--arg aborted "${aborted:-null}" --arg generated "$(date -u +%FT%TZ)" '
 		include "ab";
 		{tool: "scripts/ab", suite: $suite,
-		 build_flags: "-o:speed -lto:thin -microarch:native -no-bounds-check", profile: "performance",
+		 build_flags: "-o:speed -lto:thin -microarch:native -no-bounds-check", prio: "high",
 		 reps: $reps, decode_tokens: $decode, threads: $threads, generated_utc: $generated,
 		 reference: {label: $ref},
 		 candidate: (if $cand == "null" then null else {label: $cand} end),
@@ -679,7 +684,7 @@ ab_render_report() { # RESULT_JSON -> stdout
 	aborted=$(jq -r '.aborted // empty' "$res")
 	echo "# ternshift A/B — \`$ref\` vs \`$cand\`"
 	echo
-	echo "Suite: $suite | profile: Performance | build: \`-o:speed -lto:thin -microarch:native -no-bounds-check\` | reps: $reps | decode tokens/run: $decode | page cache: warmed (all shards read before timed runs)"
+	echo "Suite: $suite | priority: high | build: \`-o:speed -lto:thin -microarch:native -no-bounds-check\` | reps: $reps | decode tokens/run: $decode | page cache: warmed (all shards read before timed runs)"
 	echo "Prefill is read from the plain-mode runs; decode is labelled by mode. REGRESSION = candidate worse by more than max(2%, 2x pooled spread)."
 	[ -n "$aborted" ] && echo && echo "**ABORTED:** $aborted"
 	jq -r -L "$AB_LIB" '

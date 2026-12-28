@@ -21,7 +21,7 @@ lfm3_audio_transcribes_jfk_with :: proc(t: ^testing.T, device: Device) -> bool {
 	if path == "" || mmproj_path == "" {
 		return true
 	}
-	session, opened := open_session(path, 512, 8, device, .Performance, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, device, .High, options = {mmproj_path = mmproj_path})
 	if !opened {
 		if device == .Vk {
 			fmt.println("SKIPPED: Vulkan audio encoder: no usable Vulkan compute device")
@@ -143,7 +143,7 @@ lfm3_audio_transcribes_45s_chunked_vk_matches_cpu :: proc(t: ^testing.T) {
 
 	CTX :: 1024
 	text := "<|startoftext|><|im_start|>system\nPerform ASR.<|im_end|>\n<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n"
-	cpu_session, cpu_opened := open_session(path, CTX, 8, .Cpu, .Performance, options = {mmproj_path = mmproj_path})
+	cpu_session, cpu_opened := open_session(path, CTX, 8, .Cpu, .High, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, cpu_opened) {
 		return
 	}
@@ -159,7 +159,7 @@ lfm3_audio_transcribes_45s_chunked_vk_matches_cpu :: proc(t: ^testing.T) {
 	}
 	defer delete(cpu_transcript)
 
-	vk_session, vk_opened := open_session(path, CTX, 8, .Vk, .Performance, options = {mmproj_path = mmproj_path})
+	vk_session, vk_opened := open_session(path, CTX, 8, .Vk, .High, options = {mmproj_path = mmproj_path})
 	if !vk_opened {
 		fmt.println("SKIPPED: Vulkan audio encoder: no usable Vulkan compute device")
 		return

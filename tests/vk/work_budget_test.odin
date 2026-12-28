@@ -71,9 +71,8 @@ test_fence_timeout_preserves_pending_submission :: proc(t: ^testing.T) {
 		return timeout == 1_000_000_000 ? .TIMEOUT : .ERROR_DEVICE_LOST
 	}
 
-	profiles := [2]bool{true, false}
-	for balanced in profiles {
-		ctx := Compute_Context{low_priority = balanced}
+	for low_priority in ([2]bool{true, false}) {
+		ctx := Compute_Context{low_priority = low_priority}
 		slot := Command_Resources{in_flight = true}
 		testing.expect_value(t, cmd_wait_reuse(&ctx, &slot), Vk_Error.Submit_Timed_Out)
 		testing.expect(t, slot.in_flight)
@@ -85,7 +84,7 @@ test_fence_timeout_preserves_pending_submission :: proc(t: ^testing.T) {
 @(test)
 test_submit_budget_reacts_to_max_submission_overrun :: proc(t: ^testing.T) {
 	policy := submit_policy(false)
-	budget := submit_budget_init(policy, PERFORMANCE_PREFILL_WORK, PERFORMANCE_PREFILL_WORK * 32)
+	budget := submit_budget_init(policy, PREFILL_WORK_HIGH, PREFILL_WORK_HIGH * 32)
 	work_per_row := u64(1 << 25) // 64 rows at 2 GiB seed.
 	testing.expect_value(t, submit_budget_rows(budget, 2048, 0, work_per_row), 64)
 	// 9 fast 5 ms submissions + 1 hot 120 ms submission: mean = 16.5 ms (< 50 ms),
@@ -95,14 +94,14 @@ test_submit_budget_reacts_to_max_submission_overrun :: proc(t: ^testing.T) {
 		submissions = 10,
 		max_gpu_ns  = 120_000_000,
 	})
-	testing.expect(t, budget.work < PERFORMANCE_PREFILL_WORK)
+	testing.expect(t, budget.work < PREFILL_WORK_HIGH)
 	testing.expect(t, submit_budget_rows(budget, 2048, 0, work_per_row) < 64)
 }
 
 @(test)
 test_submit_budget_bounded_slices_do_not_pin_at_floor :: proc(t: ^testing.T) {
 	policy := submit_policy(false)
-	budget := submit_budget_init(policy, PERFORMANCE_PREFILL_WORK, PERFORMANCE_PREFILL_WORK * 8)
+	budget := submit_budget_init(policy, PREFILL_WORK_HIGH, PREFILL_WORK_HIGH * 8)
 	work_per_row := u64(1 << 24) // 128 rows at 2 GiB seed.
 	// Simulate 4-layer sliced LFM3 prefill: 6 slices per chunk, each ~20 ms (max 25 ms).
 	for _ in 0 ..< 16 {

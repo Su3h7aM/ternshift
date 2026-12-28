@@ -80,9 +80,9 @@ inkling2_vk_batch_budgets :: proc(t: ^testing.T) {
 
 @(test)
 inkling2_vk_decode_chain_follows_submit_budget :: proc(t: ^testing.T) {
-	for balanced in ([2]bool{true, false}) {
+	for low_priority in ([2]bool{true, false}) {
 		engine: Inkling2_Vk_Engine
-		engine.ctx.low_priority = balanced
+		engine.ctx.low_priority = low_priority
 		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN)
 		target := engine.decode_budget.policy.target_ns
 		// A full chain that ran four times over the target shrinks to a
@@ -94,8 +94,8 @@ inkling2_vk_decode_chain_follows_submit_budget :: proc(t: ^testing.T) {
 		vk.submit_budget_observe(&engine.decode_budget, 1, INKLING2_VK_DECODE_CHAIN/4,
 			{100*target, 1, 100*target})
 		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN_MIN)
-		// Switching profile resets the budget to the full chain.
-		engine.ctx.low_priority = !balanced
+		// Another priority resets the budget to the full chain.
+		engine.ctx.low_priority = !low_priority
 		testing.expect_value(t, ink_vk_decode_chain_limit(&engine), INKLING2_VK_DECODE_CHAIN)
 	}
 }

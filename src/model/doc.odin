@@ -89,7 +89,7 @@
 //     against the Vulkan and CPU kernels before any GPU memory is committed, so a
 //     quantization without a Vulkan kernel runs on the CPU unchanged and
 //     the diagnostic names the tensor and dtype.
-//   - `os_profile_linux.odin`: `Execution_Profile`, a Linux host snapshot and
+//   - `os_resource_linux.odin`: `Run_Priority`, a Linux host snapshot and
 //     the resource policy below.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
 //     resident-expert planning and timeline readback for CPU misses.
@@ -117,21 +117,17 @@
 // If an MTP step returns `valid = false`, call `qwen4_mtp_state_reset` before reuse.
 // In both cases, discard the result and start again at position zero.
 //
-// Execution profiles
-// `Balanced` (the default) and `Performance` both use every physical CPU core.
-// They differ only in how the run cooperates with the rest of the machine.
-// Balanced asks the kernel for SCHED_BATCH at nice +5 and best-effort I/O at the
-// lowest level, requests a low Vulkan queue priority when the driver supports
-// it, and splits some dense prefill work across multiple submissions.
-// Performance leaves CPU and I/O priority at the default. Both profiles size
-// prefill chunks from completed submission times and stop submitting GPU work
-// after a one-second wait times out.
-// VRAM is sized from the free VRAM sysfs reports minus a profile margin, and
-// total VRAM use never crosses the profile's ceiling for the card: Balanced
-// keeps its margin plus slack free below the card's full size and Performance
-// plans up to the whole card. RAM is sized from `MemAvailable` minus a profile
-// margin. Neither profile reserves a fixed fraction of the machine, so an idle
-// host runs at full speed in both.
+// Run priority
+// `Low` (the default) and `High` both use every physical CPU core, the same
+// memory margins and the same chunk limits. `Low` asks the kernel for SCHED_BATCH
+// at nice +5 and best-effort I/O at the lowest level, requests a low Vulkan queue
+// priority when the driver supports it, and keeps each GPU submission short,
+// because the GPU cannot stop a submission that runs. `High` leaves the CPU and
+// I/O priority at the default. Prefill chunks follow completed submission times,
+// and GPU work stops after a one-second wait times out.
+// VRAM is sized from the free VRAM sysfs reports minus a margin, and total VRAM
+// use never crosses the ceiling for the card. RAM is sized from `MemAvailable`
+// minus a margin. No fixed fraction of the machine is reserved.
 //
 // Ownership
 // `lfm3_weights_load` borrows an open `gguf.File` and every `Tensor_View` keeps

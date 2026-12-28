@@ -31,7 +31,7 @@ import vk "./vk"
 
 // Options cmd_quant_bench accepts. `--json` is a bare flag handled separately,
 // so it is not a `--key value` option here.
-QUANT_BENCH_OPTIONS := []string{"all", "device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "profile"}
+QUANT_BENCH_OPTIONS := []string{"all", "device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "prio"}
 
 // GPU dispatch geometry, mirroring the GEMV/GEMM shaders and the planners in
 // src/model/lfm3_vk.odin and src/vk.
@@ -1674,7 +1674,7 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	defer options_destroy(&options)
 
 	device := option_device(&options)
-	exec_profile := option_profile(&options)
+	prio := option_prio(&options)
 	threads := option_int(&options, "threads", 0)
 	iters := option_int(&options, "iters", 20)
 	dense_rows := option_int(&options, "shape-rows", 4096)
@@ -1685,10 +1685,10 @@ cmd_quant_bench :: proc(args: []string) -> int {
 		fail("--threads must not be negative")
 	}
 	if threads == 0 {
-		budget := model.os_profile_compute_budget(exec_profile, model.linux_resource_snapshot_probe())
+		budget := model.os_resource_compute_budget(prio, model.linux_resource_snapshot_probe())
 		threads = budget.threads
 	}
-	_ = model.os_profile_apply_scheduling(exec_profile)
+	_ = model.os_resource_apply_scheduling(prio)
 	if iters < 1 {
 		fail("--iters must be at least 1")
 	}

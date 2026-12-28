@@ -6,7 +6,7 @@ import modeldir "../modeldir"
 import "../vk"
 
 @(test)
-test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
+test_lfm3_vk_low_priority_prefill_plan :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	ex.ctx.low_priority = true
 	ex.cfg.embedding_length = 2048
@@ -18,14 +18,14 @@ test_lfm3_vk_balanced_prefill_plan :: proc(t: ^testing.T) {
 	head_count_kv := [2]i32{0, 4}
 	ex.cfg.head_count_kv = head_count_kv[:]
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 0, false), 64)
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 1984, false), 64)
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 1536, false), 64)
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 8192, false), 32)
 	budget := &ex.prefill_budgets[0]
 	testing.expect_value(t, budget.policy.target_ns, u64(15_000_000))
 	work := lfm3_vk_prefill_work(&ex.cfg, 2048, false)
 	vk.submit_budget_observe(budget, work, 64, {96_000_000, 8, 16_000_000})
-	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 1984, false), 32)
-	testing.expect_value(t, ex.prefill_budgets[1].work, vk.BALANCED_PREFILL_WORK)
+	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 512, 1536, false), 32)
+	testing.expect_value(t, ex.prefill_budgets[1].work, vk.PREFILL_WORK_LOW)
 	testing.expect_value(t, ex.prefill_budgets[1].policy.target_ns, u64(16_000_000))
 	testing.expect_value(t, lfm3_vk_prefill_rows(&ex, 17, 0, false), 17)
 	ex.ctx.caps.max_compute_workgroup_count[1] = 32
@@ -62,12 +62,12 @@ test_lfm3_vk_wide_prefill_parity :: proc(t: ^testing.T) {
 	ex.ctx.low_priority = true
 	logits, err = lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
 	if testing.expect_value(t, err, LFM3_Vk_Error.None) {
-		vk_test_compare_logits(t, "Balanced vs Performance prefill", logits, expected, 0.999999, 0.002)
+		vk_test_compare_logits(t, "low vs high priority prefill", logits, expected, 0.999999, 0.002)
 	}
 }
 
 @(test)
-test_lfm3_vk_balanced_prefill_parity :: proc(t: ^testing.T) {
+test_lfm3_vk_low_priority_prefill_parity :: proc(t: ^testing.T) {
 	lfm3_path := modeldir.path(.Lfm3)
 	if lfm3_path == "" {
 		return
@@ -91,8 +91,8 @@ test_lfm3_vk_balanced_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	ex.ctx.low_priority = true
-	actual, balanced_err := lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
-	if !testing.expect(t, balanced_err == .None) {
+	actual, low_err := lfm3_vk_forward_batch(&ex, tokens[:], 0, true)
+	if !testing.expect(t, low_err == .None) {
 		return
 	}
 	for value, index in actual {

@@ -139,7 +139,7 @@ for model in $models; do
 	for device in $devices; do
 		check_gpu
 		for mode in $modes; do
-			ours=("$BIN" serve "${ours_model[@]}" --device "$device" --profile performance --threads "$THREADS" --ctx "$ctx")
+			ours=("$BIN" serve "${ours_model[@]}" --device "$device" --prio high --threads "$THREADS" --ctx "$ctx")
 			theirs=("$LLAMA" "${theirs_model[@]}" -t "$THREADS" -c "$ctx" -np 1 --no-webui)
 			if [ "$mode" = spec ] && [ "$device" = cpu ]; then
 				echo "| $model | cpu | spec | - | not supported | - | - |"

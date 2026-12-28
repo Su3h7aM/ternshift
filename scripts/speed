@@ -86,7 +86,7 @@ run_case() { # MODEL SIZE GENERATE CTX MODE
 	local model=$1 size=$2 generate=$3 ctx=$4 mode=$5 key=lfm path=$LFM label=plain rc=0 start peak=0 used child
 	[ "$model" = qwen4 ] && { key=gsq; path=$QWEN; }
 	[ -n "$path" ] || { echo "| $model | $size | $mode | skipped: no model, set TERNSHIFT_MODEL_DIR |"; return 0; }
-	local -a cmd=("$BIN" run "$path" --device vk --vk-queue "$QUEUE" --profile performance --ctx "$ctx"
+	local -a cmd=("$BIN" run "$path" --device vk --vk-queue "$QUEUE" --prio high --ctx "$ctx"
 		--cache-type-k q8_0 --cache-type-v q8_0
 		--chat --prompt "$(prompt_of "$key" "$size")" --max-tokens "$generate"
 		--temp 0.9 --top-k 40 --top-p 0.95 --repeat-penalty 1.05 --seed 1)

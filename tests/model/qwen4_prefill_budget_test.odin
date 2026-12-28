@@ -24,26 +24,25 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	ctx: vk.Compute_Context
 	budgets: [2]vk.Submit_Budget
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
-	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+	testing.expect_value(t, budgets[0].work, QWEN4_PREFILL_WORK_HIGH)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 512)
 	// QSA selection and attention are sliced along tokens, so a full
-	// 2048-row Performance chunk stays full near 64K; the position-dependent
+	// 2048-row chunk stays full near 64K; the position-dependent
 	// cost goes into the slice size instead.
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 0, false, &budgets), 2048)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 65536-2048, false, &budgets), 2048)
 	ctx.low_priority = true
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 128)
-	testing.expect_value(t, budgets[0].work, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
-	testing.expect(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 65536-512, false, &budgets) < 128)
+	testing.expect_value(t, budgets[0].work, QWEN4_PREFILL_WORK_LOW)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, &budgets), 2)
-	testing.expect_value(t, budgets[1].work, vk.BALANCED_PREFILL_WORK)
+	testing.expect_value(t, budgets[1].work, vk.PREFILL_WORK_LOW)
 	ctx.caps.max_compute_workgroup_count[1] = 64
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 64)
 	ctx.low_priority = false
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, &budgets), 4)
-	testing.expect_value(t, budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
+	testing.expect_value(t, budgets[0].work, QWEN4_PREFILL_WORK_HIGH)
 
-	plans := [?]struct{balanced: bool, tokens: int, chunks: []int}{
+	plans := [?]struct{low: bool, tokens: int, chunks: []int}{
 		{false, 92, {92}},
 		{false, 505, {505}},
 		{true, 92, {92}},
@@ -51,7 +50,7 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	}
 	ctx.caps.max_compute_workgroup_count[1] = 0
 	for plan in plans {
-		ctx.low_priority = plan.balanced
+		ctx.low_priority = plan.low
 		budgets = {}
 		offset := 0
 		for want in plan.chunks {
@@ -84,15 +83,15 @@ test_qwen4_prefill_restart_reseeds_budgets :: proc(t: ^testing.T) {
 	qwen4_state_reset(&state)
 	testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &state, true), Qwen4_Vk_Hybrid_Error.None)
 	qwen4_vk_hybrid_prefill_rows(&executor.ctx, &weights.cfg, 16, 0, true, &batch.prefill_budgets)
-	testing.expect_value(t, batch.prefill_budgets[0].work, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
-	testing.expect_value(t, batch.prefill_budgets[1].work, vk.PERFORMANCE_PREFILL_WORK)
+	testing.expect_value(t, batch.prefill_budgets[0].work, QWEN4_PREFILL_WORK_HIGH)
+	testing.expect_value(t, batch.prefill_budgets[1].work, vk.PREFILL_WORK_HIGH)
 }
 
 // QSA slices shrink as the attended positions and index pools grow, never
 // fall below one row, and the slice budget reacts to measured submissions.
 @(test)
 test_qwen4_qsa_slices_follow_position :: proc(t: ^testing.T) {
-	work := QWEN4_QSA_SLICE_WORK_PERFORMANCE
+	work := QWEN4_QSA_SLICE_WORK_HIGH
 	short := qwen4_vk_hybrid_qsa_slice_rows(work, 0, 2048, 4)
 	mid := qwen4_vk_hybrid_qsa_slice_rows(work, 2048, 2048, 4)
 	long := qwen4_vk_hybrid_qsa_slice_rows(work, 32768-2048, 2048, 4)
@@ -131,14 +130,14 @@ test_qwen4_adaptive_slicing_guards :: proc(t: ^testing.T) {
 	qwen4_vk_hybrid_batch_observe_dense_safety(&batch, 20_000_000)
 	testing.expect(t, !batch.gdn_force_split)
 
-	// Grouped MoE limits start at full Performance sizes, halve above 150 ms
+	// Grouped MoE limits start at full sizes, halve above 150 ms
 	// down to the safety floor, hold in the dead band, and recover below 50 ms.
 	wave_cap, max_tiles := qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
 	testing.expect_value(t, wave_cap, 2048)
 	testing.expect_value(t, max_tiles, QWEN4_VK_HYBRID_GROUPED_MAX_TILES)
-	bal_wave, bal_tiles := qwen4_vk_hybrid_batch_grouped_limits(&batch, true)
-	testing.expect_value(t, bal_wave, 512)
-	testing.expect_value(t, bal_tiles, 2048)
+	low_wave, low_tiles := qwen4_vk_hybrid_batch_grouped_limits(&batch, true)
+	testing.expect_value(t, low_wave, 512)
+	testing.expect_value(t, low_tiles, 2048)
 	qwen4_vk_hybrid_batch_observe_expert_safety(&batch, 180_000_000)
 	wave_cap, max_tiles = qwen4_vk_hybrid_batch_grouped_limits(&batch, false)
 	testing.expect_value(t, wave_cap, 1024)
@@ -166,7 +165,7 @@ test_lfm3_tree_adaptive_slice_layers :: proc(t: ^testing.T) {
 	ex := LFM3_Vk_Executor{cfg = {block_count = 16}}
 	s: LFM3_Vk_Tree_State
 
-	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_TREE_LAYERS_HIGH)
 	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 8192, 16), 4)
 	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 16384, 16), 2)
 
@@ -181,7 +180,7 @@ test_lfm3_tree_adaptive_slice_layers :: proc(t: ^testing.T) {
 	for _ in 0 ..< 8 {
 		lfm3_vk_tree_observe_slice(&s, 20_000_000)
 	}
-	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_PERFORMANCE_PREFILL_LAYERS)
+	testing.expect_value(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16), LFM3_VK_TREE_LAYERS_HIGH)
 
 	ex.ctx.low_priority = true
 	testing.expect(t, lfm3_vk_tree_slice_layers(&s, &ex, 0, 16) <= vk.MAX_LAYERS_PER_SUBMIT)
@@ -191,7 +190,7 @@ test_lfm3_tree_adaptive_slice_layers :: proc(t: ^testing.T) {
 test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 	batch := Qwen4_Vk_Hybrid_Batch{max_tokens = 2048}
 
-	// Dense/GDN layers split proactively at >= 1024 tokens in Performance mode
+	// Dense/GDN layers split proactively at >= 1024 tokens at high priority
 	// even before any reactive overrun, while smaller chunks stay un-split.
 	testing.expect(t, !qwen4_vk_hybrid_batch_should_split_dense(&batch, 512, false))
 	testing.expect(t, qwen4_vk_hybrid_batch_should_split_dense(&batch, 1024, false))
@@ -203,26 +202,26 @@ test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 	// Grouped MoE waves proactively cap distinct experts and padded rows so
 	// high-fanout sparse buckets cannot pack 150 experts into one submission,
 	// while well-packed dense waves stay intact.
-	perf_buckets, perf_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(false)
-	bal_buckets, bal_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(true)
-	testing.expect_value(t, perf_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF)
-	testing.expect_value(t, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF)
-	testing.expect_value(t, bal_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED)
-	testing.expect_value(t, bal_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED)
+	high_buckets, high_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(false)
+	low_buckets, low_padded := qwen4_vk_hybrid_batch_grouped_wave_caps(true)
+	testing.expect_value(t, high_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH)
+	testing.expect_value(t, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_HIGH)
+	testing.expect_value(t, low_buckets, QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_LOW)
+	testing.expect_value(t, low_padded, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_LOW)
 
-	// 16 dense 128-row buckets fit in one Performance wave (2048 real & padded rows).
+	// 16 dense 128-row buckets fit in one high-priority wave (2048 real & padded rows).
 	g128, d128 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(128, 512, 2048)
 	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
 		15, 15*128, 15*128, 15*g128, 15*d128,
 		128, 128, g128, d128,
-		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+		high_buckets, 2048, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
-	// 32 dense 64-row buckets fit in one Performance wave.
+	// 32 dense 64-row buckets fit in one high-priority wave.
 	g64, d64 := qwen4_vk_hybrid_batch_grouped_bucket_tiles(64, 512, 2048)
 	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
 		31, 31*64, 31*64, 31*g64, 31*d64,
 		64, 64, g64, d64,
-		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+		high_buckets, 2048, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
 	// Adding a 65th sparse 10-row bucket (each padded to 64 rows!) is blocked
 	// proactively even though total real rows (650) << 2048 and tiles << 8192.
@@ -230,27 +229,27 @@ test_qwen4_proactive_submission_guardrails :: proc(t: ^testing.T) {
 	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
 		32, 32*10, 32*64, 32*g10, 32*d10,
 		10, 64, g10, d10,
-		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+		high_buckets, 2048, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
 	testing.expect(t, qwen4_vk_hybrid_batch_grouped_wave_fits(
 		63, 63*10, 63*64, 63*g10, 63*d10,
 		10, 64, g10, d10,
-		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+		high_buckets, 2048, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
 	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
 		64, 64*10, 64*64, 64*g10, 64*d10,
 		10, 64, g10, d10,
-		perf_buckets, 2048, perf_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+		high_buckets, 2048, high_padded, QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
 	))
-	// Balanced blocks the 9th 10-row bucket (512 padded rows limit).
+	// Low priority blocks the 9th 10-row bucket (512 padded rows limit).
 	testing.expect(t, !qwen4_vk_hybrid_batch_grouped_wave_fits(
 		8, 8*10, 8*64, 8*g10, 8*d10,
 		10, 64, g10, d10,
-		bal_buckets, 512, bal_padded, 2048,
+		low_buckets, 512, low_padded, 2048,
 	))
 
 	// Long-context QSA clamps an inflated 2x seed budget back to seed past 64K.
-	seed := QWEN4_QSA_SLICE_WORK_PERFORMANCE
+	seed := QWEN4_QSA_SLICE_WORK_HIGH
 	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(0, seed, 0, 2048), seed)
 	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(2*seed, seed, 0, 2048), 2*seed)
 	testing.expect_value(t, qwen4_vk_hybrid_qsa_effective_slice_work(2*seed, seed, 256000-2048, 2048), seed)

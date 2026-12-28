@@ -28,7 +28,7 @@ VISION_VK_WEIGHT_TAIL :: 16
 VISION_VK_STAGING_BYTES :: 16 << 20
 VISION_VK_DESCRIPTOR_SETS :: 2048
 VISION_VK_DESCRIPTOR_BUFFERS :: 8192
-VISION_VK_BALANCED_BLOCKS :: 4
+VISION_VK_SLICE_BLOCKS :: 4
 
 Vision_Rope2d_Params :: struct #packed {
 	tokens:    u32,
@@ -1245,10 +1245,10 @@ vision_vk_encode :: proc(
 	mem.copy(v.patches_staging.mapped, raw_data(patches), patch_floats*size_of(f32))
 
 	// Always slice into short command buffers (patch, 4-block slices, projector)
-	// and submit the chain behind one final fence wait so neither Performance
-	// submits all blocks at once nor Balanced stalls on a fence per slice.
+	// and submit the chain behind one final fence wait so no
+	// submission holds all blocks and no slice waits for its own fence.
 	max_block_slices := LFM3_VK_PASS_SLICE_MAX - 2
-	slice_blocks := vk.cmd_slice_layers(len(v.blocks), VISION_VK_BALANCED_BLOCKS, max_block_slices)
+	slice_blocks := vk.cmd_slice_layers(len(v.blocks), VISION_VK_SLICE_BLOCKS, max_block_slices)
 	submitted: [LFM3_VK_PASS_SLICE_MAX]vulkan.CommandBuffer
 	ended := 0
 

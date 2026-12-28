@@ -180,17 +180,15 @@ Qwen4_Vk_Decode_Graph :: struct {
 @(private)
 QWEN4_DECODE_PREDICATED_ENV :: "TERNSHIFT_QWEN4_DECODE_PREDICATED"
 
-// QWEN4_VK_DECODE_SPIN_NS bounds the poll on each per-layer route wait in
-// Performance decode; a layer's route takes 0.3-0.8 ms on the RX 580.
+// QWEN4_VK_DECODE_SPIN_NS bounds the poll on each per-layer route wait; a layer's route takes 0.3-0.8 ms on the RX 580.
 @(private)
 QWEN4_VK_DECODE_SPIN_NS :: u64(2_000_000)
 
-// qwen4_vk_decode_spin_ns is the per-layer route-wait poll: on in
-// Performance, off in Balanced (which must leave the CPU to other work) and
-// when `TERNSHIFT_QWEN4_DECODE_SPIN=0`.
+// qwen4_vk_decode_spin_ns is the per-layer route-wait poll. It is off when
+// `TERNSHIFT_QWEN4_DECODE_SPIN=0`.
 @(private)
 qwen4_vk_decode_spin_ns :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
-	if executor.ctx.low_priority || executor.decode_spin_disabled {
+	if executor.decode_spin_disabled {
 		return 0
 	}
 	return QWEN4_VK_DECODE_SPIN_NS

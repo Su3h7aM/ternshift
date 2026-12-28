@@ -23,7 +23,7 @@ VERSION :: "26.12.27"
 // PREFILL_CHUNK bounds one prompt-processing batch on the CPU. It also caps
 // `cpu.Scratch` rows, which keeps the quantization workspace at a few tens of
 // MiB while still giving the batched matrix products enough rows to amortize a
-// weight sweep. A balanced Vulkan run slices prefill below this so one
+// weight sweep. A Vulkan run slices prefill below this so one
 // non-preemptible dispatch cannot starve the compositor.
 PREFILL_CHUNK :: 512
 
@@ -114,7 +114,7 @@ usage:
       [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj; Vulkan or CPU);
       each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
-      [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
+      [--threads N] [--ctx 2048] [--device auto] [--prio low]
       [--accuracy exact|fast] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]] [--chat [--system <text>]]
       [--freeze-residency]
       [--slab-limit N]
@@ -124,7 +124,7 @@ usage:
       [--ngram <file.gguf>] [--mmproj <path>]
       --mmproj enables Qwen4, Inkling-2 or LFM3-VL chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
-      [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
+      [--threads N] [--device auto] [--prio low] [--accuracy exact|fast]
       [--slab-limit N] [--mtp N] [--draft N | --draft-model <path> [--draft-tree N]] [--spec-gate / --no-spec-gate]
       [--adaptive-depth] [--reserve-mtp] [--mtp-active N] [--mtp-resident N]
       --mtp/--draft/--draft-model arm verified speculation (Qwen4 MTP / n-gram,
@@ -136,16 +136,16 @@ usage:
       instance and forward requests to the model they name (see serve below).
       Every other serve option is passed on to the instances.
   ternshift infer-batch <model.gguf> --file <requests.jsonl> [--ctx 2048]
-      [--ngram <file.gguf>] [--threads N] [--device auto] [--profile balanced]
+      [--ngram <file.gguf>] [--threads N] [--device auto] [--prio low]
       [--accuracy exact|fast] [--draft N]
       Score single-token continuations or generate greedily for each JSONL request.
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
-      [--threads N] [--device auto] [--profile balanced]
+      [--threads N] [--device auto] [--prio low]
       [--accuracy exact|fast]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
       [--ngram <file.gguf>]
-      [--threads N] [--device auto] [--profile performance]
+      [--threads N] [--device auto] [--prio high]
       [--accuracy exact|fast]
       [--freeze-residency] [--save-logits <ref.bin> | --kld <ref.bin>]
       --save-logits stores each scored row's top-64 log-probs as a reference;
@@ -154,13 +154,13 @@ usage:
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N]
-      [--device auto] [--profile performance] [--accuracy exact|fast]
+      [--device auto] [--prio high] [--accuracy exact|fast]
       [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
   ternshift quant-bench [--all] [--device auto|vk|cpu] [--threads N] [--iters 20]
       [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
-      [--profile balanced] [--json]
+      [--prio low] [--json]
 
 models:
   The GGUF general.architecture picks the engine. LFM3 runs on the CPU or the
@@ -221,11 +221,12 @@ options:
       so workloads avoid competing with the desktop compositor, falling back
       to a universal graphics+compute queue if none exists. graphics prefers
       a universal graphics+compute queue.
-  --profile balanced|performance picks how the run coexists with the machine.
-      balanced (default) uses every physical core but asks for SCHED_BATCH at
-      nice +5, low I/O priority, a low Vulkan queue priority and short prefill
-      submissions, so a browser and the compositor stay responsive.
-      performance takes the machine for the run; benchmarks use it.
+  --prio low|high picks who goes first when other programs want the machine.
+      low (default) asks for SCHED_BATCH at nice +5, low I/O priority, a low
+      Vulkan queue priority and short GPU submissions, so a browser and the
+      compositor stay responsive. high keeps the default priorities and uses
+      longer submissions; it is the default of the benchmark commands. The
+      memory use and all other behavior are the same.
   --accuracy exact|fast picks how the Qwen4 hybrid executor routes tokens.
       exact (default) uses F32 gate weights. fast uses Q8_0 gate weights in
       Vulkan decode, prefill and speculative decoding when the tables fit in
@@ -234,7 +235,7 @@ options:
       and the CPU backend ignore this option.
       TERNSHIFT_QWEN4_GPU_ROUTER=0 forces the hybrid router onto the host.
   --threads N sets the worker count; the default is every physical core.
-  --vram-limit-mib N simulates total VRAM before profile reserves and caps
+  --vram-limit-mib N simulates total VRAM before the reserves and caps
     device-local allocations. --ram-limit-mib N limits the available RAM
     estimate, not process RSS. Both default to 0 (no simulation) for
     run, dump-logits, perplexity and bench.
@@ -593,7 +594,7 @@ threads_in_range :: proc(threads: int) -> bool {
 }
 
 // option_threads reads --threads and rejects a count outside the pool's bounds.
-// Zero means the execution profile's own count (every physical core).
+// Zero means the default count (every physical core).
 option_threads :: proc(options: ^Options) -> int {
 	threads := option_int(options, "threads", 0)
 	if !threads_in_range(threads) {

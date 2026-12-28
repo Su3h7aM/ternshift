@@ -44,21 +44,15 @@ import vk "../vk"
 // keeping the recorded command buffer (8 * ~200 dispatches) cheap to re-record.
 LFM3_VK_CHAIN_MAX_STEPS :: 8
 
-// LFM3_VK_CHAIN_BALANCED_STEPS is the chain depth of a Balanced run: two decode
-// steps keep each submission near 14 ms, short enough for the compositor to
+// LFM3_VK_CHAIN_STEPS_LOW is the chain depth at low priority: two decode steps
+// keep each submission near 14 ms, short enough for the compositor to
 // interleave, while still halving the per-token host gap.
-LFM3_VK_CHAIN_BALANCED_STEPS :: 2
+LFM3_VK_CHAIN_STEPS_LOW :: 2
 
-// lfm3_vk_chain_steps is the chain depth an execution profile allows per
-// submission. Performance owns the machine and takes the deepest chain.
-lfm3_vk_chain_steps :: proc(profile: Execution_Profile) -> int {
-	switch profile {
-	case .Balanced:
-		return LFM3_VK_CHAIN_BALANCED_STEPS
-	case .Performance:
-		return LFM3_VK_CHAIN_MAX_STEPS
-	}
-	return LFM3_VK_CHAIN_BALANCED_STEPS
+// lfm3_vk_chain_steps is the chain depth that a priority permits for each
+// submission.
+lfm3_vk_chain_steps :: proc(low_priority: bool) -> int {
+	return low_priority ? LFM3_VK_CHAIN_STEPS_LOW : LFM3_VK_CHAIN_MAX_STEPS
 }
 
 @(private)

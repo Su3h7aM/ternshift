@@ -141,8 +141,8 @@ session_resource_limits :: proc(t: ^testing.T) {
 }
 
 @(test)
-qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
-	// An idle 8 GiB card under the Balanced profile yields the 6.5 GiB
+qwen4_vk_budget_comes_from_os_resources :: proc(t: ^testing.T) {
+	// An idle 8 GiB card yields the 6.75 GiB
 	// total-use ceiling as the budget the hybrid init must receive, which is the
 	// known-safe value, not the 4600 MiB device cap it used before plumbing.
 	snap := model.Linux_Resource_Snapshot {
@@ -153,8 +153,8 @@ qwen4_vk_budget_comes_from_os_profile :: proc(t: ^testing.T) {
 		physical_cores      = 8,
 		logical_cores       = 16,
 	}
-	budget := model.os_profile_compute_budget(.Balanced, snap)
-	ceiling := u64(8) << 30 - model.BALANCED_VRAM_MARGIN_BYTES - model.BALANCED_VRAM_SLACK_BYTES
+	budget := model.os_resource_compute_budget(.Low, snap)
+	ceiling := u64(8) << 30 - model.VRAM_MARGIN_BYTES - model.VRAM_SLACK_BYTES
 	testing.expect_value(t, budget.vram_budget_bytes, ceiling)
 	testing.expect(t, budget.vram_budget_bytes > model.QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES,
 		"OS budget must exceed the old 4600 MiB cap")

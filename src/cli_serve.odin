@@ -280,7 +280,7 @@ serve_options :: proc(args: []string) -> Options {
 			"ctx",
 			"threads",
 			"device",
-			"profile",
+			"prio",
 			"slab-limit",
 			"alias",
 			"api-key",
@@ -363,7 +363,7 @@ command_serve :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, option_threads(&options), option_device(&options), option_profile(&options),
+		path, ctx, option_threads(&options), option_device(&options), option_prio(&options),
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_mtp_reserve = reserve_mtp || ngram_drafts > 0,
 		qwen4_mtp_resident = mtp_resident,
@@ -415,8 +415,8 @@ command_serve :: proc(args: []string) {
 		fail(fmt.tprintf("cannot watch for SIGINT: %v", err))
 	}
 	fmt.eprintfln(
-		"ternshift: serving %s at http://%s:%d/v1 (%s, %s profile, ctx %d)",
-		state.config.model_name, host, port, session_device_name(session), session_profile_name(session), session.ctx,
+		"ternshift: serving %s at http://%s:%d/v1 (%s, %s priority, ctx %d)",
+		state.config.model_name, host, port, session_device_name(session), session_prio_name(session), session.ctx,
 	)
 	handler := http.Handler {
 		user_data = state,

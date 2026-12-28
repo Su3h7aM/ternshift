@@ -9,9 +9,9 @@ import tokenizer "./tokenizer"
 import tracy "./tracy"
 import vk "./vk"
 
-// BENCH_DEFAULT_PROFILE is the profile a benchmark runs under: benchmarks take
-// the machine, and the usage text says so.
-BENCH_DEFAULT_PROFILE :: "performance"
+// BENCH_DEFAULT_PRIO is the priority of a benchmark: other programs must not
+// slow it, and the usage text says so.
+BENCH_DEFAULT_PRIO :: "high"
 
 @(private)
 BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
@@ -27,7 +27,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "prio", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -40,7 +40,7 @@ command_perplexity :: proc(args: []string) {
 	chunks := option_int(&options, "chunks", 3)
 	threads := option_threads(&options)
 	device := option_device(&options)
-	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
+	prio := option_prio(&options, BENCH_DEFAULT_PRIO)
 	if ctx < 8 {
 		fail("--ctx must be at least 8")
 	}
@@ -57,7 +57,7 @@ command_perplexity :: proc(args: []string) {
 	// The scored half of each chunk needs that many all-rows logits on Vulkan;
 	// the CPU path needs no such sizing and ignores `score_batch`.
 	session, opened := open_session(
-		path, ctx, threads, device, exec_profile,
+		path, ctx, threads, device, prio,
 		score_batch = ctx - ctx / 2,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
@@ -173,7 +173,7 @@ bench_options :: proc(args: []string) -> Options {
 	return options_parse(
 		args,
 		[]string{
-			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
+			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "prio",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			NGRAM_OPTION,
 			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
@@ -208,7 +208,7 @@ command_bench :: proc(args: []string) {
 	threads := option_threads(&options)
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
-	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
+	prio := option_prio(&options, BENCH_DEFAULT_PRIO)
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
@@ -238,7 +238,7 @@ command_bench :: proc(args: []string) {
 
 	vram_before, vram_known := vram_used_bytes()
 	session, opened := open_session(
-		path, prompt_tokens + gen_tokens, threads, device, exec_profile,
+		path, prompt_tokens + gen_tokens, threads, device, prio,
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_mtp_reserve = reserve_mtp || drafts > 0,
 		qwen4_mtp_resident = mtp_resident,
@@ -390,7 +390,7 @@ command_bench :: proc(args: []string) {
 	hits, misses, gpu, host: u64
 
 	// The timed decode chains several greedy steps per submission on the LFM3
-	// Vulkan engine, at the depth the execution profile allows; `run` decodes
+	// Vulkan engine, at the depth the priority allows; `run` decodes
 	// the same way, so tg matches what a user sees.
 	chain: Greedy_Chain
 	use_dflash2 := session_has_dflash2(session)
@@ -464,17 +464,17 @@ command_bench :: proc(args: []string) {
 		fmt.eprintfln("bench: peak engine VRAM %.2f MiB", f64(peak) / (1 << 20))
 	}
 	fmt.eprintfln(
-		"bench: %s, device %s, profile %s, decode chain %d, %d threads, %d reps, Peak RSS %.0f MiB",
+		"bench: %s, device %s, prio %s, decode chain %d, %d threads, %d reps, Peak RSS %.0f MiB",
 		file_stem(path),
 		session_device_name(session),
-		session_profile_name(session),
+		session_prio_name(session),
 		chain.ready ? chain.steps : 1,
 		session.cpu_threads,
 		reps,
 		peak_rss_mib(),
 	)
 	fmt.printfln(
-		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | profile %s | Peak RSS %.0f MiB | VRAM Δ %s | Decode resident hits %s | GPU assignments %s",
+		"pp%d %.2f +/- %.2f tok/s | tg%d %.2f +/- %.2f tok/s | TTFT %.1f ms | prio %s | Peak RSS %.0f MiB | VRAM Δ %s | Decode resident hits %s | GPU assignments %s",
 		prompt_tokens,
 		pp_mean,
 		pp_sigma,
@@ -482,7 +482,7 @@ command_bench :: proc(args: []string) {
 		tg_mean,
 		tg_sigma,
 		ttft_mean,
-		session_profile_name(session),
+		session_prio_name(session),
 		peak_rss_mib(),
 		vram_label,
 		bench_format_rate(bench_expert_rate(hits, misses)),

@@ -63,9 +63,9 @@ measure() { # NAME MODEL OPTIONS...
 	local name=$1 model=$2 line reason
 	shift 2
 	if [ ! -f "$model" ]; then echo "gpu-ceiling: $name: skipped, no $model"; return; fi
-	# The performance profile records the longest submissions. The line covers the model
+	# High priority records the longest submissions. The line covers the model
 	# load, the warm-up and the timed runs, with the submissions of normal use.
-	if ! TERNSHIFT_GPU_SUBMISSION_TIMES=1 build/ternshift bench "$model" --device vk --profile performance --pp 4096 --tg 32 --reps 1 \
+	if ! TERNSHIFT_GPU_SUBMISSION_TIMES=1 build/ternshift bench "$model" --device vk --prio high --pp 4096 --tg 32 --reps 1 \
 		"$@" >"$report" 2>&1; then
 		echo "gpu-ceiling: $name: bench failed" >&2
 		tail -5 "$report" >&2

@@ -170,7 +170,7 @@ QWEN4_VK_HYBRID_PREFILL_CPU_PERMILLE_SEED :: 100
 // the driver-visible delta (per-buffer granularity over the accounted bytes)
 // stays comfortably under the 4,800 MiB envelope the parity run asserts.
 // Callers that supply `Options.vram_total_bytes` (including `cli_session` via
-// `os_profile_compute_budget`) bypass this cap completely, so 8, 16, and 32+ GiB
+// `os_resource_compute_budget`) bypass this cap completely, so 8, 16, and 32+ GiB
 // GPUs scale cleanly to their OS-profile ceiling.
 QWEN4_VK_HYBRID_DEFAULT_VRAM_BUDGET_BYTES :: u64(4600) << 20
 
@@ -2987,7 +2987,7 @@ qwen4_vk_hybrid_vram_accounted_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 // a run on a driver whose `VK_EXT_memory_budget` reporting is dead. A nil context
 // sums every card.
 //
-// This deliberately differs from `os_profile_vram_query`, which reports only the
+// This deliberately differs from `os_resource_vram_query`, which reports only the
 // card with the largest VRAM total: the executor must charge the card that backs
 // `ctx` (matched by PCI vendor/device id), and with no match the sum over every
 // card is the conservative reading for a budget.
@@ -8912,7 +8912,7 @@ QWEN4_VK_HYBRID_GEMV_SPLIT_MAX_PLAIN_GROUPS :: 288
 QWEN4_VK_HYBRID_GEMV_SPLIT_MIN_UNITS :: 128
 
 // Only BF16 splits, at two or six rows per workgroup. Measured on the
-// GSQ-RCO trunk (pp64/tg64, Performance, RADV/RX 580): BF16 K/V at r2
+// GSQ-RCO trunk (pp64/tg64, high priority, RADV/RX 580): BF16 K/V at r2
 // rose from the plain 113 GB/s aggregate to 170 GB/s (0.37 ms/tok for
 // 63 MB), while every r1 split regressed — the F32 router at r1 ran
 // 91 vs 115 GB/s plain and the BF16 beta/alpha and indexer-K rows at r1

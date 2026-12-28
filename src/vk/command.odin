@@ -1375,7 +1375,7 @@ log_submission_failure :: proc(
 ) {
 	owner := submission_owner(ctx)
 	policy := submit_policy(owner.low_priority)
-	profile := owner.low_priority ? "balanced" : "performance"
+	prio := owner.low_priority ? "low" : "high"
 	phase_buf: [64]u8
 	phase_str := ""
 	if p, has_phase := phase.?; has_phase {
@@ -1402,8 +1402,8 @@ log_submission_failure :: proc(
 	}
 	trace_logf(
 		owner,
-		"Vulkan %s wait failed (%v), profile=%s%s%s, last GPU submission %.3f ms (watchdog %.1f ms)%s",
-		label, result, profile, phase_str, layer_str,
+		"Vulkan %s wait failed (%v), prio=%s%s%s, last GPU submission %.3f ms (watchdog %.1f ms)%s",
+		label, result, prio, phase_str, layer_str,
 		f64(owner.last_submission_ns)/1e6, f64(policy.watchdog_ns)/1e6, vram_str,
 	)
 	trace_dump_recent(owner)

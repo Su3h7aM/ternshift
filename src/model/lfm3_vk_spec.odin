@@ -1531,8 +1531,7 @@ lfm3_vk_spec_plain :: proc(
 ) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
 	started := time.tick_now()
 	if spec.plain_chain.ready {
-		profile := Execution_Profile.Balanced if ex.ctx.low_priority else Execution_Profile.Performance
-		steps := lfm3_vk_chain_steps(profile)
+		steps := lfm3_vk_chain_steps(ex.ctx.low_priority)
 		limit := min(steps, len(out_tokens))
 		written, err = lfm3_vk_forward_greedy_chain_stops(
 			ex, &spec.plain_chain, token, pos, out_tokens[:limit], stop_tokens, steps,

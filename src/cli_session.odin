@@ -151,18 +151,17 @@ option_device :: proc(options: ^Options) -> Device {
 	fail(fmt.tprintf("option --device needs auto, vk or cpu, got %q", value))
 }
 
-// option_profile reads --profile. `balanced` is the default: the run cooperates
-// with the compositor and other applications. `performance` takes the machine and
-// is what every benchmark uses, so a benchmark command passes it as `fallback`.
-option_profile :: proc(options: ^Options, fallback := "balanced") -> model.Execution_Profile {
-	value := option_string(options, "profile", fallback)
+// option_prio reads --prio. `low` is the default: other programs go first. A
+// benchmark command passes `high` as `fallback`.
+option_prio :: proc(options: ^Options, fallback := "low") -> model.Run_Priority {
+	value := option_string(options, "prio", fallback)
 	switch value {
-	case "balanced":
-		return .Balanced
-	case "performance":
-		return .Performance
+	case "low":
+		return .Low
+	case "high":
+		return .High
 	}
-	fail(fmt.tprintf("option --profile needs balanced or performance, got %q", value))
+	fail(fmt.tprintf("option --prio needs low or high, got %q", value))
 }
 
 // Model_Arch selects the weight loader and the forward pass a session runs.
@@ -351,7 +350,7 @@ Session :: struct {
 	engine:            Engine,
 	// lora is the active adapter owned by the session; the weight tables borrow it.
 	lora:              ^model.LoRA_Adapter,
-	exec_profile:      model.Execution_Profile,
+	prio:              model.Run_Priority,
 	cpu_threads:       int,
 	cache_type_k:      quant.KV_Cache_Type,
 	cache_type_v:      quant.KV_Cache_Type,
@@ -376,9 +375,9 @@ Session :: struct {
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
 // clamped to the model context and stored as `session.ctx` with `threads` CPU
-// worker threads; zero means the execution profile's thread count (all physical
-// cores). `device` picks the backend and `exec_profile` selects the
-// Balanced/Performance policy, which also decides the Vulkan queue priority and
+// worker threads; zero means the default thread count (all physical
+// cores). `device` picks the backend and `prio` selects the
+// priority, which also decides the Vulkan queue priority and
 // prefill submission slicing.
 // `score_batch` (0 by default) sizes the Vulkan all-rows logits scorer that
 // `session_forward_all_logits` needs; perplexity passes its scored-token count
@@ -397,7 +396,7 @@ open_session :: proc(
 	max_seq: int,
 	threads: int,
 	device: Device,
-	exec_profile: model.Execution_Profile,
+	prio: model.Run_Priority,
 	score_batch: int = 0,
 	cache_before_load: ^Maybe(u64) = nil,
 	qwen4_mtp: bool = false,
@@ -435,16 +434,16 @@ open_session :: proc(
 		session = nil
 	}
 
-	snap := model.os_profile_limit_snapshot(model.linux_resource_snapshot_probe(), options.vram_limit_bytes, options.ram_limit_bytes)
-	resources := model.os_profile_compute_budget(
-		exec_profile,
+	snap := model.os_resource_limit_snapshot(model.linux_resource_snapshot_probe(), options.vram_limit_bytes, options.ram_limit_bytes)
+	resources := model.os_resource_compute_budget(
+		prio,
 		snap,
 		explicit_threads = threads,
 	)
 	if options.vram_limit_bytes > 0 || options.ram_limit_bytes > 0 {
-		fmt.eprintfln("ternshift: profile budgets: VRAM %d MiB, RAM %d MiB", resources.vram_budget_bytes >> 20, resources.ram_budget_bytes >> 20)
+		fmt.eprintfln("ternshift: resource budgets: VRAM %d MiB, RAM %d MiB", resources.vram_budget_bytes >> 20, resources.ram_budget_bytes >> 20)
 	}
-	// Profile budgets reserve headroom for transient allocations. Only an
+	// The budgets reserve headroom for transient allocations. Only an
 	// explicit limit caps the entire ledger, including those allocations.
 	if options.vram_limit_bytes > 0 {
 		session.vram_limited = true
@@ -452,8 +451,8 @@ open_session :: proc(
 	}
 	// The CPU and I/O policy acts on the calling thread, so apply it before any
 	// worker starts and the pool inherits it.
-	_ = model.os_profile_apply_scheduling(exec_profile)
-	session.exec_profile = exec_profile
+	_ = model.os_resource_apply_scheduling(prio)
+	session.prio = prio
 	session.cpu_threads = resources.threads
 	session.cache_type_k = options.cache_type_k
 	session.cache_type_v = options.cache_type_v
@@ -1064,9 +1063,9 @@ open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int, ram_budge
 	return ""
 }
 
-// qwen4_vk_exec_options maps the runtime resource profile onto the Qwen4
+// qwen4_vk_exec_options maps the resource budget onto the Qwen4
 // Vulkan executor options. `low_priority` comes straight from
-// `model.os_profile_compute_budget`, so a Balanced run keeps the driver's low
+// `model.os_resource_compute_budget`, so a low-priority run keeps the driver's low
 // queue priority instead of silently taking the default. `accuracy` decides
 // whether the router uses Q8_0 gate weights. The residency fields are
 // left empty here and filled in by the caller once the heat profile is loaded.
@@ -1089,8 +1088,7 @@ qwen4_vk_exec_options :: proc(
 // Vulkan device and keeps the host side of the hybrid driver (state, kernel
 // workspace and pool) beside it. `vram_budget_bytes` is already mapped by
 // `qwen4_vk_vram_budget_for`. `low_priority` asks the driver for a low global
-// queue priority, which is what a Balanced run needs to keep the desktop
-// responsive. It returns an empty string on success; on failure every part
+// queue priority, which keeps the desktop responsive. It returns an empty string on success; on failure every part
 // already acquired is released and the message names the stage, including the
 // Vulkan failure behind a generic executor error.
 @(private)
@@ -1145,7 +1143,7 @@ open_qwen4_vk_engine :: proc(
 	options.dynamic_vram = true
 	options.cache_type_k = session.cache_type_k
 	options.cache_type_v = session.cache_type_v
-	options.vram_reserve = model.os_profile_vram_reserve(low_priority ? .Balanced : .Performance)
+	options.vram_reserve = model.VRAM_RESERVE
 	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
 	options.profile_path = engine.profile_path
@@ -1380,15 +1378,9 @@ session_device_name :: proc(session: ^Session) -> string {
 	return session_on_gpu(session) ? "vk" : "cpu"
 }
 
-// session_profile_name is the execution profile label reports print.
-session_profile_name :: proc(session: ^Session) -> string {
-	switch session.exec_profile {
-	case .Balanced:
-		return "balanced"
-	case .Performance:
-		return "performance"
-	}
-	return "balanced"
+// session_prio_name is the priority label reports print.
+session_prio_name :: proc(session: ^Session) -> string {
+	return session.prio == .Low ? "low" : "high"
 }
 
 session_submission_failure :: proc(session: ^Session) -> string {

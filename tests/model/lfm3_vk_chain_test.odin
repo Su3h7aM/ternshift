@@ -208,12 +208,12 @@ test_lfm3_vk_chain_eos_truncation :: proc(t: ^testing.T) {
 	)
 }
 
-// test_lfm3_vk_chain_balanced_depth_parity decodes the same 8 tokens with the
-// Balanced chain depth (four chunks of two steps, each handing its last argmax
+// test_lfm3_vk_chain_low_priority_parity decodes the same 8 tokens with the
+// low-priority chain depth (four chunks of two steps, each handing its last argmax
 // to the next chunk through the host) and with one 8-step chunk, and demands
 // the same stream.
 @(test)
-test_lfm3_vk_chain_balanced_depth_parity :: proc(t: ^testing.T) {
+test_lfm3_vk_chain_low_priority_parity :: proc(t: ^testing.T) {
 	ex: LFM3_Vk_Executor
 	chain: LFM3_Vk_Chain
 	if !chain_test_init(t, &ex, &chain) {
@@ -225,7 +225,7 @@ test_lfm3_vk_chain_balanced_depth_parity :: proc(t: ^testing.T) {
 	STEPS :: 8
 	seed := i32(CHAIN_PROMPT_TOKENS[0])
 	streams: [2][STEPS]i32
-	depths := [2]int{lfm3_vk_chain_steps(.Balanced), LFM3_VK_CHAIN_MAX_STEPS}
+	depths := [2]int{lfm3_vk_chain_steps(true), LFM3_VK_CHAIN_MAX_STEPS}
 	for depth, run in depths {
 		if err := lfm3_vk_reset(&ex); err != .None {
 			testing.expectf(t, false, "reset: %s", lfm3_vk_error_string(err))
@@ -243,13 +243,13 @@ test_lfm3_vk_chain_balanced_depth_parity :: proc(t: ^testing.T) {
 
 @(test)
 test_lfm3_vk_chain_budget_uses_measured_token_time :: proc(t: ^testing.T) {
-	balanced := vk.submit_policy(true)
-	performance := vk.submit_policy(false)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 0, performance.target_ns), 1)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, performance.target_ns), 3)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, balanced.target_ns), 1)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 5_000_000, balanced.target_ns), 2)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 1_000_000, performance.target_ns), 8)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(2, 1_000_000, performance.target_ns), 2)
-	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 70_000_000, performance.target_ns), 1)
+	low := vk.submit_policy(true)
+	high := vk.submit_policy(false)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 0, high.target_ns), 1)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, high.target_ns), 3)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 14_500_000, low.target_ns), 1)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 5_000_000, low.target_ns), 2)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 1_000_000, high.target_ns), 8)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(2, 1_000_000, high.target_ns), 2)
+	testing.expect_value(t, lfm3_vk_chain_budget_steps(8, 70_000_000, high.target_ns), 1)
 }

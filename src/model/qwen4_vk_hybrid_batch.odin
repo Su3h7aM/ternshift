@@ -62,29 +62,29 @@ import vk "../vk"
 
 // QWEN4_VK_HYBRID_BATCH_MAX_TOKENS bounds every prefill chunk; the executor
 // sizes its scratch for `qwen4_vk_hybrid_batch_chunk_tokens`, chosen by the
-// resource profile. A larger chunk gives each routed expert more rows per
+// VRAM budget. A larger chunk gives each routed expert more rows per
 // grouped GEMM and streams each missed expert once for more tokens, at the
 // cost of token-major scratch that grows linearly and comes out of the expert
 // slabs. Measured on the RX 580 with GSQ-RCO at 2K: 512 → 2048 rows took
 // prefill from 135.7 to 210 tok/s for 1.8% decode (hit rate 95.9 → 94.7%).
 QWEN4_VK_HYBRID_BATCH_MAX_TOKENS :: 2048
 
-// Balanced prefill never runs more than 128 rows per chunk, so it keeps the
-// small scratch and leaves the VRAM to expert slabs.
-QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS :: 512
+// QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS keeps the scratch small when the VRAM
+// budget is small, and leaves the VRAM to expert slabs.
+QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS :: 512
 
 qwen4_vk_hybrid_tight_vram :: proc(budget: u64) -> bool {
 	return budget > 0 && budget < (5 << 30)
 }
 
-qwen4_vk_hybrid_batch_chunk_tokens :: proc(low_priority: bool, budget: u64 = 0) -> int {
-	return QWEN4_VK_HYBRID_BATCH_BALANCED_TOKENS if low_priority || qwen4_vk_hybrid_tight_vram(budget) else QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
+qwen4_vk_hybrid_batch_chunk_tokens :: proc(budget: u64 = 0) -> int {
+	return QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS if qwen4_vk_hybrid_tight_vram(budget) else QWEN4_VK_HYBRID_BATCH_MAX_TOKENS
 }
 
 // qwen4_vk_hybrid_prefill_chunk is the largest batch a caller should hand to
 // `qwen4_vk_hybrid_forward_batch` on this executor.
 qwen4_vk_hybrid_prefill_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
-	if !executor.ctx.low_priority && qwen4_vk_hybrid_tight_vram(executor.plan_budget_bytes) &&
+	if qwen4_vk_hybrid_tight_vram(executor.plan_budget_bytes) &&
 	   len(executor.slabs) > 0 {
 		switch os.get_env("TERNSHIFT_QWEN4_PREFILL_BORROW", context.temp_allocator) {
 		case "1":    return 1024
@@ -99,34 +99,25 @@ qwen4_vk_hybrid_resident_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> i
 	if executor.resident_tokens > 0 {
 		return executor.resident_tokens
 	}
-	return qwen4_vk_hybrid_batch_chunk_tokens(executor.ctx.low_priority, executor.plan_budget_bytes)
+	return qwen4_vk_hybrid_batch_chunk_tokens(executor.plan_budget_bytes)
 }
-QWEN4_BALANCED_PREFILL_ROWS :: 128
-QWEN4_BALANCED_PREFILL_DISPATCH_WORK :: u64(3) << 30
 
+// The work of the first prefill chunk. At low priority the chunk starts small
+// and grows while the submissions stay below their target.
 @(private)
-QWEN4_BALANCED_PREFILL_SCORE_ROWS :: 16
-
+QWEN4_PREFILL_WORK_LOW :: u64(3) << 30
 @(private)
-QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
+QWEN4_PREFILL_WORK_HIGH :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
 // Initial row-cost budgets of one sliced QSA prefill submission. The cost of a
 // row at `visible` positions is its attended positions plus twice its index
 // pools (scoring and selection, see `qwen4_vk_hybrid_qsa_row_cost`). On the
-// RX 580 one unit is about 16 ns, so these start near 24 ms (Performance) and
-// 8 ms (Balanced); measured submission times then scale them per prompt.
+// RX 580 one unit is about 16 ns, so these start near 24 ms (high priority)
+// and 8 ms (low); measured submission times then scale them per prompt.
 @(private)
-QWEN4_QSA_SLICE_WORK_PERFORMANCE :: u64(1_500_000)
+QWEN4_QSA_SLICE_WORK_HIGH :: u64(1_500_000)
 @(private)
-QWEN4_QSA_SLICE_WORK_BALANCED :: u64(500_000)
-
-// qwen4_vk_hybrid_qsa_sliced reports whether chunk sizing may leave QSA
-// selection and attention to token slicing: Performance prefill without score
-// rows. Balanced keeps pricing them into its small chunks too.
-@(private)
-qwen4_vk_hybrid_qsa_sliced :: proc(low_priority, score_rows: bool) -> bool {
-	return !low_priority && !score_rows
-}
+QWEN4_QSA_SLICE_WORK_LOW :: u64(500_000)
 
 // qwen4_vk_hybrid_qsa_row_cost is the relative QSA prefill cost of one row
 // that sees `visible` positions.
@@ -162,7 +153,7 @@ qwen4_vk_hybrid_qsa_slice_observe :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, policy:
 	}
 }
 
-// Adaptive submission-time guardrails for Performance prefill. Fast
+// Adaptive submission-time guardrails for prefill at high priority. Fast
 // submissions stay un-split at full throughput sizes; once a measured GPU
 // timestamp exceeds the split ceiling (well below the 1 s watchdog and
 // 2-10 s amdgpu ring timeout), slicing tightens automatically. Hysteresis
@@ -182,13 +173,13 @@ QWEN4_VK_HYBRID_GROUPED_MIN_WAVE_ROWS :: 256
 @(private)
 QWEN4_VK_HYBRID_PROACTIVE_SPLIT_TOKENS :: 1024
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF :: 64
+QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH :: 64
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED :: 16
+QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_LOW :: 16
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF :: 4096
+QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_HIGH :: 4096
 @(private)
-QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED :: 512
+QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_LOW :: 512
 @(private)
 QWEN4_QSA_PROACTIVE_SPLIT_POOLS :: 16384
 @(private)
@@ -209,12 +200,12 @@ qwen4_vk_hybrid_batch_should_split_dense :: proc(
 
 @(private)
 qwen4_vk_hybrid_batch_grouped_wave_caps :: proc(
-	balanced: bool,
+	low_priority: bool,
 ) -> (max_buckets: int, max_padded_rows: int) {
-	if balanced {
-		return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_BALANCED, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_BALANCED
+	if low_priority {
+		return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_LOW, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_LOW
 	}
-	return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_PERF, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_PERF
+	return QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH, QWEN4_VK_HYBRID_GROUPED_MAX_PADDED_ROWS_HIGH
 }
 
 @(private)
@@ -249,10 +240,10 @@ qwen4_vk_hybrid_qsa_effective_slice_work :: proc(
 @(private)
 qwen4_vk_hybrid_batch_grouped_limits :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
-	balanced: bool,
+	low_priority: bool,
 ) -> (wave_cap: int, max_tiles: int) {
-	if balanced {
-		return QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS,
+	if low_priority {
+		return QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS,
 			min(QWEN4_VK_HYBRID_GROUPED_MAX_TILES, 2048)
 	}
 	wave_cap = batch.max_tokens
@@ -357,9 +348,9 @@ QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS :: 256
 @(private)
 QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS :: 64
 @(private)
-QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES :: 8
+QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW :: 8
 @(private)
-QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS :: 32
+QWEN4_VK_HYBRID_BATCH_IQ_GROUP_ROWS_LOW :: 32
 
 // Qwen4_Vk_Hybrid_Batch_Gemv_M_Params extends the plain GEMV plan with the
 // token count and the first activation row's offset in vec4 units.
@@ -1867,7 +1858,7 @@ qwen4_vk_hybrid_batch_create_grouped_sets :: proc(executor: ^Qwen4_Vk_Hybrid_Exe
 		qwen4_vk_hybrid_create_buffer(executor, &batch.grouped_tiles, tile_bytes, .Host_Visible, {.STORAGE_BUFFER}) or_return
 	}
 	chunks := len(executor.slab_pool)
-	if !executor.ctx.low_priority && qwen4_vk_hybrid_batch_sdma_active(batch) &&
+	if qwen4_vk_hybrid_batch_sdma_active(batch) &&
 	   batch.offload_scratch_slots >= 4 && batch.offload_scratch.size <= u64(executor.ctx.caps.max_storage_buffer_range) {
 		chunks += 1
 	}
@@ -3712,7 +3703,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	)
 	slice_rows := tokens
 	if split_dense && !use_split_attn && batch.qsa_slice_work > 0 {
-		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
+		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_LOW : QWEN4_QSA_SLICE_WORK_HIGH
 		effective_work := qwen4_vk_hybrid_qsa_effective_slice_work(batch.qsa_slice_work, qsa_seed, pos, tokens)
 		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(effective_work, pos, tokens, kpool)
 		if sparse_needed && max_tiled_rows == 0 && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
@@ -4934,17 +4925,17 @@ qwen4_vk_hybrid_batch_record_promoted :: proc(
 qwen4_vk_hybrid_batch_prefill_expert_group_count :: proc(
 	buckets: []Qwen4_Route_Bucket,
 	staging_limit: int,
-	offloaded, balanced: bool,
+	offloaded, low_priority: bool,
 ) -> int {
 	work_limit := QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
-	if balanced {
-		work_limit = QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES
+	if low_priority {
+		work_limit = QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW
 	}
 	limit := min(len(buckets), QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS)
 	work, staged := 0, 0
 	for bucket, index in buckets[:limit] {
 		bucket_work := int(bucket.count)
-		if balanced {
+		if low_priority {
 			bucket_work = qwen4_vk_hybrid_batch_ceil(bucket_work, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)
 		}
 		work += bucket_work
@@ -5010,7 +5001,7 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 		qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped) or_return
 		seed.padding_ready[slot] = false
 	} else {
-		clear_padding := executor.ctx.low_priority || !seed.padding_ready[slot]
+		clear_padding := !seed.padding_ready[slot]
 		qwen4_vk_hybrid_batch_stage_expert(executor, layer, expert, mapped, 0, clear_padding) or_return
 		seed.padding_ready[slot] = true
 	}
@@ -5062,7 +5053,7 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layer, resident_entries, tokens: int,
-	balanced: bool,
+	low_priority: bool,
 	slot_index: ^int,
 	last_experts: ^vulkan.CommandBuffer,
 	sdma_seed: ^Qwen4_Vk_Hybrid_Sdma_Seed = nil,
@@ -5076,8 +5067,8 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 		executor, layer, batch.batched_slabs[:route_count], batch.batched_slots[:route_count], top_k,
 	) or_return
 	row_limit := min(int(executor.ctx.caps.max_compute_workgroup_count[1]), QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS)
-	if balanced {
-		row_limit = min(row_limit, QWEN4_VK_HYBRID_BATCH_BALANCED_IQ_GROUP_ROWS)
+	if low_priority {
+		row_limit = min(row_limit, QWEN4_VK_HYBRID_BATCH_IQ_GROUP_ROWS_LOW)
 	}
 	for group in resident_groups {
 		for offset := 0; offset < group.count; offset += row_limit {
@@ -5157,11 +5148,11 @@ qwen4_vk_hybrid_batch_grouped_eligible :: proc(
 // `bucket` in a grouped wave, so the per-bucket loop must skip it.
 @(private)
 qwen4_vk_hybrid_batch_grouped_done :: proc(
-	bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min, max_tokens: int, balanced: bool,
+	bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min, max_tokens: int, low_priority: bool,
 	max_wave_rows := 0,
 ) -> bool {
 	perf_cap := max_wave_rows > 0 ? min(max_tokens, max_wave_rows) : max_tokens
-	wave_cap := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : perf_cap
+	wave_cap := low_priority ? QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : perf_cap
 	return qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped, false, batched_resident, resident_gemm_min, wave_cap)
 }
 
@@ -5473,7 +5464,7 @@ qwen4_vk_hybrid_batch_prestage_offload_wave :: proc(
 			break
 		}
 		mapped := mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(ring_slot)*stream.slot_bytes))
-		clear_padding := executor.ctx.low_priority || !seed.padding_ready[ring_slot]
+		clear_padding := !seed.padding_ready[ring_slot]
 		qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(offload_buckets[next_idx].expert_id), mapped, 0, clear_padding) or_return
 		seed.padding_ready[ring_slot] = true
 		prestaged.ring_slots[prestaged.count] = ring_slot
@@ -5482,7 +5473,7 @@ qwen4_vk_hybrid_batch_prestage_offload_wave :: proc(
 	return prestaged, .None
 }
 
-// Performance starts resident compute before seeding the dedicated transfer
+// Resident compute starts before seeding the dedicated transfer
 // stream. The first promoted and offloaded consumers wait on their copies.
 @(private)
 qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
@@ -5497,7 +5488,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	stream := &batch.offload_stream
 	scratch_slots := batch.offload_scratch_slots
 	slot_index := first_slot
-	balanced := executor.ctx.low_priority
+	low_priority := executor.ctx.low_priority
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
 	width := cfg.embedding_length
@@ -5505,17 +5496,14 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	offload_buckets := batch.routes.offload_buckets
 
 	seed: Qwen4_Vk_Hybrid_Sdma_Seed
-	if balanced {
-		qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
-	}
 
 	// Phase 1: Resident non-promoted buckets run while SDMA fills promoted
 	// slabs and the initial offload scratch wave. Multi-row buckets run as
 	// grouped GEMM waves when the layer's kernels allow it; the rest keep the
 	// per-bucket dispatches below.
-	work_limit := balanced ? QWEN4_VK_HYBRID_BATCH_BALANCED_EXPERT_GROUP_TILES : QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
+	work_limit := low_priority ? QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW : QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
 	grouped_kernels, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer)
-	wave_cap, max_tiles := qwen4_vk_hybrid_batch_grouped_limits(batch, balanced)
+	wave_cap, max_tiles := qwen4_vk_hybrid_batch_grouped_limits(batch, low_priority)
 	if grouped {
 		no_wait_sem: vulkan.Semaphore
 		no_wait_val: u64
@@ -5531,7 +5519,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		for bucket_index < len(gpu_buckets) {
 			bucket := gpu_buckets[bucket_index]
 			if bucket.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min)) ||
-			   (qwen4_vk_hybrid_batch_grouped_done(bucket, grouped, batched_resident, resident_gemm_min, batch.max_tokens, balanced, wave_cap)) {
+			   (qwen4_vk_hybrid_batch_grouped_done(bucket, grouped, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap)) {
 				gpu_offset += int(bucket.count)
 				bucket_index += 1
 				continue
@@ -5557,12 +5545,12 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			for bucket_index < len(gpu_buckets) && recorded < QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS {
 				cur := gpu_buckets[bucket_index]
 				if cur.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(cur, resident_gemm_min)) ||
-				   qwen4_vk_hybrid_batch_grouped_done(cur, grouped, batched_resident, resident_gemm_min, batch.max_tokens, balanced, wave_cap) {
+				   qwen4_vk_hybrid_batch_grouped_done(cur, grouped, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap) {
 					gpu_offset += int(cur.count)
 					bucket_index += 1
 					continue
 				}
-				bucket_work := balanced ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
+				bucket_work := low_priority ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
 				if recorded > 0 && work+bucket_work > work_limit {
 					break
 				}
@@ -5582,7 +5570,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	}
 	if batched_resident {
 		qwen4_vk_hybrid_batch_submit_batched_resident(
-			executor, batch, layer, resident_entries, tokens, balanced, &slot_index, last_experts, &seed,
+			executor, batch, layer, resident_entries, tokens, low_priority, &slot_index, last_experts, &seed,
 		) or_return
 	}
 	qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, &seed) or_return
@@ -5621,7 +5609,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 					bucket_index += 1
 					continue
 				}
-				bucket_work := balanced ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
+				bucket_work := low_priority ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
 				if recorded > 0 && work+bucket_work > work_limit {
 					break
 				}
@@ -5653,15 +5641,15 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	if !gate_ok || !up_ok || !down_ok {
 		return .Unsupported_Weights
 	}
-	group_sz := (!balanced && scratch_slots >= 4) ? 2 : 1
-	group_offloads := grouped && !balanced && len(batch.grouped_sets) > len(executor.slab_pool)
+	group_sz := scratch_slots >= 4 ? 2 : 1
+	group_offloads := grouped && len(batch.grouped_sets) > len(executor.slab_pool)
 	gpu_offset := resident_entries
 	for idx := 0; idx < len(offload_buckets); {
 		wave: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS/2]Qwen4_Vk_Hybrid_Grouped_Entry
 		wave_count, wave_rows := 0, 0
 		if group_offloads {
 			wave_count, wave_rows = qwen4_vk_hybrid_batch_offload_wave(
-				wave[:], offload_buckets, idx, gpu_offset, scratch_slots, batch.max_tokens, cfg.expert_ff_len, width, executor.slab_stride, max_tiles,
+				wave[:], offload_buckets, idx, gpu_offset, scratch_slots, wave_cap, cfg.expert_ff_len, width, executor.slab_stride, max_tiles,
 			)
 		}
 		max_n := min(group_sz, len(offload_buckets)-idx)
@@ -5669,7 +5657,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		work := 0
 		for batch_n < max_n {
 			cur := offload_buckets[idx+batch_n]
-			bucket_work := balanced ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
+			bucket_work := low_priority ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
 			if batch_n > 0 && work+bucket_work > work_limit {
 				break
 			}
@@ -5746,7 +5734,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 						return qwen4_vk_hybrid_vk_failure(executor, acq_err)
 					}
 					if ring_slot != prestaged.ring_slots[k] {
-						clear_padding := executor.ctx.low_priority || !seed.padding_ready[ring_slot]
+						clear_padding := !seed.padding_ready[ring_slot]
 						mapped := mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(ring_slot)*stream.slot_bytes))
 						qwen4_vk_hybrid_batch_stage_expert(executor, layer, int(offload_buckets[next_idx].expert_id), mapped, 0, clear_padding) or_return
 						seed.padding_ready[ring_slot] = true
@@ -5792,10 +5780,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 	}
 	slot_index := first_slot
 	staging_per_slot := min(max(batch.offload_slots/2, 1), QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_STAGING)
-	balanced := executor.ctx.low_priority
-	if balanced {
-		staging_per_slot = 1
-	}
+	low_priority := executor.ctx.low_priority
 	// Offloads have the largest transfer cost. Their output is still stored
 	// after the resident outputs, independent of which group executes first.
 	groups := [2][]Qwen4_Route_Bucket{batch.routes.offload_buckets, batch.routes.gpu_buckets}
@@ -5811,7 +5796,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 				continue
 			}
 			group_count := qwen4_vk_hybrid_batch_prefill_expert_group_count(
-				buckets[bucket_index:], staging_per_slot, offloaded, balanced,
+				buckets[bucket_index:], staging_per_slot, offloaded, low_priority,
 			)
 			slot := &batch.expert_submits[slot_index]
 			command := qwen4_vk_hybrid_batch_wait_and_begin_expert(executor, slot, layer) or_return
@@ -5873,7 +5858,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 		return .None
 	}
 	return qwen4_vk_hybrid_batch_submit_batched_resident(
-		executor, batch, layer, resident_entries, tokens, balanced, &slot_index, last_experts,
+		executor, batch, layer, resident_entries, tokens, low_priority, &slot_index, last_experts,
 	)
 }
 
@@ -6448,7 +6433,7 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	tracy.zone("qwen4.record_dense", u64(layer))
 	vk.cmd_trace_layer(command, layer)
 	block := &executor.weights.blocks[layer]
-	// In Balanced mode, on large Performance chunks (>= 1024 tokens), or once
+	// At low priority, on large chunks (>= 1024 tokens), or once
 	// observed time exceeds the safety ceiling, split GDN layers proactively
 	// so no single submission accumulates the whole layer.
 	should_split := split_dense && qwen4_vk_hybrid_batch_should_split_dense(batch, tokens, executor.ctx.low_priority)
@@ -6707,7 +6692,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		executor.trunk_bind.poisoned = true
 	}
 	// Every prefill splits its dense work into several submissions, including
-	// perplexity scoring under Performance, so the token-sliced QSA ops always
+	// perplexity scoring, so the token-sliced QSA ops always
 	// land in their own submissions and no single submission grows with
 	// context length.
 	split_dense := mode == .Prefill
@@ -6721,7 +6706,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 		_ = qwen4_vk_hybrid_batch_drain_offload_stream(executor, batch)
 		qwen4_vk_hybrid_batch_finish_uploads(executor, batch, false)
 	}
-	qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
+	qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_LOW : QWEN4_QSA_SLICE_WORK_HIGH
 	qsa_policy := vk.submit_policy(executor.ctx.low_priority)
 	combine: Qwen4_Vk_Hybrid_Batch_Combine_Params
 	next_moe: Qwen4_Vk_Hybrid_Batch_Moe
@@ -6870,7 +6855,6 @@ qwen4_vk_hybrid_prefill_work :: proc(
 	visible: int,
 	score_rows: bool,
 	index_cost: u64 = 1,
-	qsa_sliced := false,
 ) -> u64 {
 	pools := u64(qwen4_state_pool_count(cfg, visible))
 	width := u64(cfg.embedding_length)
@@ -6880,13 +6864,11 @@ qwen4_vk_hybrid_prefill_work :: proc(
 	attention := u64(min(visible, cpu.QWEN4_QSA_TOP_K + max(0, qwen4_state_compress_ratio(cfg)-1))) *
 		u64(cfg.head_count) * u64(cfg.key_length + cfg.value_length)
 	experts := width * u64(cfg.expert_used_count) * u64(cfg.expert_ff_len) * 3
-	// With `qsa_sliced` (Performance prefill without score rows) the QSA
-	// selection and attention run as token slices in their own submissions
-	// (`qwen4_vk_hybrid_qsa_slice_rows`), so they no longer bound the chunk and
-	// long prompts keep the full chunk for MoE. Balanced still sizes its small
-	// chunks by them as well.
+	// Without score rows the QSA selection and attention run as token slices in
+	// their own submissions (`qwen4_vk_hybrid_qsa_slice_rows`), so they do not
+	// bound the chunk and long prompts keep the full chunk for MoE.
 	work := max(width * qkv_width, gdn, experts)
-	if !qsa_sliced {
+	if score_rows {
 		work = max(work, index * index_cost + attention)
 	}
 	if score_rows {
@@ -6903,26 +6885,19 @@ qwen4_vk_hybrid_prefill_rows :: proc(
 	score_rows: bool,
 	budgets: ^[2]vk.Submit_Budget,
 ) -> int {
-	rows := requested
-	if ctx.low_priority {
-		rows = min(rows, score_rows ? QWEN4_BALANCED_PREFILL_SCORE_ROWS : QWEN4_BALANCED_PREFILL_ROWS)
-	}
 	index_cost := score_rows ? u64(1) : u64(4)
 	policy := vk.submit_policy(ctx.low_priority)
 	if budgets[0].policy != policy {
-		if ctx.low_priority {
-			budgets[0] = vk.submit_budget_init(policy, QWEN4_BALANCED_PREFILL_DISPATCH_WORK, QWEN4_BALANCED_PREFILL_DISPATCH_WORK)
-			budgets[1] = vk.submit_budget_init(policy, vk.BALANCED_PREFILL_WORK, vk.BALANCED_PREFILL_WORK)
-		} else {
-			// Performance starts at the full chunk: ramping up from small
-			// chunks gave the first quarter of a 2K prompt only a few rows per
-			// expert. Observed submission times still shrink it when needed.
-			budgets[0] = vk.submit_budget_init(policy, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK, QWEN4_PERFORMANCE_PREFILL_DISPATCH_WORK)
-			budgets[1] = vk.submit_budget_init(policy, vk.PERFORMANCE_PREFILL_WORK, vk.PERFORMANCE_PREFILL_WORK)
-		}
+		// High priority starts at the full chunk: ramping up from small chunks
+		// gave the first quarter of a 2K prompt only a few rows per expert.
+		// Observed submission times still shrink it when needed.
+		seed := ctx.low_priority ? QWEN4_PREFILL_WORK_LOW : QWEN4_PREFILL_WORK_HIGH
+		score_seed := vk.prefill_seed_work(ctx.low_priority)
+		budgets[0] = vk.submit_budget_init(policy, seed, QWEN4_PREFILL_WORK_HIGH)
+		budgets[1] = vk.submit_budget_init(policy, score_seed, vk.PREFILL_WORK_HIGH)
 	}
-	work := qwen4_vk_hybrid_prefill_work(cfg, pos + rows, score_rows, index_cost, qwen4_vk_hybrid_qsa_sliced(ctx.low_priority, score_rows))
-	return vk.submit_budget_rows(budgets[int(score_rows)], rows, int(ctx.caps.max_compute_workgroup_count[1]), work)
+	work := qwen4_vk_hybrid_prefill_work(cfg, pos + requested, score_rows, index_cost)
+	return vk.submit_budget_rows(budgets[int(score_rows)], requested, int(ctx.caps.max_compute_workgroup_count[1]), work)
 }
 
 // qwen4_vk_hybrid_forward_batch feeds `tokens` through the hybrid executor
@@ -7051,7 +7026,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		}
 		score_rows := all_logits != nil
 		budget := &batch.prefill_budgets[int(score_rows)]
-		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_BALANCED : QWEN4_QSA_SLICE_WORK_PERFORMANCE
+		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_LOW : QWEN4_QSA_SLICE_WORK_HIGH
 		if batch.qsa_slice_work == 0 {
 			batch.qsa_slice_work = qsa_seed
 		}
@@ -7135,7 +7110,6 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		}
 		work_per_row := qwen4_vk_hybrid_prefill_work(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,
-			qsa_sliced = qwen4_vk_hybrid_qsa_sliced(executor.ctx.low_priority, score_rows),
 		)
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
 		if executor.ctx.gpu_trace {

@@ -37,7 +37,7 @@ Batch_Result :: struct {
 }
 
 command_infer_batch :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "threads", "device", "profile", "draft", "draft-model", DRAFT_STEPS_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v"})
+	options := options_parse(args, []string{"file", "ctx", "threads", "device", "prio", "draft", "draft-model", DRAFT_STEPS_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v"})
 	defer options_destroy(&options)
 	path := model_path(&options)
 	request_path := option_string(&options, "file", "")
@@ -66,7 +66,7 @@ command_infer_batch :: proc(args: []string) {
 	started := time.tick_now()
 	cache_before: Maybe(u64)
 	session, opened := open_session(
-		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options),
+		path, requested_ctx, option_threads(&options), option_device(&options), option_prio(&options),
 		cache_before_load = &cache_before, ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options), draft_path = draft_path,
 	)
@@ -97,7 +97,7 @@ command_infer_batch :: proc(args: []string) {
 		architecture:     string,
 		ctx:              int,
 		device:           string,
-		profile:          string,
+		prio:             string,
 		threads:          int,
 		build_commit:     string,
 		build_flags:      string,
@@ -106,7 +106,7 @@ command_infer_batch :: proc(args: []string) {
 		page_cache_bytes: Maybe(u64),
 		load_seconds:     f64,
 	}{
-		name, architecture, session.ctx, session_device_name(session), session_profile_name(session),
+		name, architecture, session.ctx, session_device_name(session), session_prio_name(session),
 		session.cpu_threads, BUILD_COMMIT, BUILD_FLAGS, BUILD_GIT_DIRTY, drafts, cache_before, seconds_since(started),
 	})
 	free_all(context.temp_allocator)

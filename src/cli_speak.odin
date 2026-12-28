@@ -228,7 +228,7 @@ speak_options :: proc(args: []string) -> Options {
 			"threads",
 			"ctx",
 			"device",
-			"profile",
+			"prio",
 		},
 	)
 }
@@ -258,7 +258,7 @@ command_speak :: proc(args: []string) {
 	}
 	threads := option_threads(&options)
 	device := option_device(&options)
-	profile := option_profile(&options)
+	prio := option_prio(&options)
 	seed := u32(option_u64(&options, "seed", 42))
 	max_slots := option_int(&options, "max-tokens", SPEECH_MAX_FRAMES)
 	if max_slots <= 0 {
@@ -266,7 +266,7 @@ command_speak :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, threads, device, profile,
+		path, ctx, threads, device, prio,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
 	)

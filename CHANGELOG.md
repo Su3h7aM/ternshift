@@ -42,6 +42,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Inkling 2 plain decode on Vulkan writes each descriptor set one time, not at each dispatch. This removes host time between GPU submissions.
 - With a separate transfer queue, Qwen4 decode adjusts expert uploads to the time available.
 - With a separate transfer queue and a free CPU core, Qwen4 decode also loads experts that the last token used, before their layer needs them.
+- `--prio low|high` replaces `--profile balanced|performance`. It sets only who goes first when other programs want the machine: CPU, I/O and Vulkan queue priority, and the length of a GPU submission. `low` is the default, and `high` is the default of `bench` and `perplexity`. The memory margins, prefill chunk limits and expert cache are now the same for both, so `low` uses about 250 MiB more VRAM than `balanced` did. Qwen4 at `low` is about 24% faster in decode and 19% faster in prefill than at `balanced`. The key in the router file and in the output of `infer-batch` is `prio`.
 - The README is shorter and starts with a download and a first run.
 - The notes of a release on GitHub come from this file.
 
@@ -55,6 +56,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Removed
 
 - The options `--metrics`, `--metrics-json` and `--metrics-window`.
+- The option `--profile`. Use `--prio`.
 - The option `--prefetch-router-q8`. Qwen4 decode now loads experts before their layer automatically, and is faster.
 - The `--profile-vk` flag and its per-op GPU timing table.
 - The environment variable `TERNSHIFT_ENCODER_PROFILE`.

@@ -26,7 +26,7 @@ lfm3_audio_tts_greedy_codes_vk_match_cpu :: proc(t: ^testing.T) {
 		return
 	}
 	FRAMES :: 8
-	cpu_session, cpu_opened := open_session(path, 512, 8, .Cpu, .Performance, options = {mmproj_path = mmproj_path})
+	cpu_session, cpu_opened := open_session(path, 512, 8, .Cpu, .High, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, cpu_opened) {
 		return
 	}
@@ -69,7 +69,7 @@ lfm3_audio_tts_greedy_codes_vk_match_cpu :: proc(t: ^testing.T) {
 	}
 	defer model.lfm3a_gen_result_destroy(&cpu_result)
 
-	vk_session, vk_opened := open_session(path, 512, 8, .Vk, .Performance, options = {mmproj_path = mmproj_path})
+	vk_session, vk_opened := open_session(path, 512, 8, .Vk, .High, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, vk_opened) {
 		return
 	}
@@ -147,7 +147,7 @@ lfm3_audio_tts_wav_and_asr_roundtrip_device :: proc(t: ^testing.T, device: Devic
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, device, .Performance, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, device, .High, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, opened) {
 		return
 	}

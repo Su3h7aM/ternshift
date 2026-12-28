@@ -13,7 +13,7 @@ lfm3_q8_auto_draft_three :: proc(t: ^testing.T) {
 	if path == "" {
 		return
 	}
-	session, opened := open_session(path, 128, 8, .Auto, .Performance)
+	session, opened := open_session(path, 128, 8, .Auto, .High)
 	if !testing.expect(t, opened) {
 		return
 	}
@@ -133,7 +133,7 @@ plain_recovery_resumes_after_poisoned_decode :: proc(t: ^testing.T) {
 	if path == "" || ngram == "" {
 		return
 	}
-	session, opened := open_session(path, 16, 8, .Vk, .Performance, qwen4_slab_limit = 1, ngram_path = ngram)
+	session, opened := open_session(path, 16, 8, .Vk, .High, qwen4_slab_limit = 1, ngram_path = ngram)
 	if !testing.expect(t, opened) {
 		return
 	}

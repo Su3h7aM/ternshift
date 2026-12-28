@@ -29,5 +29,5 @@ options_vk_queue_defaults_to_compute_and_accepts_graphics :: proc(t: ^testing.T)
 	testing.expect(t, !command_accepts_vk_queue("inspect"))
 	testing.expect(t, vk_queue_argument_given([]string{"model.gguf", "--vk-queue", "graphics"}))
 	testing.expect(t, vk_queue_argument_given([]string{"--vk-queue=compute"}))
-	testing.expect(t, !vk_queue_argument_given([]string{"model.gguf", "--profile", "balanced"}))
+	testing.expect(t, !vk_queue_argument_given([]string{"model.gguf", "--prio", "low"}))
 }

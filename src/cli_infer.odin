@@ -170,7 +170,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "prio", NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -184,7 +184,7 @@ command_dump_logits :: proc(args: []string) {
 	}
 	threads := option_threads(&options)
 	device := option_device(&options)
-	exec_profile := option_profile(&options)
+	prio := option_prio(&options)
 
 	ids := parse_token_ids(token_text)
 	defer delete(ids)
@@ -193,7 +193,7 @@ command_dump_logits :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, len(ids), threads, device, exec_profile,
+		path, len(ids), threads, device, prio,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
 	)
@@ -252,7 +252,7 @@ run_options :: proc(args: []string) -> Options {
 			"threads",
 			"ctx",
 			"device",
-			"profile",
+			"prio",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			"slab-limit",
 			"mtp",
@@ -291,7 +291,7 @@ command_run :: proc(args: []string) {
 	threads := option_threads(&options)
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
 	device := option_device(&options)
-	exec_profile := option_profile(&options)
+	prio := option_prio(&options)
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
 	}
@@ -324,7 +324,7 @@ command_run :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, threads, device, exec_profile,
+		path, ctx, threads, device, prio,
 		qwen4_mtp = mtp_drafts > 0,
 		draft_path = draft_path,
 		qwen4_slab_limit = slab_limit,
@@ -744,7 +744,7 @@ greedy_on_device :: proc(session: ^Session, params: model.Sampler_Params) -> boo
 
 // Greedy_Chain is the multi-step greedy decode of an LFM3 Vulkan session: the
 // device objects of `model.LFM3_Vk_Chain` plus the chain depth the session's
-// execution profile allows per submission. A chain that failed to open stays
+// priority allows per submission. A chain that failed to open stays
 // not ready and the caller keeps the step-by-step path.
 Greedy_Chain :: struct {
 	chain: model.LFM3_Vk_Chain,
@@ -766,7 +766,7 @@ greedy_chain_open :: proc(chain: ^Greedy_Chain, session: ^Session) {
 		fmt.eprintfln("note: greedy chain unavailable (%s); decoding one step per submission", model.lfm3_vk_error_string(err))
 		return
 	}
-	chain.steps = model.lfm3_vk_chain_steps(session.exec_profile)
+	chain.steps = model.lfm3_vk_chain_steps(session.prio == .Low)
 	chain.ready = true
 }
 
@@ -919,7 +919,7 @@ mtp_acceptance_summary :: proc(stats: ^model.Qwen4_Vk_Spec_Stats, buffer_bytes: 
 
 // prefill_tokens feeds `tokens` through the model in batches of at most the
 // session's prefill chunk, so a long prompt never asks for more activation rows
-// than the engine was sized for and a balanced run never holds the GPU for more
+// than the engine was sized for and a low-priority run never holds the GPU for more
 // than a few milliseconds in one submission. Logits are only computed for the
 // final token.
 @(private)

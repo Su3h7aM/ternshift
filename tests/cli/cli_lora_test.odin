@@ -713,7 +713,7 @@ with_lora_server :: proc(
 	}
 	defer os.remove_all(fixture.path)
 	session, opened := open_session(
-		fixture.base, 128, 4, .Cpu, .Performance,
+		fixture.base, 128, 4, .Cpu, .High,
 		options = {lora_path = fixture.first},
 	)
 	if !testing.expect(t, opened) {
@@ -926,7 +926,7 @@ serve_lora_vk_swap_keeps_backend_and_rolls_back_gpu_failure :: proc(t: ^testing.
 	}
 	defer os.remove_all(fixture.path)
 	session, opened := open_session(
-		fixture.base, 128, 4, .Vk, .Performance,
+		fixture.base, 128, 4, .Vk, .High,
 		options = {lora_path = fixture.first},
 	)
 	if !testing.expect(t, opened) {

@@ -72,7 +72,7 @@ serve_systemone_over_http_on :: proc(t: ^testing.T, device: Device) {
 	if path == "" {
 		return
 	}
-	session, opened := open_session(path, 1024, 8, device, .Performance, options = {allow_decision = true})
+	session, opened := open_session(path, 1024, 8, device, .High, options = {allow_decision = true})
 	if !testing.expect(t, opened) {
 		return
 	}
@@ -186,7 +186,7 @@ serve_systemone_image_over_http_on :: proc(t: ^testing.T, device: Device) {
 	encoded, _ := base64.encode(photo, allocator = context.temp_allocator)
 	body := fmt.aprintf(`{{"state":null,"images":["data:image/jpeg;base64,%s"],%s}}`, encoded, D1_IMAGE_QUESTIONS)
 	session, opened := open_session(
-		path, 1024, 8, device, .Performance,
+		path, 1024, 8, device, .High,
 		options = {allow_decision = true, mmproj_path = mmproj_path},
 	)
 	if !testing.expect(t, opened) {
