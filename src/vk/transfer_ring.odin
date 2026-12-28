@@ -88,11 +88,13 @@ transfer_ring_slot :: proc(ring: ^Transfer_Ring, value: u64) -> u64 {
 	return value%u64(max(ring.slots, TRANSFER_RING_SLOTS))
 }
 
-transfer_ring_staging :: proc(ring: ^Transfer_Ring) -> rawptr {
-	if transfer_ring_available(ring) == 0 {
+// transfer_ring_staging returns the memory of the next submission, or of the
+// submission that is `ahead` after it. It is nil when that slot is not free.
+transfer_ring_staging :: proc(ring: ^Transfer_Ring, ahead := 0) -> rawptr {
+	if transfer_ring_available(ring) <= ahead {
 		return nil
 	}
-	slot := transfer_ring_slot(ring, ring.submitted)
+	slot := transfer_ring_slot(ring, ring.submitted+u64(ahead))
 	return mem.ptr_offset((^u8)(ring.staging.mapped), int(slot*ring.slot_bytes))
 }
 

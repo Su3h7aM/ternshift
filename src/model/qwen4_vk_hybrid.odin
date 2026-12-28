@@ -912,6 +912,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	transfer_capacity: int,
 	promotion_ring: vk.Transfer_Ring,
 	router_prefetch: Qwen4_Router_Prefetch,
+	lookahead: Qwen4_Lookahead,
 	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
 	pending_upload_count: int,
 	ff_capacity:       int,
@@ -1386,6 +1387,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
 			return err
 		}
+		qwen4_lookahead_destroy(executor)
 		if err := vk.transfer_ring_destroy(&executor.ctx, &executor.promotion_ring); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
@@ -6821,18 +6823,35 @@ qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sla
 		qwen4_vk_hybrid_finish_upload(executor, slab, err == .None)
 		return err
 	}
+	if !staged {
+		if err := qwen4_lookahead_drain(executor); err != .None {
+			qwen4_vk_hybrid_finish_upload(executor, slab, false)
+			return err
+		}
+		staging := vk.transfer_ring_staging(&executor.promotion_ring)
+		if staging == nil || qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None {
+			qwen4_vk_hybrid_finish_upload(executor, slab, false)
+			return .None
+		}
+	}
+	return qwen4_vk_hybrid_submit_promotion(executor, slab)
+}
+
+// qwen4_vk_hybrid_submit_promotion uploads the next ring slot, which holds the
+// weights of the expert in `slab`. It clears the slab if it cannot upload.
+@(private)
+qwen4_vk_hybrid_submit_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
+	occupant := executor.residency.slabs[slab]
 	submitted := false
 	defer if !submitted {
 		qwen4_vk_hybrid_finish_upload(executor, slab, false)
 	}
 	ring := &executor.promotion_ring
-	staging := vk.transfer_ring_staging(ring)
-	if staging == nil || slab >= len(executor.slabs) {
+	if vk.transfer_ring_available(ring) == 0 || slab >= len(executor.slabs) {
 		return .None
 	}
 	slab_data := &executor.slabs[slab]
-	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) ||
-	   (!staged && qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None) {
+	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
 		return .None
 	}
 	bytes := qwen4_layer_slab(executor, int(occupant.layer)).slab_stride
@@ -6873,6 +6892,7 @@ qwen4_vk_hybrid_poll_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> 
 }
 
 qwen4_vk_hybrid_drain_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	qwen4_lookahead_drain(executor) or_return
 	if err := vk.transfer_ring_wait(&executor.ctx, &executor.promotion_ring); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}

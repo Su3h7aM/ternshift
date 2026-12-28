@@ -1617,7 +1617,10 @@ qwen4_vk_decode_graph_account_residency :: proc(
 			executor.accesses[:top_k], executor.slab_indices[:top_k], layer_cap, executor.promote_hysteresis_margin,
 			.Decode, layer_fill_cap, prefetched_expert, late_prefetched_expert, moves,
 		)
-		if streamed {
+		qwen4_lookahead_record(executor, layer, ids)
+		if streamed || (moves != nil && moves.budget != nil) {
+			// An upload can complete after its layer ran, so the tables do
+			// not show which experts the CPU computed.
 			route_misses := cpu_count
 			if route_misses > top_k {
 				route_misses = top_k
@@ -1737,8 +1740,15 @@ qwen4_vk_decode_graph_run :: proc(
 		qwen4_prefetch_poll(executor) or_return
 	}
 	ring := &executor.promotion_ring
+	qwen4_lookahead_submit(executor) or_return
 	available := ring.timeline != 0 ? vk.transfer_ring_available(ring) : 1
+	if qwen4_lookahead_pending(&executor.lookahead) > 0 {
+		// The worker still writes to the next ring slot.
+		available = 0
+	}
 	moves := qwen4_move_begin(executor, &graph.moves)
+	lookahead_ns: f64
+	moves.bytes, lookahead_ns = qwen4_lookahead_spent(executor)
 	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:available], &moves)
 	staged := moves.budget != nil
 	experts_done := false
@@ -1771,7 +1781,7 @@ qwen4_vk_decode_graph_run :: proc(
 	qwen4_vk_decode_graph_wait(executor) or_return
 	if staged {
 		elapsed := time.tick_diff(stage_start, wait_start)-idle
-		qwen4_move_feedback(&graph.moves, moves.bytes, f64(elapsed), f64(idle+time.tick_since(wait_start)))
+		qwen4_move_feedback(&graph.moves, moves.bytes, f64(elapsed)+lookahead_ns, f64(idle+time.tick_since(wait_start)))
 	}
 	if executor.router_prefetch.matched {
 		qwen4_prefetch_commit(executor)
@@ -1797,9 +1807,14 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 	pos: int, compute_logits, argmax: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
+	lookahead := qwen4_lookahead_begin(executor, &graph.moves, pool == nil ? 1 : pool.num_threads)
+	placement := slice.from_ptr((^i32)(graph.residency.mapped), len(executor.residency.slab_for_expert))
 	for &slots, layer in graph.layers {
 		qwen4_vk_decode_graph_record_route(executor, layer, pos) or_return
 		qwen4_vk_decode_graph_record_experts(executor, layer) or_return
+		if lookahead != nil {
+			qwen4_lookahead_publish(executor, &graph.moves, placement, layer) or_return
+		}
 		if executor.router_prefetch.ticket != 0 && executor.router_prefetch.target == layer {
 			qwen4_prefetch_publish(executor) or_return
 		}
@@ -1810,6 +1825,9 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 		graph.pending = &slots.experts
 		graph.submitted += 1
 		executor.counters.expert_dispatches += u64(2*graph.resident_groups+5)
+		if lookahead != nil {
+			qwen4_lookahead_plan(executor, &graph.moves, placement, layer) or_return
+		}
 		if layer == len(graph.layers)-1 {
 			qwen4_vk_decode_graph_record_tail(executor, state.hidden, compute_logits, argmax) or_return
 		}

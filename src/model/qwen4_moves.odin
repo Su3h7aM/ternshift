@@ -12,7 +12,8 @@ QWEN4_MOVE_INITIAL_NS_PER_BYTE :: 0.2
 Qwen4_Move_Budget :: struct {
 	allowance_ns: f64,
 	ns_per_byte:  f64,
-	late:         int, // routes that missed an expert whose upload was not complete
+	late:         int, // uploads that were not complete before their layer
+	moved:        int, // uploads that started
 }
 
 @(private)
@@ -31,14 +32,14 @@ Qwen4_Moves :: struct {
 }
 
 // qwen4_move_feedback raises the budget slowly while time is free after the
-// staging, and halves it when an upload was late or no time was free. Without a
+// staging, and halves it when many uploads were late or no time was free. Without a
 // move, the cost estimate goes back to the initial value, so that one slow page
 // read cannot stop the moves permanently.
 @(private)
 qwen4_move_feedback :: proc(budget: ^Qwen4_Move_Budget, bytes: u64, elapsed_ns, slack_ns: f64) {
 	sample := bytes != 0 ? elapsed_ns/f64(bytes) : QWEN4_MOVE_INITIAL_NS_PER_BYTE
 	budget.ns_per_byte += (sample-budget.ns_per_byte)/8
-	if budget.late > 0 || (bytes != 0 && slack_ns < elapsed_ns/16) {
+	if budget.late*8 > budget.moved || (bytes != 0 && slack_ns < elapsed_ns/16) {
 		budget.allowance_ns *= 0.5
 	} else if slack_ns > elapsed_ns/4 {
 		budget.allowance_ns = min(budget.allowance_ns+slack_ns/8, elapsed_ns+slack_ns)
@@ -48,6 +49,7 @@ qwen4_move_feedback :: proc(budget: ^Qwen4_Move_Budget, bytes: u64, elapsed_ns, 
 	tracy.plot("qwen4.move_slack_ns", slack_ns)
 	tracy.plot("qwen4.move_stage_ns", elapsed_ns)
 	budget.late = 0
+	budget.moved = 0
 }
 
 @(private)
@@ -119,6 +121,7 @@ qwen4_move_admit :: proc(
 			promotions[count] = slab
 			count += 1
 			moves.bytes += bytes
+			budget.moved += 1
 		}
 	}
 	return

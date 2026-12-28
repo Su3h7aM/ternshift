@@ -472,14 +472,17 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 			estimate^ = estimate^ > 0 ? estimate^+(sample-estimate^)/8 : sample
 		}
 	}
+	qwen4_lookahead_drain(executor) or_return
 	for token in 0 ..< accepted {
 		step := executor.decode_tokens-u64(accepted-token)
 		moves := qwen4_move_begin(executor, &graph.moves)
-		miss_ns: f64
+		miss_ns, lookahead_ns: f64
+		moves.bytes, lookahead_ns = qwen4_lookahead_spent(executor)
 		for offset in 0 ..< len(graph.layers) {
 			layer := int((step+u64(offset))%u64(len(graph.layers)))
 			result := qwen4_vk_verify_graph_readback(graph, layer)
 			experts := result[ids_start+token*top_k:][:top_k]
+			qwen4_lookahead_record(executor, layer, experts)
 			for expert in experts {
 				index := layer*manager.expert_count+int(expert)
 				if old_slabs[index] >= 0 {
@@ -528,7 +531,7 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 			// No GPU work overlaps this staging, so it can use only a part of
 			// the CPU time that the misses of the token cost.
 			elapsed := f64(time.tick_since(start))
-			qwen4_move_feedback(&graph.moves, moves.bytes, elapsed, max(0.0, miss_ns/4-elapsed))
+			qwen4_move_feedback(&graph.moves, moves.bytes, elapsed+lookahead_ns, max(0.0, miss_ns/4-elapsed))
 		}
 	}
 	return .None
@@ -587,7 +590,12 @@ qwen4_vk_verify_graph_run :: proc(
 	}
 	qwen4_vk_verify_graph_record_route(executor, 0, pos, tokens, snap, &combine) or_return
 	qwen4_vk_verify_graph_record_experts(executor, 0, tokens) or_return
+	lookahead := qwen4_lookahead_begin(executor, &graph.moves, pool == nil ? 1 : pool.num_threads)
+	placement := slice.from_ptr((^i32)(graph.residency.mapped), len(executor.residency.slab_for_expert))
 	for &slots, layer in graph.layers {
+		if lookahead != nil {
+			qwen4_lookahead_publish(executor, &graph.moves, placement, layer) or_return
+		}
 		graph.ready_value += 1
 		if submit_err := vk.cmd_submit_reuse(ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -595,6 +603,9 @@ qwen4_vk_verify_graph_run :: proc(
 		graph.pending = &slots.experts
 		graph.submitted += 1
 		executor.counters.expert_dispatches += u64(2*len(graph.groups))
+		if lookahead != nil {
+			qwen4_lookahead_plan(executor, &graph.moves, placement, layer) or_return
+		}
 		next := layer+1
 		if next < len(graph.layers) {
 			qwen4_vk_verify_graph_record_route(executor, next, pos, tokens, snap, &combine) or_return

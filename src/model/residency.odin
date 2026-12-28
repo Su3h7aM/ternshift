@@ -1206,6 +1206,7 @@ residency_decode_victim :: proc(
 	selected: []u32,
 	cold_only := false,
 	move_ns := 0.0,
+	busy := [2]int{-1, -1},
 ) -> int {
 	floor := residency_decode_floor(manager)
 	can_grow := manager.decode_layers[layer].protected_slabs < floor ||
@@ -1227,6 +1228,9 @@ residency_decode_victim :: proc(
 			continue
 		}
 		victim_layer := int(slab.layer)
+		if victim_layer == busy[0] || victim_layer == busy[1] {
+			continue
+		}
 		stat_index := victim_layer*manager.expert_count+int(slab.expert)
 		if cold_only {
 			stat := manager.access[stat_index]
