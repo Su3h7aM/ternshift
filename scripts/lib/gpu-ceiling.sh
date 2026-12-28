@@ -55,7 +55,7 @@ limit_ns=$(limit_of "${TERNSHIFT_GPU_CEILING_MS-100}") || {
 	echo "gpu-ceiling: TERNSHIFT_GPU_CEILING_MS must be a positive number of milliseconds with at most 6 decimals" >&2
 	exit 2
 }
-scripts/build >/dev/null
+scripts/build --release >/dev/null
 report=$(mktemp)
 trap 'rm -f -- "$report"' EXIT
 failed=0 measured=0

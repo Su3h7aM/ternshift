@@ -27,6 +27,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Fixed
 
 - After a timestamp read reports that the GPU device is lost, the engine submits no more GPU work.
+- `mise run test --models` measures the GPU submissions of a new release build, not of an old one.
 
 ### Removed
 
