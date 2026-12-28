@@ -508,8 +508,8 @@ bench_report_submissions :: proc(session: ^Session) {
 		layer = fmt.tprint(index)
 	}
 	fmt.eprintfln(
-		"gpu submissions: max_ms=%.3f samples=%d unsampled=%d label=%s phase=%s layer=%s",
-		f64(report.longest.ns)/1e6, report.samples, report.unsampled,
+		"gpu submissions: max_ms=%.3f max_ns=%d samples=%d unsampled=%d label=%s phase=%s layer=%s",
+		f64(report.longest.ns)/1e6, report.longest.ns, report.samples, report.unsampled,
 		report.longest.label != "" ? report.longest.label : "-", vk.submission_phase_label(report.longest.phase), layer,
 	)
 }

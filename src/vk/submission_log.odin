@@ -2,8 +2,9 @@ package vk
 
 import "vendor:vulkan"
 
-// Query of the last timestamp. RADV on GFX8 gives zero for the last timestamp of
-// a transfer queue when the two results are less than 32 bytes apart.
+// Query of the last timestamp on a transfer queue. RADV on GFX8 gives zero for
+// it when the two results are less than 32 bytes apart. On the compute queue the
+// two queries are adjacent, thus one call reads them.
 @(private)
 SUBMISSION_LAST_QUERY :: 4
 
@@ -20,11 +21,19 @@ Submission_Slot :: struct {
 	pending:    bool,
 	// Submitted after the last query reset.
 	dirty:      bool,
-	sampled:    bool,
-	ticks:      [2]u64,
 	// First command buffer of the same `SubmitInfo`, and the number of that batch.
 	lead:       vulkan.CommandBuffer,
 	batch:      u64,
+}
+
+// Submission_Batch keeps the start of a batch until all its members are settled.
+// The caller can release or submit the first buffer again before that.
+@(private)
+Submission_Batch :: struct {
+	start:   u64,
+	started: bool,
+	// Members with timestamps that are not settled.
+	members: int,
 }
 
 // Submission_Log is in the context that owns the queue. Every command buffer
@@ -33,6 +42,7 @@ Submission_Log :: struct {
 	slots:       map[vulkan.CommandBuffer]Submission_Slot,
 	spare:       [dynamic]Timestamp_Queries,
 	batches:     u64,
+	open:        map[u64]Submission_Batch,
 	submissions: u64,
 	samples:     u64,
 	longest:     Submission_Peak,
@@ -63,6 +73,9 @@ submission_sample_begin :: proc(
 	transfer := false,
 ) {
 	valid_bits := transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits
+	if submission_status(ctx) != .None {
+		return
+	}
 	// A transfer-only queue cannot record `CmdResetQueryPool`.
 	if valid_bits == 0 || (transfer ? !host_query_reset_enabled(ctx) : !ctx.caps.timestamp_supported) {
 		submission_sample_release(ctx, buffer)
@@ -73,6 +86,9 @@ submission_sample_begin :: proc(
 	if found {
 		submission_slot_settle(ctx, log, slot)
 		submission_slot_clean(ctx, slot)
+		if submission_status(ctx) != .None {
+			return
+		}
 	} else {
 		queries, spare := pop_safe(&log.spare)
 		if !spare {
@@ -83,13 +99,14 @@ submission_sample_begin :: proc(
 				return
 			}
 		}
-		log.slots[buffer] = {sample = {queries = queries, last_query = SUBMISSION_LAST_QUERY}}
+		log.slots[buffer] = {sample = {queries = queries}}
 		slot = &log.slots[buffer]
 	}
 	slot.valid_bits = valid_bits
 	slot.label = label != "" ? label : submission_phase_label(phase)
 	slot.phase = phase
 	slot.layer = layer
+	slot.sample.last_query = transfer ? SUBMISSION_LAST_QUERY : 1
 	slot.sample.queries.host_reset = host_query_reset_enabled(ctx)
 	command := Command{ctx = ctx, buffer = buffer}
 	cmd_begin_submission_sample(&command, &slot.sample)
@@ -98,7 +115,7 @@ submission_sample_begin :: proc(
 // submission_sample_end writes the last timestamp. Call it immediately before
 // `EndCommandBuffer`, with no open conditional block.
 submission_sample_end :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
-	if slot, found := &submission_owner(ctx).submission_log.slots[buffer]; found {
+	if slot, found := &submission_owner(ctx).submission_log.slots[buffer]; found && submission_status(ctx) == .None {
 		command := Command{ctx = ctx, buffer = buffer}
 		cmd_end_submission_sample(&command, &slot.sample)
 	}
@@ -155,6 +172,7 @@ submission_log_destroy :: proc(ctx: ^Compute_Context) {
 	}
 	delete(log.slots)
 	delete(log.spare)
+	delete(log.open)
 	log^ = {}
 }
 
@@ -178,23 +196,27 @@ submission_log_submitted :: proc(ctx: ^Compute_Context, infos: []vulkan.SubmitIn
 	log := &submission_owner(ctx).submission_log
 	for info in infos {
 		log.batches += 1
+		batch: Submission_Batch
 		for buffer in info.pCommandBuffers[:info.commandBufferCount] {
 			log.submissions += 1
 			if slot, found := &log.slots[buffer]; found {
 				slot.pending = true
 				slot.dirty = true
-				slot.sampled = false
 				slot.sample.queries.host_reset = false
 				slot.lead = info.pCommandBuffers[0]
 				slot.batch = log.batches
+				batch.members += 1
 			}
+		}
+		if batch.members > 1 {
+			log.open[log.batches] = batch
 		}
 	}
 }
 
 @(private)
 submission_slot_clean :: proc(ctx: ^Compute_Context, slot: ^Submission_Slot) {
-	if slot.dirty && host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) {
+	if slot.dirty && host_query_reset_enabled(ctx) && submission_status(ctx) == .None {
 		vulkan.ResetQueryPool(ctx.device, slot.sample.queries.pool, 0, slot.sample.queries.count)
 		slot.dirty = false
 	}
@@ -204,22 +226,39 @@ submission_slot_clean :: proc(ctx: ^Compute_Context, slot: ^Submission_Slot) {
 // duration of a buffer starts at the first buffer of its batch.
 @(private)
 submission_slot_settle :: proc(ctx: ^Compute_Context, log: ^Submission_Log, slot: ^Submission_Slot, reset := true) {
-	if !slot.pending || submission_wait_failed(ctx) {
+	if !slot.pending || submission_status(ctx) != .None {
 		return
 	}
 	ticks, ok := collect_submission_sample(ctx, &slot.sample, slot.valid_bits, reset)
 	slot.pending = !ok && !reset
 	slot.dirty = !slot.sample.queries.host_reset
-	if !ok || tick_delta(ticks[0], ticks[1], slot.valid_bits) < 0 {
+	if slot.pending {
 		return
 	}
-	slot.ticks = ticks
-	slot.sampled = true
+	batch, batched := &log.open[slot.batch]
+	defer if batched {
+		batch.members -= 1
+		if batch.members == 0 {
+			delete_key(&log.open, slot.batch)
+		}
+	}
+	// Two zeros are timestamps that the driver did not write.
+	if !ok || ticks == {} || tick_delta(ticks[0], ticks[1], slot.valid_bits) < 0 {
+		return
+	}
 	start := ticks[0]
-	if lead, found := &log.slots[slot.lead]; found && lead != slot && lead.batch == slot.batch {
-		submission_slot_settle(ctx, log, lead, reset)
-		if lead.sampled && tick_delta(lead.ticks[0], start, slot.valid_bits) > 0 {
-			start = lead.ticks[0]
+	if batched {
+		lead, found := &log.slots[slot.lead]
+		if found && lead == slot {
+			batch.start, batch.started = start, true
+		} else {
+			// This slot is still a member, thus `batch` stays valid.
+			if found && lead.batch == slot.batch {
+				submission_slot_settle(ctx, log, lead, reset)
+			}
+			if batch.started && tick_delta(batch.start, start, slot.valid_bits) > 0 {
+				start = batch.start
+			}
 		}
 	}
 	ns := ticks_to_ns(ctx, u64(tick_delta(start, ticks[1], slot.valid_bits)))

@@ -170,9 +170,6 @@ lfm3_vk_decision_run :: proc(
 		ended += 1
 	}
 	if record_failed != .None {
-		for buffer in submitted[:ended] {
-			vk.gpu_trace_discard(&ex.ctx, buffer)
-		}
 		ex.submission_failed = true
 		return nil, record_failed
 	}

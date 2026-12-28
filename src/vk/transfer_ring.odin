@@ -128,7 +128,6 @@ transfer_ring_submit :: proc(
 	submission_sample_end(ctx, command^)
 	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
-		gpu_trace_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	value := ring.submitted+1
@@ -146,7 +145,6 @@ transfer_ring_submit :: proc(
 		pSignalSemaphores = &ring.timeline,
 	}
 	if result := queue_submit_raw(ctx, ring.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
-		gpu_trace_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	ring.tags[slot] = tag
@@ -206,12 +204,9 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 	if submission_wait_failed(ctx) {
 		return submission_owner(ctx).wait_error
 	}
-	for value in ring.retired ..< ring.submitted {
-		command := ring.commands[value%TRANSFER_RING_SLOTS]
-		if ctx.device_lost {
-			gpu_trace_discard(ctx, command)
-		} else {
-			gpu_trace_retire(ctx, command)
+	if !ctx.device_lost {
+		for value in ring.retired ..< ring.submitted {
+			gpu_trace_retire(ctx, ring.commands[value%TRANSFER_RING_SLOTS])
 		}
 	}
 	if ctx.transfer_acquire.semaphore == ring.timeline {
@@ -421,7 +416,6 @@ transfer_stream_submit :: proc(
 	submission_sample_end(ctx, command^)
 	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
-		gpu_trace_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	signal_val := stream.submitted + 1
@@ -446,7 +440,6 @@ transfer_stream_submit :: proc(
 		pSignalSemaphores = &stream.transfer_timeline,
 	}
 	if result := queue_submit_raw(ctx, stream.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
-		gpu_trace_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	stream.submitted = signal_val
@@ -500,10 +493,6 @@ transfer_stream_destroy :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream)
 	}
 	if !ctx.device_lost {
 		transfer_stream_retire(ctx, stream, stream.submitted)
-	} else {
-		for command in stream.commands[:stream.slot_count] {
-			gpu_trace_discard(ctx, command)
-		}
 	}
 	for command in stream.commands[:stream.slot_count] {
 		submission_sample_release(ctx, command)

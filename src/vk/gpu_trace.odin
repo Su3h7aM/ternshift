@@ -45,12 +45,6 @@ gpu_trace_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
 	}
 }
 
-// gpu_trace_discard tells that the caller will not wait for a result of
-// `buffer`. It releases nothing: a cached buffer can be submitted later.
-@(disabled = !tracy.ENABLED)
-gpu_trace_discard :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
-}
-
 // gpu_trace_release tells that the caller frees `buffer`.
 @(private, disabled = !tracy.ENABLED)
 gpu_trace_release :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {

@@ -18,5 +18,6 @@ jobs:
       - run: scripts/ab --self-test
       - run: scripts/eval --self-test
       - run: scripts/version --self-test
+      - run: scripts/lib/gpu-ceiling.sh --self-test
       # Packages that need no GPU.
       - run: mise run test --no-gpu-check chat cpu decision gguf http mmproj quant shokado sse tensor tokenizer

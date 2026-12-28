@@ -328,7 +328,6 @@ copy_buffer_range :: proc(
 	submission_sample_begin(ctx, command, ctx.has_dedicated_transfer ? .SDMA : .Dense, label = "one-shot-copy", transfer = ctx.has_dedicated_transfer)
 	defer submission_sample_release(ctx, command)
 	gpu_trace_begin(ctx, command, queue, ctx.has_dedicated_transfer ? .SDMA : .Dense)
-	defer gpu_trace_discard(ctx, command)
 
 	before := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,

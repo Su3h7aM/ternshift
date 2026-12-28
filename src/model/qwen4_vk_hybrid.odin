@@ -2807,7 +2807,6 @@ qwen4_vk_hybrid_moe_drain :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 			return
 		}
 		experts_slot.in_flight = false
-		vk.gpu_trace_discard(&executor.ctx, experts_slot.buffer)
 	}
 	qwen4_vk_hybrid_finish_pending_uploads(executor, false)
 }
@@ -9048,7 +9047,6 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	ctx.last_result = result
 	command.active = false
 	if result != .SUCCESS {
-		vk.gpu_trace_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
 	submitted := command.buffer
@@ -9060,7 +9058,6 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	result = vk.queue_submit(ctx, ctx.queue, &submit_info, 0)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		vk.gpu_trace_discard(ctx, command.buffer)
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			vk.log_submission_failure(ctx, result, vk.submission_phase_label(slot.phase), slot.layer, slot.phase)
 		}

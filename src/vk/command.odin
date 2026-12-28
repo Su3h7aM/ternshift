@@ -430,7 +430,6 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 	ctx := command.ctx
 	if err := submission_status(ctx); err != .None {
 		command.active = false
-		gpu_trace_discard(ctx, command.buffer)
 		return err
 	}
 	submission_sample_end(ctx, command.buffer)
@@ -439,7 +438,6 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 	ctx.last_result = result
 	command.active = false
 	defer submission_sample_release(ctx, command.buffer)
-	defer gpu_trace_discard(ctx, command.buffer)
 	if result != .SUCCESS {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &command.buffer)
 		return .Command_Record_Failed
@@ -464,7 +462,6 @@ cmd_cancel :: proc(command: ^Command) {
 	if command == nil || !command.active {
 		return
 	}
-	gpu_trace_discard(command.ctx, command.buffer)
 	submission_sample_release(command.ctx, command.buffer)
 	vulkan.FreeCommandBuffers(
 		command.ctx.device,
@@ -682,7 +679,6 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 	ctx.last_result = result
 	command.active = false
 	if result != .SUCCESS {
-		gpu_trace_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
 	resources.trace_dispatches = command.trace_dispatches
@@ -712,18 +708,10 @@ cmd_submit_reuse :: proc(
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
-		gpu_trace_discard(ctx, resources.buffer)
-		if lead != nil {
-			gpu_trace_discard(ctx, lead.buffer)
-		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
-		gpu_trace_discard(ctx, resources.buffer)
-		if lead != nil {
-			gpu_trace_discard(ctx, lead.buffer)
-		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -752,10 +740,6 @@ cmd_submit_reuse :: proc(
 	result = queue_submit_batch(ctx, ctx.queue, submissions[:count], resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		gpu_trace_discard(ctx, resources.buffer)
-		if lead != nil {
-			gpu_trace_discard(ctx, lead.buffer)
-		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -803,16 +787,10 @@ cmd_submit_reuse_chain :: proc(
 		}
 	}
 	if err := submission_status(ctx); err != .None {
-		for buffer in buffers {
-			gpu_trace_discard(ctx, buffer)
-		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &last.fence)
 	if result != .SUCCESS {
-		for buffer in buffers {
-			gpu_trace_discard(ctx, buffer)
-		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
 		}
@@ -824,9 +802,6 @@ cmd_submit_reuse_chain :: proc(
 	result = queue_submit_batch(ctx, ctx.queue, submission[:], last.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		for buffer in buffers {
-			gpu_trace_discard(ctx, buffer)
-		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
 		}
@@ -969,12 +944,10 @@ cmd_submit_reuse_sync :: proc(
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
-		gpu_trace_discard(ctx, resources.buffer)
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
-		gpu_trace_discard(ctx, resources.buffer)
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -1007,7 +980,6 @@ cmd_submit_reuse_sync :: proc(
 	result = queue_submit_batch(ctx, ctx.queue, infos[:], resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		gpu_trace_discard(ctx, resources.buffer)
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -1126,7 +1098,6 @@ cmd_abandon_reuse :: proc(command: ^Command) {
 	if command == nil || !command.active {
 		return
 	}
-	gpu_trace_discard(command.ctx, command.buffer)
 	cmd_close_conditional(command)
 	vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
@@ -1202,7 +1173,10 @@ collect_submission_sample :: proc(
 			ctx.device, sample.queries.pool, last, 1, size_of(u64), &ticks[1], size_of(u64), {._64},
 		)
 	}
-	if reset && host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) && sample.queries.pool != 0 {
+	if result == .ERROR_DEVICE_LOST {
+		submission_error(ctx, result)
+	}
+	if reset && host_query_reset_enabled(ctx) && submission_status(ctx) == .None && sample.queries.pool != 0 {
 		vulkan.ResetQueryPool(ctx.device, sample.queries.pool, 0, sample.queries.count)
 		sample.queries.host_reset = true
 	}
@@ -1238,6 +1212,9 @@ create_timestamp_queries :: proc(
 	}
 	result := vulkan.CreateQueryPool(ctx.device, &pool_info, nil, &queries.pool)
 	ctx.last_result = result
+	if result == .ERROR_DEVICE_LOST {
+		return {}, submission_error(ctx, result)
+	}
 	if result != .SUCCESS {
 		return {}, .Query_Pool_Create_Failed
 	}
@@ -1303,6 +1280,9 @@ read_timestamp :: proc(
 		{._64},
 	)
 	ctx.last_result = result
+	if result == .ERROR_DEVICE_LOST {
+		return 0, submission_error(ctx, result)
+	}
 	if result != .SUCCESS {
 		return 0, .Query_Read_Failed
 	}
@@ -1351,6 +1331,9 @@ ticks_to_ns :: proc(ctx: ^Compute_Context, ticks: u64) -> u64 {
 	return u64(f64(ticks) * f64(ctx.timestamp_period_ns))
 }
 
+// submission_error records a failed result on the context that owns the queue. A
+// device loss stays there: `submission_status` then refuses all later work.
+// Every call that can return ERROR_DEVICE_LOST reports it here.
 @(private)
 submission_error :: proc(ctx: ^Compute_Context, result: vulkan.Result) -> Vk_Error {
 	owner := submission_owner(ctx)
@@ -1861,20 +1844,28 @@ queue_submit_raw :: proc(
 	infos: []vulkan.SubmitInfo,
 	fence: vulkan.Fence,
 ) -> vulkan.Result {
-	status := submission_status(ctx)
-	if status == .Device_Lost {
-		return .ERROR_DEVICE_LOST
-	}
-	if status == .Submit_Timed_Out {
-		return .TIMEOUT
-	}
-	if status != .None {
+	refused :: proc(ctx: ^Compute_Context) -> vulkan.Result {
+		#partial switch submission_status(ctx) {
+		case .None:
+			return .SUCCESS
+		case .Device_Lost:
+			return .ERROR_DEVICE_LOST
+		case .Submit_Timed_Out:
+			return .TIMEOUT
+		}
 		return .ERROR_UNKNOWN
+	}
+	if result := refused(ctx); result != .SUCCESS {
+		return result
 	}
 	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && fence != 0
 	started := guard_active ? time.tick_now() : time.Tick{}
 	submission_log_prepare(ctx, infos)
 	gpu_trace_prepare(ctx, infos)
+	// The reads of the earlier timestamps can find a lost device.
+	if result := refused(ctx); result != .SUCCESS {
+		return result
+	}
 	zone := tracy.zone("gpu.submit")
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if result == .ERROR_DEVICE_LOST {

@@ -2388,7 +2388,6 @@ mtp_submit_hybrid_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, poo
 	}
 	if routed_err := qwen4_mtp_vk_host_routed(state, pool, cpu_experts); routed_err != .None {
 		// The ended buffer is never submitted; the next `cmd_begin_reuse` resets it.
-		vk.gpu_trace_discard(&state.ctx, state.submit_post.buffer)
 		return routed_err
 	}
 	// Host writes to `cpu_partial` and `gate_scalar` happen before this submit,

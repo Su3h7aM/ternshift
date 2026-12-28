@@ -1227,14 +1227,12 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		}
 		for &buffer in ex.command_buffers {
 			if buffer != nil {
-				vk.gpu_trace_discard(&ex.ctx, buffer)
 				vk.submission_sample_release(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
 		for &buffer in ex.pass_buffers {
 			if buffer != nil {
-				vk.gpu_trace_discard(&ex.ctx, buffer)
 				vk.submission_sample_release(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
@@ -2816,7 +2814,6 @@ lfm3_vk_discard_recording :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
-	vk.gpu_trace_discard(&ex.ctx, abandoned)
 	ex.recording_slot = -1
 	return .None
 }

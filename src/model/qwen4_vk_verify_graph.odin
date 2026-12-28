@@ -548,13 +548,6 @@ qwen4_vk_verify_graph_run :: proc(
 		width = u32(cfg.embedding_length), tokens = u32(tokens), top_k = u32(top_k), has_cpu_partial = 1,
 	}
 	defer if err != .None {
-		for &slots in graph.layers[graph.submitted:] {
-			vk.gpu_trace_discard(ctx, slots.route.buffer)
-			vk.gpu_trace_discard(ctx, slots.experts.buffer)
-		}
-		if graph.pending != &graph.tail {
-			vk.gpu_trace_discard(ctx, graph.tail.buffer)
-		}
 		if graph.pending != nil {
 			executor.trunk_bind.poisoned = true
 			qwen4_vk_verify_graph_wait(executor)

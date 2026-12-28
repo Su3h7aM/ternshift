@@ -95,6 +95,10 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	if !os.exists(capture) || !os.exists(report) || !os.exists(root + "build/tracy/libTracyClient.a") {
 		return
 	}
+	// A forbidden write must not get to the device.
+	if !gpu_trace_is_safe(t) {
+		return
+	}
 	dir, dir_err := os.make_directory_temp("", "ternshift-gpu-trace-*", context.temp_allocator)
 	if !testing.expect(t, dir_err == nil) {
 		return

@@ -343,6 +343,7 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	}
 	ctx.submission_log.slots = make(map[vulkan.CommandBuffer]Submission_Slot)
 	ctx.submission_log.spare = make([dynamic]Timestamp_Queries)
+	ctx.submission_log.open = make(map[u64]Submission_Batch)
 	if err := create_pools(ctx); err != .None {
 		vk_destroy(ctx)
 		return err

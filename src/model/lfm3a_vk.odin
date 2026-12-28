@@ -1443,7 +1443,6 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	}
 	abort_slice :: proc(ex: ^LFM3A_Vk_Engine) {
 		if ex.command.active {
-			vk.gpu_trace_discard(ex.ctx, ex.command.buffer)
 			_ = vulkan.ResetCommandBuffer(ex.command.buffer, {})
 			ex.command.active = false
 		}
@@ -1551,9 +1550,6 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 		ended += 1
 	}
 	if record_failed != .None {
-		for buffer in submitted[:ended] {
-			vk.gpu_trace_discard(ex.ctx, buffer)
-		}
 		return record_failed
 	}
 	if serr := vk.cmd_submit_chain_wait(ex.ctx, submitted[:ended], &ex.codec_chain_fence, "lfm3a codec"); serr != .None {

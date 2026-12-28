@@ -1187,7 +1187,6 @@ vision_vk_chain_end :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Erro
 @(private)
 vision_vk_chain_abort :: proc(v: ^Vision_Vk, command: ^vk.Command) {
 	if command.active {
-		vk.gpu_trace_discard(v.ctx, command.buffer)
 		_ = vulkan.ResetCommandBuffer(command.buffer, {})
 		command.active = false
 	}
@@ -1330,9 +1329,6 @@ vision_vk_encode :: proc(
 	}
 
 	if rec_err != .None {
-		for buffer in submitted[:ended] {
-			vk.gpu_trace_discard(v.ctx, buffer)
-		}
 		err = rec_err
 		return
 	}
