@@ -1,0 +1,66 @@
+# Experiments with no gain
+
+Optimizations that we measured and did not keep. Search this file for the kernel, file or technique before you start: `grep -i -A4 'gemm' EXPERIMENTS.md`. Do not read all of it.
+
+An entry is not a prohibition. Try again when `Retry if` is true or when your idea is different, and say what is different.
+
+Rules: one entry for each idea, at most four lines, with the newest first in its area. Update an entry when you try the idea again; do not add a second one. Delete it when the idea becomes a gain or its code is gone. Results are for an RX 580 (RADV) unless the entry says otherwise. A gain goes in the commit message, not here. Put all the entries of one thread in one commit, at its end.
+
+## Qwen4 decode
+
+### Release experts that are not used, to free VRAM (`qwen4_vram.odin`)
+- 2026-12, 3 runs for each fixed size, prose / code tok/s: 2600 experts 39.2 / 41.2, 2288 (-370 MiB) 38.0 / 40.4, 1859 36.8 / 39.1. RAM: the engine owns only 390 MiB; the kernel can take back the file pages.
+- Why: each expert that leaves VRAM gives more CPU misses. A policy that adapts was not built.
+- Retry if: a CPU miss costs less, or a user accepts 2% to 3% less speed for the memory.
+
+### Predict the next layer with a Q8 copy of its router on the CPU (`--prefetch-router-q8`, removed)
+- 2026-12, 1 run, prose / code: 35.2 / 35.1 tok/s, against 40.9 / 42.9 with the experts of the last token.
+- Why: it kept the limit of one move for each token. Its prediction with the adaptive moves was not measured.
+- Retry if: the misses that remain are experts that the last token did not use.
+
+### Other forms of the fused HC pre-mix (`hc_premix_down.bento`, `hc_premix_up.bento`)
+- 2026-12, trace, q8_0, down pass; the form in use needs 19.8 us. Three passes with the columns split across four waves 23.8 us; four streams in one wave 27 to 33 us; input row read by each wave 22.8 us. Merge shared by four waves in `up`: no gain.
+- Why: each wave read the residual, norm and input again, and long unrolled code costs instruction fetch.
+- Retry if: a model uses bf16 for most of these weights (four streams in one wave: 32 against 43 us).
+
+### Queue the next layer ahead, one layer, predicated (`qwen4_vk_decode_graph.odin`)
+- 2026-12, estimate from a trace, not built: -0.7% to -3.6% with 46% of the layers free of expert misses, +3% with 99%.
+- Why: the next submission is already queued in 97% of the layers with no miss, but the compute queue still needs 42 to 55 us between two submissions (12 us on the graphics queue, microbenchmark).
+- Retry if: 95% or more of the layers have no miss, or that 55 us has a fix.
+
+### Queue three layers ahead, predicated (`TERNSHIFT_QWEN4_DECODE_PREDICATED`)
+- 37.7 to 28.7 tok/s. Why: each miss skips the queued layers and submits them again, about 1.2 ms.
+- Retry if: a token has almost no miss.
+
+### Record the next layer before the wait, with or without an early route event
+- 2026-12, 3 pairs: early record 34.18 to 33.85 tok/s; with a GPU-set event and a host poll 33.85 to 33.38 tok/s.
+- Why: the host record is only 4 to 7 us of a gap of 79 us (no miss) or 155 us (miss).
+- Retry if: the host record becomes a large part of the gap.
+
+### One pipeline for each phase of `attn_qsa`, to remove its register spills
+- 2026-12, 4 pairs, plain: pp512 37.5 to 35.9 tok/s, pp4096 29.0 to 28.6 (noise). KV partition 75.9 to 69.9 us, about 0.08 ms for each token.
+- Why: 9 spilled SGPRs cost little. The spills of `gdn_verify` cost nothing: `--mtp 2` runs `gdn_prefill` and never dispatched it.
+- Retry if: attention becomes a large part of the token, or a change needs a spill-free `gdn_verify`.
+
+### Graphics queue family as the default (`--vk-queue graphics`)
+- 2026-12, 3 pairs: Inkling2 21.0 to 22.5 tok/s (+7%), LFM3 equal, Qwen4 36.8 to 33.9 and `--mtp 2` 45.2 to 43.8 (noisy). The default stays compute.
+- Why: the gap between two submissions falls from 42 to 12 us, but Qwen4 does not gain; the reason is not known.
+- Retry if: the reason is found, or the default can depend on the model.
+
+## Inkling2 decode
+
+### Record the next chain while the GPU runs the present one (`inkling2_vk_moe.odin`, `ink_vk_decode_layers`)
+- 2026-12, with cached descriptor sets: secondary buffers for each visit, 8 runs, 21.50 to 21.45 tok/s; primary buffers, 3 runs, 22.23 to 21.67.
+- Why: primary buffers raised the GPU wait in a trace from 3.8 to 8.9 ms for each token. Secondary buffers: not traced, and they had no Tracy GPU zones.
+- Retry if: the position leaves the push constants and recorded visits are used again for the next token.
+
+## Prefill, `gemm`
+
+### Multiply only the live rows of a small row tile (`gemm_core.bento`, `accumulate`)
+- 2026-12, 3 runs, Qwen4: pp512 equal, pp2048 400 to 391 tok/s.
+- Why, not traced: the 4-row and the 256-row dispatch of the HC mixer run at the same time, so the longer one sets the time.
+- Retry if: a small dispatch runs alone.
+
+### Token tile of 32 or 16 for dispatches with fewer workgroups than compute units
+- 2026-12, 3 runs: tile 32 gave Qwen4 pp512 equal, pp2048 400 to 398 tok/s, LFM3 no clear change. Tile 16 was slower in a first test.
+- Why: the weights are decoded again for each token tile. Retry if: the decode can be shared between tiles.
