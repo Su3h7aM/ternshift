@@ -11,7 +11,12 @@ import "../vk"
 @(private)
 ink_vk_begin :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	ink_vk_wait(engine) or_return
-	vk.descriptor_arena_reset(&engine.ctx, &engine.arena) or_return
+	// The GPU uses no set now, and `command` is the only buffer that holds them.
+	if ink_vk_sets_low(engine, engine.set_margin) {
+		vk.descriptor_arena_reset(&engine.ctx, &engine.arena) or_return
+		clear(&engine.sets)
+		engine.set_resets += 1
+	}
 	engine.command = vk.cmd_begin_reuse(&engine.ctx, &engine.resources) or_return
 	when tracy.ENABLED {
 		vk.cmd_trace_phase(&engine.command, engine.trace_phase)
@@ -19,6 +24,12 @@ ink_vk_begin :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	engine.bucket_pending = false
 	engine.batch_first, engine.batch_end = 0, 0
 	return .None
+}
+
+@(private)
+ink_vk_sets_low :: proc(engine: ^Inkling2_Vk_Engine, sets: u32) -> bool {
+	arena := &engine.arena
+	return arena.max_sets-arena.sets_used < sets || arena.max_buffers-arena.buffers_used < 13*sets
 }
 
 @(private)
@@ -112,12 +123,27 @@ ink_vk_weight :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View) -> ^vk.Buf
 @(private)
 ink_vk_cmd_dispatch :: proc(ctx: ^vk.Compute_Context, arena: ^vk.Descriptor_Arena, command: ^vk.Command,
 	pipeline: ^vk.Compute_Pipeline, buffers: []^vk.Buffer, params: []u32, groups: int, rows := 1,
-	indirect: ^vk.Buffer = nil, indirect_offset := -1, barrier := true, depth := 1) -> vk.Vk_Error {
+	indirect: ^vk.Buffer = nil, indirect_offset := -1, barrier := true, depth := 1,
+	sets: ^map[Inkling2_Vk_Set]vulkan.DescriptorSet = nil) -> vk.Vk_Error {
 	limits := ctx.caps.max_compute_workgroup_count
 	if groups < 1 || rows < 1 || depth < 1 || groups > int(limits[0]) || rows > int(limits[1]) || depth > int(limits[2]) {
 		return .Device_Unsupported
 	}
-	set := vk.descriptor_arena_bind(ctx, arena, pipeline, buffers) or_return
+	if len(buffers) != pipeline.bindings {
+		return .Invalid_Binding_Count
+	}
+	key := Inkling2_Vk_Set{bindings = len(buffers)}
+	copy(key.buffers[:], buffers)
+	set: vulkan.DescriptorSet
+	if sets != nil {
+		set = sets[key]
+	}
+	if set == 0 {
+		set = vk.descriptor_arena_bind(ctx, arena, pipeline, buffers) or_return
+		if sets != nil {
+			sets[key] = set
+		}
+	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, raw_data(params), u32(4*len(params)))
@@ -136,7 +162,7 @@ ink_vk_cmd_dispatch :: proc(ctx: ^vk.Compute_Context, arena: ^vk.Descriptor_Aren
 ink_vk_dispatch :: proc(engine: ^Inkling2_Vk_Engine, name: string, buffers: []^vk.Buffer, params: []u32,
 	groups: int, rows := 1, indirect_offset := -1, barrier := true, depth := 1) -> vk.Vk_Error {
 	err := ink_vk_cmd_dispatch(&engine.ctx, &engine.arena, &engine.command, &engine.pipes[name],
-		buffers, params, groups, rows, engine.indirect, indirect_offset, barrier, depth)
+		buffers, params, groups, rows, engine.indirect, indirect_offset, barrier, depth, &engine.sets)
 	if err != .None && err != .Device_Unsupported {
 		fmt.eprintfln("Inkling2: binding %s at position %d failed (%v)", name, engine.host.position, err)
 	}
@@ -504,11 +530,12 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 	cache := &engine.cache[slot.physical]
 	layer := &engine.weights.layers[slot.physical]
 	cfg := &engine.weights.cfg
-	sets := ink_vk_batch_sets(engine.tokens, cfg.width%32 == 0, !slot.repeat || cfg.rank%32 == 0, layer.output.cols%32 == 0)
+	// The output can follow this layer in the same recording.
+	sets := u32(64+ink_vk_batch_sets(engine.tokens, cfg.width%32 == 0, !slot.repeat || cfg.rank%32 == 0, layer.output.cols%32 == 0))
 	limit := ink_vk_batch_limit(engine)
 	resident := ink_vk_layer_full_resident(cache)
 	if engine.batch_end > 0 && (!resident || engine.batch_end-engine.batch_first >= limit ||
-	   engine.arena.max_sets-engine.arena.sets_used < u32(sets)) {
+	   ink_vk_sets_low(engine, sets)) {
 		ink_vk_submit(engine) or_return
 		ink_vk_begin(engine) or_return
 	}

@@ -346,6 +346,43 @@ inkling2_vk_prefill_decode_rollback :: proc(t: ^testing.T) {
 }
 
 @(test)
+inkling2_vk_full_descriptor_pool :: proc(t: ^testing.T) {
+	weights := inkling2_vk_fixture()
+	engine: Inkling2_Vk_Engine
+	err := inkling2_vk_init(&engine, &weights, 24)
+	if err == .Loader_Unavailable || err == .Instance_Create_Failed || err == .No_Physical_Device || err == .Device_Unsupported {
+		fmt.printfln("skipping Inkling2 descriptor pool reset, device unavailable (%v)", err)
+		return
+	}
+	if !testing.expect_value(t, err, vk.Vk_Error.None) {
+		return
+	}
+	defer inkling2_vk_destroy(&engine)
+	// A pool that holds only one recording: each new one must reset it.
+	engine.arena.max_sets = engine.set_margin
+	reference: Inkling2_State
+	if !testing.expect(t, inkling2_state_init(&reference, &weights, 24)) {
+		return
+	}
+	defer inkling2_state_destroy(&reference)
+	tokens := []i32{2, 1, 0, 1, 2, 3, 4, 6, 5, 1, 2, 4, 0, 6, 2, 4}
+	expected: [16*7]f32
+	_, valid := inkling2_forward(&weights, &reference, tokens, 0, all = expected[:])
+	testing.expect(t, valid)
+	resets := engine.set_resets
+	for first, end := 0, 8; first < len(tokens); first, end = end, end+1 {
+		row, failure := inkling2_vk_forward(&engine, tokens[first:end], first)
+		if !testing.expect_value(t, failure, vk.Vk_Error.None) {
+			return
+		}
+		for value, index in row {
+			testing.expect(t, math.abs(value-expected[(end-1)*7+index]) < 3e-3)
+		}
+	}
+	testing.expect(t, engine.set_resets-resets >= 8)
+}
+
+@(test)
 inkling2_vk_split_ring_and_waves :: proc(t: ^testing.T) {
 	weights := inkling2_vk_fixture(true)
 	engine: Inkling2_Vk_Engine

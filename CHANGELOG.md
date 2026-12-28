@@ -38,6 +38,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Inkling 2 plain decode on Vulkan writes each descriptor set one time, not at each dispatch. This removes host time between GPU submissions.
 - The README is shorter and starts with a download and a first run.
 - The notes of a release on GitHub come from this file.
 

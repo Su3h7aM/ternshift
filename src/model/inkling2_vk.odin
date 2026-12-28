@@ -33,6 +33,14 @@ Inkling2_Vk_Slot :: struct {
 	repeat: bool,
 }
 
+// Inkling2_Vk_Set is the buffers of one descriptor set. The set layout of a
+// pipeline is only its number of storage buffers, so pipelines with the same
+// number share a set. No buffer of a key is freed while the engine lives.
+Inkling2_Vk_Set :: struct {
+	bindings: int,
+	buffers: [13]^vk.Buffer,
+}
+
 Inkling2_Vk_Cache :: struct {
 	buffer: ^vk.Buffer,
 	stride, down_offset: int,
@@ -51,7 +59,13 @@ Inkling2_Vk_Engine :: struct {
 	// Phase of the GPU zones in a Tracy build. Empty: the submission phase.
 	trace_phase: string,
 	prefill_budget, verify_budget: vk.Submit_Budget,
+	// A set of `arena` is written one time and used again until the arena is
+	// reset. `ink_vk_begin` resets it when fewer than `set_margin` sets, the
+	// most one recording can add, are free.
 	arena: vk.Descriptor_Arena,
+	sets: map[Inkling2_Vk_Set]vulkan.DescriptorSet,
+	set_margin: u32,
+	set_resets: u64,
 	ring: vk.Transfer_Ring,
 	buffers: [dynamic]^vk.Buffer,
 	uploaded: map[rawptr]^vk.Buffer,
@@ -114,6 +128,7 @@ inkling2_vk_destroy :: proc(engine: ^Inkling2_Vk_Engine) {
 	vk.destroy_timestamp_queries(&engine.ctx, &engine.decode_timing.queries)
 	vk.transfer_ring_destroy(&engine.ctx, &engine.ring)
 	vk.descriptor_arena_destroy(&engine.ctx, &engine.arena)
+	delete(engine.sets)
 	ink_vk_destroy_pipes_and_buffers(&engine.ctx, &engine.pipes, &engine.buffers, &engine.uploaded)
 	for cache in engine.cache {
 		delete(cache.owners)
@@ -447,6 +462,7 @@ ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error 
 	return .None
 }
 
+// ink_vk_batch_sets is the most sets one layer of a batch can add.
 @(private)
 ink_vk_batch_sets :: proc(tokens: int, aligned_width, aligned_rank, aligned_output: bool) -> int {
 	per_token := 0
@@ -603,9 +619,17 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 	if engine.cache_type_k != .F16 || engine.cache_type_v != .F16 {
 		engine.prep, engine.prefill, engine.split = "attn_rel_prep_typed.spv", "attn_gqa_prefill_rel_typed.spv", "attn_gqa_split_rel_gqa3_typed.spv"
 	}
-	decode_sets :: 64*(INKLING2_VK_DECODE_CHAIN+1)
-	prefill_sets := ink_vk_batch_sets(INKLING2_VK_PREFILL_CHUNK, false, false, false)
-	sets := u32(max(decode_sets, prefill_sets))
+	margin := 64*(INKLING2_VK_DECODE_CHAIN+1)
+	for layer in weights.layers {
+		margin = max(margin, ink_vk_batch_sets(INKLING2_VK_PREFILL_CHUNK, weights.cfg.width%32 == 0,
+			weights.cfg.rank%32 == 0, layer.output.cols%32 == 0))
+	}
+	// And the output, or the end of an expert wave, in the same recording.
+	engine.set_margin = u32(margin+64)
+	// Inkling-2-Mini uses at most 21 sets for each visit in prefill, decode,
+	// DSpark and image runs, so a reset is rare.
+	core := weights.cfg.core_end-weights.cfg.core_start
+	sets := engine.set_margin+u32(48*(len(weights.layers)+(weights.cfg.passes-1)*core))
 	engine.arena = vk.descriptor_arena_create(&engine.ctx, sets, 13*sets) or_return
 	Spec :: struct {name: string, bindings, words: int}
 	for spec in ([?]Spec{
