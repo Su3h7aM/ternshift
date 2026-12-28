@@ -155,7 +155,7 @@ usage:
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
       [--device auto] [--profile performance] [--accuracy exact|fast]
-      [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]]
+      [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
   ternshift quant-bench [--all] [--device auto|vk|cpu] [--threads N] [--iters 20]

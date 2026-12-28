@@ -1385,6 +1385,50 @@ inkling2_vk_check :: proc(err: vk.Vk_Error) {
 	}
 }
 
+session_has_dflash2 :: proc(session: ^Session) -> bool {
+	return session.lfm_dflash2 != nil || session.lfm_cpu_dflash2 != nil
+}
+
+// session_dflash2_prefill prefills the LFM3 target and its DFlash2 drafter and
+// resets the drafter statistics. The Vulkan path writes the logits into
+// `logits`, one for each vocabulary entry. The CPU path returns its own buffer.
+session_dflash2_prefill :: proc(session: ^Session, prompt: []i32, logits: []f32, fixed_size: bool) -> []f32 {
+	if session.lfm_cpu_dflash2 != nil {
+		result := model.lfm3_cpu_dflash2_prefill(session.lfm_cpu_dflash2, prompt)
+		if len(result) == 0 {
+			fail("CPU DFlash2 prefill failed")
+		}
+		return result
+	}
+	engine := session.engine.(^Lfm3_Vk_Engine)
+	session.lfm_dflash2.fixed_size = fixed_size
+	vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, slice.reinterpret([]u32, prompt), logits), "DFlash2 prefill")
+	return logits
+}
+
+// session_dflash2_round runs one DFlash2 round after `anchor` at `position` and
+// writes the emitted tokens to `output`.
+session_dflash2_round :: proc(
+	session: ^Session, anchor: i32, position: int, output, stops: []i32,
+	sampler: ^model.Sampler = nil, history: []i32 = nil,
+) -> int {
+	if session.lfm_cpu_dflash2 != nil {
+		written, _ := model.lfm3_cpu_dflash2_round(session.lfm_cpu_dflash2, anchor, position, output, stops, sampler, history)
+		if written == 0 {
+			fail("CPU DFlash2 verification failed")
+		}
+		return written
+	}
+	engine := session.engine.(^Lfm3_Vk_Engine)
+	written, _, err := model.lfm3_vk_dflash2_round(&engine.exec, session.lfm_dflash2, anchor, position, output, stops, sampler, history)
+	vk_check(err, "DFlash2 verify")
+	return written
+}
+
+session_dflash2_stats :: proc(session: ^Session) -> model.Spec_Stats {
+	return session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
+}
+
 // session_dflash_round runs one DSpark round: it drafts at most
 // session.draft_steps tokens after `anchor` and writes the accepted ones and
 // the trunk's next token to `output`.

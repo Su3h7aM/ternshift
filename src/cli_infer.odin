@@ -339,7 +339,7 @@ command_run :: proc(args: []string) {
 	if use_dflash && session.arch == .Inkling2 && !greedy_decode_params(params) {
 		fail("--draft-model on Inkling2 requires greedy decoding (--temp 0)")
 	}
-	use_dflash2 := session.lfm_dflash2 != nil || session.lfm_cpu_dflash2 != nil
+	use_dflash2 := session_has_dflash2(session)
 	if use_dflash2 && (len(options.images) > 0 || len(options.audios) > 0) {
 		fail("--draft-model on LFM3 does not support --image or --audio")
 	}
@@ -479,22 +479,9 @@ command_run :: proc(args: []string) {
 			}
 			fail("cannot prefill the image prompt")
 		}
-	} else if session.lfm_cpu_dflash2 != nil {
-		logits = model.lfm3_cpu_dflash2_prefill(session.lfm_cpu_dflash2, prompt_ids)
-		if len(logits) == 0 {
-			fail("CPU DFlash2 prefill failed")
-		}
-	} else if session.lfm_dflash2 != nil {
-		engine := session.engine.(^Lfm3_Vk_Engine)
-		prompt_u32 := make([]u32, len(prompt_ids))
-		defer delete(prompt_u32)
-		for token, idx in prompt_ids {
-			prompt_u32[idx] = u32(token)
-		}
+	} else if use_dflash2 {
 		dflash2_logits = make([]f32, session_vocab_size(session))
-		session.lfm_dflash2.fixed_size = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
-		vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, dflash2_logits), "DFlash2 prefill")
-		logits = dflash2_logits
+		logits = session_dflash2_prefill(session, prompt_ids, dflash2_logits, !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION))
 	} else {
 		logits = prefill_tokens(session, prompt_ids, 0)
 	}
@@ -554,22 +541,12 @@ command_run :: proc(args: []string) {
 		if spec.ready || chain.ready || prompt_lookup.ready || use_dflash {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
-				if session.lfm_cpu_dflash2 != nil {
-					queue_len, _ = model.lfm3_cpu_dflash2_round(
-						session.lfm_cpu_dflash2, next, position, queue[:limit], stop_tokens[:], &sampler, history[:],
-					)
-					if queue_len == 0 {
-						fail("CPU DFlash2 verification failed")
-					}
-				} else if session.lfm_dflash2 != nil {
-					engine := session.engine.(^Lfm3_Vk_Engine)
+				if use_dflash2 {
 					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
-					written, _, err := model.lfm3_vk_dflash2_round(
-						&engine.exec, session.lfm_dflash2, next, position, queue[:limit], stop_tokens[:],
-						spec_sampler, spec_history,
-					)
-					vk_check(err, "DFlash2 verify")
-					queue_len = written
+					if session.lfm_cpu_dflash2 != nil {
+						spec_sampler, spec_history = &sampler, history[:]
+					}
+					queue_len = session_dflash2_round(session, next, position, queue[:limit], stop_tokens[:], spec_sampler, spec_history)
 				} else if use_dflash {
 					queue_len = session_dflash_round(session, next, queue[:limit], stop_tokens[:])
 					if queue_len == 0 {
@@ -639,7 +616,7 @@ command_run :: proc(args: []string) {
 		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
 	}
 	if use_dflash2 {
-		stats := session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
+		stats := session_dflash2_stats(session)
 		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
 			stats.accepted, stats.steps, stats.avg_tokens_per_step)
 	} else if use_dflash {

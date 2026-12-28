@@ -176,7 +176,7 @@ bench_options :: proc(args: []string) -> Options {
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			NGRAM_OPTION,
-			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION,
+			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
 			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
@@ -400,16 +400,26 @@ command_bench :: proc(args: []string) {
 	// Vulkan engine, at the depth the execution profile allows; `run` decodes
 	// the same way, so tg matches what a user sees.
 	chain: Greedy_Chain
-	greedy_chain_open(&chain, session)
+	use_dflash2 := session_has_dflash2(session)
+	if !use_dflash2 {
+		greedy_chain_open(&chain, session)
+	}
 	defer greedy_chain_close(&chain, session)
 	chain_out := make([]i32, gen_tokens)
 	defer delete(chain_out)
+
+	dflash2_logits: []f32
+	defer delete(dflash2_logits)
+	if use_dflash2 {
+		dflash2_logits = make([]f32, session_vocab_size(session))
+	}
 
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
 	bench_pass_impl(
 		false,
 		session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
 		freeze_after_prefill = freeze_residency_requested(&options),
+		dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
 	)
 	for rep in 0 ..< reps {
 		drafted, accepted := session.dflash.drafted, session.dflash.accepted
@@ -418,6 +428,7 @@ command_bench :: proc(args: []string) {
 		}
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
 			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
 		)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
@@ -448,7 +459,11 @@ command_bench :: proc(args: []string) {
 				prefetch.promotions, prefetch.late_promotions, prefetch.evictions, prefetch.reuse_hits, prefetch.normal_bytes,
 			)
 		}
-		if use_dflash {
+		if use_dflash2 {
+			st := session_dflash2_stats(session)
+			fmt.eprintfln("DFlash2: %d/%d drafts accepted (%.1f%%), %d rounds, %.2f tokens/round",
+				st.accepted, st.drafted, 100*st.acceptance_rate, st.steps, st.avg_tokens_per_step)
+		} else if use_dflash {
 			drafted = session.dflash.drafted-drafted
 			accepted = session.dflash.accepted-accepted
 			fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", accepted, drafted, 100*f64(accepted)/f64(max(1, drafted)))
@@ -651,6 +666,8 @@ bench_pass_impl :: proc(
 	chain_out: []i32,
 	spec: ^Bench_Spec = nil,
 	freeze_after_prefill := false,
+	dflash2_logits: []f32 = nil,
+	dflash2_fixed := false,
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Counts) {
 	session_reset(session)
 
@@ -662,7 +679,8 @@ bench_pass_impl :: proc(
 		vk.mem_sample()
 		defer vk.mem_sample()
 		started := time.tick_now()
-		logits := prefill_tokens(session, prompt, 0)
+		use_dflash2 := session_has_dflash2(session)
+		logits := use_dflash2 ? session_dflash2_prefill(session, prompt, dflash2_logits, dflash2_fixed) : prefill_tokens(session, prompt, 0)
 		pp_seconds = seconds_since(started)
 		if freeze_after_prefill {
 			freeze_residency(session)
@@ -686,12 +704,14 @@ bench_pass_impl :: proc(
 			tracy.message(fmt.bprintf(count[:], "decode.tokens n=%d", gen_tokens))
 		}
 		tg_started := time.tick_now()
-		if session.dflash.target != nil && gen_tokens > 0 {
+		use_dflash2 := session_has_dflash2(session)
+		if (use_dflash2 || session.dflash.target != nil) && gen_tokens > 0 {
 			generated := 0
 			for generated < gen_tokens {
-				written := session_dflash_round(session, token, chain_out[generated:gen_tokens], nil)
+				output := chain_out[generated:gen_tokens]
+				written := use_dflash2 ? session_dflash2_round(session, token, decode_start+generated, output, nil) : session_dflash_round(session, token, output, nil)
 				if written <= 0 {
-					fail("DSpark decode produced no token")
+					fail("draft-model decode produced no token")
 				}
 				generated += written
 				token = chain_out[generated-1]

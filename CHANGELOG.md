@@ -34,6 +34,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - After a timestamp read reports that the GPU device is lost, the engine submits no more GPU work.
 - `mise run test --models` measures the GPU submissions of a new release build, not of an old one.
+- `bench` with an LFM3-DFlash2 `--draft-model` measures the DFlash2 decode, not the plain decode, and prints the accepted and drafted tokens. It accepts `--draft-tree`.
 
 ### Removed
 
