@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -326,6 +327,7 @@ qwen4_vram_rebalance :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hy
 // qwen4_vk_hybrid_follow_vram resizes the pool between requests, so an idle
 // engine also makes room for other programs.
 qwen4_vk_hybrid_follow_vram :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.vram_follow")
 	if executor == nil || len(executor.sparse_slabs) == 0 {
 		return .None
 	}

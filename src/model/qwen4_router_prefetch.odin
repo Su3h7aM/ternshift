@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:os"
 import "core:slice"
 import "core:time"
@@ -105,6 +106,7 @@ qwen4_prefetch_completed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 
 @(private)
 qwen4_prefetch_poll :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.prefetch_poll")
 	return qwen4_vk_hybrid_poll_promotions(executor)
 }
 
@@ -191,6 +193,9 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	}
 	state.attempts += 1
 	start := time.tick_now()
+	expert: int
+	{
+	tracy.zone("qwen4.prefetch_predict", u64(target))
 	router := &executor.router_quantized[target]
 	ids := executor.router_ids_host[:(len(executor.router_ids_host)+1)/2]
 	ok := qwen4_router_cpu_quantized_project(
@@ -202,7 +207,8 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	qwen4_prefetch_rank(executor.router_logits_host, ids)
 	state.cost_ns = u64(time.tick_since(start))
 	state.stats.predictions += 1
-	expert := qwen4_prefetch_candidate(executor, target, ids)
+	expert = qwen4_prefetch_candidate(executor, target, ids)
+	}
 	if expert < 0 {
 		layer.prefetch_last_plus_one = 0
 		layer.prefetch_retry = executor.decode_tokens+u64(len(executor.decode_graph.layers))
@@ -218,6 +224,7 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	if slab.chunk < 0 || slab.chunk >= len(executor.slab_pool) {
 		return .None
 	}
+	tracy.zone("qwen4.prefetch_stage", u64(target))
 	start = time.tick_now()
 	defer {
 		stage_ns := u64(time.tick_since(start))

@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:mem"
 import "core:slice"
 import "core:time"
@@ -227,6 +228,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer, pos, tokens: int,
 	snap: ^Qwen4_Vk_Hybrid_Snapshot, combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_route", u64(layer))
 	batch := executor.batch
 	slots := &batch.verify_graph.layers[layer]
 	cacheable := executor.weights.blocks[layer].kind == .Recurrent
@@ -262,6 +264,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 
 @(private)
 qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	batch := executor.batch
 	graph := &batch.verify_graph
 	slots := &graph.layers[layer]
@@ -303,6 +306,7 @@ qwen4_vk_verify_graph_record_tail :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
 	snap: ^Qwen4_Vk_Hybrid_Snapshot, skip_argmax := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_tail")
 	batch := executor.batch
 	graph := &batch.verify_graph
 	command, err := vk.cmd_begin_reuse(&executor.ctx, &graph.tail)
@@ -383,6 +387,7 @@ qwen4_vk_verify_graph_cpu :: proc(
 		}
 		return .Unsupported_Weights
 	}
+	tracy.zone("qwen4.route_readback", u64(layer))
 	elements := tokens*cfg.embedding_length
 	bytes := elements*size_of(f32)
 	slots := &graph.layers[layer]
@@ -421,6 +426,7 @@ qwen4_vk_verify_graph_cpu :: proc(
 
 @(private)
 qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) {
+	tracy.zone("qwen4.residency")
 	batch := executor.batch
 	graph := &batch.verify_graph
 	entries := tokens*executor.weights.cfg.expert_used_count
@@ -445,6 +451,7 @@ qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, token
 qwen4_vk_verify_graph_commit_residency :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, epoch: u64, accepted: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.residency")
 	batch := executor.batch
 	graph := &batch.verify_graph
 	if epoch == 0 || graph.account_epoch != epoch {
@@ -500,6 +507,7 @@ qwen4_vk_verify_graph_run :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, pool: ^tensor.Thread_Pool, pos, tokens: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
 	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.verify_graph")
 	qwen4_vk_verify_graph_init(executor) or_return
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
 	graph := &executor.batch.verify_graph

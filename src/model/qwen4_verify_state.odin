@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:slice"
 import "vendor:vulkan"
 import vk "../vk"
@@ -128,6 +129,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 	snap: ^Qwen4_Vk_Hybrid_Snapshot,
 	accepted: int,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.verify_state_copy")
 	batch := executor.batch
 	bind := &executor.trunk_bind
 	history := &batch.verify_state

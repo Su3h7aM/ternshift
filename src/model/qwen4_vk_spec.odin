@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import cpu "../cpu"
 import tensor "../tensor"
 import "core:fmt"
@@ -1199,6 +1200,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
 ) -> (produced: int, step0_pos: int, err: Qwen4_Vk_Spec_Error) {
+	tracy.zone("qwen4.mtp_draft")
 	base := spec.mtp.pos
 	saved_catchup := spec.catchup_count
 	weights := spec.executor.weights
@@ -1393,6 +1395,7 @@ qwen4_vk_spec_round :: proc(
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
 ) -> (written: int, err: Qwen4_Vk_Spec_Error) {
+	tracy.zone("qwen4.spec_round")
 	if spec == nil || !spec.ready || scratch == nil || len(out) == 0 ||
 	   current < 0 || int(current) >= spec.vocab {
 		return 0, .Invalid_Argument

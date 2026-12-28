@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -677,6 +678,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 	if cacheable && slots.route_cached {
 		return .None
 	}
+	tracy.zone("qwen4.record_route", u64(layer))
 	slots.route_cached = false
 	slots.route.layer = layer
 	slots.route.phase = .Route
@@ -731,6 +733,7 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	if slots.experts_cached {
 		return .None
 	}
+	tracy.zone("qwen4.record_experts", u64(layer))
 	slots.experts_cached = false
 	slots.experts.layer = layer
 	slots.experts.phase = .Experts
@@ -763,6 +766,7 @@ qwen4_vk_decode_graph_record_tail :: proc(
 	if graph.tail_cached && graph.tail_key == key {
 		return .None
 	}
+	tracy.zone("qwen4.record_tail")
 	graph.tail_cached = false
 	slot := &graph.tail
 	command, err := vk.cmd_begin_reuse(&executor.ctx, slot)
@@ -832,6 +836,7 @@ qwen4_vk_decode_graph_readback :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, laye
 qwen4_vk_decode_graph_record_stream_experts :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	graph := &executor.decode_graph
 	slots := &graph.layers[layer]
 	if slots.stream_cached {
@@ -1172,6 +1177,7 @@ qwen4_vk_decode_graph_acquire_staging_slot :: proc(
 qwen4_vk_decode_graph_record_stream_targets :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, targets: []Qwen4_Vk_Decode_Stream_Target,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	if len(targets) == 0 {
 		return .None
 	}
@@ -1286,6 +1292,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, misses: []u32,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.expert_stream", u64(layer))
 	graph := &executor.decode_graph
 	cfg := &executor.weights.cfg
 	top_k := cfg.expert_used_count
@@ -1429,6 +1436,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			last_value = value
 		}
 	}
+	tracy.plot("qwen4.streamed_bytes", f64(u64(miss_count)*u64(layout.slab_stride)))
 	if promoted_count == 0 {
 		qwen4_vk_decode_graph_record_stream_experts(executor, layer) or_return
 		executor.counters.expert_dispatches += 2
@@ -1480,6 +1488,9 @@ qwen4_vk_decode_graph_cpu :: proc(
 	slots.cpu_miss_ns = 0
 	slots.stream_promoted = 0
 	cpu_count := int(misses[0])
+	streaming := executor.decode_graph.stream_enabled && !executor.decode_graph.predicated
+	{
+	tracy.zone("qwen4.route_readback", u64(layer))
 	if misses[1] != 1 || cpu_count > top_k {
 		route_u32 := misses[2+2*top_k:]
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
@@ -1497,7 +1508,6 @@ qwen4_vk_decode_graph_cpu :: proc(
 		}
 		executor.cpu_refs[slot] = {expert_id = expert, weight = transmute(f32)misses[3+2*slot]}
 	}
-	streaming := executor.decode_graph.stream_enabled && !executor.decode_graph.predicated
 	if streaming && !executor.freeze_promotions && executor.decode_max_promotions_per_token > 0 &&
 	   len(executor.decode_graph.token_protected) > 0 {
 		for slot in 0 ..< top_k {
@@ -1513,6 +1523,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 	}
 	if cpu_count > 0 || executor.verify_route || (streaming && executor.router_prefetch.enabled) {
 		mem.copy(raw_data(mixed), executor.trunk_buffers.ffn_readback.mapped, cfg.embedding_length*size_of(f32))
+	}
 	}
 	if executor.verify_route {
 		qwen4_vk_hybrid_read_gpu_route(executor)
@@ -1542,6 +1553,7 @@ qwen4_vk_decode_graph_cpu :: proc(
 
 @(private)
 qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, promotions: []int) -> (count: int) {
+	tracy.zone("qwen4.residency")
 	top_k := executor.weights.cfg.expert_used_count
 	cap := qwen4_vk_hybrid_async_promotion_cap(executor, executor.decode_tokens)
 	fill_cap := min(qwen4_vk_hybrid_async_fill_cap(executor, executor.decode_tokens), len(promotions))
@@ -1551,10 +1563,17 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 	}
 	start_layer := int(executor.decode_tokens % u64(len(layers)))
 	streamed := executor.decode_graph.stream_used
+	when tracy.ENABLED {
+		missed := 0
+		defer tracy.plot("qwen4.cpu_experts_missed", f64(missed))
+	}
 	for offset in 0 ..< len(layers) {
 		layer := (start_layer+offset)%len(layers)
 		result := qwen4_vk_decode_graph_readback(executor, layer)
 		cpu_count := int(result[0])
+		when tracy.ENABLED {
+			missed += cpu_count
+		}
 		gpu_count := top_k-cpu_count
 		if streamed {
 			gpu_count = top_k

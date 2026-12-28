@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -930,6 +931,7 @@ qwen4_mtp_vk_run_step :: proc(
 	skip_argmax := false,
 	reuse_shortlist := false,
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
+	tracy.zone("qwen4.mtp_step")
 	if state == nil || !state.ready || (skip_argmax && logits_out == nil) {
 		return {}, .Invalid_Argument
 	}
@@ -1495,6 +1497,7 @@ qwen4_mtp_vk_host_experts :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thre
 // misses in hybrid mode, which also stages the GPU hits) and returns their count.
 @(private)
 qwen4_mtp_vk_host_route :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool) -> (int, Qwen4_Mtp_Vk_Error) {
+	tracy.zone("qwen4.mtp_route")
 	b := &state.bufs
 	dims := state.dims
 	width := dims.width
@@ -1550,6 +1553,7 @@ qwen4_mtp_vk_host_route :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread
 // combine then skips it.
 @(private)
 qwen4_mtp_vk_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_Pool, count: int) -> Qwen4_Mtp_Vk_Error {
+	tracy.zone("qwen4.cpu_experts", u64(state.dims.layer))
 	if count == 0 && qwen4_mtp_hybrid(state) {
 		return .None
 	}
@@ -2353,6 +2357,7 @@ mtp_barrier :: proc(cmd: ^vk.Command) {
 // reused fence.
 @(private)
 mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) -> Qwen4_Mtp_Vk_Error {
+	tracy.zone("qwen4.mtp_submit")
 	if state.err != .None {
 		vk.cmd_abandon_reuse(cmd)
 		return state.err
@@ -2373,6 +2378,7 @@ mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) -> Qwen4_Mtp_Vk
 // as one fence, so a hybrid draft still reports two.
 @(private)
 mtp_submit_hybrid_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, pool: ^tensor.Thread_Pool, cpu_experts: int) -> Qwen4_Mtp_Vk_Error {
+	tracy.zone("qwen4.mtp_post")
 	if state.err != .None {
 		vk.cmd_abandon_reuse(cmd)
 		return state.err
@@ -2412,6 +2418,7 @@ mtp_copy_for_host :: proc(cmd: ^vk.Command, src, dst: vk.Buffer, size: u64) {
 	}
 	vulkan.CmdPipelineBarrier(cmd.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
 	region := vulkan.BufferCopy{size = vulkan.DeviceSize(size)}
+	vk.gpu_zone(cmd.ctx, cmd.buffer, "copy_to_host")
 	vulkan.CmdCopyBuffer(cmd.buffer, src.handle, dst.handle, 1, &region)
 }
 
@@ -2728,6 +2735,7 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 	token_embd: Tensor_View,
 	start_pos: int,
 ) -> Qwen4_Mtp_Vk_Error {
+	tracy.zone("qwen4.mtp_prefill")
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}
@@ -2844,6 +2852,7 @@ qwen4_mtp_vk_append_kv_host :: proc(
 	token_embd: Tensor_View,
 	start_pos: int,
 ) -> Qwen4_Mtp_Vk_Error {
+	tracy.zone("qwen4.mtp_prefill")
 	if state == nil || !state.ready || state.gpu.active == 0 || len(next_tokens) == 0 {
 		return .None
 	}

@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:math"
 import "core:fmt"
 import "core:mem"
@@ -4274,6 +4275,7 @@ qwen4_vk_hybrid_batch_gather_bucket_rows :: proc(
 	row_bytes := vulkan.DeviceSize(width)*size_of(f32)
 	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
 	src_buf := &batch.moe_mixed_rot_b if batch.moe_mixed_rot_b.handle != 0 else &batch.ffn_mixed_b
+	vk.gpu_zone(command.ctx, command.buffer, "gather_rows")
 	for start := 0; start < len(entries); start += len(regions) {
 		part := entries[start:min(start+len(regions), len(entries))]
 		for entry, index in part {
@@ -4392,6 +4394,7 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	base: u64,
 	clear_padding := true,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.expert_stage", u64(layer))
 	payload, ok := qwen4_vk_hybrid_batch_expert_payload(executor, layer, expert)
 	if !ok {
 		return .Unsupported_Weights
@@ -4842,6 +4845,7 @@ qwen4_vk_hybrid_batch_submit_shared :: proc(
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layer, tokens: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	slot := &batch.expert_submits[0]
 	command, begin_err := vk.cmd_begin_reuse(&executor.ctx, slot)
 	if begin_err != .None {
@@ -4950,6 +4954,7 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	wait_compute: u64 = 0,
 	phase: vk.Submission_Phase = .SDMA,
 ) -> (value: u64, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.expert_stream", u64(layer))
 	slot, mapped, acquire_err := vk.transfer_stream_acquire_slot(&executor.ctx, stream)
 	if acquire_err != .None {
 		return 0, qwen4_vk_hybrid_vk_failure(executor, acquire_err)
@@ -4970,6 +4975,7 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	if submit_err != .None {
 		return 0, qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
+	tracy.plot("qwen4.streamed_bytes", f64(bytes))
 	return submitted_value, .None
 }
 
@@ -5725,6 +5731,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets :: proc(
 	last_experts: ^vulkan.CommandBuffer,
 	stage_pool: ^tensor.Thread_Pool = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	if qwen4_vk_hybrid_batch_sdma_active(batch) {
 		return qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma(
 			executor, batch, layer, resident_entries, first_slot, tokens,
@@ -5834,6 +5841,7 @@ Qwen4_Vk_Hybrid_Batch_Cpu_Job :: struct {
 
 @(private)
 qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
+	tracy.zone("qwen4.cpu_experts", u64(job.layer))
 	executor := job.executor
 	batch := job.batch
 	job.start = time.tick_now()
@@ -5863,6 +5871,7 @@ Qwen4_Vk_Hybrid_Batch_Cpu_Worker :: struct {
 
 @(private)
 qwen4_vk_hybrid_batch_cpu_worker_run :: proc(state: ^Qwen4_Vk_Hybrid_Batch_Cpu_Worker) {
+	tracy.thread_name("qwen4 experts")
 	sync.mutex_lock(&state.mu)
 	defer sync.mutex_unlock(&state.mu)
 	for {
@@ -5905,6 +5914,7 @@ qwen4_vk_hybrid_batch_cpu_worker_submit :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, j
 
 @(private)
 qwen4_vk_hybrid_batch_cpu_worker_wait :: proc(batch: ^Qwen4_Vk_Hybrid_Batch) {
+	tracy.zone("qwen4.cpu_experts_wait")
 	state := &batch.cpu_worker
 	sync.mutex_lock(&state.mu)
 	defer sync.mutex_unlock(&state.mu)
@@ -5994,6 +6004,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	combine: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
 	start_pos := -1,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.route_plan", u64(layer))
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	layer_data := &executor.layers[layer]
@@ -6185,6 +6196,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		}
 	}
 	if !layer_data.shared_gpu {
+		tracy.zone("qwen4.cpu_shared", u64(layer))
 		if cpu_dispatched {
 			// Ensure cpu_worker finishes before reusing `pool` for the shared expert fallback.
 			qwen4_vk_hybrid_batch_cpu_worker_wait(batch)
@@ -6377,6 +6389,7 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	trunk_submitted: ^bool,
 	dense_slot: ^int = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_dense", u64(layer))
 	block := &executor.weights.blocks[layer]
 	// In Balanced mode, on large Performance chunks (>= 1024 tokens), or once
 	// observed time exceeds the safety ceiling, split GDN layers proactively
@@ -6441,6 +6454,7 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 	snap: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 	skip_argmax := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_tail")
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	res_read_src_offset, res_read_bytes, _ := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens, cfg.hc_count*width)
@@ -6521,6 +6535,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	all_logits: []f32 = nil,
 	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.vk_chunk")
 	cfg := &weights.cfg
 	tokens_count := len(tokens)
 	batch := executor.batch
@@ -6543,10 +6558,14 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	width := cfg.embedding_length
 	hidden := cfg.hc_count*width
 	embd := slice.from_ptr((^f32)(batch.embd_b.mapped), tokens_count*width)
-	for token, index in tokens {
-		qwen4_embed_token(weights, state, token, start_pos+index, embd[index*width:][:width])
+	{
+		tracy.zone("qwen4.embed")
+		for token, index in tokens {
+			qwen4_embed_token(weights, state, token, start_pos+index, embd[index*width:][:width])
+		}
 	}
 	if batch.has_ple {
+		tracy.zone("qwen4.ple")
 		roll := batch.ple_hist_roll
 		if start_pos == 0 {
 			roll = {-1, -1}
@@ -6582,6 +6601,8 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	} else {
 		qwen4_vk_hybrid_batch_run_layers(executor, work_scratch, pool, start_pos, tokens_count, compute_logits, mode, snap, all_logits != nil, skip_argmax) or_return
 	}
+	{
+	tracy.zone("qwen4.logits_readback")
 	if mode != .Verify && compute_logits && all_logits == nil {
 		mem.copy(raw_data(state.scratch.logits), executor.trunk_buffers.logits_buf.mapped, cfg.vocab_size*size_of(f32))
 	}
@@ -6595,6 +6616,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	_, _, res_read_rows := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens_count, hidden)
 	res_read := slice.from_ptr((^f32)(batch.res_read_b.mapped), res_read_rows*hidden)
 	copy(state.res_hc[:hidden], res_read[(res_read_rows-1)*hidden:][:hidden])
+	}
 	if batch.has_ple && state.ple.has_table {
 		state.ple.history = batch.ple_hist_roll
 	}
@@ -6627,7 +6649,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	// context length.
 	split_dense := mode == .Prefill
 	for &slot in batch.split_submits {
-		slot.phase = .Split
+		slot.phase = .Prefill_Dense
 	}
 	prefill_experts_pending := false
 	defer if err != .None {
@@ -6664,8 +6686,7 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			}
 		}
 		dense_slot := 0
-		split_layer := split_dense && !head && (executor.weights.blocks[layer].kind != .Recurrent || qwen4_vk_hybrid_batch_should_split_dense(batch, tokens_count, executor.ctx.low_priority))
-		batch.submit.phase = split_layer ? .Split : (mode == .Prefill ? .Prefill_Dense : .Dense)
+		batch.submit.phase = mode == .Prefill ? .Prefill_Dense : .Dense
 		command, command_err := vk.cmd_begin_reuse(&executor.ctx, qwen4_vk_hybrid_batch_dense_slot(batch, dense_slot))
 		if command_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, command_err)
@@ -7443,6 +7464,7 @@ qwen4_vk_hybrid_snapshot_copy_all :: proc(
 	src_rec, src_conv, src_ple: ^vk.Buffer,
 	rec_sz, conv_sz, ple_sz: u64,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.verify_state_copy")
 	if (rec_sz == 0 || src_rec == nil || src_rec.handle == 0) &&
 	   (conv_sz == 0 || src_conv == nil || src_conv.handle == 0) &&
 	   (ple_sz == 0 || src_ple == nil || src_ple.handle == 0) {
@@ -7626,6 +7648,7 @@ qwen4_vk_hybrid_commit_or_rollback :: proc(
 	scratch: ^cpu.Scratch = nil,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.spec_accept")
 	if executor == nil || state == nil || snap == nil || !snap.ready || !snap.valid || snap.state != state || snap.executor != executor {
 		return .Invalid_Argument
 	}

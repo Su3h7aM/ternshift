@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:c"
 import "core:fmt"
 import "core:math"
@@ -1835,6 +1836,7 @@ qwen4_vk_hybrid_route_plan :: proc(
 	pool: ^tensor.Thread_Pool,
 	precomputed_route := false,
 ) -> (gpu_count: int, cpu_count: int, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.route_plan", u64(layer))
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
@@ -2371,6 +2373,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	command: ^vk.Command,
 	layer: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_experts", u64(layer))
 	if executor.batched_experts && executor.layers[layer].routed_batch != .None &&
 	   !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) {
 		return qwen4_vk_hybrid_record_gpu_experts_batched(executor, command, layer)
@@ -2591,6 +2594,7 @@ qwen4_vk_hybrid_run_cpu_phase :: proc(
 	pool: ^tensor.Thread_Pool,
 	share_down_encoding := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.cpu_experts", u64(layer))
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	block := &executor.weights.blocks[layer]
@@ -2745,6 +2749,7 @@ qwen4_vk_hybrid_moe_combine_begin :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	moe: Qwen4_Vk_Hybrid_Moe_Step,
 ) -> (command: vk.Command, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.combine")
 	command_err: vk.Vk_Error
 	command, command_err = vk.cmd_begin_reuse(&executor.ctx, &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT])
 	if command_err != .None {
@@ -2770,6 +2775,7 @@ qwen4_vk_hybrid_moe_combine_end :: proc(
 	command: ^vk.Command,
 	moe: Qwen4_Vk_Hybrid_Moe_Step,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.combine")
 	combine_slot := &executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT]
 	experts_slot := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
 	vk.cmd_barrier_host_read(command)
@@ -3110,6 +3116,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	compute_logits: bool,
 	argmax_out: ^i32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.vk_token")
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -3161,6 +3168,8 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		}
 	}
 
+	{
+	tracy.zone("qwen4.logits_readback")
 	if compute_logits && argmax_out != nil {
 		argmax_out^ = qwen4_vk_hybrid_argmax_finish(executor)
 		if argmax_out^ < 0 {
@@ -3171,6 +3180,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 		mem.copy(raw_data(state.scratch.logits), tb.logits_buf.mapped, cfg.vocab_size*size_of(f32))
 	}
 	mem.copy(raw_data(state.res_hc), tb.res_readback.mapped, hidden*size_of(f32))
+	}
 	if state.ple.has_table {
 		state.ple.history[0] = state.ple.history[1]
 		state.ple.history[1] = token_id
@@ -3284,6 +3294,7 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, hidden: int,
 	compute_logits, argmax: bool,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.record_tail")
 	cfg := &executor.weights.cfg
 	tb := &executor.trunk_buffers
 	qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -3428,6 +3439,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	pos: int,
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.vk_token")
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -6646,6 +6658,7 @@ qwen4_vk_hybrid_upload_expert :: proc(
 	layer, expert, slab: int,
 	defer_copy := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.expert_upload", u64(layer))
 	if slab < 0 || slab >= len(executor.slabs) {
 		return .Invalid_Argument
 	}
@@ -6685,6 +6698,7 @@ qwen4_vk_hybrid_upload_expert :: proc(
 qwen4_vk_hybrid_stage_expert :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, layer, expert: int, staging: rawptr,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.expert_stage", u64(layer))
 	block := &executor.weights.blocks[layer]
 	gate := expert_slice(block.ffn_gate_exps, expert)
 	up := expert_slice(block.ffn_up_exps, expert)
@@ -6760,6 +6774,7 @@ qwen4_vk_hybrid_async_fill_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, step
 
 @(private)
 qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.expert_upload")
 	occupant := executor.residency.slabs[slab]
 	if executor.promotion_ring.timeline == 0 {
 		err := qwen4_vk_hybrid_upload_expert(executor, int(occupant.layer), int(occupant.expert), slab)
@@ -7116,6 +7131,7 @@ qwen4_vk_hybrid_reset_or_upload_f16 :: proc(
 // caches again).
 @(private)
 qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.sync_state")
 	state := executor.trunk_bind.state
 	if state == nil {
 		return .Invalid_Argument
@@ -7771,6 +7787,7 @@ qwen4_vk_hybrid_cmd_copy_raw :: proc(
 		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
+	vk.gpu_zone(command.ctx, command.buffer, "copy")
 	vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
 }
 
@@ -8317,6 +8334,7 @@ qwen4_vk_upload_rope :: proc(command: ^vk.Command, state: ^Qwen4_State, projecti
 		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), u32(row[3])}
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
+	vk.gpu_zone(command.ctx, command.buffer, "update")
 	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(projection.base)+vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 }
@@ -8548,6 +8566,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	copy_expert_input := false,
 	fused_route := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.record_dense", u64(layer))
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
@@ -8638,6 +8657,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 // memory before the next submission can overwrite those slots.
 @(private)
 qwen4_vk_hybrid_read_gpu_route :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	tracy.zone("qwen4.route_readback")
 	top_k := executor.weights.cfg.expert_used_count
 	mem.copy(raw_data(executor.selected_ids_host[:top_k]), executor.buffers.selected_ids.mapped, top_k*size_of(u32))
 	mem.copy(raw_data(executor.selected_weights_host[:top_k]), executor.buffers.selected_weights.mapped, top_k*size_of(f32))
@@ -8652,6 +8672,7 @@ qwen4_vk_hybrid_compute_ple_emb :: proc(
 	state: ^Qwen4_State,
 	token_id: i32,
 ) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("qwen4.ple")
 	cfg := &state.cfg
 	ple := &state.ple
 	s := &state.scratch
