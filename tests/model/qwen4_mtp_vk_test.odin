@@ -180,6 +180,12 @@ qwen4_mtp_vk_test_ngram_path :: proc() -> string {
 	return path if path != "" else modeldir.path(.Qwen4_Ngram)
 }
 
+// Count of the command buffers that the queue owner of `ctx` submitted.
+qwen4_mtp_vk_test_submissions :: proc(ctx: ^vk.Compute_Context) -> u64 {
+	owner := ctx.submission_owner != nil ? ctx.submission_owner : ctx
+	return owner.submission_log.submissions
+}
+
 @(private)
 qwen4_mtp_vk_test_model_present :: proc(t: ^testing.T) -> bool {
 	path := qwen4_mtp_vk_test_model_path()
@@ -918,6 +924,7 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 	n16 := qwen4_mtp_vk_build_shortlist(shortlist_16k, nil, vocab)
 
 	qwen4_mtp_vk_test_inputs(h_trunk, 7)
+	drafts_before := qwen4_mtp_vk_test_submissions(&gpu.ctx)
 	token := i32(1)
 	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
 		qwen4_mtp_vk_test_embedding(&model, token, embedding)
@@ -967,15 +974,20 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 		token = next_token
 	}
 
+	// Three modes for each step, two drafts for each mode (requested and fast).
+	testing.expect_value(t, qwen4_mtp_vk_test_submissions(&gpu.ctx)-drafts_before, u64(2*3*2*QWEN4_MTP_VK_TEST_STEPS))
+
 	// Wrong-sized output slices are rejected before any submission runs.
 	bad := make([]f32, 3)
 	defer delete(bad)
 	pos_before := gpu.pos
+	submissions_before := qwen4_mtp_vk_test_submissions(&gpu.ctx)
 	_, bad_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, logits_out = bad)
 	testing.expect_value(t, bad_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 	_, bad_h_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, h_nextn_out = bad)
 	testing.expect_value(t, bad_h_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 	testing.expect_value(t, gpu.pos, pos_before)
+	testing.expect_value(t, qwen4_mtp_vk_test_submissions(&gpu.ctx), submissions_before)
 }
 
 @(test)
@@ -1133,6 +1145,7 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 			testing.expectf(t, warm.logits == nil && warm.h_nextn == nil, "%s warm-up: fast path must not request outputs", mode.name)
 		}
 		qwen4_mtp_vk_reset(&gpu)
+		submissions_before := qwen4_mtp_vk_test_submissions(&gpu.ctx)
 		start := time.now()
 		last: Qwen4_Mtp_Vk_Result
 		for _ in 0 ..< BENCH_DRAFTS {
@@ -1151,6 +1164,8 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 			last.draft_token,
 			last.argmax_value,
 		)
+		submitted := qwen4_mtp_vk_test_submissions(&gpu.ctx)-submissions_before
+		testing.expectf(t, submitted == 2*BENCH_DRAFTS, "%s: expected exactly 2 blocking submissions for each draft, got %d for %d drafts", mode.name, submitted, BENCH_DRAFTS)
 		testing.expectf(t, last.logits == nil && last.h_nextn == nil, "%s: fast path returned requested outputs", mode.name)
 		testing.expectf(t, last.draft_token >= 0 && int(last.draft_token) < vocab, "%s: draft token %d outside vocabulary", mode.name, last.draft_token)
 	}
