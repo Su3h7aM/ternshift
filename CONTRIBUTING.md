@@ -41,6 +41,7 @@ mise run trace --report FILE.tracy experts                 # hit rate, misses, p
 mise run trace --report FILE.tracy pool                    # pool imbalance, wake delay and join time
 mise run trace --report FILE.tracy memory                  # pools, use by purpose, largest allocations, faults
 mise run trace --report FILE.tracy transfers               # bytes, rate and time with no compute of each copy
+mise run trace --report FILE.tracy spec --within bench.decode      # is speculative decoding a gain, and why
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
@@ -54,6 +55,8 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - An idle gap is `waiting` (work was submitted and did not run), `not-submitted` or `partly`.
 - A summary that starts with `INCOMPLETE` does not hold the whole run. `Coverage` counts the buffers, zones, untimed dispatches and missing results.
 - `tokens` uses the zone `qwen4.vk_token`. For LFM3, add `--name lfm3.chain`: one zone holds several tokens. The warm-up of `bench` also gives rows.
+- `spec` compares the rounds with the plain steps of the same trace. With fewer than 8 of these, give `--plain FILE`, a trace of the same model and prompt with no speculation, made with the same load on the machine.
+- `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
 - With `--mtp`, the GPU expert dispatches of the Qwen4 verify pass have no times.
 - `experts` has no hits and misses for Inkling2 prefill and no counts for the experts of the Qwen4 drafter.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.

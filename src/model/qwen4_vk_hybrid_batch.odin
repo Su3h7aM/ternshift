@@ -7177,6 +7177,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 	skip_argmax := false,
 ) -> (result: Qwen4_Vk_Hybrid_Verify_Result, err: Qwen4_Vk_Hybrid_Error) {
+	tracy.zone("qwen4.spec_verify")
 	if executor == nil || state == nil || executor.weights == nil {
 		return {}, .Invalid_Argument
 	}

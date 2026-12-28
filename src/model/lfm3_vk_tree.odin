@@ -22,6 +22,7 @@ package model
 
 import "core:math"
 import "core:mem"
+import "core:time"
 import "vendor:vulkan"
 import tracy "../tracy"
 import vk "../vk"
@@ -50,6 +51,7 @@ LFM3_Vk_Tree_State :: struct {
 	tap_layers:             []i32,
 	max_rows:               int,
 	num_conv_layers:        int,
+	trace_commit_start:     time.Tick, // Tracy builds only
 	conv_layer_idx:         []int,
 	conv_bcx_offsets:       []u64,
 
@@ -1370,6 +1372,9 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	// Commit accepted ShortConv state, KV rows, and target taps (plus optional fused inject).
 	{
 		tracy.zone("dflash2.commit")
+		when tracy.ENABLED {
+			s.trace_commit_start = time.tick_now()
+		}
 		lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
 	}
 	return res, .None

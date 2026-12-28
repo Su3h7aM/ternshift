@@ -413,6 +413,12 @@ lfm3_vk_dflash2_round :: proc(
 	active_nodes := s.fixed_size ? max_nodes : lfm3_dflash2_gov_choose(&s.governor, max_nodes)
 	if active_nodes <= 0 {
 		tracy.zone("dflash2.plain")
+		when tracy.ENABLED {
+			trace_reason := "end" if max_nodes <= 0 else "paused"
+			if max_nodes > 0 && s.governor.slots[DFLASH2_GOV_PLAIN].timings < DFLASH2_GOV_WARM_TIMINGS {
+				trace_reason = "first"
+			}
+		}
 		if pos < s.drafter.max_seq && len(s.weights.cfg.target_layer_ids) > 0 {
 			if s.plain_count == DFLASH2_PLAIN_TAPS || pos != s.plain_pos + s.plain_count {
 				if !lfm3_vk_dflash2_flush_plain(s) {
@@ -436,16 +442,28 @@ lfm3_vk_dflash2_round :: proc(
 			lfm3_dflash2_gov_record(&s.governor, 0, nil, f64(elapsed))
 		}
 		spec_stats_record(&s.stats, 0, {committed_len = 1})
+		when tracy.ENABLED {
+			spec_trace_plain("dflash2", trace_reason, 1, round_start)
+		}
 		return 1, hit_stop, .None
 	}
 
 	if !lfm3_vk_dflash2_flush_plain(s) {
 		return 0, false, .Pipeline_Failed
 	}
+	when tracy.ENABLED {
+		draft_at := time.tick_now()
+	}
 	if !dflash2_vk_draft(&s.drafter, anchor_token, pos, active_nodes, &s.tree) {
 		return 0, false, .Pipeline_Failed
 	}
+	when tracy.ENABLED {
+		drafted_at := time.tick_now()
+	}
 	res := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter) or_return
+	when tracy.ENABLED {
+		committed_at := time.tick_now()
+	}
 
 	accepted := res.accepted_count
 	written = res.accepted_count + 1
@@ -471,6 +489,15 @@ lfm3_vk_dflash2_round :: proc(
 		bonus_token    = res.bonus_token,
 		committed_len  = written,
 	})
+	when tracy.ENABLED {
+		spec_trace_round({
+			kind = "dflash2", depth = active_nodes, drafted = dflash2_tree_longest_path(&s.tree), nodes = s.tree.count - 1,
+			accepted = accepted, emitted = written,
+			draft_ns = u64(time.tick_diff(draft_at, drafted_at)),
+			verify_ns = u64(time.tick_diff(drafted_at, s.tree_state.trace_commit_start)),
+			commit_ns = u64(time.tick_diff(s.tree_state.trace_commit_start, committed_at)),
+		}, round_start)
+	}
 	return written, hit_stop, .None
 }
 

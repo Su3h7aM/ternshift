@@ -1,6 +1,6 @@
 // Reads a .tracy file: "zones", "plots" and "tokens" print TSV rows, "summary"
-// prints the totals. All times are on the one clock of the trace. The engine
-// sends the gpu.* and trace.end messages that this file reads.
+// prints the totals, "spec" compares speculative rounds with plain steps. All times are on the one clock of the trace. The engine
+// sends the gpu.*, spec.* and trace.end messages that this file reads.
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
@@ -27,11 +27,12 @@ const char* const usage =
     "       tracy-report tokens FILE [--name ZONE] [--within NAME]    (ZONE: qwen4.vk_token)\n"
     "       tracy-report experts|pool|transfers FILE [--within NAME] [--json]\n"
     "       tracy-report memory FILE [--top N] [--json]\n"
+    "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
 
 struct Options
 {
-    std::string name, by = "kernel";
+    std::string name, by = "kernel", plain;
     std::vector<std::string> within;
     int64_t from = INT64_MIN, to = INT64_MAX;
     size_t top = 0; // 0: not given
@@ -416,6 +417,41 @@ void PrintPlots( Reader& r, const Options& o )
     Warn( r.worker, r.openZones );
 }
 
+// One spec.round or spec.plain message of the engine. A time of -1 is not in the record.
+struct SpecRow
+{
+    bool round;
+    std::string kind, reason;
+    int64_t depth, drafted, accepted, emitted, nodes;
+    int64_t draft, verify, commit, trunk, total, start, end;
+    uint64_t tid;
+    bool Verified() const { return verify >= 0; }
+    int64_t Rest() const { return total - std::max<int64_t>( 0, draft ) - std::max<int64_t>( 0, verify ) - std::max<int64_t>( 0, commit ) - std::max<int64_t>( 0, trunk ); }
+};
+
+// The records with their end inside the windows, by time.
+std::vector<SpecRow> ReadSpec( const Reader& r )
+{
+    std::vector<SpecRow> rows;
+    for( auto& m : r.worker.GetMessages() )
+    {
+        const std::string text = Clean( r.worker.GetString( m->ref ) );
+        const bool round = text.rfind( "spec.round ", 0 ) == 0;
+        if( ( !round && text.rfind( "spec.plain ", 0 ) != 0 ) || Clip( r.windows, m->time, m->time ).empty() ) continue;
+        auto number = [&]( const char* key, int64_t missing ) {
+            const auto v = Field( text, key );
+            return v.empty() ? missing : int64_t( atoll( v.c_str() ) );
+        };
+        const auto total = number( "total_ns", -1 );
+        const auto emitted = number( "emitted", 1 );
+        if( total < 0 || emitted < 1 ) continue;
+        rows.push_back( { round, Field( text, "kind" ), Field( text, "reason" ), number( "depth", 0 ), number( "drafted", 0 ), number( "accepted", 0 ), emitted, number( "nodes", 0 ),
+            number( "draft_ns", -1 ), number( "verify_ns", -1 ), number( "commit_ns", -1 ), number( "trunk_ns", -1 ), total, m->time - total, m->time, r.worker.DecompressThread( m->thread ) } );
+    }
+    std::stable_sort( rows.begin(), rows.end(), []( auto& a, auto& b ) { return a.end < b.end; } );
+    return rows;
+}
+
 // One row for each zone with the name, with the GPU time and the plot sums in it.
 void Tokens( Reader& r, const Options& o )
 {
@@ -440,8 +476,11 @@ void Tokens( Reader& r, const Options& o )
         // Tokens of one name can overlap on different threads.
         for( size_t i = 0; i < tokens.size(); i++ ) if( time >= tokens[i].rawStart && time < tokens[i].rawEnd ) column[i] += value;
     } );
+    // The speculation record that ends inside the zone, for round zones.
+    const auto spec = ReadSpec( r );
     printf( "index\tstart_ns\tduration_ns\tgpu_busy_ns\tgpu_uncovered_ns\tgpu_idle_ns" );
     for( auto& [plot, _] : sums ) printf( "\tsum(%s)", plot.c_str() );
+    if( !spec.empty() ) printf( "\tspec\tdepth\tdrafted\taccepted\temitted\tdraft_ns\tverify_ns\tcommit_ns" );
     putchar( '\n' );
     for( size_t i = 0; i < tokens.size(); i++ )
     {
@@ -453,6 +492,17 @@ void Tokens( Reader& r, const Options& o )
         }
         printf( "%zu\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%" PRId64, i, tokens[i].start, tokens[i].duration, run, all - run, tokens[i].duration - all );
         for( auto& [_, column] : sums ) printf( "\t%.17g", column[i] );
+        if( !spec.empty() )
+        {
+            const auto at = std::partition_point( spec.begin(), spec.end(), [&]( auto& s ) { return s.end < tokens[i].rawStart; } );
+            const auto row = std::find_if( at, spec.end(), [&]( auto& s ) { return s.tid == tokens[i].tid || s.end >= tokens[i].rawEnd; } );
+            if( row == spec.end() || row->end >= tokens[i].rawEnd ) printf( "\t\t\t\t\t\t\t" );
+            else
+            {
+                printf( "\t%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%" PRId64, row->round ? row->kind.c_str() : ( "plain:" + row->reason ).c_str(), row->depth, row->drafted, row->accepted, row->emitted );
+                for( const auto ns : { row->draft, row->verify, row->commit } ) printf( "\t%s", ns < 0 ? "" : std::to_string( ns ).c_str() );
+            }
+        }
         putchar( '\n' );
     }
     if( tokens.empty() ) fprintf( stderr, "tracy-report: no CPU zone %s\n", name.c_str() );
@@ -1542,14 +1592,401 @@ void Transfers( Reader& r, const Options& o )
     if( noBytes ) printf( "%zu GPU copies have no size.\n", noBytes );
 }
 
+// The time and the tokens of decode with no speculation.
+struct PlainRate
+{
+    int64_t steps = 0, tokens = 0, ns = 0;
+    std::string source, problem;
+    double PerToken() const { return tokens ? double( ns ) / tokens : 0; }
+};
+
+// Fewer plain steps than this give no verdict.
+constexpr int64_t MinPlainSteps = 8;
+
+// Reads the plain decode of a trace with no speculation: the time of bench.decode,
+// else of the zones that only decode has.
+PlainRate ReadPlain( const std::string& path )
+{
+    PlainRate p;
+    p.source = path;
+    std::unique_ptr<tracy::FileRead> file( tracy::FileRead::Open( path.c_str() ) );
+    if( !file ) { p.problem = "cannot open " + path; return p; }
+    auto worker = std::make_unique<tracy::Worker>( *file, tracy::EventType::Messages, false );
+    Reader r { *worker, {}, {} };
+    if( !ReadSpec( r ).empty() ) { p.problem = path + " has speculation records"; return p; }
+    Intervals bench, chains, tokens, steps;
+    r.Walk( [&]( const Zone& z ) {
+        if( z.gpu ) return;
+        if( z.name == "bench.decode" ) bench.emplace_back( z.rawStart, z.rawEnd );
+        else if( z.name == "lfm3.chain" ) chains.emplace_back( z.rawStart, z.rawEnd );
+        else if( z.name == "qwen4.vk_token" ) tokens.emplace_back( z.rawStart, z.rawEnd );
+        else if( z.name == "inkling2.step" || z.name == "lfm3.step" ) steps.emplace_back( z.rawStart, z.rawEnd );
+    } );
+    if( const auto why = Incomplete( ReadRecords( *worker ), r.openZones ); !why.empty() ) fprintf( stderr, "INCOMPLETE: %s: %s\n", path.c_str(), why[0].c_str() );
+    bench = Merge( std::move( bench ) );
+    auto inside = [&]( int64_t t ) { return bench.empty() || !Clip( bench, t, t ).empty(); };
+    if( !chains.empty() )
+    {
+        for( auto& m : worker->GetMessages() )
+        {
+            const std::string text = Clean( worker->GetString( m->ref ) );
+            if( text.rfind( "lfm3.chain ", 0 ) != 0 || !inside( m->time ) ) continue;
+            p.steps++;
+            p.tokens += atoll( Field( text, "steps" ).c_str() );
+        }
+        p.ns = Total( Merge( chains ) );
+    }
+    else
+    {
+        // A prefill also has these step zones, thus they need bench.decode.
+        if( tokens.empty() && !bench.empty() ) tokens = steps;
+        for( auto& [s, e] : tokens ) if( inside( s ) ) p.tokens++;
+        p.steps = p.tokens;
+        p.ns = Total( Merge( tokens ) );
+    }
+    if( !bench.empty() ) p.ns = Total( bench );
+    if( p.steps < MinPlainSteps ) p.problem = path + " has only " + std::to_string( p.steps ) + " plain decode steps";
+    return p;
+}
+
+// The part of the intervals a that is not in b. Both are sorted and disjoint.
+Intervals Minus( const Intervals& a, const Intervals& b )
+{
+    Intervals r;
+    for( auto [s, e] : a )
+    {
+        if( s == e ) continue;
+        for( auto& [from, to] : Clip( b.empty() ? Intervals { { s, s } } : b, s, e ) )
+        {
+            if( from > s ) r.emplace_back( s, from );
+            s = std::max( s, to );
+        }
+        if( e > s ) r.emplace_back( s, e );
+    }
+    return r;
+}
+
+struct SpecTime
+{
+    const char* name;
+    size_t rounds = 0; // rounds that have this time
+    double mean = 0;   // over all rounds of the group
+    int64_t p95 = 0;
+};
+
+struct SpecGroup
+{
+    std::string by;
+    int64_t value;
+    std::vector<const SpecRow*> rows;
+
+    int64_t Sum( int64_t SpecRow::*key ) const
+    {
+        int64_t sum = 0;
+        for( auto* r : rows ) sum += std::max<int64_t>( 0, r->*key );
+        return sum;
+    }
+    double Mean( int64_t SpecRow::*key ) const { return rows.empty() ? 0 : double( Sum( key ) ) / rows.size(); }
+    std::vector<SpecTime> Times() const
+    {
+        std::vector<SpecTime> r;
+        auto add = [&]( const char* name, auto&& get ) {
+            SpecTime t { name };
+            std::vector<int64_t> v;
+            for( auto* row : rows )
+            {
+                const int64_t ns = get( *row );
+                if( ns >= 0 ) t.rounds++;
+                v.push_back( std::max<int64_t>( 0, ns ) );
+                t.mean += double( v.back() ) / rows.size();
+            }
+            std::sort( v.begin(), v.end() );
+            t.p95 = Rank( v, 95 );
+            r.push_back( t );
+        };
+        add( "total", []( auto& x ) { return x.total; } );
+        add( "draft", []( auto& x ) { return x.draft; } );
+        add( "verify", []( auto& x ) { return x.verify; } );
+        add( "commit", []( auto& x ) { return x.commit; } );
+        add( "trunk", []( auto& x ) { return x.trunk; } );
+        add( "rest", []( auto& x ) { return std::max<int64_t>( 0, x.Rest() ); } );
+        return r;
+    }
+};
+
+struct SpecGpu
+{
+    size_t rounds = 0; // rounds with a zone of this part
+    int64_t busy = 0, uncovered = 0, idle = 0;
+};
+
+// Tells for each kind of drafter if its rounds are faster than plain steps, and why.
+void Spec( Reader& r, const std::string& path, const std::string& within, const Options& o )
+{
+    const auto rows = ReadSpec( r );
+    // The CPU zones of the parts of a round, by thread.
+    std::map<uint64_t, Intervals> zones[3];
+    Intervals busy, occupied;
+    bool bench = false;
+    r.Walk( [&]( const Zone& z ) {
+        if( z.rawStart < 0 ) return;
+        if( z.gpu )
+        {
+            occupied.emplace_back( z.rawStart, z.rawEnd );
+            if( z.depth > 0 ) busy.emplace_back( z.rawStart, z.rawEnd );
+            return;
+        }
+        bench |= z.name == "bench.decode";
+        const int part = EndsWith( z.name, "_draft" ) || EndsWith( z.name, ".draft" ) ? 0
+            : EndsWith( z.name, "_verify" ) || EndsWith( z.name, ".verify" ) || z.name == "inkling2.step" ? 1
+            : EndsWith( z.name, "_commit" ) || EndsWith( z.name, ".commit" ) || EndsWith( z.name, "_accept" ) ? 2 : -1;
+        if( part >= 0 ) zones[part][z.tid].emplace_back( z.rawStart, z.rawEnd );
+    } );
+    busy = Merge( std::move( busy ) );
+    occupied = Merge( std::move( occupied ) );
+    for( auto& part : zones ) for( auto& [_, v] : part ) v = Merge( std::move( v ) );
+    const auto incomplete = Incomplete( ReadRecords( r.worker ), r.openZones );
+
+    PlainRate own;
+    std::map<std::string, PlainRate> reasons;
+    size_t afterRound = 0;
+    std::map<uint64_t, bool> lastRound;
+    std::map<std::string, std::vector<const SpecRow*>> kinds;
+    for( auto& row : rows )
+    {
+        if( row.round ) kinds[row.kind].push_back( &row );
+        else
+        {
+            for( auto* p : { &own, &reasons[row.reason] } )
+            {
+                p->steps++;
+                p->tokens += row.emitted;
+                p->ns += row.total;
+            }
+            if( lastRound[row.tid] ) afterRound++;
+        }
+        lastRound[row.tid] = row.round;
+    }
+    // The plain step of a round that did not verify its draft is also a plain step.
+    PlainRate trunk;
+    for( auto& row : rows ) if( row.round && row.trunk > 0 )
+    {
+        trunk.steps++;
+        trunk.tokens += row.emitted;
+        trunk.ns += row.trunk;
+    }
+    PlainRate inside = own;
+    inside.steps += trunk.steps;
+    inside.tokens += trunk.tokens;
+    inside.ns += trunk.ns;
+    inside.source = "the plain steps of this trace";
+    if( inside.steps < MinPlainSteps ) inside.problem = "only " + std::to_string( inside.steps ) + " plain steps in this trace (" + std::to_string( MinPlainSteps ) + " are necessary)";
+    PlainRate plain = inside;
+    if( !o.plain.empty() )
+    {
+        try { plain = ReadPlain( o.plain ); }
+        catch( ... ) { plain = {}; plain.problem = o.plain + " is not a trace that this reader can read"; }
+    }
+    const bool known = plain.problem.empty() && plain.tokens > 0;
+    const double P = known ? plain.PerToken() : 0;
+    // A second trace can come from a machine with another load. The steps of this trace show it.
+    const bool compare = known && !o.plain.empty() && inside.tokens > 0;
+    const double difference = compare ? 100 * ( P / inside.PerToken() - 1 ) : 0;
+
+    const bool weak = difference > 10 || difference < -10;
+
+    if( o.json )
+    {
+        printf( "{\"trace\":%s,\"incomplete\":[", Json( path ).c_str() );
+        for( size_t i = 0; i < incomplete.size(); i++ ) printf( "%s%s", i ? "," : "", Json( incomplete[i] ).c_str() );
+        printf( "],\"within\":%s,\"plain_steps\":{\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"directly_after_a_round\":%zu,\"ms_per_token\":%s,\"not_verified_steps\":%" PRId64 ",\"not_verified_ms_per_token\":%s,\"reasons\":[", within.empty() ? "null" : Json( within ).c_str(),
+            own.steps, own.tokens, afterRound, own.tokens ? std::to_string( Ms( own.PerToken() ) ).c_str() : "null", trunk.steps, trunk.tokens ? std::to_string( Ms( trunk.PerToken() ) ).c_str() : "null" );
+        size_t n = 0;
+        for( auto& [reason, p] : reasons ) printf( "%s{\"reason\":%s,\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"ms_per_token\":%.6f}", n++ ? "," : "", Json( reason ).c_str(), p.steps, p.tokens, Ms( p.PerToken() ) );
+        printf( "]},\"baseline\":{\"source\":%s,\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"ms_per_token\":%s,\"problem\":%s,\"difference_to_this_trace_percent\":%s},\"kinds\":[", Json( plain.source ).c_str(), plain.steps, plain.tokens,
+            known ? std::to_string( Ms( P ) ).c_str() : "null", known ? "null" : Json( plain.problem ).c_str(), compare ? std::to_string( difference ).c_str() : "null" );
+    }
+    else
+    {
+        for( auto& why : incomplete ) printf( "INCOMPLETE: %s\n", why.c_str() );
+        if( within.empty() && bench ) puts( "Add --within bench.decode to leave out the warm-up of bench." );
+        printf( "Plain steps in this trace: %" PRId64 " steps, %" PRId64 " tokens", own.steps, own.tokens );
+        if( own.tokens ) printf( ", %.3f ms/token, %zu directly after a round", Ms( own.PerToken() ), afterRound );
+        putchar( '\n' );
+        for( auto& [reason, p] : reasons ) printf( "  %s: %" PRId64 " steps, %" PRId64 " tokens, %.3f ms/token\n", reason.c_str(), p.steps, p.tokens, Ms( p.PerToken() ) );
+        if( trunk.steps ) printf( "  in rounds that did not verify their draft: %" PRId64 " more steps, %.3f ms/token\n", trunk.steps, Ms( trunk.PerToken() ) );
+        if( known ) printf( "Baseline: %.3f ms/token from %s (%" PRId64 " steps, %" PRId64 " tokens)%s\n", Ms( P ), plain.source.c_str(), plain.steps, plain.tokens,
+            o.plain.empty() ? "" : "; the reader cannot check that it is the same model and prompt" );
+        else printf( "Baseline: none. %s.%s\n", plain.problem.c_str(), o.plain.empty() ? " Give a trace with no speculation: --plain FILE" : "" );
+        if( weak )
+            printf( "WEAK BASELINE: it is %+.1f%% from the %" PRId64 " plain steps of this trace (%.3f ms/token). The load of the machine can differ between the runs, or plain steps next to rounds can be slower; do not trust a small gain.\n", difference, inside.steps, Ms( inside.PerToken() ) );
+        if( kinds.empty() ) puts( "No spec.round record in the trace" );
+    }
+
+    size_t kindIndex = 0;
+    for( auto& [kind, list] : kinds )
+    {
+        const SpecGroup all { "all", 0, list };
+        std::vector<SpecGroup> groups { all };
+        SpecGroup skipped { "not_verified", 0, {} };
+        std::map<int64_t, SpecGroup> depths, accepts;
+        std::vector<std::pair<int64_t, int64_t>> positions; // accepted, drafted
+        SpecGpu gpu[3];
+        int64_t zeroCount = 0, zeroTime = 0, zeroTokens = 0, verifiedDrafts = 0;
+        double rejected = 0;
+        for( auto* row : list )
+        {
+            if( row->accepted == 0 )
+            {
+                zeroCount++;
+                zeroTime += row->total;
+                zeroTokens += row->emitted;
+            }
+            if( row->draft > 0 && row->drafted > 0 ) rejected += double( row->draft ) * ( row->drafted - row->accepted ) / row->drafted;
+            if( row->Verified() )
+            {
+                verifiedDrafts += row->drafted;
+                depths.try_emplace( row->depth, SpecGroup { "depth", row->depth, {} } ).first->second.rows.push_back( row );
+                accepts.try_emplace( row->accepted, SpecGroup { "accepted", row->accepted, {} } ).first->second.rows.push_back( row );
+                if( int64_t( positions.size() ) < row->drafted ) positions.resize( row->drafted );
+                for( int64_t i = 0; i < row->drafted; i++ )
+                {
+                    positions[i].second++;
+                    if( row->accepted > i ) positions[i].first++;
+                }
+            }
+            else skipped.rows.push_back( row );
+            const Intervals whole { { row->start, row->end } };
+            auto part = [&]( int i ) {
+                const auto& v = zones[i][row->tid];
+                return v.empty() ? Intervals() : Clip( v, row->start, row->end );
+            };
+            const Intervals parts[3] = { part( 0 ), Minus( part( 1 ), part( 2 ) ), whole };
+            for( int i = 0; i < 3; i++ )
+            {
+                if( Total( parts[i] ) == 0 ) continue;
+                gpu[i].rounds++;
+                for( auto& [s, e] : parts[i] )
+                {
+                    const auto run = Covered( busy, s, e ), used = Covered( occupied, s, e );
+                    gpu[i].busy += run;
+                    gpu[i].uncovered += used - run;
+                    gpu[i].idle += e - s - used;
+                }
+            }
+        }
+        for( auto& [_, g] : depths ) groups.push_back( g );
+        for( auto& [_, g] : accepts ) groups.push_back( g );
+        if( !skipped.rows.empty() ) groups.push_back( skipped );
+
+        const auto drafted = all.Sum( &SpecRow::drafted ), accepted = all.Sum( &SpecRow::accepted ), emitted = all.Sum( &SpecRow::emitted ), total = all.Sum( &SpecRow::total );
+        const double perToken = double( total ) / emitted;
+        const double gain = known ? 100 * ( P / perToken - 1 ) : 0;
+        const double runPerToken = double( total + own.ns ) / ( emitted + own.tokens );
+        const char* verdict = !known ? "unknown" : gain > 2 ? "gain" : gain < -2 ? "overhead" : "even";
+        const auto times = all.Times();
+        // A round costs more than one plain token by these parts.
+        struct Extra { const char* name; double ns; };
+        const std::vector<Extra> extra { { "draft", times[1].mean }, { "verify", times[2].mean + times[4].mean - P }, { "commit", times[3].mean }, { "rest", times[5].mean } };
+        const auto largest = std::max_element( extra.begin(), extra.end(), []( auto& a, auto& b ) { return a.ns < b.ns; } );
+        const double saved = P * ( double( emitted ) / list.size() - 1 );
+        auto needed = [&]( const SpecGroup& g ) { return std::max( 0.0, g.Mean( &SpecRow::total ) / P - 1 ) / std::max( 1e-9, g.Mean( &SpecRow::drafted ) ); };
+        auto rate = []( const SpecGroup& g ) { return double( g.Sum( &SpecRow::accepted ) ) / std::max<int64_t>( 1, g.Sum( &SpecRow::drafted ) ); };
+        const char* const partNames[3] = { "draft", "verify", "round" };
+
+        if( o.json )
+        {
+            printf( "%s{\"kind\":%s,\"rounds\":%zu,\"not_verified\":%zu,\"drafted\":%" PRId64 ",\"verified_drafts\":%" PRId64 ",\"accepted\":%" PRId64 ",\"nodes\":%" PRId64 ",\"emitted\":%" PRId64 ",\"acceptance\":%.6f,\"tokens_per_round\":%.6f,\"positions\":[",
+                kindIndex++ ? "," : "", Json( kind ).c_str(), list.size(), skipped.rows.size(), drafted, verifiedDrafts, accepted, all.Sum( &SpecRow::nodes ), emitted, rate( all ), double( emitted ) / list.size() );
+            for( size_t i = 0; i < positions.size(); i++ ) printf( "%s{\"accepted\":%" PRId64 ",\"drafted\":%" PRId64 "}", i ? "," : "", positions[i].first, positions[i].second );
+            printf( "],\"cost\":[" );
+            for( size_t i = 0; i < groups.size(); i++ )
+            {
+                auto& g = groups[i];
+                printf( "%s{\"by\":\"%s\",\"value\":%" PRId64 ",\"rounds\":%zu,\"tokens_per_round\":%.6f", i ? "," : "", g.by.c_str(), g.value, g.rows.size(), g.Mean( &SpecRow::emitted ) );
+                for( auto& t : g.Times() )
+                {
+                    if( t.rounds ) printf( ",\"%s_mean_ms\":%.6f,\"%s_p95_ms\":%.6f", t.name, Ms( t.mean ), t.name, Ms( t.p95 ) );
+                    else printf( ",\"%s_mean_ms\":null,\"%s_p95_ms\":null", t.name, t.name );
+                }
+                putchar( '}' );
+            }
+            printf( "],\"gpu\":[" );
+            for( int i = 0, n = 0; i < 3; i++ ) if( gpu[i].rounds && !occupied.empty() ) printf( "%s{\"part\":\"%s\",\"rounds\":%zu,\"busy_ms\":%.6f,\"uncovered_ms\":%.6f,\"idle_ms\":%.6f}", n++ ? "," : "", partNames[i], gpu[i].rounds, Ms( gpu[i].busy ), Ms( gpu[i].uncovered ), Ms( gpu[i].idle ) );
+            printf( "],\"waste\":{\"zero_rounds\":%" PRId64 ",\"zero_ms\":%.6f,\"zero_above_plain_ms\":%s,\"rejected_draft_ms\":%.6f},", zeroCount, Ms( zeroTime ), known ? std::to_string( Ms( zeroTime - P * zeroTokens ) ).c_str() : "null", Ms( rejected ) );
+            printf( "\"verdict\":{\"result\":\"%s\",\"weak\":%s,\"ms_per_token\":%.6f", verdict, weak ? "true" : "false", Ms( perToken ) );
+            if( known )
+            {
+                printf( ",\"plain_ms_per_token\":%.6f,\"gain_percent\":%.3f,\"run_ms_per_token\":%.6f,\"run_gain_percent\":%.3f,\"saved_ms_per_round\":%.6f,\"extra_ms_per_round\":{", Ms( P ), gain, Ms( runPerToken ), 100 * ( P / runPerToken - 1 ), Ms( saved ) );
+                for( size_t i = 0; i < extra.size(); i++ ) printf( "%s\"%s\":%.6f", i ? "," : "", extra[i].name, Ms( extra[i].ns ) );
+                printf( "},\"largest_extra\":\"%s\",\"break_even\":[", largest->name );
+                size_t n = 0;
+                for( auto& [depth, g] : depths ) printf( "%s{\"depth\":%" PRId64 ",\"rounds\":%zu,\"acceptance\":%.6f,\"necessary\":%.6f}", n++ ? "," : "", depth, g.rows.size(), rate( g ), needed( g ) );
+                putchar( ']' );
+            }
+            printf( "}}" );
+            continue;
+        }
+
+        printf( "\n== %s ==\n", kind.c_str() );
+        if( known )
+        {
+            printf( "Verdict%s: %s. %.3f ms/token in rounds, %.3f plain: %+.1f%% speed. All steps of the run, plain ones included: %.3f ms/token, %+.1f%%.\n", weak ? " (weak)" : "", verdict, Ms( perToken ), Ms( P ), gain, Ms( runPerToken ), 100 * ( P / runPerToken - 1 ) );
+            printf( "A round against one plain token: " );
+            for( auto& e : extra ) printf( "%s %+.3f, ", e.name, Ms( e.ns ) );
+            printf( "tokens saved %.3f ms. Largest extra cost: %s.\n", Ms( saved ), largest->name );
+        }
+        else printf( "Verdict: unknown, there is no baseline. %.3f ms/token in rounds.\n", Ms( perToken ) );
+        if( list.size() < size_t( MinPlainSteps ) ) printf( "Only %zu rounds: the numbers are weak.\n", list.size() );
+        printf( "rounds=%zu drafted=%" PRId64 " accepted=%" PRId64 " acceptance=%.1f%% emitted=%" PRId64 " tokens/round=%.2f", list.size(), drafted, accepted, 100 * rate( all ), emitted, double( emitted ) / list.size() );
+        if( all.Sum( &SpecRow::nodes ) ) printf( " nodes=%" PRId64 " (drafted and depth: longest path and permitted nodes)", all.Sum( &SpecRow::nodes ) );
+        if( !skipped.rows.empty() ) printf( " not_verified=%zu (drafted, then a plain step; not in the positions)", skipped.rows.size() );
+        printf( "\nacceptance by position:" );
+        for( size_t i = 0; i < positions.size(); i++ ) printf( " %zu: %.1f%% (%" PRId64 "/%" PRId64 ")", i, 100.0 * positions[i].first / positions[i].second, positions[i].first, positions[i].second );
+        puts( "\n\nms for each round, mean/p95 (trunk: plain step after a draft that was not verified; rest: no name)\ngroup\trounds\ttokens/round\ttotal\tdraft\tverify\tcommit\ttrunk\trest" );
+        for( auto& g : groups )
+        {
+            printf( "%s", g.by.c_str() );
+            if( g.by == "depth" || g.by == "accepted" ) printf( "=%" PRId64, g.value );
+            printf( "\t%zu\t%.2f", g.rows.size(), g.Mean( &SpecRow::emitted ) );
+            for( auto& t : g.Times() )
+            {
+                if( t.rounds ) printf( "\t%.3f/%.3f", Ms( t.mean ), Ms( t.p95 ) );
+                else printf( "\t-" );
+            }
+            putchar( '\n' );
+        }
+        if( occupied.empty() ) puts( "\nGPU: the trace has no GPU zone here" );
+        else
+        {
+            puts( "\nGPU ms for each round\npart\trounds\tbusy\tuncovered\tidle" );
+            for( int i = 0; i < 3; i++ )
+            {
+                const double n = gpu[i].rounds;
+                if( n ) printf( "%s\t%zu\t%.3f\t%.3f\t%.3f\n", partNames[i], gpu[i].rounds, Ms( gpu[i].busy / n ), Ms( gpu[i].uncovered / n ), Ms( gpu[i].idle / n ) );
+                else printf( "%s\t0\t-\t-\t-\t(no CPU zone marks this part)\n", partNames[i] );
+            }
+        }
+        if( known )
+        {
+            puts( "\nBreak-even\ndepth\trounds\tacceptance\tnecessary" );
+            for( auto& [depth, g] : depths ) printf( "%" PRId64 "\t%zu\t%.1f%%\t%.1f%%%s\n", depth, g.rows.size(), 100 * rate( g ), 100 * needed( g ), needed( g ) > 1 ? " (not possible)" : "" );
+        }
+        printf( "\nWaste: %" PRId64 " rounds accepted nothing, %.3f ms (%.1f%% of the round time)", zeroCount, Ms( zeroTime ), 100.0 * zeroTime / total );
+        if( known ) printf( ", %.3f ms above plain steps", Ms( zeroTime - P * zeroTokens ) );
+        printf( "; draft time of rejected tokens %.3f ms (in proportion to their count)\n", Ms( rejected ) );
+    }
+    if( o.json ) puts( "]}" );
+}
+
 }
 
 int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
-    const bool memory = command == "memory";
-    const bool report = memory || command == "experts" || command == "pool" || command == "transfers";
+    const bool memory = command == "memory", spec = command == "spec";
+    const bool report = memory || spec || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -1564,6 +2001,7 @@ int main( int argc, char** argv )
         if( v && !summary && !report && a == "--name" ) o.name = v;
         else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
         else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
+        else if( v && *v && spec && a == "--plain" ) o.plain = v;
         else if( v && *v && a == "--within" && !memory && ( summary || o.within.empty() ) ) o.within.push_back( v );
         else if( v && ( summary || memory ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
@@ -1595,6 +2033,7 @@ int main( int argc, char** argv )
                 if( !summary ) fprintf( stderr, "within %s: %zu windows, %.3f ms\n", within.c_str(), reader.windows.size(), Ms( Total( reader.windows ) ) );
             }
             if( summary ) Summary( reader, argv[2], within, o );
+            else if( spec ) Spec( reader, argv[2], within, o );
             else if( command == "zones" ) Zones( reader, o );
             else if( command == "plots" ) PrintPlots( reader, o );
             else if( command == "experts" ) Experts( reader, o );

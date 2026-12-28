@@ -2,7 +2,9 @@ package model
 
 import "core:math"
 import "core:mem"
+@(require) import "core:time"
 import "../cpu"
+import "../tracy"
 
 @(private)
 dflash_row :: proc(state: ^DFlash_State, weight: Tensor_View) -> []f32 {
@@ -229,10 +231,37 @@ dflash_round :: proc(target: ^Inkling2_Weights, state: ^DFlash_State, anchor: i3
 	if position < 1 || count < 1 || anchor < 0 || int(anchor) >= state.weights.vocab {
 		return 0
 	}
+	when tracy.ENABLED {
+		round_start := time.tick_now()
+	}
 	tokens: [DFLASH_BLOCK]i32
 	tokens[0] = anchor
 	if count > 1 && !dflash_draft(state, anchor, position, tokens[1:count]) {
 		return 0
 	}
-	return dflash_verify(target, state, tokens[:count], output, stops)
+	when tracy.ENABLED {
+		drafted_at, accepted := time.tick_now(), state.accepted
+		written := dflash_verify(target, state, tokens[:count], output, stops)
+		if written > 0 {
+			dspark_trace(count, state.accepted-accepted, written, round_start, drafted_at, time.tick_now())
+		}
+		return written
+	} else {
+		return dflash_verify(target, state, tokens[:count], output, stops)
+	}
+}
+
+// dspark_trace sends the record of one round of `count` rows, the anchor included.
+@(private, disabled = !tracy.ENABLED)
+dspark_trace :: proc(count, accepted, written: int, start, drafted_at, verified_at: time.Tick) {
+	if count == 1 {
+		spec_trace_plain("dspark", "end", written, start)
+		return
+	}
+	spec_trace_round({
+		kind = "dspark", depth = count-1, drafted = count-1, accepted = accepted, emitted = written,
+		draft_ns = u64(time.tick_diff(start, drafted_at)),
+		verify_ns = u64(time.tick_diff(drafted_at, verified_at)),
+		commit_ns = u64(time.tick_since(verified_at)),
+	}, start)
 }

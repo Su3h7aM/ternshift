@@ -1,9 +1,11 @@
 package model
 
 import "core:mem"
+@(require) import "core:time"
 import "../cpu"
 import "../gguf"
 import "../tensor"
+import "../tracy"
 
 LFM3_Cpu_DFlash2_State :: struct {
 	target:     ^LFM3_Weights,
@@ -235,8 +237,16 @@ lfm3_cpu_dflash2_round :: proc(
 	if len(out_tokens) < DFLASH2_MAX_BLOCK {
 		nodes = min(nodes, len(out_tokens) - 1)
 	}
-	if !dflash2_cpu_draft(&spec.drafter, anchor_token, pos, nodes, &spec.tree) ||
-	   !lfm3_cpu_tree_forward(spec, pos) {
+	when tracy.ENABLED {
+		round_start := time.tick_now()
+	}
+	if !dflash2_cpu_draft(&spec.drafter, anchor_token, pos, nodes, &spec.tree) {
+		return 0, false
+	}
+	when tracy.ENABLED {
+		drafted_at := time.tick_now()
+	}
+	if !lfm3_cpu_tree_forward(spec, pos) {
 		return 0, false
 	}
 	vocab := spec.target.cfg.vocab_size
@@ -262,6 +272,9 @@ lfm3_cpu_dflash2_round :: proc(
 			break
 		}
 	}
+	when tracy.ENABLED {
+		verified_at := time.tick_now()
+	}
 	path := result.path_nodes[:written]
 	taps := spec.drafter.taps
 	width := spec.weights.fc.cols
@@ -277,5 +290,18 @@ lfm3_cpu_dflash2_round :: proc(
 		bonus_token    = result.bonus_token,
 		committed_len  = written,
 	})
+	when tracy.ENABLED {
+		if spec.tree.count > 1 {
+			spec_trace_round({
+				kind = "dflash2", depth = nodes, drafted = dflash2_tree_longest_path(&spec.tree), nodes = spec.tree.count - 1,
+				accepted = min(written, result.accepted_count), emitted = written,
+				draft_ns = u64(time.tick_diff(round_start, drafted_at)),
+				verify_ns = u64(time.tick_diff(drafted_at, verified_at)),
+				commit_ns = u64(time.tick_since(verified_at)),
+			}, round_start)
+		} else {
+			spec_trace_plain("dflash2", "end" if nodes <= 0 else "no_draft", written, round_start)
+		}
+	}
 	return written, hit_stop
 }

@@ -64,6 +64,20 @@ main :: proc() {
 			}
 			tracy.exit(0)
 		}
+		if len(os.args) > 1 && os.args[1] == "spec" {
+			// Three rounds that verify, one that does not, and seven plain steps of 10 ms.
+			{
+				tracy.zone("test.round")
+				tracy.message("spec.round kind=mtp depth=2 drafted=2 accepted=2 emitted=3 draft_ns=2000000 verify_ns=12000000 commit_ns=1000000 total_ns=16000000")
+			}
+			tracy.message("spec.round kind=mtp depth=2 drafted=2 accepted=0 emitted=1 draft_ns=2000000 verify_ns=12000000 total_ns=14000000")
+			tracy.message("spec.round kind=mtp depth=2 drafted=1 accepted=1 emitted=2 draft_ns=1000000 verify_ns=14000000 total_ns=15000000")
+			tracy.message("spec.round kind=mtp depth=2 drafted=1 accepted=0 emitted=1 draft_ns=1000000 trunk_ns=10000000 total_ns=11000000")
+			for i in 0 ..< 7 {
+				tracy.message("spec.plain kind=mtp reason=first emitted=1 total_ns=10000000" if i < 3 else "spec.plain kind=mtp reason=paused emitted=1 total_ns=10000000")
+			}
+			tracy.exit(0)
+		}
 		if len(os.args) > 1 {
 			// A run that stops early: an open zone and no end mark.
 			z := tracy.___tracy_emit_zone_begin(&cut, 1)
@@ -329,6 +343,28 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}
 	state_unknown, _, hint, _ := os.process_exec({command = {report, "summary", trace, "--within", "no.window"}}, context.temp_allocator)
 	testing.expectf(t, !state_unknown.success && strings.contains(string(hint), "test.window"), "unknown name: %s", hint)
+	speculative := fmt.tprintf("%s/spec.tracy", dir)
+	if !record(t, capture, program, speculative, "spec") {
+		return
+	}
+	verdict, _ := run(t, {report, "spec", speculative, "--json"})
+	for want in ([]string {
+		`"steps":7,"tokens":7,"directly_after_a_round":1,"ms_per_token":10.000000,"not_verified_steps":1,`,
+		`{"reason":"paused","steps":4,`,
+		`"rounds":4,"not_verified":1,"drafted":6,"verified_drafts":5,"accepted":3,"nodes":0,"emitted":7,"acceptance":0.500000,"tokens_per_round":1.750000`,
+		`"positions":[{"accepted":2,"drafted":3},{"accepted":1,"drafted":2}]`,
+		`{"by":"depth","value":2,"rounds":3,"tokens_per_round":2.000000,"total_mean_ms":15.000000,"total_p95_ms":16.000000`,
+		`"zero_rounds":2,"zero_ms":25.000000,"zero_above_plain_ms":5.000000,"rejected_draft_ms":3.000000`,
+		`"result":"gain","weak":false,"ms_per_token":8.000000,"plain_ms_per_token":10.000000,"gain_percent":25.000`,
+		`"break_even":[{"depth":2,"rounds":3,"acceptance":0.600000,"necessary":0.300000}]`,
+	}) {
+		testing.expectf(t, strings.contains(verdict, want), "no %q in:\n%s", want, verdict)
+	}
+	// No verdict without plain steps, here or in the second trace.
+	unknown, _ := run(t, {report, "spec", speculative, "--within", "test.round", "--plain", trace, "--json"})
+	testing.expectf(t, strings.contains(unknown, `"result":"unknown","weak":false,"ms_per_token":5.333333}`) && strings.contains(unknown, " plain decode steps"), "spec:\n%s", unknown)
+	rounds, _ := run(t, {report, "tokens", speculative, "--name", "test.round"})
+	testing.expectf(t, strings.contains(rounds, "\tmtp\t2\t2\t2\t3\t2000000\t12000000\t1000000\n"), "rounds:\n%s", rounds)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello"), "messages:\n%s", messages)
 }

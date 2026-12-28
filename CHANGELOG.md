@@ -9,6 +9,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Added
 
 - A Tracy trace records each Vulkan allocation in the pools `vram` and `host_visible`, the use of the memory by purpose, the memory and page fault totals of the process, and the bytes of file reads and staging copies. `mise run trace --report` has the commands `memory` and `transfers`. The GPU copy zones have names that tell their purpose (`copy.expert_upload`, not `copy`).
+- `mise run trace --report FILE spec` tells if speculative decoding is a gain or an overhead: acceptance by draft position, the cost of each part of a round, the acceptance necessary to break even, and the time that rejected drafts waste. All Qwen4, LFM3 and Inkling 2 drafters send a record for each round. `tokens` shows the record of each round zone.
 - `mise run trace --report` has the commands `plots` and `tokens` and `--by shape`. The summary shows GPU coverage, idle gaps of each queue with their submit state, and marks an incomplete trace. The `zones` table has an `id` column and one row for each piece of a clipped zone; the JSON keys `submissions` and `longest_submission_ms` are now `buffers`, `batches`, `longest_buffer_ms` and `longest_batch_ms`.
 - `scripts/build --tracy` makes `build/ternshift-tracy`, a release build with the Tracy 0.15.1 profiler.
 - With `TERNSHIFT_GPU_SUBMISSION_TIMES=1`, `bench` on a GPU prints the longest GPU submission since the model load, with its phase, its layer and its exact time (`max_ns`).

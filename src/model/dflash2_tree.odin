@@ -55,6 +55,15 @@ DFlash2_Tree :: struct {
 	child_next: [DFLASH2_MAX_TREE_ROWS]i32,
 }
 
+// dflash2_tree_longest_path is the number of drafts on the longest path of the tree.
+@(private)
+dflash2_tree_longest_path :: proc(tree: ^DFlash2_Tree) -> (longest: int) {
+	for depth in tree.depth[:tree.count] {
+		longest = max(longest, int(depth))
+	}
+	return
+}
+
 // DFlash2_Verify_Result reports the accepted path and bonus token from verifying
 // one draft tree against the target model.
 //

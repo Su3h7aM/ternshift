@@ -1116,6 +1116,7 @@ lfm3_vk_spec_verify :: proc(
 	out_targets: []i32,
 	readback_logits := false,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.spec_verify")
 	ensure(readback_logits || len(out_targets) == len(inputs), "one target per verify input")
 	ensure(len(inputs) >= 1 && len(inputs) <= spec.max_draft + 1, "verify width exceeds allocated draft columns")
 	m := len(inputs)
@@ -1218,6 +1219,7 @@ lfm3_vk_spec_restore_conv :: proc(
 	spec: ^LFM3_Vk_Spec_State,
 	accepted: int,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.spec_commit")
 	written := accepted + 1
 	if spec.conv_snapshots.handle == 0 || spec.bcx_snapshots.handle == 0 {
 		return .None
@@ -1379,6 +1381,7 @@ lfm3_vk_spec_round :: proc(
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
 ) -> (written: int, stop: bool, err: LFM3_Vk_Error) {
+	tracy.zone("lfm3.spec_round")
 	if ex == nil || spec == nil || spec.exec != ex || !spec.ready ||
 	   len(out_tokens) == 0 || pos < 0 || pos >= ex.max_seq ||
 	   token < 0 || u64(token) >= u64(ex.cfg.vocab_size) {
@@ -1396,15 +1399,34 @@ lfm3_vk_spec_round :: proc(
 	draft_limit := min(spec.max_draft, len(out_tokens) - 1, ex.max_seq - pos - 1)
 	round_start := time.tick_now()
 	draft_len := 0
+	when tracy.ENABLED {
+		trace_depth := 0
+		trace_reason := "paused" if lfm3_vk_spec_gate_paused(&spec.gate) else "end"
+	}
 	if !lfm3_vk_spec_gate_paused(&spec.gate) && draft_limit > 0 {
 		chosen := lfm3_vk_spec_gate_draft_len(&spec.gate, draft_limit)
+		when tracy.ENABLED {
+			trace_depth = chosen
+			trace_reason = "no_draft"
+			if chosen == 0 {
+				trace_reason = "first" if spec.gate.plain_samples < LFM3_VK_SPEC_GATE_BASELINE_SAMPLES else "gate"
+			}
+		}
 		if chosen > 0 {
 			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:chosen])
 		} else {
 			lfm3_vk_spec_gate_decline(&spec.gate)
 		}
 	}
+	when tracy.ENABLED {
+		drafted_at := time.tick_now()
+	}
 	if draft_len == 0 {
+		when tracy.ENABLED {
+			defer if err == .None {
+				spec_trace_plain("ngram", trace_reason, written, round_start)
+			}
+		}
 		if sampling {
 			return lfm3_vk_spec_plain_sampled(ex, spec, token, pos, out_tokens, stop_tokens, stats, sampler, history)
 		}
@@ -1431,12 +1453,18 @@ lfm3_vk_spec_round :: proc(
 		}
 		result = spec_verify_greedy(draft, targets)
 	}
+	when tracy.ENABLED {
+		verified_at := time.tick_now()
+	}
 	accepted: int
 	written, accepted, stop = lfm3_vk_spec_eos_truncate(draft, result, stop_tokens)
 	if written - 1 < draft_len {
 		if restore_err := lfm3_vk_spec_restore_conv(ex, spec, written - 1); restore_err != .None {
 			return 0, false, restore_err
 		}
+	}
+	when tracy.ENABLED {
+		committed_at := time.tick_now()
 	}
 	result.accepted_count = accepted
 	result.committed_len = written
@@ -1448,6 +1476,14 @@ lfm3_vk_spec_round :: proc(
 	ngram_drafter_ingest(&spec.drafter, out_tokens[:written])
 	if !stop {
 		lfm3_vk_spec_gate_record_round(&spec.gate, draft_len, result.accepted_count, f64(time.tick_since(round_start)))
+	}
+	when tracy.ENABLED {
+		spec_trace_round({
+			kind = "ngram", depth = trace_depth, drafted = draft_len, accepted = accepted, emitted = written,
+			draft_ns = u64(time.tick_diff(round_start, drafted_at)),
+			verify_ns = u64(time.tick_diff(drafted_at, verified_at)),
+			commit_ns = u64(time.tick_diff(verified_at, committed_at)),
+		}, round_start)
 	}
 	return written, stop, .None
 }

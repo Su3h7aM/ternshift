@@ -1442,6 +1442,11 @@ qwen4_vk_spec_round :: proc(
 	source := Qwen4_Vk_Spec_Source.None
 	draft_len := 0
 	skipped_pair := false
+	draft_ns: u64
+	when tracy.ENABLED {
+		trace_depth := 0
+		trace_reason := "paused"
+	}
 	mtp_step0_pos := spec.mtp.pos
 	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
 	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT, len(out) - 1, state.max_seq - pos - 1)
@@ -1452,8 +1457,18 @@ qwen4_vk_spec_round :: proc(
 			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
 		}
 		mtp_cap := spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
+		when tracy.ENABLED {
+			trace_depth = ngram_cap
+			trace_reason = "no_draft"
+			if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || mtp_live && spec.seed_valid) {
+				trace_reason = "first" if spec.gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP else "gate"
+			}
+		}
 		if ngram_cap > 0 {
 			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:ngram_cap])
+			when tracy.ENABLED {
+				draft_ns = u64(time.tick_since(round_start))
+			}
 			if draft_len > 0 {
 				source = .Ngram
 			}
@@ -1465,7 +1480,11 @@ qwen4_vk_spec_round :: proc(
 			if draft_err != .None {
 				return 0, draft_err
 			}
-			spec.stats.draft_ns += u64(time.tick_since(draft_start))
+			draft_ns = u64(time.tick_since(draft_start))
+			spec.stats.draft_ns += draft_ns
+			when tracy.ENABLED {
+				trace_depth = mtp_cap
+			}
 			skipped_pair = !sampling && produced == 1 && spec.mtp.gpu.active > 0 &&
 				qwen4_vk_spec_skip_pair(&spec.gate, spec.mtp_first_prob)
 			if !skipped_pair && produced > 0 {
@@ -1477,6 +1496,11 @@ qwen4_vk_spec_round :: proc(
 		if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || spec.enable_mtp) {
 			qwen4_vk_spec_gate_decline(&spec.gate)
 			gate_paused = qwen4_vk_spec_gate_paused(&spec.gate)
+		}
+	}
+	when tracy.ENABLED {
+		if draft_cap <= 0 {
+			trace_reason = "end"
 		}
 	}
 	if gate_paused {
@@ -1522,6 +1546,13 @@ qwen4_vk_spec_round :: proc(
 		spec.seed_valid = true
 		if gate_paused {
 			qwen4_vk_spec_gate_consume_pause(&spec.gate)
+		}
+		when tracy.ENABLED {
+			if skipped_pair {
+				spec_trace_round({kind = "mtp", depth = trace_depth, drafted = 1, emitted = 1, draft_ns = draft_ns, trunk_ns = u64(m1_ns)}, round_start)
+			} else {
+				spec_trace_plain("mtp" if spec.enable_mtp else "ngram", trace_reason, 1, round_start)
+			}
 		}
 		return 1, .None
 	}
@@ -1615,7 +1646,8 @@ qwen4_vk_spec_round :: proc(
 		spec.last_hybrid_err = commit_err
 		return 0, .Hybrid
 	}
-	stats.rollback_ns += u64(time.tick_since(rollback_start))
+	rollback_ns := u64(time.tick_since(rollback_start))
+	stats.rollback_ns += rollback_ns
 	if source == .Mtp {
 		if spec.mtp.gpu.active > 0 {
 			pair_ns := f64(time.tick_since(verify_start)) if draft_len == 1 else 0
@@ -1706,6 +1738,13 @@ qwen4_vk_spec_round :: proc(
 		spec.stats.mtp_window_verify_ns[window] += verify_ns
 	}
 	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
+	when tracy.ENABLED {
+		spec_trace_round({
+			kind = "mtp" if source == .Mtp else "ngram", depth = trace_depth, drafted = draft_len,
+			accepted = result.accepted_count, emitted = result.committed_len,
+			draft_ns = draft_ns, verify_ns = verify_ns, commit_ns = rollback_ns,
+		}, round_start)
+	}
 	return result.committed_len, .None
 }
 
