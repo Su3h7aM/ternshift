@@ -832,7 +832,7 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 			for part in message.parts {
 				#partial switch part.kind {
 				case .Image_Data_URI:
-					if !session.has_projector || state.config.audio {
+					if !serve_takes_images(state) {
 						return "image input requires --mmproj with a vision-capable model"
 					}
 				case .Audio_Data:
@@ -1173,6 +1173,26 @@ serve_respond_error :: proc(response: ^http.Response, status: http.Status, messa
 	serve_respond_json(response, status, serve_error_json(status, message, kind))
 }
 
+// serve_takes_images reports whether a chat can have images.
+@(private)
+serve_takes_images :: proc(state: ^Serve_State) -> bool {
+	return state.session.has_projector && !state.config.audio
+}
+
+// serve_write_architecture writes the `architecture` member of a model list
+// entry, from which clients learn what they can attach.
+@(private)
+serve_write_architecture :: proc(builder: ^strings.Builder, image, audio: bool) {
+	strings.write_string(builder, `"architecture":{"input_modalities":["text"`)
+	if image {
+		strings.write_string(builder, `,"image"`)
+	}
+	if audio {
+		strings.write_string(builder, `,"audio"`)
+	}
+	strings.write_string(builder, `],"output_modalities":["text"]}`)
+}
+
 // serve_models_json answers GET /v1/models in llama-server's shape: the
 // `data` list the OpenAI clients read, and the `models` list the Ollama style
 // clients read.
@@ -1188,9 +1208,11 @@ serve_models_json :: proc(state: ^Serve_State, allocator := context.allocator) -
 		`,"modified_at":"","size":"","digest":"","type":"model","description":"","tags":[""],"capabilities":["completion"],"parameters":"","details":{"parent_model":"","format":"gguf","family":"","families":[""],"parameter_size":"","quantization_level":""}}],"object":"list","data":[{"id":`,
 	)
 	chat.json_write_string(&builder, state.config.model_name)
+	strings.write_string(&builder, `,"aliases":[],"tags":[],"object":"model",`)
+	serve_write_architecture(&builder, serve_takes_images(state), state.config.audio)
 	fmt.sbprintf(
 		&builder,
-		`,"aliases":[],"tags":[],"object":"model","architecture":{{"input_modalities":["text"],"output_modalities":["text"]}},"created":%d,"owned_by":"ternshift","meta":{{"n_vocab":%d,"n_ctx":%d}}}}]}}`,
+		`,"created":%d,"owned_by":"ternshift","meta":{{"n_vocab":%d,"n_ctx":%d}}}}]}}`,
 		i64(time.to_unix_seconds(time.now())),
 		session_vocab_size(state.session),
 		state.session.ctx,
@@ -1217,7 +1239,7 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 		state.config.defaults.repeat_penalty,
 	)
 	strings.write_string(&builder, `,"modalities":{"vision":`)
-	strings.write_string(&builder, state.session.has_projector && !state.config.audio ? "true" : "false")
+	strings.write_string(&builder, serve_takes_images(state) ? "true" : "false")
 	strings.write_string(&builder, `,"video":false,"audio":`)
 	strings.write_string(&builder, state.config.audio ? "true" : "false")
 	strings.write_string(&builder, `}`)

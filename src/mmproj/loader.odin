@@ -22,6 +22,21 @@ open :: proc(path: string, allocator := context.allocator) -> (p: Projector, err
 	return open_file(file, allocator)
 }
 
+// chat_inputs reads from the header of a projector file what a chat can attach
+// when a model runs with it. It loads no weights. A file that also has an
+// LFM3-Audio encoder takes audio only, as in `serve`.
+chat_inputs :: proc(path: string, allocator := context.allocator) -> (image, audio: bool, err: Error) {
+	file, gerr := gguf.open(path, .Cold_Fd, allocator)
+	if gerr != .None {
+		return false, false, .Open_Failed
+	}
+	p := Projector{file = file, allocator = allocator}
+	defer close(&p)
+	parse_metadata(&p) or_return
+	audio = .Audio in p.modalities && p.audio.projector_name == "lfm3a"
+	return .Vision in p.modalities && !audio, audio, .None
+}
+
 // open_file takes ownership of an already opened GGUF file and parses it as a
 // projector. On failure the file is closed.
 open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Projector, err: Error) {

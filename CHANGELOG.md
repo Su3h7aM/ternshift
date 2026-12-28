@@ -50,6 +50,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - `serve` with Qwen4 on Vulkan no longer crashes at the second request, or at exit. Expert loading kept memory of the first request after its release. The router loaded the model again after each crash, so no request used the prompt cache.
 - The model list of the router reports the context size of each model (`meta.n_ctx`, `context_length`), so Pi shows the value of `--ctx` and not 128k.
+- The model lists of `serve` and of the router report `image` or `audio` in `input_modalities` when `--mmproj` gives them, also before the router loads the model. Pi can then attach images.
 - `GET /props` reports the chat template of the model and its reasoning levels (`chat_template_caps.reasoning_effort_levels`), so Pi can set the reasoning effort.
 - LFM3 initial KV and state buffers report as `kv`, vision output slots that the encode allocates report as `encoder`, and the multimodal overlay buffer reports as `staging` in `memory`.
 - After a timestamp read reports that the GPU device is lost, the engine submits no more GPU work.

@@ -18,6 +18,7 @@ import chat "./chat"
 import gguf "./gguf"
 import http "./http"
 import client "./http/client"
+import mmproj "./mmproj"
 
 // The router is `ternshift serve` started without a model file. It lists the
 // models it finds, starts a `ternshift serve` child for each one on demand and
@@ -64,6 +65,8 @@ Router_Model :: struct {
 	source:          string,
 	// context_length is the context of the model file, or 0 when unknown.
 	context_length:  int,
+	// image and audio tell what a chat can attach, from the --mmproj file.
+	image, audio:    bool,
 	// options are the serve options of this model's preset, `[*]` merged in.
 	options:         map[string]string,
 	load_on_startup: bool,
@@ -275,6 +278,31 @@ router_load_models :: proc(router: ^Router) {
 		}
 		defer delete(data)
 		router_apply_preset(router, string(data))
+	}
+	router_read_inputs(router)
+}
+
+// router_read_inputs finds what a chat can attach to each model. The options of
+// the models must be complete. A projector that cannot be read counts as none:
+// the instance reports the error when it loads the model.
+@(private)
+router_read_inputs :: proc(router: ^Router) {
+	for index := 0; ; index += 1 {
+		model: ^Router_Model
+		if sync.mutex_guard(&router.mutex) {
+			if index >= len(router.models) {
+				return
+			}
+			model = router.models[index]
+		}
+		path, found := router_merged_options(router, model, context.temp_allocator)["mmproj"]
+		if !found {
+			continue
+		}
+		image, audio, _ := mmproj.chat_inputs(path)
+		if sync.mutex_guard(&router.mutex) {
+			model.image, model.audio = image, audio
+		}
 	}
 }
 
@@ -1388,6 +1416,7 @@ router_proxy_body :: proc(user_data: rawptr, chunk: []u8) -> bool {
 router_reload :: proc(router: ^Router) {
 	if router.models_dir != "" {
 		router_scan_models_dir(router)
+		router_read_inputs(router)
 	}
 }
 
@@ -1420,7 +1449,9 @@ router_models_json :: proc(router: ^Router, allocator := context.allocator) -> s
 		if model.failed {
 			fmt.sbprintf(&builder, `,"exit_code":%d,"failed":true`, model.exit_code)
 		}
-		strings.write_string(&builder, `},"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"source":"`)
+		strings.write_string(&builder, `},`)
+		serve_write_architecture(&builder, model.image, model.audio)
+		strings.write_string(&builder, `,"source":"`)
 		strings.write_string(&builder, model.source)
 		strings.write_string(&builder, `","can_remove":false`)
 		if ctx := router_model_ctx(router, model); ctx > 0 {

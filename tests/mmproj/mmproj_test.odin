@@ -440,6 +440,35 @@ test_open_audio_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, plain_err, Error.Not_A_Projector)
 }
 
+// The router tells clients what a model takes before it loads the model.
+@(test)
+test_chat_inputs_from_header :: proc(t: ^testing.T) {
+	Case :: struct {
+		name:          string,
+		vision, sound: bool,
+		image, audio:  bool,
+	}
+	for test_case in ([]Case{{"qwen3vl_merger", true, false, true, false}, {"lfm3a", false, true, false, true}, {"lfm3a", true, true, false, true}}) {
+		bytes := build_gguf([]Test_KV{
+			{"clip.projector_type", test_case.name},
+			{"clip.has_vision_encoder", test_case.vision},
+			{"clip.has_audio_encoder", test_case.sound},
+		}, nil)
+		defer delete(bytes)
+		path, ok := write_temp(t, "ternshift_mmproj_inputs.gguf", bytes[:])
+		if !ok {
+			return
+		}
+		defer {
+			_ = os.remove(path)
+			delete(path)
+		}
+		image, audio, err := chat_inputs(path)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, [2]bool{image, audio}, [2]bool{test_case.image, test_case.audio})
+	}
+}
+
 @(test)
 test_encode_identity_projector :: proc(t: ^testing.T) {
 	p, ok := open_tiny(t, "ternshift_mmproj_identity.gguf", .Identity, .F32)

@@ -188,10 +188,13 @@ router_model_list_reports_status_and_failures :: proc(t: ^testing.T) {
 	listing := router_models_json(&router, context.temp_allocator)
 	testing.expect(t, strings.contains(listing, `"id":"m"`))
 	testing.expect(t, strings.contains(listing, `"status":{"value":"unloaded","args":[]}`))
+	testing.expect(t, strings.contains(listing, `"input_modalities":["text"]`))
+	model.image = true
 	model.status = .Loaded
 	model.args = []string{"ternshift", "serve", "/models/m.gguf"}
 	listing = router_models_json(&router, context.temp_allocator)
 	testing.expect(t, strings.contains(listing, `"value":"loaded","args":["ternshift","serve","/models/m.gguf"]`))
+	testing.expect(t, strings.contains(listing, `"input_modalities":["text","image"]`))
 	model.status = .Unloaded
 	model.failed = true
 	model.exit_code = 1
