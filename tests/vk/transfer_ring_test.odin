@@ -7,7 +7,7 @@ import "vendor:vulkan"
 @(test)
 transfer_ring_retires_in_order :: proc(t: ^testing.T) {
 	ctx: Compute_Context
-	ring := Transfer_Ring{timeline = 1, submitted = 3, tags = {12, 7, 9}}
+	ring := Transfer_Ring{timeline = 1, submitted = 3, tags = {0 = 12, 1 = 7, 2 = 9}}
 	testing.expect_value(t, transfer_ring_available(&ring), 0)
 	testing.expect(t, transfer_ring_staging(&ring) == nil)
 	_, early := transfer_ring_retire(&ctx, &ring, 0)
@@ -46,28 +46,29 @@ transfer_ring_copies_and_drains :: proc(t: ^testing.T) {
 		fmt.println("skipping transfer ring copy: timeline semaphores unavailable")
 		return
 	}
-	transfer_ring_exercise_copy(t, &ctx)
+	transfer_ring_exercise_copy(t, &ctx, TRANSFER_RING_MAX_SLOTS)
 	if ctx.has_dedicated_transfer {
 		ctx.has_dedicated_transfer = false
-		transfer_ring_exercise_copy(t, &ctx)
+		transfer_ring_exercise_copy(t, &ctx, TRANSFER_RING_SLOTS)
 	}
 }
 
 @(private)
-transfer_ring_exercise_copy :: proc(t: ^testing.T, ctx: ^Compute_Context) {
-	payload := [?]u32{17, 23, 51, 99, 103}
-	dst, dst_err := create_buffer(ctx, size_of(payload), .Device_Local)
+transfer_ring_exercise_copy :: proc(t: ^testing.T, ctx: ^Compute_Context, slots: int) {
+	values := [?]u32{17, 23, 51, 99, 103, 115, 132, 209, 211, 251}
+	payload := values[:slots+2]
+	dst, dst_err := create_buffer(ctx, size_of(values), .Device_Local)
 	if !testing.expect_value(t, dst_err, Vk_Error.None) {
 		return
 	}
 	defer destroy_buffer(ctx, &dst)
-	readback, read_err := create_buffer(ctx, size_of(payload), .Readback, {.TRANSFER_DST})
+	readback, read_err := create_buffer(ctx, size_of(values), .Readback, {.TRANSFER_DST})
 	if !testing.expect_value(t, read_err, Vk_Error.None) {
 		return
 	}
 	defer destroy_buffer(ctx, &readback)
 	ring: Transfer_Ring
-	ring_err := transfer_ring_init(ctx, &ring, size_of(u32))
+	ring_err := transfer_ring_init(ctx, &ring, size_of(u32), slots)
 	if ring_err == .Device_Unsupported {
 		fmt.println("skipping transfer ring copy: coherent non-device-local memory unavailable")
 		return
@@ -109,7 +110,7 @@ transfer_ring_exercise_copy :: proc(t: ^testing.T, ctx: ^Compute_Context) {
 	if !testing.expect_value(t, err, Vk_Error.None) {
 		return
 	}
-	for expected in TRANSFER_RING_SLOTS ..< len(payload) {
+	for expected in slots ..< len(payload) {
 		tag, ready := transfer_ring_retire(ctx, &ring, completed)
 		testing.expect(t, ready)
 		testing.expect_value(t, tag, expected)
@@ -118,13 +119,15 @@ transfer_ring_exercise_copy :: proc(t: ^testing.T, ctx: ^Compute_Context) {
 	if !testing.expect_value(t, begin_err, Vk_Error.None) {
 		return
 	}
-	region := vulkan.BufferCopy{size = size_of(payload)}
+	region := vulkan.BufferCopy{size = vulkan.DeviceSize(len(payload)*size_of(u32))}
 	vulkan.CmdCopyBuffer(command.buffer, dst.handle, readback.handle, 1, &region)
 	cmd_barrier_host_read(&command)
 	if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 		return
 	}
-	testing.expect_value(t, ((^type_of(payload))(readback.mapped))^, payload)
+	for value, index in payload {
+		testing.expect_value(t, ((^type_of(values))(readback.mapped))[index], value)
+	}
 
 	testing.expect_value(t, transfer_ring_submit(ctx, &ring, &dst, 0, 0), Vk_Error.None)
 	testing.expect_value(t, transfer_ring_destroy(ctx, &ring), Vk_Error.None)

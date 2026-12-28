@@ -207,12 +207,7 @@ QWEN4_VK_HYBRID_COMBINE_SLOT :: 2
 
 // Prefill promotions can share the experts submission's staging buffer.
 QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS :: 8
-QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN :: 2
-
-// QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN caps online slab
-// promotions during M=1 decode so PCIe staging and DMA copies stay hidden
-// behind CPU expert execution instead of stalling the critical path.
-QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN :: 1
+QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN :: vk.TRANSFER_RING_MAX_SLOTS
 
 // QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN is the minimum decaying-LFU
 // hit advantage a non-resident expert must hold over the lowest-scoring resident
@@ -1152,7 +1147,7 @@ qwen4_vk_hybrid_init :: proc(
 		}
 	}
 	built.prefill_debug = os.get_env("TERNSHIFT_QWEN4_PREFILL_DEBUG", context.temp_allocator) == "1"
-	built.decode_max_promotions_per_token = QWEN4_VK_HYBRID_DEFAULT_DECODE_MAX_PROMOTIONS_PER_TOKEN
+	built.decode_max_promotions_per_token = 1
 	built.stream_decode_misses = options.stream_decode_misses ||
 		os.get_env("TERNSHIFT_QWEN4_STREAM_EXPERTS", context.temp_allocator) == "1"
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
@@ -1211,8 +1206,15 @@ qwen4_vk_hybrid_init :: proc(
 		return descriptor_err
 	}
 	if built.residency.total_slabs > 0 {
-		if ring_err := vk.transfer_ring_init(&built.ctx, &built.promotion_ring, built.slab_stride); ring_err == .Device_Lost {
+		limit := 1
+		if built.ctx.has_dedicated_transfer && !built.ctx.low_priority && !options.prefetch_router_q8 && !built.stream_decode_misses &&
+		   built.residency.total_slabs >= len(built.layers)*weights.cfg.expert_used_count {
+			limit = QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN
+		}
+		if ring_err := vk.transfer_ring_init(&built.ctx, &built.promotion_ring, built.slab_stride, max(vk.TRANSFER_RING_SLOTS, limit)); ring_err == .Device_Lost {
 			return qwen4_vk_hybrid_vk_failure(&built, ring_err)
+		} else if ring_err == .None {
+			built.decode_max_promotions_per_token = limit
 		}
 	}
 	if options.prefetch_router_q8 && qwen4_prefetch_supported(&built) {
@@ -2881,6 +2883,7 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	max_fills := -1,
 	prefetched_expert := -1,
 	late_prefetched_expert := -1,
+	moves: ^Qwen4_Moves = nil,
 ) -> (gpu_count: int, ok: bool) {
 	if manager == nil || len(accesses) < len(experts) || len(slab_indices) < len(experts) {
 		return 0, false
@@ -2901,6 +2904,14 @@ qwen4_vk_hybrid_plan_routes :: proc(
 				residency_touch_decode(manager, layer, late_prefetched_expert, step)
 				manager.expert_misses += 1
 				accesses[index] = .Miss
+				continue
+			}
+			if moves != nil && moves.budget != nil && int(expert) < manager.expert_count &&
+			   residency_slab_for(manager, layer, int(expert)) < 0 {
+				residency_touch_decode(manager, layer, int(expert), step)
+				manager.expert_misses += 1
+				accesses[index] = .Miss
+				qwen4_move_offer(moves, manager, layer, int(expert), experts, step)
 				continue
 			}
 			accesses[index] = residency_record_decode(
@@ -6805,7 +6816,7 @@ qwen4_vk_hybrid_async_fill_cap :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, step
 }
 
 @(private)
-qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> Qwen4_Vk_Hybrid_Error {
+qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int, staged := false) -> Qwen4_Vk_Hybrid_Error {
 	tracy.zone("qwen4.expert_upload")
 	occupant := executor.residency.slabs[slab]
 	if executor.promotion_ring.timeline == 0 {
@@ -6824,7 +6835,7 @@ qwen4_vk_hybrid_queue_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sla
 	}
 	slab_data := &executor.slabs[slab]
 	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) ||
-	   qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None {
+	   (!staged && qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), staging) != .None) {
 		return .None
 	}
 	bytes := qwen4_layer_slab(executor, int(occupant.layer)).slab_stride

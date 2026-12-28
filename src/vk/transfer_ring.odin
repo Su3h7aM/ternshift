@@ -5,6 +5,7 @@ import "core:slice"
 import "vendor:vulkan"
 
 TRANSFER_RING_SLOTS :: 3
+TRANSFER_RING_MAX_SLOTS :: 8
 
 @(private)
 Timeline_Point :: struct {
@@ -18,21 +19,23 @@ Transfer_Ring :: struct {
 	timeline: vulkan.Semaphore,
 	staging: Buffer,
 	slot_bytes: u64,
-	commands: [TRANSFER_RING_SLOTS]vulkan.CommandBuffer,
-	tags: [TRANSFER_RING_SLOTS]int,
-	layers: [TRANSFER_RING_SLOTS]Maybe(int),
+	slots: int,
+	commands: [TRANSFER_RING_MAX_SLOTS]vulkan.CommandBuffer,
+	tags: [TRANSFER_RING_MAX_SLOTS]int,
+	layers: [TRANSFER_RING_MAX_SLOTS]Maybe(int),
 	submitted, retired: u64,
 	acquired: bool,
 }
 
-transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_bytes: u64) -> (err: Vk_Error) {
+transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_bytes: u64, slots := TRANSFER_RING_SLOTS) -> (err: Vk_Error) {
 	if ctx.transfer_ring_owner != 0 || ring.timeline != 0 {
 		return .Device_Unsupported
 	}
 	if !ctx.caps.timeline_semaphore {
 		return .Device_Unsupported
 	}
-	if slot_bytes == 0 || slot_bytes%4 != 0 || slot_bytes > u64(max(int))/TRANSFER_RING_SLOTS {
+	if slots < TRANSFER_RING_SLOTS || slots > TRANSFER_RING_MAX_SLOTS ||
+	   slot_bytes == 0 || slot_bytes%4 != 0 || slot_bytes > u64(max(int))/u64(slots) {
 		return .Invalid_Buffer_Size
 	}
 	ring.queue = ctx.queue
@@ -44,7 +47,8 @@ transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_byt
 	defer if err != .None {
 		transfer_ring_destroy(ctx, ring)
 	}
-	ring.staging, err = create_buffer(ctx, slot_bytes*TRANSFER_RING_SLOTS, .Staging_GTT, {.TRANSFER_SRC})
+	ring.slots = slots
+	ring.staging, err = create_buffer(ctx, slot_bytes*u64(slots), .Staging_GTT, {.TRANSFER_SRC})
 	if err != .None {
 		if ctx.last_result == .ERROR_DEVICE_LOST {
 			err = submission_error(ctx, ctx.last_result)
@@ -56,7 +60,7 @@ transfer_ring_init :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, slot_byt
 		sType = .COMMAND_BUFFER_ALLOCATE_INFO,
 		commandPool = ring.pool,
 		level = .PRIMARY,
-		commandBufferCount = TRANSFER_RING_SLOTS,
+		commandBufferCount = u32(slots),
 	}
 	result := vulkan.AllocateCommandBuffers(ctx.device, &info, &ring.commands[0])
 	ctx.last_result = result
@@ -76,14 +80,20 @@ transfer_ring_available :: proc(ring: ^Transfer_Ring) -> int {
 	if ring.timeline == 0 {
 		return 0
 	}
-	return TRANSFER_RING_SLOTS-int(ring.submitted-ring.retired)
+	return max(ring.slots, TRANSFER_RING_SLOTS)-int(ring.submitted-ring.retired)
+}
+
+@(private)
+transfer_ring_slot :: proc(ring: ^Transfer_Ring, value: u64) -> u64 {
+	return value%u64(max(ring.slots, TRANSFER_RING_SLOTS))
 }
 
 transfer_ring_staging :: proc(ring: ^Transfer_Ring) -> rawptr {
 	if transfer_ring_available(ring) == 0 {
 		return nil
 	}
-	return mem.ptr_offset((^u8)(ring.staging.mapped), int(ring.submitted%TRANSFER_RING_SLOTS*ring.slot_bytes))
+	slot := transfer_ring_slot(ring, ring.submitted)
+	return mem.ptr_offset((^u8)(ring.staging.mapped), int(slot*ring.slot_bytes))
 }
 
 transfer_ring_submit :: proc(
@@ -103,7 +113,7 @@ transfer_ring_submit :: proc(
 	if err := submission_status(ctx); err != .None {
 		return err
 	}
-	slot := ring.submitted%TRANSFER_RING_SLOTS
+	slot := transfer_ring_slot(ring, ring.submitted)
 	command := &ring.commands[slot]
 	if result := vulkan.ResetCommandBuffer(command^, {}); result != .SUCCESS {
 		return submission_error(ctx, result)
@@ -161,7 +171,7 @@ transfer_ring_poll :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> (comp
 		return
 	}
 	if result := vulkan.GetSemaphoreCounterValue(ctx.device, ring.timeline, &completed); result != .SUCCESS {
-		layer := ring.layers[(ring.submitted-1)%TRANSFER_RING_SLOTS]
+		layer := ring.layers[transfer_ring_slot(ring, ring.submitted-1)]
 		return 0, submission_wait_result(ctx, result, "promotion transfer poll", layer)
 	}
 	return completed, .None
@@ -171,7 +181,7 @@ transfer_ring_retire :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, comple
 	if ring.retired >= min(completed, ring.submitted) {
 		return 0, false
 	}
-	slot := ring.retired%TRANSFER_RING_SLOTS
+	slot := transfer_ring_slot(ring, ring.retired)
 	tag = ring.tags[slot]
 	submission_sample_retire(ctx, ring.commands[slot])
 	gpu_trace_retire(ctx, ring.commands[slot])
@@ -188,7 +198,7 @@ transfer_ring_wait :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk_Er
 	if ctx.device_lost {
 		return .Device_Lost
 	}
-	layer := ring.layers[(ring.submitted-1)%TRANSFER_RING_SLOTS]
+	layer := ring.layers[transfer_ring_slot(ring, ring.submitted-1)]
 	return wait_timeline_semaphore(ctx, ring.timeline, ring.submitted, "promotion transfer", layer)
 }
 
@@ -206,7 +216,7 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 	}
 	if !ctx.device_lost {
 		for value in ring.retired ..< ring.submitted {
-			gpu_trace_retire(ctx, ring.commands[value%TRANSFER_RING_SLOTS])
+			gpu_trace_retire(ctx, ring.commands[transfer_ring_slot(ring, value)])
 		}
 	}
 	if ctx.transfer_acquire.semaphore == ring.timeline {
@@ -219,7 +229,7 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 		submission_sample_release(ctx, command)
 	}
 	if ring.commands[0] != nil {
-		vulkan.FreeCommandBuffers(ctx.device, ring.pool, TRANSFER_RING_SLOTS, &ring.commands[0])
+		vulkan.FreeCommandBuffers(ctx.device, ring.pool, u32(ring.slots), &ring.commands[0])
 	}
 	if ring.timeline != 0 {
 		vulkan.DestroySemaphore(ctx.device, ring.timeline, nil)

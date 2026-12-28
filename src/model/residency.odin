@@ -1205,6 +1205,7 @@ residency_decode_victim :: proc(
 	margin: u32,
 	selected: []u32,
 	cold_only := false,
+	move_ns := 0.0,
 ) -> int {
 	floor := residency_decode_floor(manager)
 	can_grow := manager.decode_layers[layer].protected_slabs < floor ||
@@ -1256,11 +1257,19 @@ residency_decode_victim :: proc(
 		}
 	}
 	if transient >= 0 {
+		if move_ns > 0 {
+			slab := manager.slabs[transient]
+			stat := manager.access[int(slab.layer)*manager.expert_count+int(slab.expert)]
+			cost := residency_decode_benefit(manager, int(slab.layer), f64(residency_decode_hits(stat, step)))
+			if residency_decode_benefit(manager, layer, f64(incoming_hits)) <= cost+move_ns {
+				return -1
+			}
+		}
 		return transient
 	}
 	candidate_value := residency_decode_benefit(manager, layer, f64(incoming_hits))
 	margin_value := residency_decode_benefit(manager, layer, f64(margin))
-	if margin > 0 && candidate_value < victim_value + max(margin_value, victim_value/4) {
+	if margin > 0 && candidate_value < victim_value + max(margin_value, victim_value/4, move_ns) {
 		return -1
 	}
 	return victim
@@ -1297,6 +1306,7 @@ residency_admit_decode :: proc(
 	selected: []u32,
 	fill_cap := -1,
 	from_spare := false,
+	move_ns := 0.0,
 ) -> Residency_Access {
 	tracy.zone("residency.admit_decode")
 	if step != manager.step {
@@ -1336,7 +1346,7 @@ residency_admit_decode :: proc(
 			return .Miss
 		}
 		if slab < 0 {
-			slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected, cold_only = from_spare)
+			slab = residency_decode_victim(manager, layer, step, stat.hits, margin, selected, cold_only = from_spare, move_ns = move_ns)
 			if slab < 0 {
 				return .Miss
 			}

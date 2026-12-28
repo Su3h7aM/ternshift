@@ -34,6 +34,7 @@ Qwen4_Vk_Verify_Layer :: struct {
 
 @(private)
 Qwen4_Vk_Verify_Graph :: struct {
+	moves:           Qwen4_Move_Budget,
 	layers:          []Qwen4_Vk_Verify_Layer,
 	groups:          []Qwen4_Vk_Hybrid_Batched_Group,
 	tail:            vk.Command_Resources,
@@ -473,6 +474,8 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 	}
 	for token in 0 ..< accepted {
 		step := executor.decode_tokens-u64(accepted-token)
+		moves := qwen4_move_begin(executor, &graph.moves)
+		miss_ns: f64
 		for offset in 0 ..< len(graph.layers) {
 			layer := int((step+u64(offset))%u64(len(graph.layers)))
 			result := qwen4_vk_verify_graph_readback(graph, layer)
@@ -483,11 +486,21 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 					manager.expert_hits += 1
 				} else {
 					manager.expert_misses += 1
+					if moves.budget != nil && old_slabs[index] == RESIDENCY_UPLOAD_PENDING {
+						moves.budget.late += 1
+					}
 				}
 				if executor.freeze_promotions {
 					continue
 				}
 				residency_touch_decode(manager, layer, int(expert), step)
+				if moves.budget != nil && manager.slab_for_expert[index] < 0 {
+					miss_ns += residency_cpu_cost(manager, layer)
+					if manager.slab_for_expert[index] != RESIDENCY_UPLOAD_PENDING {
+						qwen4_move_offer(&moves, manager, layer, int(expert), experts, step)
+					}
+					continue
+				}
 				promotion_cap := min(manager.max_promotions_per_step, qwen4_vk_hybrid_async_promotion_cap(executor, step))
 				fill_cap := qwen4_vk_hybrid_async_fill_cap(executor, step)
 				access := residency_admit_decode(manager, layer, int(expert), step, promotion_cap,
@@ -498,6 +511,24 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 					qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
 				}
 			}
+		}
+		if moves.budget != nil {
+			start := time.tick_now()
+			promotions: [vk.TRANSFER_RING_MAX_SLOTS]int
+			available := vk.transfer_ring_available(&executor.promotion_ring)
+			count := qwen4_move_admit(executor, &moves, step, promotions[:available])
+			for slab, index in promotions[:count] {
+				if err := qwen4_vk_hybrid_queue_promotion(executor, slab); err != .None {
+					for pending in promotions[index+1:count] {
+						qwen4_vk_hybrid_finish_upload(executor, pending, false)
+					}
+					return err
+				}
+			}
+			// No GPU work overlaps this staging, so it can use only a part of
+			// the CPU time that the misses of the token cost.
+			elapsed := f64(time.tick_since(start))
+			qwen4_move_feedback(&graph.moves, moves.bytes, elapsed, max(0.0, miss_ns/4-elapsed))
 		}
 	}
 	return .None

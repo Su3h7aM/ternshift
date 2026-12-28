@@ -115,6 +115,7 @@ Qwen4_Vk_Decode_Shared_Sets :: struct {
 
 @(private)
 Qwen4_Vk_Decode_Graph :: struct {
+	moves:        Qwen4_Move_Budget,
 	layers:       []Qwen4_Vk_Decode_Layer,
 	groups:       []Qwen4_Vk_Hybrid_Batched_Group,
 	tail:         vk.Command_Resources,
@@ -1557,7 +1558,9 @@ qwen4_vk_decode_graph_cpu :: proc(
 }
 
 @(private)
-qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, promotions: []int) -> (count: int) {
+qwen4_vk_decode_graph_account_residency :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, promotions: []int, moves: ^Qwen4_Moves = nil,
+) -> (count: int) {
 	tracy.zone("qwen4.residency")
 	top_k := executor.weights.cfg.expert_used_count
 	cap := qwen4_vk_hybrid_async_promotion_cap(executor, executor.decode_tokens)
@@ -1612,7 +1615,7 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		qwen4_vk_hybrid_plan_routes(
 			&executor.residency, layer, ids, executor.decode_tokens,
 			executor.accesses[:top_k], executor.slab_indices[:top_k], layer_cap, executor.promote_hysteresis_margin,
-			.Decode, layer_fill_cap, prefetched_expert, late_prefetched_expert,
+			.Decode, layer_fill_cap, prefetched_expert, late_prefetched_expert, moves,
 		)
 		if streamed {
 			route_misses := cpu_count
@@ -1644,6 +1647,9 @@ qwen4_vk_decode_graph_account_residency :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 		if gpu_count > 0 {
 			executor.counters.batched_blocks += 1
 		}
+	}
+	if moves != nil && moves.budget != nil {
+		return qwen4_move_admit(executor, moves, executor.decode_tokens, promotions)
 	}
 	return count
 }
@@ -1690,7 +1696,7 @@ qwen4_vk_decode_graph_run :: proc(
 		graph.bind_ple_weight = bind_ple_weight
 	}
 	qwen4_slab_snapshot(&executor.residency, graph.residency.mapped)
-	promotions: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int
+	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
 	queued, count := 0, 0
 	defer if err != .None {
 		for slab in promotions[queued:count] {
@@ -1730,12 +1736,47 @@ qwen4_vk_decode_graph_run :: proc(
 	if executor.router_prefetch.ticket > executor.promotion_ring.retired {
 		qwen4_prefetch_poll(executor) or_return
 	}
-	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
+	ring := &executor.promotion_ring
+	available := ring.timeline != 0 ? vk.transfer_ring_available(ring) : 1
+	moves := qwen4_move_begin(executor, &graph.moves)
+	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:available], &moves)
+	staged := moves.budget != nil
+	experts_done := false
+	idle: time.Duration
+	stage_start := time.tick_now()
+	if staged {
+		for slab in promotions[:count] {
+			occupant := executor.residency.slabs[slab]
+			target := vk.transfer_ring_staging(ring)
+			if target == nil || qwen4_vk_hybrid_stage_expert(executor, int(occupant.layer), int(occupant.expert), target) != .None {
+				// The CPU continues to compute an expert that cannot be staged.
+				queued += 1
+				qwen4_vk_hybrid_finish_upload(executor, slab, false)
+				continue
+			}
+			if !experts_done && graph.submitted > 0 {
+				// The upload can overwrite a slab that the last layer reads.
+				wait := time.tick_now()
+				if wait_err := vk.cmd_wait_reuse(&executor.ctx, &graph.layers[graph.submitted-1].experts); wait_err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+				}
+				idle = time.tick_since(wait)
+				experts_done = true
+			}
+			queued += 1
+			qwen4_vk_hybrid_queue_promotion(executor, slab, staged = true) or_return
+		}
+	}
+	wait_start := time.tick_now()
 	qwen4_vk_decode_graph_wait(executor) or_return
+	if staged {
+		elapsed := time.tick_diff(stage_start, wait_start)-idle
+		qwen4_move_feedback(&graph.moves, moves.bytes, f64(elapsed), f64(idle+time.tick_since(wait_start)))
+	}
 	if executor.router_prefetch.matched {
 		qwen4_prefetch_commit(executor)
 	}
-	if count > 0 {
+	if !staged {
 		for slab in promotions[:count] {
 			queued += 1
 			qwen4_vk_hybrid_queue_promotion(executor, slab) or_return

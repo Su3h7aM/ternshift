@@ -71,7 +71,7 @@ test_qwen4_prefetch_graph_ownership :: proc(t: ^testing.T) {
 	executor := Qwen4_Vk_Hybrid_Executor{
 		residency = {expert_count = 4, slab_for_expert = placement[:], spare_plus_one = 3, access = access[:], total_slabs = 3, slabs = slabs[:]},
 		decode_graph = {residency = {mapped = &graph[0]}, layers = layers[:]},
-		promotion_ring = {timeline = 1, submitted = 1, tags = {QWEN4_PREFETCH_TAG, 0, 0}},
+		promotion_ring = {timeline = 1, submitted = 1, tags = {0 = QWEN4_PREFETCH_TAG}},
 		router_prefetch = {enabled = true, target = 1, ticket = 1, spare_plus_one = 3},
 		moe_cpu = {warm = warm[:], warm_experts = 4},
 	}
@@ -112,7 +112,7 @@ test_qwen4_prefetch_late_retired :: proc(t: ^testing.T) {
 	executor := Qwen4_Vk_Hybrid_Executor{
 		weights = &weights, decode_tokens = 10, decode_max_promotions_per_token = 1,
 		decode_graph = {layers = layers[:], route_readback = {mapped = &readback[0]}},
-		promotion_ring = {timeline = 1, submitted = 1, tags = {QWEN4_PREFETCH_TAG, 0, 0}},
+		promotion_ring = {timeline = 1, submitted = 1, tags = {0 = QWEN4_PREFETCH_TAG}},
 		router_prefetch = {enabled = true, ticket = 1, expert = 1, spare_plus_one = 1, cost_ns = 60},
 		accesses = accesses[:], slab_indices = slabs[:],
 	}

@@ -107,6 +107,66 @@ test_qwen4_cold_fill_budget_splits_from_eviction_cap :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_moves_follow_slack :: proc(t: ^testing.T) {
+	budget: Qwen4_Move_Budget
+	qwen4_move_feedback(&budget, 0, 0, 800_000)
+	initial := budget.allowance_ns
+	qwen4_move_feedback(&budget, 500_000, 80_000, 600_000)
+	testing.expect(t, budget.allowance_ns > initial)
+	budget.late = 1
+	previous := budget.allowance_ns
+	qwen4_move_feedback(&budget, 500_000, 80_000, 600_000)
+	testing.expect(t, budget.allowance_ns < previous)
+	previous = budget.allowance_ns
+	qwen4_move_feedback(&budget, 500_000, 200_000, 0)
+	testing.expect(t, budget.allowance_ns < previous)
+}
+
+@(test)
+test_qwen4_decode_new_subject :: proc(t: ^testing.T) {
+	top_k :: QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN
+	weights := Qwen4_Weights{cfg = {expert_used_count = top_k, expert_count = 2*top_k}}
+	layers: [1]Qwen4_Vk_Decode_Layer
+	readback: [2+3*top_k]u32
+	accesses: [top_k]Residency_Access
+	indices, promotions: [top_k]int
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights, decode_max_promotions_per_token = top_k,
+		promotion_ring = {timeline = 1, slots = top_k},
+		decode_graph = {layers = layers[:], route_readback = {mapped = &readback[0]}},
+		accesses = accesses[:], slab_indices = indices[:],
+	}
+	manager := &executor.residency
+	if !testing.expect(t, qwen4_vk_hybrid_test_manager(manager, top_k, 1, 2*top_k)) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	readback[0] = top_k
+	for index in 0 ..< top_k {
+		residency_place_expert(manager, index, 0, index)
+		readback[2+2*top_k+index] = u32(top_k+index)
+	}
+	budget := Qwen4_Move_Budget{allowance_ns = 1e6, ns_per_byte = 0.1}
+	moves := qwen4_move_begin(&executor, &budget)
+	count := qwen4_vk_decode_graph_account_residency(&executor, promotions[:], &moves)
+	if !testing.expect_value(t, count, top_k) {
+		return
+	}
+	ring := &executor.promotion_ring
+	copy(ring.tags[:], promotions[:])
+	ring.submitted = top_k
+	qwen4_vk_hybrid_retire_promotions(&executor, top_k-1)
+	testing.expect_value(t, residency_slab_for(manager, 0, 2*top_k-1), -1)
+	executor.decode_tokens += 1
+	readback[0] = 1
+	moves = qwen4_move_begin(&executor, &budget)
+	testing.expect_value(t, qwen4_vk_decode_graph_account_residency(&executor, promotions[:1], &moves), 0)
+	testing.expect_value(t, manager.expert_hits, u64(top_k-1))
+	qwen4_vk_hybrid_retire_promotions(&executor, top_k)
+	testing.expect_value(t, residency_slab_for(manager, 0, 2*top_k-1), promotions[top_k-1])
+}
+
+@(test)
 test_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T) {
 	run_qwen4_vk_decode_graph_mixed_residency(t, per_layer = true)
 }
@@ -272,6 +332,8 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 	qwen4_state_reset(&fixture.state)
 	for token, pos in tokens {
 		winner: i32
+		// The fixture has no free time to measure, so permit each move.
+		executor.decode_graph.moves = {allowance_ns = 1e9, ns_per_byte = 1e-9}
 		_, err := qwen4_vk_hybrid_forward_token_gpu(
 			&fixture.weights, &fixture.state, &fixture.scratch, &fixture.pool, &executor, token, pos, true, &winner,
 		)
