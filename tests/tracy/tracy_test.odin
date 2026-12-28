@@ -10,6 +10,7 @@ import "core:testing"
 FIXTURE :: `package main
 
 import "core:thread"
+import "core:time"
 import "repo:tracy"
 
 work :: proc() {
@@ -46,6 +47,27 @@ main :: proc() {
 		tracy.___tracy_emit_gpu_zone_end_serial({query_id = 1, ctx = 0})
 		for time, id in ([]i64{2000, 9000, 2000, 7000, 5000, 9000}) {
 			tracy.___tracy_emit_gpu_time_serial({gpu_time = time, query_id = u16(id), ctx = 0})
+		}
+		// A second queue with one dispatch of 10 s, so that it crosses both windows.
+		@(static) long := tracy.Source_Location{"long", "decode", "gpu", 0, 0}
+		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 1, type = 2})
+		for location, i in ([]^tracy.Source_Location{&submit, &long}) {
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(location)), query_id = u16(2 * i), ctx = 1})
+		}
+		for id in ([]u16{3, 1}) {
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = id, ctx = 1})
+		}
+		// Tracy reads a large step back in GPU time as a counter overflow.
+		for id in ([]u16{0, 2, 3, 1}) {
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = 10_000_000_000 if id % 2 == 1 else 0, query_id = id, ctx = 1})
+		}
+		{
+			tracy.zone("test.outer")
+			for _ in 0 ..< 2 {
+				time.sleep(time.Millisecond)
+				tracy.zone("test.window")
+				time.sleep(time.Millisecond)
+			}
 		}
 		tracy.message("untimed: copy")
 		tracy.exit(0)
@@ -132,6 +154,22 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
 	}
+	// The long dispatch and the outer zone are clipped to the two windows.
+	within, _ := run(t, {report, "summary", trace, "--json", "--within", "test.window"})
+	head := `"within":{"name":"test.window","windows":2,"ms":`
+	if at := strings.index(within, head); testing.expectf(t, at >= 0, "no windows in:\n%s", within) {
+		ms := within[at + len(head):]
+		ms = ms[:strings.index_byte(ms, '}')]
+		for want in ([]string {
+			fmt.tprintf(`"name":"long","count":1,"sum_ms":%s`, ms),
+			fmt.tprintf(`"name":"test.outer","count":1,"total_ms":%s`, ms),
+			fmt.tprintf(`"wall_ms":%s,"busy_ms":%s,"idle_ms":0.000000,"submissions":1`, ms, ms),
+		}) {
+			testing.expectf(t, strings.contains(within, want), "no %q in:\n%s", want, within)
+		}
+	}
+	state_unknown, _, hint, _ := os.process_exec({command = {report, "summary", trace, "--within", "no.window"}}, context.temp_allocator)
+	testing.expectf(t, !state_unknown.success && strings.contains(string(hint), "test.window"), "unknown name: %s", hint)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello"), "messages:\n%s", messages)
 }

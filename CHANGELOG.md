@@ -11,6 +11,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - `scripts/build --tracy` makes `build/ternshift-tracy`, a release build with the Tracy 0.15.1 profiler.
 - `bench` on a GPU prints the longest GPU submission since the model load, with its phase and layer.
 - A Tracy trace has a zone for each GPU submission, dispatch, copy and fill, and the CPU zones `gpu.submit` and `gpu.wait`.
+- `mise run trace --report` has `--within NAME`, which limits `summary` and `zones` to the CPU zones with that name. The CPU table marks the zones that wait.
 - `mise run trace` captures a run with no window and prints a summary of the GPU and CPU times, and reads saved traces.
 - Tracy captures show CPU zones for important host work, thread names and expert I/O.
 - Tracy captures show the host stages of the Qwen4 GPU and hybrid path and plot CPU expert misses and streamed bytes. Dense prefill submissions have the phase `prefill-dense`, not `split`.

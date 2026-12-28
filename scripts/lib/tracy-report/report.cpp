@@ -21,12 +21,12 @@ using tracy::GpuEvent;
 using tracy::ZoneEvent;
 
 const char* const usage =
-    "usage: tracy-report zones FILE [--name TEXT] [--from NS] [--to NS]\n"
-    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer] [--json]\n";
+    "usage: tracy-report zones FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
+    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer] [--json] [--within NAME]\n";
 
 struct Options
 {
-    std::string name, by = "kernel";
+    std::string name, by = "kernel", within;
     int64_t from = INT64_MIN, to = INT64_MAX;
     size_t top = 0; // 0: not given
     bool json = false;
@@ -63,17 +63,33 @@ double Ms( double ns ) { return ns / 1e6; }
 
 using Intervals = std::vector<std::pair<int64_t, int64_t>>;
 
-int64_t Union( Intervals v )
+Intervals Merge( Intervals v )
 {
     std::sort( v.begin(), v.end() );
-    int64_t total = 0, end = INT64_MIN;
+    Intervals r;
     for( auto& [s, e] : v )
     {
-        if( e <= end ) continue;
-        total += e - std::max( s, end );
-        end = e;
+        if( r.empty() || s > r.back().second ) r.emplace_back( s, e );
+        else r.back().second = std::max( r.back().second, e );
     }
+    return r;
+}
+
+int64_t Total( const Intervals& v )
+{
+    int64_t total = 0;
+    for( auto& [s, e] : v ) total += e - s;
     return total;
+}
+
+// The parts of [s, e) that are inside the sorted, disjoint windows. No window: all of it.
+Intervals Clip( const Intervals& windows, int64_t s, int64_t e )
+{
+    if( windows.empty() ) return { { s, e } };
+    Intervals r;
+    auto it = std::partition_point( windows.begin(), windows.end(), [s]( auto& w ) { return w.second <= s; } );
+    for( ; it != windows.end() && ( it->first < e || ( s == e && it->first <= s ) ); ++it ) r.emplace_back( std::max( s, it->first ), std::min( e, it->second ) );
+    return r;
 }
 
 struct Zone
@@ -88,12 +104,16 @@ struct Zone
     size_t context;                       // GPU: index of the context
     uint64_t tid;                         // CPU thread, or the thread that submits
     bool leaf;
+    Intervals pieces; // the timed parts inside the windows
 };
 
 struct Reader
 {
     tracy::Worker& worker;
     std::vector<std::string> contexts;
+    Intervals windows;
+
+    int64_t Inside( int64_t s, int64_t e ) const { return Total( Clip( windows, s, e ) ); }
 
     template<class F>
     void Cpu( const tracy::Vector<tracy::short_ptr<ZoneEvent>>& v, const std::string& thread, uint64_t tid, int depth, const std::string& parent, F& f )
@@ -102,7 +122,11 @@ struct Reader
             auto& loc = worker.GetSourceLocation( ev.SrcLoc() );
             Zone z { false, &thread, depth, &parent, Clean( worker.GetZoneName( ev ) ), Clean( worker.GetString( loc.function ) ),
                 Clean( worker.GetString( loc.file ) ), "", loc.line, -1, ev.Start(), 0, 0, 0, tid, true };
-            z.duration = ( ev.IsEndValid() ? ev.End() : worker.GetLastTime() ) - z.start;
+            const auto end = ev.IsEndValid() ? ev.End() : worker.GetLastTime();
+            z.pieces = Clip( windows, z.start, end );
+            if( z.pieces.empty() ) return;
+            z.start = z.pieces.front().first;
+            z.duration = Total( z.pieces );
             if( worker.HasZoneExtra( ev ) && worker.GetZoneExtra( ev ).text.Active() )
             {
                 z.text = Clean( worker.GetString( worker.GetZoneExtra( ev ).text ) );
@@ -114,7 +138,7 @@ struct Reader
             if( ev.HasChildren() )
             {
                 z.leaf = false;
-                Each( worker.GetZoneChildren( ev.Child() ), [&]( const ZoneEvent& c ) { z.self -= ( c.IsEndValid() ? c.End() : worker.GetLastTime() ) - c.Start(); } );
+                Each( worker.GetZoneChildren( ev.Child() ), [&]( const ZoneEvent& c ) { z.self -= Inside( c.Start(), c.IsEndValid() ? c.End() : worker.GetLastTime() ); } );
             }
             f( z );
             if( ev.HasChildren() ) Cpu( worker.GetZoneChildren( ev.Child() ), thread, tid, depth + 1, z.name, f );
@@ -132,8 +156,10 @@ struct Reader
             const bool timed = ev.GpuStart() >= 0 && ev.GpuEnd() >= ev.GpuStart();
             if( timed )
             {
-                z.start = ev.GpuStart();
-                z.duration = z.self = ev.GpuEnd() - ev.GpuStart();
+                z.pieces = Clip( windows, ev.GpuStart(), ev.GpuEnd() );
+                if( z.pieces.empty() ) return;
+                z.start = z.pieces.front().first;
+                z.duration = z.self = Total( z.pieces );
             }
             if( timed && !z.leaf )
             {
@@ -142,7 +168,7 @@ struct Reader
                     const auto s = std::max( c.GpuStart(), ev.GpuStart() ), e = std::min( c.GpuEnd(), ev.GpuEnd() );
                     if( c.GpuStart() >= 0 && e > s ) children.emplace_back( s, e );
                 } );
-                z.self -= Union( std::move( children ) );
+                for( auto& [s, e] : Merge( std::move( children ) ) ) z.self -= Inside( s, e );
             }
             f( z );
             if( !z.leaf ) Gpu( worker.GetGpuChildren( ev.Child() ), ctx, ctxThread, depth + 1, z.name, f );
@@ -169,6 +195,30 @@ struct Reader
             const std::string thread = Clean( worker.GetThreadName( td->id ) );
             Cpu( td->timeline, thread, td->id, 0, none, f );
         }
+    }
+
+    // Makes the windows from all CPU zones with this name. False: there is none.
+    bool Within( const std::string& name )
+    {
+        Intervals all;
+        std::set<std::string> suffix, outer;
+        const auto dot = name.rfind( '.' );
+        const std::string end = dot == std::string::npos ? "." + name : name.substr( dot );
+        Walk( [&]( const Zone& z ) {
+            if( z.gpu ) return;
+            if( z.name == name ) all.emplace_back( z.start, z.start + z.duration );
+            if( z.name.size() >= end.size() && z.name.compare( z.name.size() - end.size(), end.size(), end ) == 0 ) suffix.insert( z.name );
+            if( z.depth <= 1 ) outer.insert( z.name );
+        } );
+        windows = Merge( std::move( all ) );
+        if( Total( windows ) > 0 ) return true;
+        std::vector<std::string> names( suffix.begin(), suffix.end() );
+        for( auto& n : outer ) if( !suffix.count( n ) ) names.push_back( n );
+        if( names.size() > 15 ) names.resize( 15 );
+        fprintf( stderr, "tracy-report: no CPU zone %s in the trace. Names that can help:", name.c_str() );
+        for( auto& n : names ) fprintf( stderr, " %s", n.c_str() );
+        fputc( '\n', stderr );
+        return false;
     }
 
     // Adds the self time of each zone name inside [from, to).
@@ -247,7 +297,7 @@ struct Gap
 
 // Gives each moment in equal parts to the leaf zones that run at that moment, so
 // the attributed times add up to the busy time. Records the idle gaps.
-void Sweep( Context& c, size_t index, std::vector<Gap>& gaps )
+void Sweep( Context& c, size_t index, const Intervals& windows, std::vector<Gap>& gaps )
 {
     struct Edge { int64_t time; int delta; size_t leaf; };
     std::vector<Edge> edges;
@@ -263,7 +313,8 @@ void Sweep( Context& c, size_t index, std::vector<Gap>& gaps )
     std::vector<double> begin( c.leaves.size() );
     std::vector<bool> open( c.leaves.size() );
     double share = 0;
-    int64_t now = 0, idleFrom = -1;
+    // With windows, the time before the first zone and after the last one is idle too.
+    int64_t now = 0, idleFrom = windows.empty() ? -1 : windows.front().first;
     int active = 0;
     for( auto& e : edges )
     {
@@ -288,6 +339,20 @@ void Sweep( Context& c, size_t index, std::vector<Gap>& gaps )
             if( --active == 0 ) idleFrom = e.time;
         }
     }
+    if( !windows.empty() && !edges.empty() && windows.back().second > idleFrom )
+    {
+        gaps.push_back( { idleFrom, windows.back().second - idleFrom, index, c.leaves[edges.back().leaf].tid, {} } );
+    }
+}
+
+// A zone in which the thread waits for the GPU or for other threads.
+bool Waits( const std::string& name )
+{
+    for( const std::string end : { ".wait", "_wait", ".join" } )
+    {
+        if( name.size() >= end.size() && name.compare( name.size() - end.size(), end.size(), end ) == 0 ) return true;
+    }
+    return false;
 }
 
 void Summary( Reader& r, const std::string& path, const Options& o )
@@ -312,7 +377,7 @@ void Summary( Reader& r, const std::string& path, const Options& o )
             return;
         }
         auto& c = ctx[z.context];
-        const auto end = z.start + z.duration;
+        const auto end = z.pieces.back().second;
         c.first = std::min( c.first, z.start );
         c.last = std::max( c.last, end );
         if( z.depth == 0 )
@@ -326,7 +391,7 @@ void Summary( Reader& r, const std::string& path, const Options& o )
         s.name = z.name;
         s.group = group;
         s.Add( z.duration );
-        c.leaves.push_back( { z.start, end, z.tid, &s } );
+        for( auto& [from, to] : z.pieces ) c.leaves.push_back( { from, to, z.tid, &s } );
     } );
     ctx.resize( r.contexts.size() );
 
@@ -334,9 +399,20 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     double busy = 0;
     for( size_t i = 0; i < ctx.size(); i++ )
     {
-        Sweep( ctx[i], i, gaps );
+        Sweep( ctx[i], i, r.windows, gaps );
         busy += ctx[i].busy;
     }
+    if( !r.windows.empty() )
+    {
+        std::vector<Gap> inside;
+        for( auto& g : gaps )
+        {
+            for( auto& [s, e] : Clip( r.windows, g.start, g.start + g.duration ) ) inside.push_back( { s, e - s, g.context, g.tid, {} } );
+        }
+        gaps = std::move( inside );
+    }
+    const int64_t windowTime = Total( r.windows );
+    auto Wall = [&]( const Context& x ) { return !r.windows.empty() ? windowTime : x.last > x.first ? x.last - x.first : 0; };
     std::stable_sort( gaps.begin(), gaps.end(), []( const Gap& a, const Gap& b ) { return a.duration > b.duration; } );
     const size_t gapLimit = o.top ? std::min<size_t>( o.top, 10 ) : 10;
     if( gaps.size() > gapLimit ) gaps.resize( gapLimit );
@@ -356,7 +432,7 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     for( auto& m : r.worker.GetMessages() )
     {
         const char* text = r.worker.GetString( m->ref );
-        if( strncmp( text, "untimed:", 8 ) == 0 ) untimedCounts[Clean( text )]++;
+        if( strncmp( text, "untimed:", 8 ) == 0 && !Clip( r.windows, m->time, m->time ).empty() ) untimedCounts[Clean( text )]++;
     }
     std::vector<std::pair<std::string, size_t>> untimed( untimedCounts.begin(), untimedCounts.end() );
     std::stable_sort( untimed.begin(), untimed.end(), []( auto& a, auto& b ) { return a.second > b.second; } );
@@ -380,11 +456,13 @@ void Summary( Reader& r, const std::string& path, const Options& o )
 
     if( o.json )
     {
-        printf( "{\"trace\":%s,\"contexts\":[", Json( path ).c_str() );
+        printf( "{\"trace\":%s,", Json( path ).c_str() );
+        if( !r.windows.empty() ) printf( "\"within\":{\"name\":%s,\"windows\":%zu,\"ms\":%.6f},", Json( o.within ).c_str(), r.windows.size(), Ms( windowTime ) );
+        printf( "\"contexts\":[" );
         for( size_t i = 0; i < ctx.size(); i++ )
         {
             auto& x = ctx[i];
-            const auto wall = x.last > x.first ? x.last - x.first : 0;
+            const auto wall = Wall( x );
             printf( "%s{\"name\":%s,\"wall_ms\":%.6f,\"busy_ms\":%.6f,\"idle_ms\":%.6f,\"submissions\":%zu,\"longest_submission_ms\":%.6f}",
                 i ? "," : "", Json( r.contexts[i] ).c_str(), Ms( wall ), Ms( x.busy ), Ms( wall - x.busy ), x.submissions.size(), Ms( x.longest ) );
         }
@@ -420,12 +498,14 @@ void Summary( Reader& r, const std::string& path, const Options& o )
         return;
     }
 
+    if( !r.windows.empty() ) printf( "Within %s: %zu windows, %.3f ms. All times are clipped to them.\n", o.within.c_str(), r.windows.size(), Ms( windowTime ) );
+    else if( cpu.count( "bench.prefill" ) && cpu.count( "bench.decode" ) ) puts( "Add --within bench.prefill or --within bench.decode to see one timed part of bench." );
     if( ctx.empty() ) puts( "GPU: the trace has no GPU context" );
     else puts( "GPU context\twall_ms\tbusy_ms\tidle_ms\tsubmissions\tlongest_ms" );
     for( size_t i = 0; i < ctx.size(); i++ )
     {
         auto& x = ctx[i];
-        const auto wall = x.last > x.first ? x.last - x.first : 0;
+        const auto wall = Wall( x );
         printf( "%s\t%.3f\t%.3f\t%.3f\t%zu\t%.3f\n", r.contexts[i].c_str(), Ms( wall ), Ms( x.busy ), Ms( wall - x.busy ), x.submissions.size(), Ms( x.longest ) );
     }
     if( !k.empty() )
@@ -442,12 +522,12 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     }
     if( !c.empty() )
     {
-        printf( "\nCPU zones (%zu of %zu, by self_ms)\nself_ms\ttotal_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tthreads\tname\n", cn, c.size() );
+        printf( "\nCPU zones (%zu of %zu, by self_ms)\nself_ms\ttotal_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tthreads\tkind\tname\n", cn, c.size() );
         for( size_t i = 0; i < cn; i++ )
         {
             auto& s = *c[i];
-            printf( "%.3f\t%.3f\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%zu\t%s\n", Ms( s.self ), Ms( s.total ), s.durations.size(), Ms( s.total / s.durations.size() ),
-                Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ), s.threads.size(), s.name.c_str() );
+            printf( "%.3f\t%.3f\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%zu\t%s\t%s\n", Ms( s.self ), Ms( s.total ), s.durations.size(), Ms( s.total / s.durations.size() ),
+                Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ), s.threads.size(), Waits( s.name ) ? "wait" : "work", s.name.c_str() );
         }
     }
     else puts( "\nCPU: the trace has no CPU zone" );
@@ -485,6 +565,7 @@ int main( int argc, char** argv )
         if( v && zones && a == "--name" ) o.name = v;
         else if( v && zones && a == "--from" ) o.from = atoll( v );
         else if( v && zones && a == "--to" ) o.to = atoll( v );
+        else if( v && *v && a == "--within" ) o.within = v;
         else if( v && !zones && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && !zones && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) ) ) o.by = v;
         else
@@ -502,7 +583,12 @@ int main( int argc, char** argv )
             return 1;
         }
         auto worker = std::make_unique<tracy::Worker>( *file, tracy::EventType::Messages, false );
-        Reader reader { *worker, {} };
+        Reader reader { *worker, {}, {} };
+        if( !o.within.empty() )
+        {
+            if( !reader.Within( o.within ) ) return 1;
+            if( zones ) fprintf( stderr, "within %s: %zu windows, %.3f ms\n", o.within.c_str(), reader.windows.size(), Ms( Total( reader.windows ) ) );
+        }
         if( zones ) Zones( reader, o );
         else Summary( reader, argv[2], o );
     }

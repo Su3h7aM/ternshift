@@ -34,10 +34,12 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 mise run trace -- run MODEL.gguf --prompt "Hello"          # capture, save and summarize
 mise run trace --report FILE.tracy summary --by layer      # or --by phase, --top N, --json
 mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for each zone
+mise run trace --report FILE.tracy summary --within bench.decode   # only the timed decode of bench, without load and warm-up
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
 
+- `--within NAME` (`summary` and `zones`) uses only the time inside the CPU zones with that name. It clips a zone that crosses a border, and counts it once.
 - `busy_ms` is the time in which one or more dispatches run. `idle_ms` is the rest of `wall_ms`, which includes the time in a submission with no timed dispatch.
 - Dispatches can run at the same time, thus `sum_ms` can be larger than `busy_ms`. `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`. It is not the time that a kernel takes alone.
 - The idle gap table shows what the submitting thread did during each gap.

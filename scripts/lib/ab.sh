@@ -362,7 +362,7 @@ ab_arm_cache() { # ARM RESIDENCY
 
 # ab_run_once ARM_INDEX CASE_JSON TAG TIMED PROFILE DECODE_TOKENS COOLDOWN [RECORD_FILE]
 ab_run_once() {
-	local arm_i=$1 case_json=$2 tag=$3 timed=$4 profile=$5 decode=$6 cooldown=$7
+	local arm_i=$1 case_json=$2 tag=$3 timed=$4 profile=$5 decode=$6 cooldown=$7 profile_reps=1
 	local arm=${ARM_NAMES[$arm_i]} bin=${ARM_BINS[$arm_i]} shaders=${ARM_SHADERS[$arm_i]}
 	local model nominal mode residency ctx key size mode_label
 	model=$(jq -r .model <<<"$case_json"); nominal=$(jq -r .n <<<"$case_json")
@@ -400,6 +400,11 @@ ab_run_once() {
 	envs+=("XDG_CACHE_HOME=$cache_home")
 	if [ "$profile" = true ]; then
 		envs+=("TERNSHIFT_TRACE_BIN=${ARM_TRACY_BINS[$arm_i]}")
+		# bench has the zones bench.prefill and bench.decode, which leave out the load and the warm-up.
+		cmd=("$bin" bench "$model_path" --device vk --profile performance --threads "$AB_THREADS"
+			--file "$prompt_file" --pp "$nominal" --tg "$decode" --reps "$profile_reps")
+		if [ "$model" = qwen4 ] && [ -n "$AB_NGRAM" ]; then cmd+=(--ngram "$AB_NGRAM"); fi
+		if [ "$model" = qwen4 ] && [ "$residency" = frozen ]; then cmd+=(--freeze-residency); fi
 		cmd=(env -u MISE_ORIGINAL_CWD -u MISE_TASK_NAME "$AB_ROOT/scripts/trace" -o "$AB_OUT/runs/$stem.tracy" -- "${cmd[@]:1}")
 	fi
 	local radeontop_log=$AB_OUT/runs/$stem.radeontop.log top_pid=
@@ -437,9 +442,17 @@ ab_run_once() {
 	rates=$(ab_parse_rate "$AB_OUT/runs/$stem.err")
 	local kernels_json=null
 	if [ "$profile" = true ] && [ -f "$AB_OUT/runs/$stem.tracy" ]; then
-		kernels_json=$("$AB_ROOT/scripts/trace" --report "$AB_OUT/runs/$stem.tracy" summary --json --by phase |
-			jq -c -L "$AB_LIB" --argjson rates "$rates" '
-				include "ab"; {prefill: ab_kernel_map("prefill"; $rates.prompt_tokens), decode: ab_kernel_map("decode"; $rates.decode_tokens)}') || kernels_json=null
+		local phase tokens summary map
+		local -A maps=()
+		for phase in prefill decode; do
+			tokens=$((nominal * profile_reps)); [ "$phase" = decode ] && tokens=$((decode * profile_reps))
+			summary=$("$AB_ROOT/scripts/trace" --report "$AB_OUT/runs/$stem.tracy" summary --json --within "bench.$phase") &&
+				map=$(jq -c -L "$AB_LIB" --argjson tokens "$tokens" 'include "ab"; ab_kernel_map($tokens)' <<<"$summary") || break
+			maps[$phase]=$map
+		done
+		if [ ${#maps[@]} = 2 ]; then
+			kernels_json=$(jq -cn --argjson prefill "${maps[prefill]}" --argjson decode "${maps[decode]}" '{$prefill, $decode}')
+		fi
 	fi
 	acceptance=$(ab_parse_acceptance "$AB_OUT/runs/$stem.err" "$mode")
 	residency_json=$(ab_parse_residency "$AB_OUT/runs/$stem.err")
