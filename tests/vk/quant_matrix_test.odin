@@ -106,7 +106,8 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 	}
 	defer vk_destroy(&ctx)
 
-	rows :: 7
+	// More rows than one GEMM row tile: a full tile and a tile with few rows.
+	rows :: 135
 	cols :: 512
 	tokens :: 3
 	indices := [tokens]u32{rows-1, 0, 3}
@@ -151,9 +152,11 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		}
 		defer destroy_buffer(&ctx, &weight_buffer)
 
-		decoded: [rows*cols]f32
+		decoded := make([]f32, rows*cols)
+		defer delete(decoded)
 		gathered: [tokens*cols]f32
-		products: [tokens*rows]f32
+		products := make([]f32, tokens*rows)
+		defer delete(products)
 		for row in 0..<rows {
 			cpu.embed_row(weights, dtype, row, cols, decoded[row*cols:][:cols])
 		}
@@ -190,7 +193,7 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 		}
 		gemm := Gemm_Params{rows = rows, cols = cols, tokens = tokens}
 		matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm_%s.spv", name), &weight_buffer, &input,
-			&gemm, size_of(gemm), 1, products[:])
+			&gemm, size_of(gemm), (rows+127)/128, products[:])
 		#partial switch dtype {
 		case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q2_0, .Q2_K, .Q3_K, .IQ4_NL, .F16, .Q8_1, .Q4_K, .Q5_K:
 			row_bytes := len(weights) / rows
@@ -204,16 +207,17 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 				return
 			}
 			defer destroy_buffer(&ctx, &gate)
-			fused: [tokens*rows]f32
+			fused := make([]f32, tokens*rows)
+			defer delete(fused)
 			for value, index in products {
 				gate_value := products[index/rows*rows + rows-1-index%rows]
 				fused[index] = gate_value / (1 + math.exp(-gate_value)) * value
 			}
 			for width in ([2]int{8, 16}) {
 				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm%d_%s.spv", width, name),
-					&weight_buffer, &input, &gemm, size_of(gemm), 1, products[:])
+					&weight_buffer, &input, &gemm, size_of(gemm), (rows+63)/64, products[:])
 				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm%d_gate_up_%s.spv", width, name),
-					&weight_buffer, &input, &gemm, size_of(gemm), 1, fused[:], &gate)
+					&weight_buffer, &input, &gemm, size_of(gemm), (rows+31)/32, fused[:], &gate)
 			}
 		}
 	}
