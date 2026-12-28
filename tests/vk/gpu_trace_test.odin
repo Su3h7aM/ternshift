@@ -49,10 +49,15 @@ main :: proc() {
 	count := u32(256)
 	vk.cmd_push_constants(&command, &pipeline, &count, size_of(count))
 	// More zones than one query pool holds.
-	for _ in 0 ..< 70 {
+	for index in 0 ..< 70 {
+		if index == 60 {
+			vk.cmd_trace_layer(&command, 2)
+			vk.cmd_describe_dispatch(&command, rows = 2, cols = 128, bytes = 1024)
+		}
 		vk.cmd_dispatch(&command, 1)
 		vk.cmd_barrier_compute(&command)
 	}
+	vk.cmd_trace_layer(&command, 6)
 	if conditional {
 		vk.cmd_begin_conditional(&command, &predicate, 0)
 		vk.cmd_dispatch(&command, 1)
@@ -153,6 +158,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	Round :: struct {
 		start, end:                      i64,
 		submissions, dispatches, blocks: int,
+		other_layer, shapes:             int,
 	}
 	submits, waits: [dynamic][2]i64
 	defer delete(submits)
@@ -183,7 +189,6 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 			if field[0] != "gpu" || field[5] != "experts" {
 				continue
 			}
-			testing.expect_value(t, field[8], "6")
 			inside := false
 			for &round in rounds {
 				if start < round.start || end > round.end || duration <= 0 {
@@ -192,7 +197,11 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 				inside = true
 				switch {
 				case field[2] == "0" && field[4] == "experts": round.submissions += 1
-				case field[3] == "experts" && field[4] == "vec_add.spv": round.dispatches += 1
+				case field[3] == "experts" && field[4] == "vec_add.spv":
+					round.dispatches += 1
+					round.other_layer += int(field[8] == "2")
+					round.shapes += int(field[6] == "gpu groups=1x1x1 rows=2 cols=128 bytes=1024")
+					testing.expect(t, field[8] == "2" || field[8] == "6" && field[6] == "gpu groups=1x1x1", line)
 				case field[3] == "experts" && field[4] == "conditional vec_add.spv": round.blocks += 1
 				}
 			}
@@ -208,11 +217,51 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, copies, 3)
+	// The reader finds a record for each buffer, also outside of the window.
+	summary, _ := run(t, {report, "summary", trace, "--by", "shape", "--within", "round"})
+	for want in ([]string{"within: buffers=3 ", " missing=0 lost=0", "groups=1x1x1 rows=2 cols=128 bytes=1024"}) {
+		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
+	}
+	for bad in ([]string{"INCOMPLETE", "UNKNOWN"}) {
+		testing.expectf(t, !strings.contains(summary, bad), "%s in:\n%s", bad, summary)
+	}
+	messages, _ := run(t, {root + "build/tracy/bin/tracy-csvexport", "-m", trace})
 	for round in rounds {
 		testing.expect_value(t, round.submissions, 1)
 		testing.expect_value(t, round.dispatches, 70)
 		testing.expect_value(t, round.blocks, int(conditional))
+		testing.expect_value(t, round.other_layer, 10)
+		testing.expect_value(t, round.shapes, 1)
 	}
-	messages, _ := run(t, {root + "build/tracy/bin/tracy-csvexport", "-m", trace})
+	// Each submitted buffer has its record.
+	buffers := 0
+	text := messages
+	for line in strings.split_lines_iterator(&text) {
+		buffers += int(strings.contains(line, "gpu.batch lane=") && strings.contains(line, " buffers=1 "))
+	}
+	records := fmt.tprintf(" parent=1 zones=%d untimed=%d missing=0", 70 + int(conditional), 2 * int(conditional))
+	testing.expect_value(t, strings.count(messages, records), 3)
+	testing.expect_value(t, strings.count(messages, "gpu.buffer lane="), buffers)
+	testing.expect(t, strings.contains(messages, "gpu.clock lane=compute mode="), messages)
+	testing.expect_value(t, strings.count(messages, "gpu.lost "), 0)
 	testing.expect_value(t, strings.count(messages, "untimed: vec_add.spv in a conditional block"), int(conditional))
+}
+
+@(test)
+a_narrow_timestamp_keeps_its_time_after_a_long_idle :: proc(t: ^testing.T) {
+	BITS :: 36
+	PERIOD :: 10
+	SECOND :: i64(1e9)
+	// The queue clock wrapped immediately before the first value.
+	known := Trace_Clock{trace_unwrap({}, 1, 5, BITS, PERIOD), 50 * SECOND}
+	testing.expect(t, known.ticks & (1 << BITS - 1) == 5)
+	// A wrap takes 687 s. The host time has an error of 5 s.
+	for seconds in ([]i64{-3, 0, 1, 400, 700, 2000, 1_000_000}) {
+		ticks := known.ticks + seconds * SECOND / PERIOD
+		raw := u64(ticks) & (1 << BITS - 1)
+		for wrong in ([]i64{-5, 5}) {
+			testing.expect_value(t, trace_unwrap(known, known.ns + (seconds + wrong) * SECOND, raw, BITS, PERIOD), ticks)
+		}
+		testing.expect(t, ticks > 0)
+	}
 }

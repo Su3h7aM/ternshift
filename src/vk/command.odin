@@ -211,7 +211,7 @@ cmd_dispatch :: proc(
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return
 	}
-	gpu_trace_zone_begin(command)
+	gpu_trace_zone_begin(command, {group_count_x, group_count_y, group_count_z})
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
 	gpu_trace_zone_end(command)
 	if command.ctx != nil {
@@ -416,7 +416,7 @@ cmd_fill_buffer :: proc(
 	if size != 0 {
 		fill_size = vulkan.DeviceSize(size)
 	}
-	gpu_zone(command.ctx, command.buffer, "fill")
+	gpu_zone(command.ctx, command.buffer, "fill", u64(fill_size))
 	vulkan.CmdFillBuffer(command.buffer, buffer.handle, vulkan.DeviceSize(buffer.base+offset), fill_size, value)
 	return .None
 }
@@ -1873,7 +1873,7 @@ queue_submit_raw :: proc(
 	}
 	if result == .SUCCESS {
 		submission_log_submitted(ctx, infos)
-		gpu_trace_submitted(ctx, infos, zone)
+		gpu_trace_submitted(ctx, queue, infos, zone)
 		if guard_active {
 			ctx.submit_guard.submit_start = started
 		}

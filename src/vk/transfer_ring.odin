@@ -122,7 +122,7 @@ transfer_ring_submit :: proc(
 		size = vulkan.DeviceSize(bytes),
 	}
 	{
-		gpu_zone(ctx, command^, "copy")
+		gpu_zone(ctx, command^, "copy", u64(region.size))
 		vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
 	}
 	submission_sample_end(ctx, command^)
@@ -410,7 +410,7 @@ transfer_stream_submit :: proc(
 		size = vulkan.DeviceSize(copy_bytes),
 	}
 	{
-		gpu_zone(ctx, command^, "copy")
+		gpu_zone(ctx, command^, "copy", u64(region.size))
 		vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
 	}
 	submission_sample_end(ctx, command^)

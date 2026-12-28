@@ -26,6 +26,8 @@ when tracy.ENABLED {
 	TRACE_CALIBRATE_NS :: 100_000_000
 	// Drift between the clocks that the estimate without calibration permits.
 	TRACE_DRIFT :: 200e-6
+	// Tracy accepts 32767 source locations in a trace. New shapes stop here.
+	TRACE_LOCATIONS :: 20_000
 
 	Gpu_Trace :: struct {
 		slots:   map[vulkan.CommandBuffer]^Trace_Slot,
@@ -36,6 +38,7 @@ when tracy.ENABLED {
 		// Compute queue, dedicated transfer queue.
 		lanes:   [2]Trace_Lane,
 		results: [dynamic]Trace_Result,
+		group:   [dynamic]tracy.Gpu_Zone,
 		// Messages about untimed work that the present capture has.
 		told:    map[Trace_Untimed]struct {},
 		told_connection: u64,
@@ -45,23 +48,40 @@ when tracy.ENABLED {
 		submissions, dispatches, timed, incomplete: u64,
 	}
 
-	Trace_Clock :: struct {
-		ticks: u64,
-		// Of time.tick_now.
-		ns:    i64,
+	// Why a lane or a buffer has no zones.
+	Trace_Loss :: enum {
+		No_Timestamps,
+		No_Host_Query_Reset,
+		No_Query_Pool,
+		No_Clock,
+		Too_Many_Contexts,
+		Not_Recorded,
+		Device_Lost,
+		Wait_Failed,
 	}
 
 	// Trace_Lane is one queue and its Tracy context.
 	Trace_Lane :: struct {
 		state:      enum {New, Ready, Off},
 		id:         u8,
+		// `compute` or `transfer`. A later device context of the process adds its
+		// number, for example `compute2`.
+		name:       string,
+		// The losses that the present capture knows.
+		lost:       bit_set[Trace_Loss],
+		// Number of submitted batches and buffers.
+		batches:    u64,
+		buffers:    u64,
 		// The connection that the calibration is for. A new connection knows only
 		// the creation of the context.
 		connection: u64,
 		origin:     Trace_Clock,
 		anchor:     Trace_Clock,
-		// A recent tick value without a wrap at the valid bits of the queue.
-		ticks:      u64,
+		// A recent moment with full tick values, for trace_unwrap.
+		known:      Trace_Clock,
+		// Largest error between the clocks, and the value in the last message.
+		deviation:  u64,
+		told_deviation: Maybe(u64),
 		// Without calibration: the smallest delay from the end of a submission to
 		// the moment when the host saw it, as an offset between the clocks.
 		offset:     i64,
@@ -71,7 +91,7 @@ when tracy.ENABLED {
 	}
 
 	Trace_Zone :: struct {
-		location:   ^tracy.Source_Location,
+		location:   ^Trace_Location,
 		start, end: u32,
 		dispatch:   bool,
 	}
@@ -92,10 +112,19 @@ when tracy.ENABLED {
 		stride:      u32,
 		// The first zone is the submission.
 		zones:       [dynamic]Trace_Zone,
+		// The location of each zone in this recording or an earlier one. The same
+		// dispatch at the same position needs no search.
+		known:       [dynamic]^Trace_Location,
 		untimed:     [dynamic]Trace_Untimed,
+		untimed_count: u64,
+		// The shape of the next dispatch.
+		shape:       Trace_Shape,
+		no_pool:     bool,
 		dispatches:  u64,
 		phase:       string,
+		// Layer + 1 of the buffer, and of the next zone.
 		line:        u32,
+		zone_line:   u32,
 		recorded:    bool,
 		depth:       int,
 		conditional: bool,
@@ -104,35 +133,153 @@ when tracy.ENABLED {
 		pending:     bool,
 		// The connection at the submission. Zero: none.
 		connection:  u64,
+		// Number of the buffer and of its batch in the lane.
+		number, batch: u64,
+		// Host time immediately before the submission.
+		submitted_ns: i64,
+	}
+
+	Trace_Shape :: struct {
+		// Zero: not known.
+		groups:            [3]u32,
+		rows, cols, batch: u32,
+		bytes:             u64,
 	}
 
 	Trace_Location_Key :: struct {
 		name, function: string,
 		line:           u32,
+		shape:          Trace_Shape,
+	}
+
+	Trace_Location :: struct {
+		using source: tracy.Source_Location,
+		key:          Trace_Location_Key,
 	}
 
 	// Tracy reads a source location by its address at any later time, so they live
-	// until the process ends. The set is bounded by kernels, phases and layers.
+	// until the process ends. TRACE_LOCATIONS bounds the set.
 	@(private = "file")
-	locations: map[Trace_Location_Key]^tracy.Source_Location
+	locations: map[Trace_Location_Key]^Trace_Location
 	@(private = "file")
 	locations_mutex: sync.Mutex
 	// Tracy accepts an id only once in a process.
 	@(private = "file")
 	next_id: u32
+	// Device contexts with a submission in a capture.
+	@(private = "file")
+	owners: u32
+
+	// The location of zone `zone` in the recording, default the next one.
+	@(private = "file")
+	trace_location :: proc(slot: ^Trace_Slot, name: string, shape: Trace_Shape = {}, zone := -1) -> ^Trace_Location {
+		index := zone < 0 ? len(slot.zones) : zone
+		key := Trace_Location_Key{name != "" ? name : "unnamed", slot.phase, slot.zone_line, shape}
+		if index < len(slot.known) && slot.known[index] != nil && slot.known[index].key == key {
+			return slot.known[index]
+		}
+		location := trace_intern(key)
+		if index >= len(slot.known) {
+			context.allocator = runtime.heap_allocator()
+			resize(&slot.known, index + 1)
+		}
+		slot.known[index] = location
+		return location
+	}
 
 	@(private = "file")
-	trace_location :: proc(name, function: string, line: u32) -> ^tracy.Source_Location {
-		key := Trace_Location_Key{name != "" ? name : "unnamed", function, line}
+	trace_intern :: proc(key: Trace_Location_Key) -> ^Trace_Location {
+		key := key
 		sync.guard(&locations_mutex)
 		if location, found := locations[key]; found {
 			return location
 		}
+		if len(locations) >= TRACE_LOCATIONS && key.shape != {} {
+			key.shape = {}
+			if location, found := locations[key]; found {
+				return location
+			}
+		}
+		text: [160]u8
+		file := strings.builder_from_bytes(text[:])
+		fmt.sbprint(&file, "gpu")
+		shape := key.shape
+		if shape.groups != {} {
+			fmt.sbprintf(&file, " groups=%dx%dx%d", shape.groups.x, shape.groups.y, shape.groups.z)
+		}
+		if shape.rows != 0 {
+			fmt.sbprintf(&file, " rows=%d", shape.rows)
+		}
+		if shape.cols != 0 {
+			fmt.sbprintf(&file, " cols=%d", shape.cols)
+		}
+		if shape.batch != 0 {
+			fmt.sbprintf(&file, " batch=%d", shape.batch)
+		}
+		if shape.bytes != 0 {
+			fmt.sbprintf(&file, " bytes=%d", shape.bytes)
+		}
 		context.allocator = runtime.heap_allocator()
-		c_name, c_function := strings.clone_to_cstring(key.name), strings.clone_to_cstring(function)
-		location := new_clone(tracy.Source_Location{c_name, c_function, "gpu", line, 0})
-		locations[{string(c_name), string(c_function), line}] = location
+		name, function := strings.clone_to_cstring(key.name), strings.clone_to_cstring(key.function)
+		key.name, key.function = string(name), string(function)
+		location := new_clone(Trace_Location{{name, function, strings.clone_to_cstring(strings.to_string(file)), key.line, 0}, key})
+		locations[key] = location
 		return location
+	}
+
+	// Makes a device loss known to the engine, which then submits nothing more.
+	@(private = "file")
+	trace_check :: proc(ctx: ^Compute_Context, result: vulkan.Result) {
+		if result == .ERROR_DEVICE_LOST {
+			submission_error(ctx, result)
+		}
+	}
+
+	// A new capture knows no names and no messages.
+	@(private = "file")
+	trace_connect :: proc(trace: ^Gpu_Trace, connection: u64) {
+		if trace.told_connection == connection {
+			return
+		}
+		trace.told_connection = connection
+		clear(&trace.told)
+		for &lane in trace.lanes {
+			lane.lost = {}
+			lane.told_deviation = nil
+		}
+		if trace.lanes[0].name == "" {
+			context.allocator = runtime.heap_allocator()
+			number := sync.atomic_add(&owners, 1) + 1
+			for &lane, index in trace.lanes {
+				name := index == 0 ? "compute" : "transfer"
+				lane.name = number == 1 ? strings.clone(name) : fmt.aprintf("%s%d", name, number)
+			}
+		}
+	}
+
+	// One message for each reason, lane and capture.
+	@(private = "file")
+	trace_lost :: proc(trace: ^Gpu_Trace, lane: ^Trace_Lane, loss: Trace_Loss) {
+		if !tracy.connected() {
+			return
+		}
+		trace_connect(trace, tracy.connection_id())
+		if loss in lane.lost {
+			return
+		}
+		lane.lost += {loss}
+		@(static, rodata) reasons := [Trace_Loss]string {
+			.No_Timestamps       = "no_timestamps",
+			.No_Host_Query_Reset = "no_host_query_reset",
+			.No_Query_Pool       = "no_query_pool",
+			.No_Clock            = "no_clock",
+			.Too_Many_Contexts   = "too_many_contexts",
+			.Not_Recorded        = "not_recorded",
+			.Device_Lost         = "device_lost",
+			.Wait_Failed         = "wait_failed",
+		}
+		text: [128]u8
+		tracy.message(fmt.bprintf(text[:], "gpu.lost lane=%s reason=%s", lane.name, reasons[loss]))
 	}
 
 	@(private = "file")
@@ -159,12 +306,17 @@ when tracy.ENABLED {
 
 	@(private = "file")
 	trace_write :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot, stage: vulkan.PipelineStageFlag) -> u32 {
+		if submission_status(ctx) != .None {
+			return TRACE_NO_QUERY
+		}
 		index := slot.used
 		pool := int(index / TRACE_POOL)
 		if pool == len(slot.pools) {
 			info := vulkan.QueryPoolCreateInfo{sType = .QUERY_POOL_CREATE_INFO, queryType = .TIMESTAMP, queryCount = TRACE_POOL}
 			handle: vulkan.QueryPool
-			if vulkan.CreateQueryPool(ctx.device, &info, nil, &handle) != .SUCCESS {
+			if result := vulkan.CreateQueryPool(ctx.device, &info, nil, &handle); result != .SUCCESS {
+				trace_check(ctx, result)
+				slot.no_pool = true
 				return TRACE_NO_QUERY
 			}
 			vulkan.ResetQueryPool(ctx.device, handle, 0, TRACE_POOL)
@@ -177,13 +329,14 @@ when tracy.ENABLED {
 	}
 
 	@(private = "file")
-	trace_open :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot, location: ^tracy.Source_Location, dispatch := false) {
+	trace_open :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot, location: ^Trace_Location, dispatch := false) {
 		context.allocator = runtime.heap_allocator()
 		append(&slot.zones, Trace_Zone{location, trace_write(ctx, slot, .TOP_OF_PIPE), TRACE_NO_QUERY, dispatch})
 	}
 
 	@(private = "file")
 	trace_untimed :: proc(slot: ^Trace_Slot, kernel, reason: string) {
+		slot.untimed_count += 1
 		item := Trace_Untimed{kernel, reason}
 		for known in slot.untimed {
 			if known == item {
@@ -220,6 +373,9 @@ when tracy.ENABLED {
 		}
 		clear(&slot.zones)
 		clear(&slot.untimed)
+		slot.untimed_count = 0
+		slot.shape = {}
+		slot.no_pool = false
 		slot.lane = lane
 		slot.used = 0
 		// See SUBMISSION_LAST_QUERY: results of a transfer queue are 32 bytes apart.
@@ -228,6 +384,7 @@ when tracy.ENABLED {
 		slot.phase = submission_phase_label(phase)
 		index, known := layer.?
 		slot.line = known ? u32(index + 1) : 0
+		slot.zone_line = slot.line
 		slot.depth = 0
 		slot.conditional = false
 		slot.recorded = true
@@ -235,7 +392,7 @@ when tracy.ENABLED {
 		if sample, found := submission_owner(ctx).submission_log.slots[buffer]; found && sample.label != "" {
 			name = sample.label
 		}
-		trace_open(ctx, slot, trace_location(name, slot.phase, slot.line))
+		trace_open(ctx, slot, trace_location(slot, name))
 	}
 
 	@(private)
@@ -246,14 +403,14 @@ when tracy.ENABLED {
 	}
 
 	@(private)
-	trace_transfer_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string) {
+	trace_transfer_begin :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string, bytes: u64) {
 		slot := trace_recording(ctx, buffer)
 		if slot == nil {
 			return
 		}
 		slot.depth += 1
 		if slot.depth == 1 {
-			trace_open(ctx, slot, trace_location(name, slot.phase, slot.line))
+			trace_open(ctx, slot, trace_location(slot, name, {bytes = bytes}))
 		} else {
 			trace_untimed(slot, name, slot.conditional ? "in a conditional block" : "in another zone")
 		}
@@ -276,12 +433,34 @@ when tracy.ENABLED {
 	}
 
 	@(private)
-	trace_dispatch_begin :: proc(command: ^Command, indirect: bool) {
+	trace_layer :: proc(command: ^Command, layer: Maybe(int)) {
+		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
+			index, known := layer.?
+			slot.zone_line = known ? u32(index + 1) : 0
+		}
+	}
+
+	@(private)
+	trace_describe :: proc(command: ^Command, rows, cols, batch: u32, bytes: u64) {
+		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
+			shape := &slot.shape
+			shape.rows = shape.rows != 0 ? shape.rows : rows
+			shape.cols = shape.cols != 0 ? shape.cols : cols
+			shape.batch = shape.batch != 0 ? shape.batch : batch
+			shape.bytes = shape.bytes != 0 ? shape.bytes : bytes
+		}
+	}
+
+	@(private)
+	trace_dispatch_begin :: proc(command: ^Command, groups: [3]u32, indirect: bool) {
 		slot := trace_recording(command.ctx, command.buffer)
 		if slot == nil {
 			return
 		}
 		name := command.profile_name
+		shape := slot.shape
+		shape.groups = groups
+		slot.shape = {}
 		slot.dispatches += 1
 		slot.depth += 1
 		switch {
@@ -295,7 +474,7 @@ when tracy.ENABLED {
 		case indirect && command.skip_indirect_timestamps:
 			trace_untimed(slot, name, "indirect dispatch, timestamps are off for an unknown reason (not tested)")
 		case:
-			trace_open(command.ctx, slot, trace_location(name, slot.phase, slot.line), dispatch = true)
+			trace_open(command.ctx, slot, trace_location(slot, name, shape), dispatch = true)
 		}
 	}
 
@@ -336,26 +515,58 @@ when tracy.ENABLED {
 		if slot.depth == 1 {
 			text: [256]u8
 			name := slot.first == "" ? "conditional" : fmt.bprintf(text[:], "conditional %s", slot.first)
-			slot.zones[len(slot.zones)-1].location = trace_location(name, slot.phase, slot.line)
+			slot.zones[len(slot.zones)-1].location = trace_location(slot, name, zone = len(slot.zones) - 1)
 		}
 		trace_close(command.ctx, slot, .BOTTOM_OF_PIPE)
 	}
 
 	@(private)
-	trace_submitted :: proc(ctx: ^Compute_Context, infos: []vulkan.SubmitInfo, zone: tracy.Zone) {
-		context.allocator = runtime.heap_allocator()
-		trace := &submission_owner(ctx).trace
-		line: u32
+	trace_prepare :: proc(ctx: ^Compute_Context, infos: []vulkan.SubmitInfo) {
 		for info in infos {
 			for buffer in info.pCommandBuffers[:info.commandBufferCount] {
+				if slot := trace_slot(ctx, buffer); slot != nil {
+					trace_settle(ctx, slot)
+					if !slot.pending {
+						slot.submitted_ns = time.tick_now()._nsec
+					}
+				}
+			}
+		}
+	}
+
+	@(private)
+	trace_submitted :: proc(ctx: ^Compute_Context, queue: vulkan.Queue, infos: []vulkan.SubmitInfo, zone: tracy.Zone) {
+		context.allocator = runtime.heap_allocator()
+		trace := &submission_owner(ctx).trace
+		index := queue == ctx.queue ? 0 : 1
+		lane := &trace.lanes[index]
+		live := zone.active != 0
+		if live {
+			trace_connect(trace, zone.connection_id)
+		}
+		line: u32
+		for info in infos {
+			lane.batches += 1
+			if live {
+				text: [128]u8
+				tracy.message(fmt.bprintf(text[:], "gpu.batch lane=%s batch=%d buffers=%d first=%d",
+					lane.name, lane.batches, info.commandBufferCount, lane.buffers + 1))
+			}
+			for buffer in info.pCommandBuffers[:info.commandBufferCount] {
+				lane.buffers += 1
 				slot := trace_slot(ctx, buffer)
-				if slot == nil || !slot.recorded || slot.pending {
+				if slot == nil || !slot.recorded || slot.pending || slot.lane != index {
+					if live {
+						bits := index == 0 ? ctx.compute_timestamp_bits : ctx.transfer_timestamp_bits
+						trace_lost(trace, lane, bits == 0 ? .No_Timestamps : !host_query_reset_enabled(ctx) ? .No_Host_Query_Reset : .Not_Recorded)
+					}
 					continue
 				}
 				slot.pending = true
-				slot.connection = zone.active != 0 ? zone.connection_id : 0
-				append(&trace.lanes[slot.lane].pending, slot)
-				if slot.connection != 0 {
+				slot.connection = live ? zone.connection_id : 0
+				slot.number, slot.batch = lane.buffers, lane.batches
+				append(&lane.pending, slot)
+				if live {
 					trace.submissions += 1
 					trace.dispatches += slot.dispatches
 				}
@@ -400,10 +611,14 @@ when tracy.ENABLED {
 		}
 		trace := &ctx.trace
 		for &lane in trace.lanes {
-			if count := len(lane.pending); count > 0 {
-				trace_settle(ctx, lane.pending[count-1])
+			for count := len(lane.pending); count > 0; count = len(lane.pending) {
+				trace_settle(ctx, lane.pending[0])
+				if len(lane.pending) == count {
+					break
+				}
 			}
 			delete(lane.pending)
+			delete(lane.name, runtime.heap_allocator())
 		}
 		if trace.submissions > 0 {
 			text: [256]u8
@@ -420,11 +635,13 @@ when tracy.ENABLED {
 			delete(slot.pools)
 			delete(slot.zones)
 			delete(slot.untimed)
+			delete(slot.known)
 			free(slot, runtime.heap_allocator())
 		}
 		delete(trace.idle)
 		delete(trace.slots)
 		delete(trace.results)
+		delete(trace.group)
 		delete(trace.told)
 		trace^ = {}
 	}
@@ -433,14 +650,25 @@ when tracy.ENABLED {
 	// queue are complete too, and they go first: Tracy wants the times in order.
 	@(private = "file")
 	trace_settle :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot) {
-		if !slot.pending || submission_status(ctx) != .None {
+		if !slot.pending {
+			return
+		}
+		trace := &submission_owner(ctx).trace
+		lane := &trace.lanes[slot.lane]
+		// The buffers stay pending: the device cannot give their times.
+		defer if status := submission_status(ctx); status != .None {
+			trace_lost(trace, lane, status == .Device_Lost ? .Device_Lost : .Wait_Failed)
+		}
+		if submission_status(ctx) != .None {
 			return
 		}
 		zone := tracy.zone("gpu.trace")
 		context.allocator = runtime.heap_allocator()
-		lane := &submission_owner(ctx).trace.lanes[slot.lane]
 		kept, count := 0, 0
 		for other in lane.pending {
+			if submission_status(ctx) != .None {
+				break
+			}
 			count += 1
 			if trace_collect(ctx, lane, other, other == slot, zone) {
 				other.pending = false
@@ -456,8 +684,8 @@ when tracy.ENABLED {
 	}
 
 	// Emits the zones of a submission and resets its queries. It returns false and
-	// changes nothing when a result is missing and the caller is not `sure` that
-	// the submission is complete.
+	// changes nothing when the device is lost, or when a result is missing and the
+	// caller is not `sure` that the submission is complete.
 	@(private = "file")
 	trace_collect :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, slot: ^Trace_Slot, sure: bool, zone: tracy.Zone) -> bool {
 		trace := &submission_owner(ctx).trace
@@ -473,10 +701,20 @@ when tracy.ENABLED {
 					break
 				}
 				count := min(slot.used - first, TRACE_POOL)
-				vulkan.GetQueryPoolResults(
+				result := vulkan.GetQueryPoolResults(
 					ctx.device, pool, 0, count, int(count) * size_of(Trace_Result), &trace.results[first],
 					size_of(Trace_Result), {._64, .WITH_AVAILABILITY},
 				)
+				trace_check(ctx, result)
+				if submission_status(ctx) != .None {
+					return false
+				}
+				// NOT_READY also gives the results that are available.
+				if result != .SUCCESS && result != .NOT_READY {
+					for &item in trace.results[first:][:count] {
+						item = {}
+					}
+				}
 			}
 			if !sure {
 				for index := u32(0); index < slot.used; index += slot.stride {
@@ -487,6 +725,9 @@ when tracy.ENABLED {
 			}
 			if live {
 				trace_emit(ctx, trace, lane, slot, zone.connection_id)
+				if submission_status(ctx) != .None {
+					return false
+				}
 			}
 		}
 		for pool, index in slot.pools {
@@ -499,43 +740,35 @@ when tracy.ENABLED {
 		return true
 	}
 
-	// The connection can still change between this call and the next event.
-	@(private = "file")
-	trace_connection_is :: proc(connection: u64) -> bool {
-		return tracy.connected() && tracy.connection_id() == connection
-	}
-
-	// A group is balanced: each zone has its begin, its end and its two times, or
-	// it is not in the trace. Tracy drops all events while there is no connection,
-	// and a new connection must not get the end of a zone that it does not know.
-	// Thus the group stops when the connection changes. The two query ids of a zone are
-	// free again after its times, so a group needs only four.
+	// Tracy drops all events while there is no connection, and a new connection must
+	// not get a part of a group. Thus the record of the buffer and all its zones go
+	// in one call, which examines the connection. A zone without two valid times is
+	// not in the trace, and without the times of the submission no zone is.
 	@(private = "file")
 	trace_emit :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, slot: ^Trace_Slot, connection: u64) {
 		bits := slot.lane == 0 ? ctx.compute_timestamp_bits : ctx.transfer_timestamp_bits
-		times :: proc(trace: ^Gpu_Trace, lane: ^Trace_Lane, zone: Trace_Zone, bits: u32) -> (start, end: i64, ok: bool) {
+		times :: proc(trace: ^Gpu_Trace, zone: Trace_Zone, bits: u32) -> (start: u64, length: i64, ok: bool) {
 			if zone.location == nil || zone.start == TRACE_NO_QUERY || zone.end == TRACE_NO_QUERY {
 				return
 			}
 			first, last := trace.results[zone.start], trace.results[zone.end]
-			length := tick_delta(first.ticks, last.ticks, bits)
-			if first.available == 0 || last.available == 0 || first.ticks == 0 || last.ticks == 0 || length < 0 {
-				return
-			}
-			start = i64(lane.ticks) + tick_delta(lane.ticks, first.ticks, bits)
-			return start, start + length, true
+			length = tick_delta(first.ticks, last.ticks, bits)
+			ok = first.available != 0 && last.available != 0 && first.ticks != 0 && last.ticks != 0 && length >= 0
+			return first.ticks, length, ok
 		}
 
+		trace_connect(trace, connection)
 		parent := slot.zones[0]
-		if parent.end != TRACE_NO_QUERY && trace.results[parent.end].available != 0 {
-			trace_observe(ctx, lane, trace.results[parent.end].ticks, bits)
+		parent_raw, parent_length, ok := times(trace, parent, bits)
+		if ok {
+			trace_observe(ctx, trace, lane, slot.submitted_ns, trace.results[parent.end].ticks, parent_length, bits)
 		}
-		if !trace_connection_is(connection) || !trace_sync(ctx, trace, lane, bits, connection) {
+		if slot.no_pool {
+			trace_lost(trace, lane, .No_Query_Pool)
+		}
+		ok = trace_sync(ctx, trace, lane, bits, connection) && ok
+		if submission_status(ctx) != .None {
 			return
-		}
-		if trace.told_connection != connection {
-			clear(&trace.told)
-			trace.told_connection = connection
 		}
 		for item in slot.untimed {
 			if item not_in trace.told {
@@ -545,38 +778,33 @@ when tracy.ENABLED {
 			}
 		}
 
-		begin :: proc(lane: ^Trace_Lane, zone: Trace_Zone, id: u16) {
-			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(zone.location)), query_id = id, ctx = lane.id})
-		}
-		end :: proc(lane: ^Trace_Lane, id: u16, start, end: i64) {
-			tracy.___tracy_emit_gpu_zone_end_serial({query_id = id + 1, ctx = lane.id})
-			tracy.___tracy_emit_gpu_time_serial({gpu_time = start, query_id = id, ctx = lane.id})
-			tracy.___tracy_emit_gpu_time_serial({gpu_time = end, query_id = id + 1, ctx = lane.id})
-		}
-		parent_start, parent_end, parent_ok := times(trace, lane, parent, bits)
-		if !trace_connection_is(connection) {
-			return
-		}
-		if parent_ok {
-			begin(lane, parent, 0)
-		} else {
-			trace.incomplete += 1
-		}
-		for zone in slot.zones[1:] {
-			if !trace_connection_is(connection) {
-				return
+		clear(&trace.group)
+		timed: u64
+		if ok {
+			start := trace_unwrap(lane.known, slot.submitted_ns, parent_raw, bits, f64(ctx.timestamp_period_ns))
+			append(&trace.group, tracy.Gpu_Zone{parent.location, start, start + parent_length})
+			for zone in slot.zones[1:] {
+				raw, length, valid := times(trace, zone, bits)
+				if valid {
+					first := start + tick_delta(parent_raw, raw, bits)
+					append(&trace.group, tracy.Gpu_Zone{zone.location, first, first + length})
+					timed += u64(zone.dispatch)
+				}
 			}
-			start, stop, ok := times(trace, lane, zone, bits)
-			if !ok {
-				trace.incomplete += 1
-				continue
-			}
-			begin(lane, zone, 2)
-			end(lane, 2, start, stop)
-			trace.timed += u64(zone.dispatch)
 		}
-		if parent_ok && trace_connection_is(connection) {
-			end(lane, 0, parent_start, parent_end)
+		sent := max(len(trace.group) - 1, 0)
+		missing := len(slot.zones) - 1 - sent
+		text: [192]u8
+		group := tracy.Gpu_Group {
+			connection = connection,
+			text = fmt.bprintf(text[:], "gpu.buffer lane=%s seq=%d batch=%d parent=%d zones=%d untimed=%d missing=%d",
+				lane.name, slot.number, slot.batch, int(ok), sent, slot.untimed_count, missing),
+			zones = trace.group[:],
+			ctx = lane.id,
+		}
+		if tracy.ternshift_tracy_gpu_group(&group) != 0 {
+			trace.timed += timed
+			trace.incomplete += u64(missing) + u64(!ok)
 		}
 	}
 
@@ -584,23 +812,28 @@ when tracy.ENABLED {
 	// moment when the host sees it. The smallest difference is the best estimate.
 	// The limit on drift lets it follow the clocks.
 	// Zones are late by that difference, most of all before the second alignment.
+	// The start is not before the submission, which gives the largest error.
 	@(private = "file")
-	trace_observe :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, ticks: u64, bits: u32) {
-		trace := &submission_owner(ctx).trace
+	trace_observe :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, submitted_ns: i64, raw: u64, length: i64, bits: u32) {
 		if trace.host_clock == .Unknown {
 			trace.host_clock = trace_can_calibrate(ctx) ? .Calibrated : .Estimated
 		}
-		if trace.host_clock == .Calibrated || ticks == 0 {
+		if trace.host_clock == .Calibrated {
 			return
 		}
 		now := time.tick_now()._nsec
-		first := lane.ticks == 0
-		lane.ticks = first ? ticks : lane.ticks + u64(tick_delta(lane.ticks, ticks, bits))
-		offset := now - i64(ticks_to_ns(ctx, lane.ticks))
+		period := f64(ctx.timestamp_period_ns)
+		first := lane.known.ns == 0
+		lane.known = {trace_unwrap(lane.known, submitted_ns, raw, bits, period), submitted_ns}
+		offset := now - i64(f64(lane.known.ticks) * period)
+		deviation := u64(max(now - submitted_ns - i64(f64(length) * period), 0))
 		if !first {
-			offset = min(offset, lane.offset + i64(f64(now - lane.offset_at) * TRACE_DRIFT))
+			drift := i64(f64(now - lane.offset_at) * TRACE_DRIFT)
+			if limit := lane.offset + drift; offset > limit {
+				offset, deviation = limit, lane.deviation + u64(drift)
+			}
 		}
-		lane.offset, lane.offset_at = offset, now
+		lane.offset, lane.offset_at, lane.deviation = offset, now, deviation
 	}
 
 	@(private = "file")
@@ -629,64 +862,92 @@ when tracy.ENABLED {
 	// The two clocks at this moment.
 	@(private = "file")
 	trace_sample :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, bits: u32) -> (clock: Trace_Clock, ok: bool) {
+		period := f64(ctx.timestamp_period_ns)
 		if trace.host_clock == .Calibrated {
 			infos := [2]vulkan.CalibratedTimestampInfoKHR {
 				{sType = .CALIBRATED_TIMESTAMP_INFO_KHR, timeDomain = .DEVICE},
 				{sType = .CALIBRATED_TIMESTAMP_INFO_KHR, timeDomain = .CLOCK_MONOTONIC_RAW},
 			}
 			best := max(u64)
+			raw: u64
 			for _ in 0 ..< 4 {
 				stamps: [2]u64
 				deviation: u64
-				if ctx.calibrated_timestamp(ctx.device, 2, &infos[0], &stamps[0], &deviation) == .SUCCESS && deviation < best {
-					best = deviation
-					clock = {stamps[0], i64(stamps[1])}
+				result := ctx.calibrated_timestamp(ctx.device, 2, &infos[0], &stamps[0], &deviation)
+				trace_check(ctx, result)
+				if result == .ERROR_DEVICE_LOST {
+					return {}, false
+				}
+				if result == .SUCCESS && deviation < best {
+					best, raw = deviation, stamps[0]
+					clock.ns = i64(stamps[1])
 				}
 			}
 			if best == max(u64) {
 				return {}, false
 			}
-			if lane.ticks != 0 {
-				clock.ticks = lane.ticks + u64(tick_delta(lane.ticks, clock.ticks, bits))
-			}
-			lane.ticks = clock.ticks
+			clock.ticks = trace_unwrap(lane.known, clock.ns, raw, bits, period)
+			lane.known, lane.deviation = clock, best
 		} else {
-			if lane.ticks == 0 {
+			if lane.known.ns == 0 {
 				return {}, false
 			}
-			clock = {lane.ticks, i64(ticks_to_ns(ctx, lane.ticks)) + lane.offset}
+			clock = {lane.known.ticks, i64(f64(lane.known.ticks) * period) + lane.offset}
 		}
 		// Tracy takes its own CPU time when it gets the event.
 		now := time.tick_now()._nsec
-		clock.ticks += u64(max(f64(now - clock.ns) / f64(ctx.timestamp_period_ns), 0))
+		clock.ticks += i64(f64(now - clock.ns) / period)
 		clock.ns = now
 		return clock, true
 	}
 
-	// Makes the Tracy context of the lane, or aligns its clock again.
+	// Tells the quality of the clock at the start of a capture, and when it becomes
+	// more than two times worse.
+	@(private = "file")
+	trace_tell_clock :: proc(trace: ^Gpu_Trace, lane: ^Trace_Lane) {
+		if told, known := lane.told_deviation.?; known && lane.deviation <= 2 * told {
+			return
+		}
+		lane.told_deviation = lane.deviation
+		text: [128]u8
+		tracy.message(fmt.bprintf(text[:], "gpu.clock lane=%s mode=%s deviation_ns=%d",
+			lane.name, trace.host_clock == .Calibrated ? "calibrated" : "estimated", lane.deviation))
+	}
+
+	// Makes the Tracy context of the lane, or aligns its clock again. False: the
+	// lane has no context.
 	@(private = "file")
 	trace_sync :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, bits: u32, connection: u64) -> bool {
 		switch lane.state {
 		case .Off:
+			trace_lost(trace, lane, .Too_Many_Contexts)
 			return false
 		case .New:
-			clock := trace_sample(ctx, trace, lane, bits) or_return
+			if trace.host_clock == .Unknown {
+				return false
+			}
+			clock, ok := trace_sample(ctx, trace, lane, bits)
+			if !ok {
+				if submission_status(ctx) == .None {
+					trace_lost(trace, lane, .No_Clock)
+				}
+				return false
+			}
 			id := sync.atomic_add(&next_id, 1)
 			if id >= 255 {
 				lane.state = .Off
-				tracy.message("untimed: all GPU work of a context, too many contexts")
+				trace_lost(trace, lane, .Too_Many_Contexts)
 				return false
 			}
 			lane.id = u8(id)
 			lane.state = .Ready
 			lane.origin, lane.anchor = clock, clock
 			lane.connection = connection
-			name: cstring = lane == &trace.lanes[0] ? "compute" : "transfer"
 			// flags 1: calibrated. type 2: Vulkan.
 			tracy.___tracy_emit_gpu_new_context_serial({
-				gpu_time = i64(clock.ticks), period = ctx.timestamp_period_ns, ctx = lane.id, flags = 1, type = 2,
+				gpu_time = clock.ticks, period = ctx.timestamp_period_ns, ctx = lane.id, flags = 1, type = 2,
 			})
-			tracy.___tracy_emit_gpu_context_name_serial({ctx = lane.id, name = name, len = u16(len(name))})
+			tracy.___tracy_emit_gpu_context_name_serial({ctx = lane.id, name = cstring(raw_data(lane.name)), len = u16(len(lane.name))})
 		case .Ready:
 			if lane.connection != connection {
 				lane.connection = connection
@@ -696,12 +957,15 @@ when tracy.ENABLED {
 			}
 			clock, ok := trace_sample(ctx, trace, lane, bits)
 			if ok && clock.ticks > lane.anchor.ticks && clock.ns > lane.anchor.ns {
-				tracy.___tracy_emit_gpu_calibration_serial({
-					gpu_time = i64(clock.ticks), cpu_delta = clock.ns - lane.anchor.ns, ctx = lane.id,
-				})
+				group := tracy.Gpu_Group {
+					connection = connection, ctx = lane.id, calibrate = true,
+					gpu_time = clock.ticks, cpu_delta = clock.ns - lane.anchor.ns,
+				}
+				tracy.ternshift_tracy_gpu_group(&group)
 				lane.anchor = clock
 			}
 		}
+		trace_tell_clock(trace, lane)
 		return true
 	}
 }

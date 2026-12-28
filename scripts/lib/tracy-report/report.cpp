@@ -227,7 +227,10 @@ struct Reader
                 const auto s = std::max( c.GpuStart(), ev.GpuStart() ), e = std::min( c.GpuEnd(), ev.GpuEnd() );
                 if( c.GpuStart() >= 0 && e > s ) z.children.emplace_back( s, e );
             } );
-            if( !timed || Place( z, ev.GpuStart(), ev.GpuEnd() ) ) f( z );
+            // A buffer outside the windows also goes to f, with no pieces: the
+            // gpu.buffer records match the buffers by order.
+            const bool inside = timed && Place( z, ev.GpuStart(), ev.GpuEnd() );
+            if( !timed || inside || depth == 0 ) f( z );
             if( !z.leaf ) Gpu( worker.GetGpuChildren( ev.Child() ), ctx, ctxThread, depth + 1, z.name, f );
         } );
     }
@@ -376,7 +379,7 @@ void Zones( Reader& r, const Options& o )
         };
         if( z.pieces.empty() )
         {
-            if( o.from == INT64_MIN && o.to == INT64_MAX ) row( -1, -1, -1 );
+            if( z.rawStart < 0 && o.from == INT64_MIN && o.to == INT64_MAX ) row( -1, -1, -1 );
             return;
         }
         for( auto& [s, e] : z.pieces )

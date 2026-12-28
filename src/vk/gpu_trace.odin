@@ -54,24 +54,21 @@ gpu_trace_release :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
 }
 
 // gpu_trace_prepare is immediately before `QueueSubmit`. A buffer that is
-// submitted again has completed.
+// submitted again has completed. It can find that the device is lost: examine
+// submission_status after it.
 @(private, disabled = !tracy.ENABLED)
 gpu_trace_prepare :: proc(ctx: ^Compute_Context, infos: []vulkan.SubmitInfo) {
 	when tracy.ENABLED {
-		for info in infos {
-			for buffer in info.pCommandBuffers[:info.commandBufferCount] {
-				trace_retire(ctx, buffer)
-			}
-		}
+		trace_prepare(ctx, infos)
 	}
 }
 
 // gpu_trace_submitted is after a successful `QueueSubmit`. `zone` is the CPU
 // zone of the submission.
 @(private, disabled = !tracy.ENABLED)
-gpu_trace_submitted :: proc(ctx: ^Compute_Context, infos: []vulkan.SubmitInfo, zone: tracy.Zone) {
+gpu_trace_submitted :: proc(ctx: ^Compute_Context, queue: vulkan.Queue, infos: []vulkan.SubmitInfo, zone: tracy.Zone) {
 	when tracy.ENABLED {
-		trace_submitted(ctx, infos, zone)
+		trace_submitted(ctx, queue, infos, zone)
 	}
 }
 
@@ -89,9 +86,9 @@ gpu_trace_destroy :: proc(ctx: ^Compute_Context) {
 // cause is not proven), or in an indirect dispatch with
 // `command.skip_indirect_timestamps` (the reason is not known and not tested).
 @(private, disabled = !tracy.ENABLED)
-gpu_trace_zone_begin :: proc(command: ^Command, indirect := false) {
+gpu_trace_zone_begin :: proc(command: ^Command, groups: [3]u32 = {}, indirect := false) {
 	when tracy.ENABLED {
-		trace_dispatch_begin(command, indirect)
+		trace_dispatch_begin(command, groups, indirect)
 	}
 }
 
@@ -118,23 +115,44 @@ gpu_trace_conditional_end :: proc(command: ^Command) {
 	}
 }
 
+// cmd_trace_layer sets the layer of the GPU zones that `command` records after
+// it. nil: no layer. Without a call, a zone has the layer of its command buffer,
+// and each new recording starts with that layer again.
+@(disabled = !tracy.ENABLED)
+cmd_trace_layer :: proc(command: ^Command, layer: Maybe(int)) {
+	when tracy.ENABLED {
+		trace_layer(command, layer)
+	}
+}
+
+// cmd_describe_dispatch gives the shape of the next dispatch to its GPU zone.
+// `bytes` is the size of the stored weights that the kernel reads. Zero: not
+// known. The first call before a dispatch sets a value, a later one only adds.
+@(disabled = !tracy.ENABLED)
+cmd_describe_dispatch :: proc(command: ^Command, rows: u32 = 0, cols: u32 = 0, batch: u32 = 0, bytes: u64 = 0) {
+	when tracy.ENABLED {
+		trace_describe(command, rows, cols, batch, bytes)
+	}
+}
+
 // gpu_zone gives a GPU zone to the raw transfer commands (`CmdCopyBuffer`,
 // `CmdUpdateBuffer`, `CmdFillBuffer`) recorded until the end of the scope. Put no
 // dispatch in the scope: a dispatch has its own zone. `name` must be static.
+// `bytes` is the size of the copy, zero when it is not known.
 //
 //	{
-//		vk.gpu_zone(ctx, buffer, "copy")
+//		vk.gpu_zone(ctx, buffer, "copy", u64(region.size))
 //		vulkan.CmdCopyBuffer(buffer, src, dst, 1, &region)
 //	}
 @(deferred_in = gpu_zone_end)
-gpu_zone :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string) {
+gpu_zone :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string, bytes: u64 = 0) {
 	when tracy.ENABLED {
-		trace_transfer_begin(ctx, buffer, name)
+		trace_transfer_begin(ctx, buffer, name, bytes)
 	}
 }
 
 @(private)
-gpu_zone_end :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string) {
+gpu_zone_end :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer, name: string, bytes: u64) {
 	when tracy.ENABLED {
 		trace_transfer_end(ctx, buffer)
 	}
@@ -145,4 +163,26 @@ gpu_zone_end :: #force_inline proc(ctx: ^Compute_Context, buffer: vulkan.Command
 zone_layer :: #force_inline proc "contextless" (layer: Maybe(int)) -> Maybe(u64) {
 	index, known := layer.?
 	return known ? u64(index) : nil
+}
+
+// A moment on the clock of a queue and on the clock of the host.
+@(private)
+Trace_Clock :: struct {
+	ticks: i64,
+	// Of time.tick_now. Zero: the clock is not known.
+	ns:    i64,
+}
+
+// trace_unwrap gives the full tick value of `raw`, a timestamp with `valid_bits`
+// that the queue wrote near the host time `ns`. The host time finds the number of
+// wraps since `known`, thus the time between the two has no limit. The error of
+// `ns` must be less than half a wrap. The first value starts one wrap above
+// zero, so that an earlier time is not negative.
+@(private)
+trace_unwrap :: proc(known: Trace_Clock, ns: i64, raw: u64, valid_bits: u32, period_ns: f64) -> i64 {
+	if known.ns == 0 {
+		return i64(raw) + (valid_bits < 62 ? 1 << valid_bits : 0)
+	}
+	expected := known.ticks + i64(f64(ns - known.ns) / period_ns)
+	return expected + tick_delta(u64(expected), raw, valid_bits)
 }

@@ -342,7 +342,7 @@ copy_buffer_range :: proc(
 		size      = vulkan.DeviceSize(size),
 	}
 	{
-		gpu_zone(ctx, command, "copy")
+		gpu_zone(ctx, command, "copy", size)
 		vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
 	}
 

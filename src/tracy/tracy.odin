@@ -63,6 +63,21 @@ Gpu_Time_Sync_Data :: struct {
 	ctx:      u8,
 }
 
+// One GPU zone with its times in ticks.
+Gpu_Zone :: struct {
+	srcloc:     ^Source_Location,
+	start, end: i64,
+}
+// scripts/lib/tracy-client.cpp explains the fields.
+Gpu_Group :: struct {
+	connection:          u64,
+	text:                string,
+	zones:               []Gpu_Zone,
+	gpu_time, cpu_delta: i64,
+	ctx:                 u8,
+	calibrate:           b8,
+}
+
 when ENABLED {
 	foreign import client {"../../build/tracy/libTracyClient.a", "system:stdc++", "system:pthread", "system:dl"}
 
@@ -87,6 +102,8 @@ when ENABLED {
 		___tracy_connected :: proc() -> i32 ---
 		// From scripts/lib/tracy-client.cpp.
 		ternshift_tracy_connection_id :: proc() -> u64 ---
+		// Zero: that connection is closed, and nothing was sent.
+		ternshift_tracy_gpu_group :: proc(group: ^Gpu_Group) -> i32 ---
 		___tracy_get_time :: proc() -> i64 ---
 
 		___tracy_emit_gpu_zone_begin :: proc(data: Gpu_Zone_Begin_Data) ---
@@ -126,23 +143,50 @@ when ENABLED {
 	Zone :: struct {}
 }
 
-// A zone with a constant name. The call sites of one name share the source
-// location of the site that runs first.
+when ENABLED {
+	ZONE_SITES :: 8
+
+	@(private)
+	Zone_Site :: struct {
+		location: Source_Location,
+		state:    u32, // 0: empty, 1: in work, 2: ready
+	}
+
+	@(private)
+	zone_site_is :: #force_inline proc "contextless" (site: ^Zone_Site, loc: runtime.Source_Code_Location) -> bool {
+		return sync.atomic_load_explicit(&site.state, .Acquire) == 2 && site.location.line == u32(loc.line) &&
+			rawptr(site.location.file) == rawptr(raw_data(loc.file_path))
+	}
+
+	@(private)
+	zone_site :: #force_no_inline proc "contextless" (sites: []Zone_Site, name: cstring, loc: runtime.Source_Code_Location) -> ^Zone_Site {
+		for &site in sites {
+			if _, first := sync.atomic_compare_exchange_strong(&site.state, 0, 1); first {
+				site.location = {name, cstring(raw_data(loc.procedure)), cstring(raw_data(loc.file_path)), u32(loc.line), 0}
+				sync.atomic_store_explicit(&site.state, 2, .Release)
+			}
+			for sync.atomic_load_explicit(&site.state, .Acquire) != 2 {
+				sync.cpu_relax()
+			}
+			if zone_site_is(&site, loc) {
+				return &site
+			}
+		}
+		return &sites[0]
+	}
+}
+
+// A zone with a constant name. Each call site has its source location. After
+// ZONE_SITES sites of one name, the others share the first location.
 @(deferred_out = zone_end)
 zone :: #force_inline proc "contextless" ($name: cstring, value: Maybe(u64) = nil, loc := #caller_location) -> (z: Zone) {
 	when ENABLED {
-		@(static) location: Source_Location
-		@(static) state: u32 // 0: empty, 1: in work, 2: ready
-		if sync.atomic_load_explicit(&state, .Acquire) != 2 {
-			if _, first := sync.atomic_compare_exchange_strong(&state, 0, 1); first {
-				location = {name, cstring(raw_data(loc.procedure)), cstring(raw_data(loc.file_path)), u32(loc.line), 0}
-				sync.atomic_store_explicit(&state, 2, .Release)
-			}
-			for sync.atomic_load_explicit(&state, .Acquire) != 2 {
-				sync.cpu_relax()
-			}
+		@(static) sites: [ZONE_SITES]Zone_Site
+		site := &sites[0]
+		if !zone_site_is(site, loc) {
+			site = zone_site(sites[:], name, loc)
 		}
-		z = ___tracy_emit_zone_begin(&location, 1)
+		z = ___tracy_emit_zone_begin(&site.location, 1)
 		if v, ok := value.?; ok {
 			___tracy_emit_zone_value(z, v)
 		}
