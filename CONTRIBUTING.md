@@ -48,7 +48,9 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `logical_GB/s` is the weight or copy bytes divided by the duration. It is not hardware traffic.
 - An idle gap is `waiting` (work was submitted and did not run), `not-submitted` or `partly`.
 - A summary that starts with `INCOMPLETE` does not hold the whole run. `Coverage` counts the buffers, zones, untimed dispatches and missing results.
-- Do not take benchmark numbers from a traced run: tracing makes a run slower.
+- `tokens` uses the zone `qwen4.vk_token`. For LFM3, add `--name lfm3.chain`: one zone holds several tokens. The warm-up of `bench` also gives rows.
+- With `--mtp`, the GPU expert dispatches of the Qwen4 verify pass have no times. The summary counts them as untimed.
+- Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
 
 ## Adding a test model
 
