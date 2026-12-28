@@ -2,6 +2,7 @@
 // prints the totals, "spec" compares speculative rounds with plain steps. All times are on the one clock of the trace. The engine
 // sends the gpu.*, spec.* and trace.end messages that this file reads.
 #include <algorithm>
+#include <cmath>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -29,8 +30,12 @@ const char* const usage =
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
+    "       tracy-report diff BEFORE AFTER [--within NAME] [--top N] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n"
-    "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n";
+    "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n"
+    "diff marks a row that is in both traces as noise when its mean time for each call changes by less\n"
+    "than 3% of the mean before, or by less than 3 standard errors of the difference of the two means.\n"
+    "One pair of traces is not a statistical proof.\n";
 
 struct Options
 {
@@ -1932,6 +1937,659 @@ void Transfers( Reader& r, const Options& o )
     if( noBytes ) printf( "%zu GPU copies have no size.\n", noBytes );
 }
 
+// Compares two traces: totals, GPU kernels, CPU zones, memory, transfers and
+// run identity. One trace is read at a time.
+struct Snapshot
+{
+    int64_t wall = 0, busy = 0, uncovered = 0, idle = 0, submissions = 0, buffers = 0;
+    std::map<std::string, Stat> kernels, cpu;
+    bool tokensKnown = false;
+    int64_t tokens = 0, tokenNs = 0;
+    std::vector<std::string> incomplete;
+    bool hasMemory = false;
+    std::map<std::string, int64_t> memoryPeaks;
+    bool hasTransfers = false;
+    std::map<std::string, int64_t> transferBytes;
+    int64_t transferTotal = 0;
+    bool hasInfo = false, hasPrompt = false;
+    std::map<std::string, std::string> info;
+    std::vector<std::map<std::string, std::string>> prompts;
+};
+
+std::map<std::string, std::string> Pairs( const std::string& text )
+{
+    std::map<std::string, std::string> r;
+    size_t pos = text.find( ' ' );
+    while( pos != std::string::npos )
+    {
+        while( pos < text.size() && text[pos] == ' ' ) pos++;
+        if( pos >= text.size() ) break;
+        const size_t end = text.find( ' ', pos );
+        const std::string token = text.substr( pos, end == std::string::npos ? std::string::npos : end - pos );
+        const size_t eq = token.find( '=' );
+        if( eq != std::string::npos ) r[token.substr( 0, eq )] = token.substr( eq + 1 );
+        pos = end;
+    }
+    return r;
+}
+
+int ReadSnapshot( const std::string& path, const std::string& within, Snapshot& snap )
+{
+    try
+    {
+        std::unique_ptr<tracy::FileRead> file( tracy::FileRead::Open( path.c_str() ) );
+        if( !file )
+        {
+            fprintf( stderr, "tracy-report: cannot open %s\n", path.c_str() );
+            return 1;
+        }
+        auto worker = std::make_unique<tracy::Worker>( *file, tracy::EventType::Type( tracy::EventType::Messages | tracy::EventType::Plots | tracy::EventType::Memory ), false );
+        Reader r { *worker, {}, {} };
+        if( !within.empty() && !r.Within( within ) ) return 1;
+        const Records records = ReadRecords( *worker );
+        std::map<std::string, Stat> kernels, cpu;
+        std::vector<Context> ctx( worker->GetGpuData().size() );
+        std::vector<std::vector<Parent>> parents( ctx.size() );
+        Intervals tokenIntervals, chainIntervals;
+        int64_t tokenZones = 0, chainZones = 0;
+        std::map<std::string, int64_t> transferBytes;
+        int64_t transferTotal = 0;
+        bool sawTransfer = false;
+        auto addTransfer = [&]( const std::string& direction, const std::string& purpose, int64_t bytes ) {
+            transferBytes[direction + "/" + purpose] += bytes;
+            transferTotal += bytes;
+            sawTransfer = true;
+        };
+        r.Walk( [&]( const Zone& z ) {
+            if( !z.gpu )
+            {
+                if( z.name == "qwen4.vk_token" )
+                {
+                    tokenZones++;
+                    tokenIntervals.insert( tokenIntervals.end(), z.pieces.begin(), z.pieces.end() );
+                }
+                else if( z.name == "lfm3.chain" )
+                {
+                    chainZones++;
+                    chainIntervals.insert( chainIntervals.end(), z.pieces.begin(), z.pieces.end() );
+                }
+                auto& s = cpu[z.name];
+                s.name = z.name;
+                s.Add( z.duration );
+                const auto bytes = Field( " " + z.text, "bytes" );
+                if( !bytes.empty() )
+                {
+                    const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" ? "file->host"
+                        : z.name == "io.cold_expert" ? "file or RAM->host" : "host->host";
+                    addTransfer( direction, z.name, atoll( bytes.c_str() ) );
+                }
+                return;
+            }
+            if( z.depth == 0 ) parents[z.context].push_back( { z.rawStart, z.rawEnd, z.emitted, z.duration, z.tid, z.kids } );
+            if( z.rawStart < 0 || z.rawEnd < z.rawStart ) return;
+            if( z.pieces.empty() ) return;
+            auto& c = ctx[z.context];
+            c.first = std::min( c.first, z.start );
+            c.last = std::max( c.last, z.pieces.back().second );
+            c.occupied.insert( c.occupied.end(), z.pieces.begin(), z.pieces.end() );
+            if( z.depth > 0 && ( z.name.compare( 0, 4, "copy" ) == 0 || z.name == "fill" || z.name == "update" ) )
+            {
+                const auto bytes = Field( z.file, "bytes" );
+                addTransfer( CopyDirection( z.name ), z.name, bytes.empty() ? 0 : atoll( bytes.c_str() ) );
+            }
+            if( z.depth == 0 || !z.leaf ) return;
+            if( Skipped( z ) ) return;
+            auto& s = kernels[z.name];
+            s.name = z.name;
+            s.Add( z.duration );
+            for( auto& [from, to] : z.pieces ) c.leaves.push_back( { from, to, &s } );
+        } );
+
+        for( size_t i = 0; i < ctx.size(); i++ )
+        {
+            auto& c = ctx[i];
+            const auto& lane = r.contexts[i];
+            std::stable_sort( parents[i].begin(), parents[i].end(), []( auto& a, auto& b ) { return a.emitted < b.emitted; } );
+            const auto batchRecords = records.batches.find( lane );
+            const auto bufferRecords = records.buffers.find( lane );
+            size_t k = 0;
+            if( bufferRecords != records.buffers.end() ) for( auto& rec : bufferRecords->second )
+            {
+                if( !rec.parent ) continue;
+                if( k < parents[i].size() ) parents[i][k].record = &rec;
+                k++;
+            }
+            std::map<std::string, std::pair<int64_t, int64_t>> spans;
+            for( auto& p : parents[i] )
+            {
+                if( p.record && batchRecords != records.batches.end() )
+                {
+                    const auto at = batchRecords->second.find( p.record->batch );
+                    if( at != batchRecords->second.end() ) p.batch = &at->second;
+                }
+                if( p.start < 0 || p.end < p.start ) continue;
+                if( p.record )
+                {
+                    auto [it, added] = spans.try_emplace( p.record->batch, p.start, p.end );
+                    it->second = { std::min( it->second.first, p.start ), std::max( it->second.second, p.end ) };
+                }
+                if( Clip( r.windows, p.start, p.end ).empty() ) continue;
+                c.buffers++;
+            }
+            for( auto& [id, span] : spans )
+            {
+                if( Clip( r.windows, span.first, span.second ).empty() ) continue;
+                c.batches++;
+            }
+            c.occupied = Merge( std::move( c.occupied ) );
+            c.occupiedTime = Total( c.occupied );
+            Sweep( c );
+            const int64_t windowTime = Total( r.windows );
+            const int64_t wall = !r.windows.empty() ? windowTime : c.last > c.first ? c.last - c.first : 0;
+            snap.wall += wall;
+            snap.busy += c.busy;
+            snap.uncovered += c.occupiedTime - c.busy;
+            snap.idle += wall - c.occupiedTime;
+            snap.submissions += c.batches;
+            snap.buffers += c.buffers;
+        }
+        for( auto& [_, s] : kernels ) std::sort( s.durations.begin(), s.durations.end() );
+        for( auto& [_, s] : cpu ) std::sort( s.durations.begin(), s.durations.end() );
+        snap.kernels = std::move( kernels );
+        snap.cpu = std::move( cpu );
+
+        if( !tokenIntervals.empty() )
+        {
+            snap.tokensKnown = true;
+            snap.tokens = tokenZones;
+            snap.tokenNs = Total( Merge( std::move( tokenIntervals ) ) );
+        }
+        else if( chainZones > 0 )
+        {
+            int64_t steps = 0;
+            for( auto& m : worker->GetMessages() )
+            {
+                const std::string text = Clean( worker->GetString( m->ref ) );
+                if( text.rfind( "lfm3.chain ", 0 ) != 0 || Clip( r.windows, m->time, m->time ).empty() ) continue;
+                steps += atoll( Field( text, "steps" ).c_str() );
+            }
+            snap.tokensKnown = true;
+            snap.tokens = steps > 0 ? steps : chainZones;
+            snap.tokenNs = Total( Merge( std::move( chainIntervals ) ) );
+        }
+        snap.incomplete = Incomplete( records, r.openZones );
+        snap.hasTransfers = sawTransfer;
+        snap.transferBytes = std::move( transferBytes );
+        snap.transferTotal = transferTotal;
+
+        std::map<std::string, MemoryPool> pools;
+        std::map<std::string, std::vector<std::pair<int64_t, int64_t>>> changes;
+        bool anyAlloc = false;
+        for( auto& [name, data] : worker->GetMemNameMap() )
+        {
+            if( name == 0 ) continue;
+            const std::string pool = Clean( worker->GetString( name ) );
+            for( auto& ev : data->data )
+            {
+                anyAlloc = true;
+                auto& p = pools[pool];
+                p.allocs++;
+                changes[pool].emplace_back( ev.TimeAlloc(), int64_t( ev.Size() ) );
+                if( ev.TimeFree() >= 0 )
+                {
+                    p.frees++;
+                    changes[pool].emplace_back( ev.TimeFree(), -int64_t( ev.Size() ) );
+                }
+            }
+        }
+        const auto befores = Messages( *worker, "mem.before" );
+        for( auto& m : befores ) pools[Field( m.text, "pool" )].before = atoll( Field( m.text, "bytes" ).c_str() );
+        for( auto& [name, p] : pools )
+        {
+            auto& list = changes[name];
+            std::sort( list.begin(), list.end() );
+            p.peak = p.final = p.before;
+            for( auto& [time, delta] : list )
+            {
+                p.final += delta;
+                p.sizes.emplace_back( time, p.final );
+                if( p.final > p.peak ) { p.peak = p.final; p.peakAt = time; }
+            }
+        }
+        bool anyMemPlot = false;
+        double card = 0;
+        Plots( *worker, [&]( const std::string& name, int64_t, double value ) {
+            if( name.rfind( "mem.", 0 ) == 0 ) anyMemPlot = true;
+            if( name == "mem.vram_card_bytes" ) card = std::max( card, value );
+        } );
+        const auto uses = Messages( *worker, "mem.use" );
+        snap.hasMemory = anyAlloc || !pools.empty() || !befores.empty() || !uses.empty() || anyMemPlot;
+        std::map<std::string, std::map<std::string, int64_t>> state;
+        for( size_t i = 0; i < uses.size(); i++ )
+        {
+            const std::string pool = Field( uses[i].text, "pool" );
+            const std::string what = Field( uses[i].text, "what" );
+            const int64_t bytes = atoll( Field( uses[i].text, "bytes" ).c_str() );
+            state[pool][what] = bytes;
+            if( i + 1 < uses.size() && uses[i + 1].time - uses[i].time < 100000 ) continue;
+            for( auto& [pname, values] : state )
+            {
+                int64_t sum = 0;
+                for( auto& [w, b] : values )
+                {
+                    sum += b;
+                    const std::string key = "use " + ( pname.empty() ? w : pname + " " + w );
+                    auto [it, added] = snap.memoryPeaks.try_emplace( key, b );
+                    if( !added ) it->second = std::max( it->second, b );
+                }
+                if( !pname.empty() && pools.count( pname ) )
+                {
+                    const int64_t unnamed = pools[pname].At( uses[i].time ) - sum;
+                    if( unnamed > 0 )
+                    {
+                        const std::string key = "unnamed " + pname;
+                        auto [it, added] = snap.memoryPeaks.try_emplace( key, unnamed );
+                        if( !added ) it->second = std::max( it->second, unnamed );
+                    }
+                }
+            }
+        }
+        for( auto& [name, p] : pools )
+        {
+            if( name.empty() ) continue;
+            auto [it, added] = snap.memoryPeaks.try_emplace( "pool " + name, p.peak );
+            if( !added ) it->second = std::max( it->second, p.peak );
+        }
+        if( card > 0 ) snap.memoryPeaks["card"] = int64_t( card );
+
+        for( auto& m : worker->GetMessages() )
+        {
+            const std::string text = Clean( worker->GetString( m->ref ) );
+            const std::string kind = text.substr( 0, text.find( ' ' ) );
+            if( kind == "run.info" ) { snap.hasInfo = true; snap.info = Pairs( text ); }
+            else if( kind == "run.prompt" ) { snap.hasPrompt = true; snap.prompts.push_back( Pairs( text ) ); }
+        }
+    }
+    catch( ... )
+    {
+        fprintf( stderr, "tracy-report: %s is not a trace that Tracy 0.15.1 can read\n", path.c_str() );
+        return 1;
+    }
+    return 0;
+}
+
+struct Metric
+{
+    std::string name;
+    bool ka = true, kb = true;
+    double a = 0, b = 0;
+    bool integer = false;
+};
+
+double ChangePercent( double a, double b )
+{
+    return a != 0 ? 100.0 * ( b - a ) / a : ( b == 0 ? 0.0 : NAN );
+}
+
+struct DiffStat
+{
+    std::string name, mark;
+    int64_t ca = 0, cb = 0;
+    double ta = 0, tb = 0, ma = 0, mb = 0, p50a = 0, p95a = 0, p50b = 0, p95b = 0;
+    double fromCalls = 0, fromCall = 0;
+};
+
+DiffStat MakeDiffStat( const std::string& name, const Stat* a, const Stat* b )
+{
+    DiffStat r;
+    r.name = name;
+    if( a )
+    {
+        r.ca = int64_t( a->durations.size() );
+        r.ta = a->total;
+        r.ma = r.ca ? r.ta / r.ca : 0;
+        r.p50a = a->Percentile( 50 );
+        r.p95a = a->Percentile( 95 );
+    }
+    if( b )
+    {
+        r.cb = int64_t( b->durations.size() );
+        r.tb = b->total;
+        r.mb = r.cb ? r.tb / r.cb : 0;
+        r.p50b = b->Percentile( 50 );
+        r.p95b = b->Percentile( 95 );
+    }
+    const double delta = r.tb - r.ta;
+    if( !a ) r.mark = "only_after";
+    else if( !b ) r.mark = "only_before";
+    if( a && b )
+    {
+        r.fromCalls = double( r.cb - r.ca ) * ( r.ma + r.mb ) / 2.0;
+        r.fromCall = double( r.ca + r.cb ) / 2.0 * ( r.mb - r.ma );
+        // The spread of the calls alone would hide a real change: one name has many shapes.
+        const auto error2 = []( const Stat& x, double mean ) {
+            double sum = 0;
+            for( auto d : x.durations ) sum += ( d - mean ) * ( d - mean );
+            const double n = double( x.durations.size() );
+            return n > 1 ? sum / ( n - 1 ) / n : 0.0;
+        };
+        const double limit = std::max( 0.03 * r.ma, 3 * std::sqrt( error2( *a, r.ma ) + error2( *b, r.mb ) ) );
+        const double change = std::fabs( r.mb - r.ma );
+        if( change > 0 && change < limit ) r.mark = "noise";
+    }
+    else
+    {
+        r.fromCalls = delta;
+        r.fromCall = 0;
+    }
+    return r;
+}
+
+std::vector<DiffStat> JoinStats( const std::map<std::string, Stat>& a, const std::map<std::string, Stat>& b )
+{
+    std::set<std::string> names;
+    for( auto& [name, _] : a ) names.insert( name );
+    for( auto& [name, _] : b ) names.insert( name );
+    std::vector<DiffStat> rows;
+    for( auto& name : names )
+    {
+        const auto ia = a.find( name ), ib = b.find( name );
+        rows.push_back( MakeDiffStat( name, ia == a.end() ? nullptr : &ia->second, ib == b.end() ? nullptr : &ib->second ) );
+    }
+    std::stable_sort( rows.begin(), rows.end(), []( auto& x, auto& y ) {
+        const double dx = std::fabs( x.tb - x.ta ), dy = std::fabs( y.tb - y.ta );
+        return dx != dy ? dx > dy : x.name < y.name;
+    } );
+    return rows;
+}
+
+struct BytesRow
+{
+    std::string name;
+    int64_t a = 0, b = 0;
+};
+
+std::vector<BytesRow> JoinBytes( const std::map<std::string, int64_t>& a, const std::map<std::string, int64_t>& b )
+{
+    std::set<std::string> names;
+    for( auto& [name, _] : a ) names.insert( name );
+    for( auto& [name, _] : b ) names.insert( name );
+    std::vector<BytesRow> rows;
+    for( auto& name : names )
+    {
+        const auto ia = a.find( name ), ib = b.find( name );
+        rows.push_back( { name, ia == a.end() ? 0 : ia->second, ib == b.end() ? 0 : ib->second } );
+    }
+    std::stable_sort( rows.begin(), rows.end(), []( auto& x, auto& y ) {
+        const int64_t dx = std::llabs( x.b - x.a ), dy = std::llabs( y.b - y.a );
+        return dx != dy ? dx > dy : x.name < y.name;
+    } );
+    return rows;
+}
+
+struct RunDiff
+{
+    std::string label, before, after;
+};
+
+int Diff( const std::string& beforePath, const std::string& afterPath, const std::string& within, const Options& o )
+{
+    Snapshot before, after;
+    if( ReadSnapshot( beforePath, within, before ) ) return 1;
+    if( ReadSnapshot( afterPath, within, after ) ) return 1;
+
+    std::vector<std::string> warnings;
+    if( !before.incomplete.empty() )
+    {
+        std::string line = "INCOMPLETE before:";
+        for( size_t i = 0; i < before.incomplete.size(); i++ ) line += ( i ? "; " : " " ) + before.incomplete[i];
+        warnings.push_back( line );
+    }
+    if( !after.incomplete.empty() )
+    {
+        std::string line = "INCOMPLETE after:";
+        for( size_t i = 0; i < after.incomplete.size(); i++ ) line += ( i ? "; " : " " ) + after.incomplete[i];
+        warnings.push_back( line );
+    }
+    if( before.tokensKnown && after.tokensKnown && before.tokens != after.tokens )
+        warnings.push_back( "different number of tokens: before=" + std::to_string( before.tokens ) + " after=" + std::to_string( after.tokens ) );
+
+    std::vector<RunDiff> runDiffs;
+    if( before.hasInfo && after.hasInfo )
+    {
+        std::set<std::string> keys;
+        for( auto& [k, _] : before.info ) keys.insert( k );
+        for( auto& [k, _] : after.info ) keys.insert( k );
+        for( auto& key : keys )
+        {
+            const auto ia = before.info.find( key ), ib = after.info.find( key );
+            const std::string va = ia == before.info.end() ? "(missing)" : ia->second;
+            const std::string vb = ib == after.info.end() ? "(missing)" : ib->second;
+            if( va != vb ) runDiffs.push_back( { "run.info." + key, va, vb } );
+        }
+    }
+    if( before.hasPrompt && after.hasPrompt )
+    {
+        if( before.prompts.size() != after.prompts.size() )
+            runDiffs.push_back( { "run.prompt.count", std::to_string( before.prompts.size() ), std::to_string( after.prompts.size() ) } );
+        for( size_t i = 0; i < std::min( before.prompts.size(), after.prompts.size() ); i++ )
+        {
+            std::set<std::string> keys;
+            for( auto& [k, _] : before.prompts[i] ) keys.insert( k );
+            for( auto& [k, _] : after.prompts[i] ) keys.insert( k );
+            for( auto& key : keys )
+            {
+                const auto ia = before.prompts[i].find( key ), ib = after.prompts[i].find( key );
+                const std::string va = ia == before.prompts[i].end() ? "(missing)" : ia->second;
+                const std::string vb = ib == after.prompts[i].end() ? "(missing)" : ib->second;
+                if( va != vb ) runDiffs.push_back( { "run.prompt[" + std::to_string( i ) + "]." + key, va, vb } );
+            }
+        }
+    }
+
+    const double perA = before.tokens ? double( before.tokenNs ) / before.tokens : 0;
+    const double perB = after.tokens ? double( after.tokenNs ) / after.tokens : 0;
+    std::vector<Metric> totals {
+        { "wall_ms", true, true, Ms( before.wall ), Ms( after.wall ), false },
+        { "gpu_busy_ms", true, true, Ms( before.busy ), Ms( after.busy ), false },
+        { "uncovered_ms", true, true, Ms( before.uncovered ), Ms( after.uncovered ), false },
+        { "idle_ms", true, true, Ms( before.idle ), Ms( after.idle ), false },
+        { "submissions", true, true, double( before.submissions ), double( after.submissions ), true },
+        { "tokens", before.tokensKnown, after.tokensKnown, double( before.tokens ), double( after.tokens ), true },
+        { "ms_per_token", before.tokens > 0, after.tokens > 0, Ms( perA ), Ms( perB ), false },
+    };
+
+    auto allKernels = JoinStats( before.kernels, after.kernels );
+    auto allCpu = JoinStats( before.cpu, after.cpu );
+    std::vector<BytesRow> memoryRows, transferRows;
+    const bool bothMemory = before.hasMemory && after.hasMemory;
+    const bool bothTransfers = before.hasTransfers && after.hasTransfers;
+    if( bothMemory ) memoryRows = JoinBytes( before.memoryPeaks, after.memoryPeaks );
+    if( bothTransfers ) transferRows = JoinBytes( before.transferBytes, after.transferBytes );
+    const size_t top = o.top ? o.top : o.json ? SIZE_MAX : 12;
+    if( allKernels.size() > top ) allKernels.resize( top );
+    if( allCpu.size() > top ) allCpu.resize( top );
+    if( memoryRows.size() > top ) memoryRows.resize( top );
+    if( transferRows.size() > top ) transferRows.resize( top );
+
+    auto printInteger = []( bool known, double v ) {
+        if( !known ) fputs( "null", stdout );
+        else printf( "%" PRId64, int64_t( v ) );
+    };
+    auto printDouble = []( bool known, double v ) {
+        if( !known || !std::isfinite( v ) ) fputs( "null", stdout );
+        else printf( "%.6f", v );
+    };
+    auto printMetricJson = [&]( const Metric& m ) {
+        printf( "{\"before\":" );
+        ( m.integer ? printInteger( m.ka, m.a ) : printDouble( m.ka, m.a ) );
+        fputs( ",\"after\":", stdout );
+        ( m.integer ? printInteger( m.kb, m.b ) : printDouble( m.kb, m.b ) );
+        const bool change = m.ka && m.kb;
+        fputs( ",\"change\":", stdout );
+        ( m.integer ? printInteger( change, m.b - m.a ) : printDouble( change, m.b - m.a ) );
+        fputs( ",\"percent\":", stdout );
+        const bool pct = change && ( m.a != 0 || m.b == 0 );
+        printDouble( pct, pct ? ChangePercent( m.a, m.b ) : NAN );
+        putchar( '}' );
+    };
+    auto printBytesJson = [&]( const BytesRow& r ) {
+        printf( "{\"name\":%s,\"before_bytes\":%" PRId64 ",\"after_bytes\":%" PRId64 ",\"change_bytes\":%" PRId64 ",\"percent\":",
+            Json( r.name ).c_str(), r.a, r.b, r.b - r.a );
+        const bool pct = r.a != 0 || r.b == 0;
+        printDouble( pct, pct ? ChangePercent( r.a, r.b ) : NAN );
+        putchar( '}' );
+    };
+
+    if( o.json )
+    {
+        printf( "{\"before\":%s,\"after\":%s,\"within\":%s,\"caveat\":\"One pair of traces is not a statistical proof.\",",
+            Json( beforePath ).c_str(), Json( afterPath ).c_str(), within.empty() ? "null" : Json( within ).c_str() );
+        fputs( "\"warnings\":[", stdout );
+        for( size_t i = 0; i < warnings.size(); i++ ) printf( "%s%s", i ? "," : "", Json( warnings[i] ).c_str() );
+        fputs( "],\"incomplete\":{\"before\":[", stdout );
+        for( size_t i = 0; i < before.incomplete.size(); i++ ) printf( "%s%s", i ? "," : "", Json( before.incomplete[i] ).c_str() );
+        fputs( "],\"after\":[", stdout );
+        for( size_t i = 0; i < after.incomplete.size(); i++ ) printf( "%s%s", i ? "," : "", Json( after.incomplete[i] ).c_str() );
+        fputs( "]},\"totals\":{", stdout );
+        for( size_t i = 0; i < totals.size(); i++ )
+        {
+            printf( "%s%s:", i ? "," : "", Json( totals[i].name ).c_str() );
+            printMetricJson( totals[i] );
+        }
+        fputs( "},\"kernels\":[", stdout );
+        auto printStatJson = [&]( const DiffStat& r ) {
+            printf( "{\"name\":%s,\"calls_before\":%" PRId64 ",\"calls_after\":%" PRId64 ",\"calls_change\":%" PRId64
+                ",\"total_ms_before\":%.6f,\"total_ms_after\":%.6f,\"total_ms_change\":%.6f,\"total_ms_percent\":",
+                Json( r.name ).c_str(), r.ca, r.cb, r.cb - r.ca, Ms( r.ta ), Ms( r.tb ), Ms( r.tb - r.ta ) );
+            const bool pct = r.ta != 0 || r.tb == 0;
+            printDouble( pct, pct ? ChangePercent( r.ta, r.tb ) : NAN );
+            printf( ",\"ms_call_before\":%.6f,\"ms_call_after\":%.6f,\"ms_call_change\":%.6f,\"from_calls_ms\":%.6f,\"from_call_ms\":%.6f,\"mark\":%s}",
+                Ms( r.ma ), Ms( r.mb ), Ms( r.mb - r.ma ), Ms( r.fromCalls ), Ms( r.fromCall ), Json( r.mark ).c_str() );
+        };
+        for( size_t i = 0; i < allKernels.size(); i++ )
+        {
+            if( i ) putchar( ',' );
+            printStatJson( allKernels[i] );
+        }
+        fputs( "],\"cpu\":[", stdout );
+        for( size_t i = 0; i < allCpu.size(); i++ )
+        {
+            if( i ) putchar( ',' );
+            printStatJson( allCpu[i] );
+        }
+        fputs( "],\"memory\":", stdout );
+        if( !bothMemory ) fputs( "null", stdout );
+        else
+        {
+            putchar( '[' );
+            for( size_t i = 0; i < memoryRows.size(); i++ )
+            {
+                if( i ) putchar( ',' );
+                printBytesJson( memoryRows[i] );
+            }
+            putchar( ']' );
+        }
+        fputs( ",\"transfers\":", stdout );
+        if( !bothTransfers ) fputs( "null", stdout );
+        else
+        {
+            fputs( "{\"total\":{\"before_bytes\":", stdout );
+            printf( "%" PRId64 ",\"after_bytes\":%" PRId64 ",\"change_bytes\":%" PRId64 ",\"percent\":",
+                before.transferTotal, after.transferTotal, after.transferTotal - before.transferTotal );
+            const bool pct = before.transferTotal != 0 || after.transferTotal == 0;
+            printDouble( pct, pct ? ChangePercent( double( before.transferTotal ), double( after.transferTotal ) ) : NAN );
+            fputs( "},\"rows\":[", stdout );
+            for( size_t i = 0; i < transferRows.size(); i++ )
+            {
+                if( i ) putchar( ',' );
+                printBytesJson( transferRows[i] );
+            }
+            fputs( "]}", stdout );
+        }
+        fputs( ",\"run\":{\"info\":[", stdout );
+        size_t infoN = 0;
+        for( auto& d : runDiffs )
+        {
+            if( d.label.rfind( "run.info.", 0 ) != 0 ) continue;
+            printf( "%s{\"key\":%s,\"before\":%s,\"after\":%s}", infoN++ ? "," : "", Json( d.label.substr( 9 ) ).c_str(), Json( d.before ).c_str(), Json( d.after ).c_str() );
+        }
+        fputs( "],\"prompt\":[", stdout );
+        size_t promptN = 0;
+        for( auto& d : runDiffs )
+        {
+            if( d.label.rfind( "run.prompt", 0 ) != 0 ) continue;
+            printf( "%s{\"key\":%s,\"before\":%s,\"after\":%s}", promptN++ ? "," : "", Json( d.label ).c_str(), Json( d.before ).c_str(), Json( d.after ).c_str() );
+        }
+        fputs( "]}}\n", stdout );
+        return 0;
+    }
+
+    puts( "One pair of traces is not a statistical proof." );
+    if( !within.empty() ) printf( "Within %s.\n", within.c_str() );
+    puts( "Warnings" );
+    if( warnings.empty() && runDiffs.empty() ) puts( "none" );
+    for( auto& w : warnings ) puts( w.c_str() );
+    for( auto& d : runDiffs ) printf( "%s: %s -> %s\n", d.label.c_str(), d.before.c_str(), d.after.c_str() );
+    puts( "\nTotals\nmetric\tbefore\tafter\tchange\tpercent" );
+    for( auto& m : totals )
+    {
+        printf( "%s\t", m.name.c_str() );
+        auto printCell = [&]( bool known, double v ) {
+            if( !known ) fputs( "-", stdout );
+            else if( m.integer ) printf( "%" PRId64, int64_t( v ) );
+            else printf( "%.4f", v );
+        };
+        printCell( m.ka, m.a );
+        putchar( '\t' );
+        printCell( m.kb, m.b );
+        putchar( '\t' );
+        const bool change = m.ka && m.kb;
+        printCell( change, m.b - m.a );
+        putchar( '\t' );
+        const bool pct = change && ( m.a != 0 || m.b == 0 );
+        if( pct ) printf( "%.2f", ChangePercent( m.a, m.b ) );
+        else fputs( "-", stdout );
+        putchar( '\n' );
+    }
+    auto printStatText = [&]( const std::vector<DiffStat>& rows, const char* title ) {
+        printf( "\n%s\nname\tcalls_before\tcalls_after\tdcalls\ttotal_ms_before\ttotal_ms_after\tdtotal_ms\tdtotal_pct\tms_call_before\tms_call_after\tdms_call\tfrom_calls_ms\tfrom_call_ms\tmark\n", title );
+        for( auto& r : rows )
+        {
+            printf( "%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%.4f\t%.4f\t%.4f\t", r.name.c_str(), r.ca, r.cb, r.cb - r.ca, Ms( r.ta ), Ms( r.tb ), Ms( r.tb - r.ta ) );
+            const bool pct = r.ta != 0 || r.tb == 0;
+            if( pct ) printf( "%.2f", ChangePercent( r.ta, r.tb ) ); else fputs( "-", stdout );
+            printf( "\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%s\n", Ms( r.ma ), Ms( r.mb ), Ms( r.mb - r.ma ), Ms( r.fromCalls ), Ms( r.fromCall ), r.mark.c_str() );
+        }
+    };
+    printStatText( allKernels, "GPU kernels (sorted by |change of total_ms|)" );
+    printStatText( allCpu, "CPU zones (sorted by |change of total_ms|)" );
+    auto printBytesText = [&]( const std::vector<BytesRow>& rows, const char* title ) {
+        printf( "\n%s\nname\tbefore_bytes\tafter_bytes\tchange_bytes\tpercent\n", title );
+        for( auto& r : rows )
+        {
+            printf( "%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t", r.name.c_str(), r.a, r.b, r.b - r.a );
+            const bool pct = r.a != 0 || r.b == 0;
+            if( pct ) printf( "%.2f\n", ChangePercent( r.a, r.b ) ); else puts( "-" );
+        }
+    };
+    if( bothMemory ) printBytesText( memoryRows, "Memory peaks (bytes, sorted by |change|)" );
+    else puts( "\nMemory: not in both traces." );
+    if( bothTransfers )
+    {
+        printf( "\nTransfers (bytes, total %" PRId64 " -> %" PRId64 ", change %" PRId64 ")\n", before.transferTotal, after.transferTotal, after.transferTotal - before.transferTotal );
+        puts( "name\tbefore_bytes\tafter_bytes\tchange_bytes\tpercent" );
+        for( auto& r : transferRows )
+        {
+            printf( "%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t", r.name.c_str(), r.a, r.b, r.b - r.a );
+            const bool pct = r.a != 0 || r.b == 0;
+            if( pct ) printf( "%.2f\n", ChangePercent( r.a, r.b ) ); else puts( "-" );
+        }
+    }
+    else puts( "\nTransfers: not in both traces." );
+    return 0;
+}
+
 // The time and the tokens of decode with no speculation.
 struct PlainRate
 {
@@ -2334,28 +2992,34 @@ int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
+    const bool diff = command == "diff";
     const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
     const bool report = memory || spec || requests || command == "experts" || command == "pool" || command == "transfers";
-    if( !summary && !report && command != "zones" && command != "plots" && command != "tokens" )
+    if( !summary && !diff && !report && command != "zones" && command != "plots" && command != "tokens" )
+    {
+        fputs( usage, stderr );
+        return 2;
+    }
+    if( diff && argc < 4 )
     {
         fputs( usage, stderr );
         return 2;
     }
     Options o;
-    for( int i = 3; i < argc; i++ )
+    for( int i = diff ? 4 : 3; i < argc; i++ )
     {
         const std::string a = argv[i];
-        if( ( summary || report ) && a == "--json" ) { o.json = true; continue; }
+        if( ( summary || report || diff ) && a == "--json" ) { o.json = true; continue; }
         const char* v = i + 1 < argc ? argv[++i] : nullptr;
-        if( v && !summary && !report && a == "--name" ) o.name = v;
-        else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
-        else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
+        if( v && !summary && !report && !diff && a == "--name" ) o.name = v;
+        else if( v && !summary && !report && !diff && a == "--from" ) o.from = atoll( v );
+        else if( v && !summary && !report && !diff && a == "--to" ) o.to = atoll( v );
         else if( v && *v && spec && a == "--plain" ) o.plain = v;
         else if( v && summary && a == "--peak" && atof( v ) > 0 ) o.peak = atof( v );
         else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
         else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
         else if( v && *v && a == "--within" && !memory && !requests && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && ( summary || memory ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && ( summary || memory || diff ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -2367,6 +3031,11 @@ int main( int argc, char** argv )
     {
         fputs( usage, stderr );
         return 2;
+    }
+    if( diff )
+    {
+        const std::string within = o.within.empty() ? "" : o.within[0];
+        return Diff( argv[2], argv[3], within, o );
     }
     try
     {

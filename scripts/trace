@@ -16,8 +16,12 @@ usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
        mise run trace --report FILE.tracy experts|pool|transfers [--within ZONE] [--json]
        mise run trace --report FILE.tracy memory [--top N] [--json]
        mise run trace --report FILE.tracy spec [--within ZONE] [--plain FILE.tracy] [--json]
+       mise run trace --report BEFORE.tracy diff AFTER.tracy [--within ZONE] [--top N] [--json]
 The first form builds build/ternshift-tracy when its sources changed, runs it under tracy-capture,
 saves the trace and prints the summary on stderr. It exits with the code of ternshift.
+diff marks a row that is in both traces as noise when 0 < |mean_after - mean_before| <
+max(p95_before - p50_before, p95_after - p50_after), with mean = total time / calls and nearest-rank
+p50 and p95 of the calls. One pair of traces is not a statistical proof.
 TRACE_MEMORY_PERCENT (default 25) limits the memory of the capture, in percent of the RAM.
 TRACE_CONNECT_SECONDS (default 15) limits the wait for the engine to connect to the capture.
 TRACE_SUMMARY=0 prints no summary.
@@ -39,7 +43,7 @@ while (($#)); do
 		if [ "$1" = --report ]; then file=${2:?--report needs a file}; shift 2; else file=${1#*=}; shift; fi
 		if [ "${1:-}" = -- ]; then shift; fi
 		command=summary
-		case "${1:-}" in summary | zones | plots | tokens | requests | experts | pool | memory | transfers | spec) command=$1; shift ;; esac
+		case "${1:-}" in summary | zones | plots | tokens | requests | experts | pool | memory | transfers | spec | diff) command=$1; shift ;; esac
 		"$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
 		exec "$root/build/tracy/bin/tracy-report" "$command" "$file" "$@"
 		;;

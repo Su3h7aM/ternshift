@@ -10,6 +10,7 @@ import "core:testing"
 FIXTURE :: `package main
 
 import "core:c/libc"
+import "core:fmt"
 import "core:os"
 import "core:thread"
 import "core:time"
@@ -25,6 +26,11 @@ work :: proc() {
 pool_worker :: proc() {
 	tracy.thread_name("pool.worker.1")
 	tracy.zone("pool.job")
+}
+
+Diff_Child :: struct {
+	loc: ^tracy.Source_Location,
+	dur: i64,
 }
 
 submit_location := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
@@ -91,6 +97,67 @@ main :: proc() {
 			for _ in 0 ..< 8 {
 				tracy.zone("qwen4.vk_token")
 				time.sleep(time.Millisecond)
+			}
+			tracy.exit(0)
+		}
+		if len(os.args) > 2 && os.args[1] == "diff" {
+			after := os.args[2] == "after"
+			@(static) submit := tracy.Source_Location{"submit", "diff", "gpu", 0, 0}
+			@(static) alpha := tracy.Source_Location{"alpha", "diff", "gpu", 0, 0}
+			@(static) beta := tracy.Source_Location{"beta", "diff", "gpu", 0, 0}
+			@(static) copy_before := tracy.Source_Location{"copy.expert_upload", "diff", "gpu bytes=500", 0, 0}
+			@(static) copy_after := tracy.Source_Location{"copy.expert_upload", "diff", "gpu bytes=700", 0, 0}
+			children: [6]Diff_Child
+			n := 0
+			for _ in 0 ..< 2 {
+				children[n] = {&alpha, 1000}
+				n += 1
+			}
+			if after {
+				children[n] = {&alpha, 1000}
+				n += 1
+			}
+			children[n] = {&beta, 1000}
+			n += 1
+			children[n] = {&beta, after ? 4000 : 3000}
+			n += 1
+			children[n] = {(after ? &copy_after : &copy_before), 1000}
+			n += 1
+			tracy.message("gpu.batch lane=compute batch=1 buffers=1 first=0")
+			tracy.message(fmt.tprintf("gpu.buffer lane=compute seq=0 batch=1 parent=1 zones=%d untimed=0 missing=0", n))
+			name :: "compute"
+			tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 0, type = 2})
+			tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
+			for child, i in children[:n] {
+				tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(child.loc)), query_id = u16(1 + 2 * i), ctx = 0})
+				tracy.___tracy_emit_gpu_zone_end_serial({query_id = u16(2 + 2 * i), ctx = 0})
+			}
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = u16(1 + 2 * n), ctx = 0})
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = 0, query_id = 0, ctx = 0})
+			t := i64(100)
+			for child, i in children[:n] {
+				tracy.___tracy_emit_gpu_time_serial({gpu_time = t, query_id = u16(1 + 2 * i), ctx = 0})
+				t += child.dur
+				tracy.___tracy_emit_gpu_time_serial({gpu_time = t, query_id = u16(2 + 2 * i), ctx = 0})
+			}
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = t, query_id = u16(1 + 2 * n), ctx = 0})
+			mem_size := u64(after ? 4 << 20 : 3 << 20)
+			tracy.memory_alloc(0x1000, mem_size, "vram")
+			tracy.message("mem.before pool=vram bytes=1048576")
+			tracy.message(fmt.tprintf("mem.use what=weights pool=vram bytes=%d", mem_size))
+			tracy.plot("mem.vram_card_bytes", f64(after ? 11 << 20 : 10 << 20))
+			tracy.memory_free(0x1000, "vram")
+			tracy.message(after ? "run.info arch=x86_64 name=model quant=q5 device=vk" : "run.info arch=x86_64 name=model quant=q4 device=vk")
+			tracy.message(after ? "run.prompt tokens=10 hash=bb" : "run.prompt tokens=10 hash=aa")
+			{
+				tracy.zone("bench.decode")
+				if after {
+					tracy.zone("qwen4.vk_token")
+					tracy.zone("qwen4.vk_token")
+				} else {
+					tracy.zone("qwen4.vk_token")
+				}
 			}
 			tracy.exit(0)
 		}
@@ -440,4 +507,44 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(rounds, "\tmtp\t2\t2\t2\t3\t2000000\t12000000\t1000000\n"), "rounds:\n%s", rounds)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello") && strings.contains(messages, "run.info arch=lfm3") && strings.contains(messages, "run.prompt tokens=3 hash=0123456789abcdef"), "messages:\n%s", messages)
+
+	beforeDiff := fmt.tprintf("%s/diff-before.tracy", dir)
+	afterDiff := fmt.tprintf("%s/diff-after.tracy", dir)
+	if !record(t, capture, program, beforeDiff, "diff", "before") || !record(t, capture, program, afterDiff, "diff", "after") {
+		return
+	}
+	same, _ := run(t, {report, "diff", beforeDiff, beforeDiff, "--json"})
+	for want in ([]string {
+		`"wall_ms":{"before":`, `"after":`, `"change":0,"percent":0.000000`,
+		`"calls_change":0,"total_ms_before":`, `"total_ms_change":0.000000`,
+	}) {
+		testing.expectf(t, strings.contains(same, want), "no %q in:\n%s", want, same)
+	}
+	withinSame, _ := run(t, {report, "diff", trace, trace, "--within", "test.window", "--json"})
+	for want in ([]string{`"within":"test.window"`, `"total_ms_change":0.000000`}) {
+		testing.expectf(t, strings.contains(withinSame, want), "no %q in:\n%s", want, withinSame)
+	}
+	changed, _ := run(t, {report, "diff", beforeDiff, afterDiff, "--json"})
+	for want in ([]string {
+		`"tokens":{"before":1,"after":2,"change":1,"percent":100.000000}`,
+		`"different number of tokens: before=1 after=2"`,
+		`{"name":"alpha","calls_before":2,"calls_after":3,"calls_change":1,"total_ms_before":0.002000,"total_ms_after":0.003000,"total_ms_change":0.001000,"total_ms_percent":50.000000`,
+		`"from_calls_ms":0.001000,"from_call_ms":0.000000`,
+		`{"name":"beta","calls_before":2,"calls_after":2,"calls_change":0,"total_ms_before":0.004000,"total_ms_after":0.005000,"total_ms_change":0.001000,"total_ms_percent":25.000000`,
+		`"from_calls_ms":0.000000,"from_call_ms":0.001000`,
+		`"mark":"noise"}`,
+		`"name":"pool vram","before_bytes":4194304,"after_bytes":5242880,"change_bytes":1048576`,
+		`"name":"use vram weights","before_bytes":3145728,"after_bytes":4194304,"change_bytes":1048576`,
+		`"name":"card","before_bytes":10485760,"after_bytes":11534336,"change_bytes":1048576`,
+		`"name":"host->GPU/copy.expert_upload","before_bytes":500,"after_bytes":700,"change_bytes":200`,
+		`"key":"quant","before":"q4","after":"q5"`,
+		`"key":"run.prompt[0].hash","before":"aa","after":"bb"`,
+		`"caveat":"One pair of traces is not a statistical proof."`,
+	}) {
+		testing.expectf(t, strings.contains(changed, want), "no %q in:\n%s", want, changed)
+	}
+	cutDiff, _ := run(t, {report, "diff", cut, trace, "--json"})
+	for want in ([]string{`"INCOMPLETE before: no trace.end`, `"1 open zones"`, `"mark":"only_after"`}) {
+		testing.expectf(t, strings.contains(cutDiff, want), "no %q in:\n%s", want, cutDiff)
+	}
 }
