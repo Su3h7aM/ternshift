@@ -251,8 +251,15 @@ build_package() {
 
 # Runs one built package and prints its whole log at once, so parallel output never mixes.
 run_package() {
-	local name=${1//\//_} status=ok
-	"$out/$name.bin" >>"$out/$name.log" 2>&1 || status=FAILED
+	local name=${1//\//_} status=ok limit=300 code=0
+	# A package takes seconds, so a longer run is a hang. Real models have no limit.
+	if [ "$models" = 1 ]; then limit=0; fi
+	timeout -k 10 "$limit" "$out/$name.bin" >>"$out/$name.log" 2>&1 || code=$?
+	case $code in
+	0) ;;
+	124 | 137) status="FAILED (stopped after $limit s)" ;;
+	*) status=FAILED ;;
+	esac
 	report_package "$1" "$status"
 }
 

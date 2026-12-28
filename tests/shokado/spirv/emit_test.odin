@@ -3,6 +3,7 @@ package spirv
 import "../bento"
 import "../ir"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -94,7 +95,7 @@ fn main() { let result = choose(2); }
 	defer delete(bytes)
 	validate_spv(t, bytes, {"vulkan1.2"})
 	unreachable := 0
-	for opcode in instr_opcodes((transmute([]u32)bytes)[5:]) {
+	for opcode in instr_opcodes(slice.reinterpret([]u32, bytes)[5:]) {
 		if opcode == 255 { unreachable += 1 }
 	}
 	testing.expect_value(t, unreachable, 2)
@@ -215,10 +216,11 @@ emit_folded_wrapped_global_and_promoted_param_validates :: proc(t: ^testing.T) {
 	defer delete(bytes)
 	validate_spv(t, bytes, {"vulkan1.2"})
 	// Every OpAccessChain in this module must have 2 indices (0, lane) — zero single-index unwrap chains.
-	words := transmute([]u32)bytes
+	words := slice.reinterpret([]u32, bytes)
 	ac_count := 0
 	for offset := 5; offset < len(words); offset += int(words[offset] >> 16) {
 		wc := int(words[offset] >> 16)
+		if !testing.expect(t, wc > 0) { return }
 		if words[offset] & 0xffff == 65 {
 			ac_count += 1
 			testing.expect_value(t, wc, 6) // opcode, type, id, base, 0, idx
