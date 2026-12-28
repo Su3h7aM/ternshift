@@ -699,7 +699,7 @@ lfm3_vk_spec_copy :: proc(
 		size      = vulkan.DeviceSize(size),
 	}
 	{
-		vk.gpu_zone(command.ctx, command.buffer, "copy.spec")
+		vk.gpu_zone(command.ctx, command.buffer, "copy.spec", size)
 		vulkan.CmdCopyBuffer(command.buffer, src, dst, 1, &region)
 	}
 }
@@ -722,6 +722,7 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 		lfm3_vk_dispatch_matmul(s.exec, command, set, set, weight, m)
 		return
 	}
+	lfm3_vk_describe(command, weight, m)
 	plan, groups := lfm3_vk_dense_plan(weight)
 	if weight.cols % 256 == 0 && weight.rows >= 1024 && s.gemv_lds[kernel][m].pipeline != 0 {
 		pipeline = &s.gemv_lds[kernel][m]
@@ -779,6 +780,7 @@ lfm3_vk_spec_record_verify :: proc(
 	}
 
 	for layer_index in first_layer ..< end_layer {
+		vk.cmd_trace_layer(command, layer_index)
 		layer := &ex.layers[layer_index]
 		sets := &spec.layer_sets[layer_index]
 		name_buf: [64]u8
@@ -799,6 +801,7 @@ lfm3_vk_spec_record_verify :: proc(
 				vk.cmd_bind_pipeline(command, pipeline)
 				lfm3_vk_bind_set(command, sets.ds_proj_conv)
 				vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+				lfm3_vk_describe(command, layer.shortconv_in_proj, m, layer.shortconv_conv.bytes)
 				vk.cmd_dispatch(command, groups)
 			} else {
 				lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_in_proj_g, layer.shortconv_in_proj, m)
@@ -926,6 +929,7 @@ lfm3_vk_spec_record_verify :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, layer.ds_gate_up)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			lfm3_vk_describe(command, layer.ffn_gate, m, layer.ffn_up.bytes)
 			vk.cmd_dispatch(command, groups)
 		} else {
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_gate_g, layer.ffn_gate, m)
@@ -975,6 +979,7 @@ lfm3_vk_spec_record_verify :: proc(
 		)
 		vk.cmd_barrier_compute(command)
 	}
+	vk.cmd_trace_layer(command, nil)
 	return .None
 }
 
@@ -1228,6 +1233,7 @@ lfm3_vk_spec_restore_conv :: proc(
 		if size == 0 {
 			continue
 		}
+		vk.cmd_trace_layer(&command, index)
 		lfm3_vk_spec_copy(
 			&command,
 			ex.conv_buffer.handle,
@@ -1254,6 +1260,7 @@ lfm3_vk_spec_restore_conv :: proc(
 		// loops tokens in-register over the same per-channel state. `written`
 		// is `accepted + 1`, at most `steps`.
 		sets := &spec.layer_sets[layer_index]
+		vk.cmd_trace_layer(&command, layer_index)
 		lfm3_vk_dispatch_conv(ex, &command, sets.ds_conv_restore, written)
 		if layer_index < last_conv_layer {
 			vk.cmd_barrier_compute(&command)

@@ -25,6 +25,7 @@ ink_vk_layer_route :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 			ink_vk_copy_rows(engine, engine.prelude, engine.cur, engine.tokens) or_return
 		}
 	}
+	vk.cmd_trace_layer(&engine.command, physical)
 	ink_vk_capture(engine, visit, engine.cur)
 	layer := &engine.weights.layers[physical]
 	rows := (physical+cfg.block_size-1)/cfg.block_size
@@ -184,6 +185,7 @@ ink_vk_expert_rows :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, 
 	name := down ? engine.expert[view.dtype] : engine.expert_rows[view.dtype]
 	input := down ? engine.activated : engine.branch
 	output := down ? engine.down : engine.gate_up
+	vk.cmd_describe_dispatch(&engine.command, u32(rows), u32(view.cols))
 	return ink_vk_dispatch(engine, name, {buffer, input, output, engine.plans},
 		{u32(rows), u32(view.cols), 0, u32(view.cols), 6, u32(rows)}, (rows+3)/4, count,
 		indirect_offset = indirect ? 12*int(down) : -1)
@@ -195,6 +197,7 @@ ink_vk_resident :: proc(engine: ^Inkling2_Vk_Engine, physical: int, slot: ^Inkli
 	width := engine.weights.cfg.width
 	buffer := engine.cache[physical].buffer
 	zero := engine.zero
+	vk.cmd_trace_layer(&engine.command, physical)
 	vk.cmd_barrier_compute_to_indirect(&engine.command)
 	ink_vk_expert_rows(engine, layer, buffer, layer.used, false, true) or_return
 	ink_vk_situ(engine, layer, engine.ids, 0, layer.used) or_return
@@ -261,6 +264,7 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 	stride := u32(ink_vk_tile_stride(layer, cfg))
 	slabs := u32(max(2, int(buffer.size)/cache.stride))
 	ids, offset := engine.sorted, engine.tokens*layer.used
+	vk.cmd_trace_layer(&engine.command, physical)
 	if visit >= 0 && !grouped {
 		ink_vk_dispatch(engine, "moe_plan_batch.spv",
 			{engine.ids, engine.probs, residency, engine.plans, engine.indirect, engine.meta, engine.bucket},
@@ -286,6 +290,7 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 			input := stage == 0 ? engine.branch : engine.activated
 			output := stage == 0 ? engine.gate_up : engine.down
 			width := stage == 0 ? 2*layer.hidden : cfg.width
+			vk.cmd_describe_dispatch(&engine.command, u32(width), u32(view.cols))
 			ink_vk_dispatch(engine, engine.grouped[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
 				{u32(width), u32(view.cols), u32(stage)*stride, 0, 0}, 1, indirect_offset = 12*stage) or_return
 		} else {

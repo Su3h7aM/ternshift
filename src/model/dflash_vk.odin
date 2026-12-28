@@ -315,10 +315,12 @@ dfv_project :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, dst: ^vk.Bu
 	buffers := []^vk.Buffer{weight != nil ? weight : dfv_weight(engine, view), src, dst}
 	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && engine.gemv_m[view.dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
+		ink_vk_describe(command, view, rows, tokens)
 		return dfv_dispatch(engine, command, engine.gemm[view.dtype], buffers,
 			{u32(rows), u32(view.cols), u32(tokens), 0, 0}, int(groups), int(tiles), barrier = barrier)
 	}
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = view.cols})
+	ink_vk_describe(command, view, rows, tokens)
 	if tokens > 1 {
 		return dfv_dispatch(engine, command, engine.gemv_m[view.dtype][tokens], buffers,
 			{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, u32(tokens), 0}, int(groups), barrier = barrier)
@@ -359,10 +361,12 @@ dfv_store :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, index, positi
 dflash_vk_reset :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 	dfv_begin(engine) or_return
 	defer vk.cmd_abandon_reuse(&engine.command)
-	for cache in engine.caches {
+	for cache, index in engine.caches {
+		vk.cmd_trace_layer(&engine.command, index)
 		vk.cmd_fill_buffer(&engine.command, cache.keys) or_return
 		vk.cmd_fill_buffer(&engine.command, cache.values) or_return
 	}
+	vk.cmd_trace_layer(&engine.command, nil)
 	vk.cmd_fill_buffer(&engine.command, engine.contexts) or_return
 	ink_vk_cmd_barrier(&engine.command)
 	return dfv_submit(engine)
@@ -383,6 +387,7 @@ dflash_vk_inject_cmd :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, ta
 	if command != &engine.command {
 		vk.descriptor_arena_reset(engine.ctx, &engine.arena) or_return
 	}
+	vk.cmd_trace_layer(command, nil)
 	dfv_dispatch(engine, command, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, engine.mixed},
 		{u32(width), u32(tokens), u32(count), 0, transmute(u32)weights.epsilon}, tokens) or_return
 	ink_vk_cmd_barrier(command)
@@ -391,12 +396,14 @@ dflash_vk_inject_cmd :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, ta
 	}
 	ink_vk_cmd_barrier(command)
 	for &layer, index in weights.layers {
+		vk.cmd_trace_layer(command, index)
 		dfv_dispatch(engine, command, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, engine.mixed},
 			{u32(width), u32(tokens), u32(count), u32(index+1), transmute(u32)weights.epsilon}, tokens) or_return
 		dfv_project(engine, command, engine.key, layer.ctx_key, engine.mixed, tokens, barrier = false) or_return
 		dfv_project(engine, command, engine.value, layer.ctx_value, engine.mixed, tokens) or_return
 		dfv_store(engine, command, index, position, tokens, 0, {}, layer.ctx_key_norm) or_return
 	}
+	vk.cmd_trace_layer(command, nil)
 	return .None
 }
 
@@ -429,6 +436,7 @@ dfv_block :: proc(engine: ^DFlash_Vk_Engine, position: int) -> vk.Vk_Error {
 	dfv_norm(engine, hidden, nil, engine.normed, weights.layers[0].norm, DFLASH_BLOCK) or_return
 	f16 := u32(quant.KV_Cache_Type.F16)
 	for &layer, index in weights.layers {
+		vk.cmd_trace_layer(command, index)
 		dfv_project(engine, command, engine.query, layer.query, engine.normed, DFLASH_BLOCK, barrier = false) or_return
 		dfv_project(engine, command, engine.key, layer.key, engine.normed, DFLASH_BLOCK, barrier = false) or_return
 		dfv_project(engine, command, engine.value, layer.value, engine.normed, DFLASH_BLOCK) or_return
@@ -453,6 +461,7 @@ dfv_block :: proc(engine: ^DFlash_Vk_Engine, position: int) -> vk.Vk_Error {
 		next := index+1 < len(weights.layers) ? weights.layers[index+1].norm : weights.output_norm
 		dfv_norm(engine, hidden, sum, engine.normed, next, DFLASH_BLOCK) or_return
 	}
+	vk.cmd_trace_layer(command, nil)
 	return .None
 }
 

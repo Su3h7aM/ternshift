@@ -273,7 +273,7 @@ lfm3_vk_record_decision_readout :: proc(
 		nil,
 	)
 	{
-		vk.gpu_zone(&ex.ctx, command.buffer, "copy.readout")
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.readout", u64(readouts) * u64(row_bytes))
 		vulkan.CmdCopyBuffer(
 			command.buffer,
 			ex.act_buffer.handle,

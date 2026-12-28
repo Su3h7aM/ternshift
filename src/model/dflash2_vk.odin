@@ -309,7 +309,8 @@ dflash2_vk_reset :: proc(eng: ^DFlash2_Vk_Engine) -> bool {
 		return false
 	}
 	defer vk.cmd_abandon_reuse(&eng.command)
-	for cache in eng.caches {
+	for cache, layer_idx in eng.caches {
+		vk.cmd_trace_layer(&eng.command, layer_idx)
 		if vk.cmd_fill_buffer(&eng.command, cache.keys) != .None {
 			return false
 		}
@@ -317,6 +318,7 @@ dflash2_vk_reset :: proc(eng: ^DFlash2_Vk_Engine) -> bool {
 			return false
 		}
 	}
+	vk.cmd_trace_layer(&eng.command, nil)
 	dflash2_vk_barrier_transfer_to_compute(&eng.command, {.SHADER_READ, .SHADER_WRITE})
 	return dflash2_vk_submit(eng, host_read = false, wait = false) == .None
 }
@@ -388,6 +390,7 @@ dflash2_vk_record_inject :: proc(
 		}
 	}
 
+	vk.cmd_trace_layer(cmd, nil)
 	// 1. ctx = fc(taps) -> [tokens, emb]
 	if dflash2_vk_project_range_cmd(eng, cmd, eng.mixed, eng.weights.fc, taps_range, tokens) != .None {
 		return false
@@ -398,6 +401,7 @@ dflash2_vk_record_inject :: proc(
 	}
 	// 3. Per-layer K/V projections + k_norm + RoPE stored at [pos ..< pos+tokens].
 	for &layer, layer_idx in eng.weights.layers {
+		vk.cmd_trace_layer(cmd, layer_idx)
 		if dflash2_vk_project_cmd(eng, cmd, eng.key, layer.attn_k, eng.mixed_norm, tokens, barrier = false) != .None {
 			return false
 		}
@@ -408,6 +412,7 @@ dflash2_vk_record_inject :: proc(
 			return false
 		}
 	}
+	vk.cmd_trace_layer(cmd, nil)
 	return true
 }
 
@@ -557,6 +562,7 @@ dflash2_vk_draft :: proc(
 			}
 		}
 		vk.cmd_record_layer(&eng.command, slice_layers, "dflash2_draft")
+		vk.cmd_trace_layer(&eng.command, layer_idx)
 		conv_base := eng.conv_bases[layer_idx]
 		cache := &eng.caches[layer_idx]
 
@@ -684,6 +690,8 @@ dflash2_vk_draft :: proc(
 		}
 	}
 
+	vk.cmd_trace_layer(&eng.command, nil)
+
 	// 3. Final RMSNorm on predicted rows 1 ..= pred_rows (skip copy when emb*4 is aligned).
 	hidden_pred_offset := u64(emb) * size_of(f32)
 	pred_emb_bytes := u64(pred_rows * emb) * size_of(f32)
@@ -718,6 +726,7 @@ dflash2_vk_draft :: proc(
 		offset = eng.target_output_offset,
 		size   = eng.target_output_size,
 	}
+	vk.cmd_describe_dispatch(&eng.command, bytes = u64(eng.target_output_size))
 	if dflash2_vk_project_raw(
 		eng,
 		eng.logits,
@@ -1254,6 +1263,7 @@ dflash2_vk_project_raw_cmd :: proc(
 		src,
 		{buffer = dst, offset = 0, size = u64(tokens * rows) * size_of(f32)},
 	}
+	vk.cmd_describe_dispatch(cmd, u32(rows), u32(cols), u32(tokens))
 	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && eng.gemv_m[dtype][tokens] == "") {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
 		params := [5]u32{u32(rows), u32(cols), u32(tokens), 0, 0}
@@ -1320,6 +1330,7 @@ dflash2_vk_project_range_cmd :: proc(
 	barrier := true,
 ) -> vk.Vk_Error {
 	wbuf := dflash2_vk_weight(eng, view)
+	vk.cmd_describe_dispatch(cmd, bytes = u64(len(view.data)))
 	return dflash2_vk_project_raw_cmd(
 		eng,
 		cmd,
@@ -1384,6 +1395,7 @@ dflash2_vk_gate_up :: proc(
 		{buffer = src, offset = 0, size = src.size},
 		{buffer = dst, offset = 0, size = u64(tokens * gate_view.rows) * size_of(f32)},
 	}
+	vk.cmd_describe_dispatch(&eng.command, u32(gate_view.rows), u32(gate_view.cols), u32(tokens), u64(len(gate_view.data) + len(up_view.data)))
 	params := [5]u32{u32(gate_view.rows), u32(gate_view.cols), u32(tokens), 0, 0}
 	groups_x, groups_y, _ := vk.gemm_small_plan(gate_view.rows, gate_view.cols, tokens, true)
 	err = dflash2_vk_dispatch_ranges_cmd(eng, &eng.command, &eng.pipes[key], ranges[:], params[:], int(groups_x), int(groups_y), barrier = barrier)

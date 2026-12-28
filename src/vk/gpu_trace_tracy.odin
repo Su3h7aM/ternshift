@@ -441,6 +441,12 @@ when tracy.ENABLED {
 	}
 
 	@(private)
+	trace_dispatches :: proc(command: ^Command) -> u32 {
+		slot := trace_recording(command.ctx, command.buffer)
+		return slot != nil ? u32(slot.dispatches) : 0
+	}
+
+	@(private)
 	trace_describe :: proc(command: ^Command, rows, cols, batch: u32, bytes: u64) {
 		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
 			shape := &slot.shape

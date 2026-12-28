@@ -1110,6 +1110,27 @@ lfm3_vk_make_set :: proc(
 	return set, .None
 }
 
+// lfm3_vk_describe gives the shape of the next matrix dispatch to its GPU zone.
+@(private, disabled = !tracy.ENABLED)
+lfm3_vk_describe :: proc(command: ^vk.Command, weight: Gpu_Tensor, batch: int = 1, more_bytes: u64 = 0) {
+	vk.cmd_describe_dispatch(command, u32(weight.rows), u32(weight.cols), u32(batch), weight.bytes + more_bytes)
+}
+
+// The shapes of the A and B dispatches of `count` adapters that have one geometry.
+@(private, disabled = !tracy.ENABLED)
+lfm3_vk_describe_lora_a :: proc(command: ^vk.Command, apply: ^LFM3_Vk_LoRA_Apply, count: int = 1) {
+	p := apply.params
+	bytes := u64(count) * u64(p.rank) * u64(lfm3_vk_lora_bytes(apply.a_format, int(p.cols)))
+	vk.cmd_describe_dispatch(command, p.rank, p.cols, p.tokens, bytes)
+}
+
+@(private, disabled = !tracy.ENABLED)
+lfm3_vk_describe_lora_b :: proc(command: ^vk.Command, apply: ^LFM3_Vk_LoRA_Apply) {
+	p := apply.params
+	bytes := u64(p.rows) * u64(lfm3_vk_lora_bytes(apply.b_format, int(p.rank)))
+	vk.cmd_describe_dispatch(command, p.rows, p.rank, p.tokens, bytes)
+}
+
 // lfm3_vk_dispatch_gemv launches a one-vector GEMV grid of `groups` workgroups,
 // checked against the device limit cached in the vk caps.
 @(private)
@@ -2955,6 +2976,7 @@ lfm3_vk_dispatch_matmul :: proc(
 ) {
 	kernel, supported := lfm3_vk_kernel(weight.dtype)
 	ensure(supported, "weight dtype has no LFM3 kernel")
+	lfm3_vk_describe(command, weight, tokens)
 	if tokens == 1 {
 		if gemv_split_set != 0 && lfm3_vk_gemv_wants_split(weight.rows, weight.cols) {
 			pipeline := lfm3_vk_gemv_split_pipeline(ex, kernel)
@@ -3078,6 +3100,7 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, layer.ds_gemm_gate_up)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	lfm3_vk_describe(command, layer.ffn_gate, tokens, layer.ffn_up.bytes)
 	vk.cmd_dispatch(command, groups_x, groups_y)
 	return true
 }
@@ -3547,6 +3570,7 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 
 @(private)
 lfm3_vk_dispatch_embed :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens: int) {
+	vk.cmd_trace_layer(command, nil)
 	params := Lfm3_Vk_Embed_Params {
 		n_tokens = u32(tokens),
 		n_embd   = u32(ex.cfg.embedding_length),
@@ -3603,6 +3627,7 @@ lfm3_vk_dispatch_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.gate_up)
 	lfm3_vk_bind_set(command, layer.ds_gate_up)
 	vk.cmd_push_constants(command, &ex.pipes.gate_up, &params, size_of(params))
+	lfm3_vk_describe(command, layer.ffn_gate, 1, layer.ffn_up.bytes)
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
@@ -3642,6 +3667,7 @@ lfm3_vk_dispatch_gate_up_lora :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	local_params := params
 	vk.cmd_push_constants(command, pipeline, &local_params, size_of(local_params))
+	vk.cmd_describe_dispatch(command, params.n, params.k)
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 	return .None
 }
@@ -3683,6 +3709,7 @@ lfm3_vk_dispatch_in_proj_conv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	vk.cmd_bind_pipeline(command, &ex.pipes.in_proj_conv)
 	lfm3_vk_bind_set(command, layer.ds_in_proj_c)
 	vk.cmd_push_constants(command, &ex.pipes.in_proj_conv, &params, size_of(params))
+	lfm3_vk_describe(command, layer.shortconv_in_proj, 1, layer.shortconv_conv.bytes)
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
@@ -4587,6 +4614,7 @@ lfm3_vk_apply_lora_batch :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		lfm3_vk_describe_lora_a(command, &prepared[0], count)
 		vk.cmd_dispatch(command, prepared[0].a_groups, u32(count))
 	} else {
 		for index in 0 ..< count {
@@ -4598,6 +4626,7 @@ lfm3_vk_apply_lora_batch :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			params := apply.params
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			lfm3_vk_describe_lora_a(command, apply)
 			vk.cmd_dispatch(command, apply.a_groups)
 		}
 	}
@@ -4669,6 +4698,13 @@ lfm3_vk_apply_lora_batch :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		when tracy.ENABLED {
+			bytes: u64
+			for &item in prepared[:count] {
+				bytes += u64(item.params.rows) * u64(lfm3_vk_lora_bytes(item.b_format, int(item.params.rank)))
+			}
+			vk.cmd_describe_dispatch(command, cols = first.rank, batch = first.tokens, bytes = bytes)
+		}
 		vk.cmd_dispatch(command, group_x, prepared[0].b_y, u32(count))
 	} else {
 		for index in 0 ..< count {
@@ -4680,6 +4716,7 @@ lfm3_vk_apply_lora_batch :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			params := apply.params
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			lfm3_vk_describe_lora_b(command, apply)
 			vk.cmd_dispatch(command, apply.b_x, apply.b_y)
 		}
 	}
@@ -4703,6 +4740,7 @@ lfm3_vk_lora_record_a :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	params := apply.params
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	lfm3_vk_describe_lora_a(command, apply)
 	vk.cmd_dispatch(command, apply.a_groups)
 	return .None
 }
@@ -4782,6 +4820,7 @@ lfm3_vk_dispatch_in_proj_conv_lora :: proc(
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	vk.cmd_describe_dispatch(command, params.d_inner, params.k)
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 	return .None
 }
@@ -4892,6 +4931,7 @@ lfm3_vk_lora_gate_up_fused :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		lfm3_vk_describe_lora_a(command, &gate_apply, 2)
 		vk.cmd_dispatch(command, gate_apply.a_groups, 2)
 	} else {
 		if gate_found {
@@ -5119,7 +5159,7 @@ lfm3_vk_record_layer_taps :: proc(
 			region_count += 1
 			if region_count == len(regions) {
 				{
-					vk.gpu_zone(command.ctx, command.buffer, "copy.taps")
+					vk.gpu_zone(command.ctx, command.buffer, "copy.taps", u64(region_count) * row_bytes)
 					vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
 				}
 				region_count = 0
@@ -5128,7 +5168,7 @@ lfm3_vk_record_layer_taps :: proc(
 	}
 	if region_count > 0 {
 		{
-			vk.gpu_zone(command.ctx, command.buffer, "copy.taps")
+			vk.gpu_zone(command.ctx, command.buffer, "copy.taps", u64(region_count) * row_bytes)
 			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
 		}
 	}
@@ -5150,6 +5190,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 	layer_cap := tokens > 1 ? vk.MAX_LAYERS_PER_SUBMIT : 0
 	for layer_index in first_layer ..< last_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3")
+		vk.cmd_trace_layer(command, layer_index)
 		layer := &ex.layers[layer_index]
 		in_proj_lora := lfm3_vk_lora_targets(ex, layer_index, "shortconv.in_proj.weight")
 		gate_lora := lfm3_vk_lora_targets(ex, layer_index, "ffn_gate.weight")
@@ -5409,6 +5450,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			)
 		}
 	}
+	vk.cmd_trace_layer(command, nil)
 	return .None
 }
 
@@ -5426,6 +5468,7 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, ex.ds_lm_head)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	lfm3_vk_describe(command, ex.output)
 	lfm3_vk_dispatch_gemv(ex, command, groups)
 	lfm3_vk_apply_lora_buffers(
 		ex, command, "output.weight",
@@ -5462,7 +5505,7 @@ lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_s
 		size = vulkan.DeviceSize(rows) * vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
 	{
-		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits", u64(copy.size))
 		vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
 	}
 	vk.cmd_barrier_host_read(command)
@@ -5530,7 +5573,7 @@ lfm3_vk_record :: proc(
 				size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
 			}
 			{
-				vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden")
+				vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden", u64(hidden.size))
 				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
 			}
 			vk.cmd_barrier_host_read(command)
@@ -5572,7 +5615,7 @@ lfm3_vk_record :: proc(
 		size      = vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
 	{
-		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits", u64(copy.size))
 		vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
 	}
 	if ex.copy_hidden && ex.hidden_buffer.handle != 0 {
@@ -5581,7 +5624,7 @@ lfm3_vk_record :: proc(
 			size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
 		}
 		{
-			vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden")
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden", u64(hidden.size))
 			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
 		}
 	}

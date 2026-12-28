@@ -86,7 +86,7 @@ ink_vk_cmd_copy :: proc(command: ^vk.Command, dst, src: ^vk.Buffer, count: int, 
 			srcOffset = vulkan.DeviceSize(4*from), dstOffset = vulkan.DeviceSize(4*to), size = vulkan.DeviceSize(4*count),
 		}
 		{
-			vk.gpu_zone(command.ctx, command.buffer, "copy")
+			vk.gpu_zone(command.ctx, command.buffer, "copy", u64(region.size))
 			vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
 		}
 	}
@@ -139,6 +139,14 @@ ink_vk_dispatch :: proc(engine: ^Inkling2_Vk_Engine, name: string, buffers: []^v
 	return err
 }
 
+// ink_vk_describe gives the shape of the next dispatch, `rows` rows of the
+// matrix `view`, to its GPU zone.
+@(private, disabled = !tracy.ENABLED)
+ink_vk_describe :: proc(command: ^vk.Command, view: Tensor_View, rows, batch: int) {
+	bytes := len(view.data) / max(view.rows, 1) * rows
+	vk.cmd_describe_dispatch(command, u32(rows), u32(view.cols), u32(batch), u64(bytes))
+}
+
 @(private)
 ink_vk_gemv_m :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View) -> string {
 	if engine.tokens < 2 || engine.tokens > DFLASH_VK_GEMV_M_MAX || view.dtype == .F32 || view.cols%32 != 0 {
@@ -156,10 +164,12 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 	if engine.tokens > 1 && cols%32 == 0 {
 		if shader := ink_vk_gemv_m(engine, view); shader != "" {
 			params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = cols})
+			ink_vk_describe(&engine.command, view, rows, engine.tokens)
 			return ink_vk_dispatch(engine, shader, buffers,
 				{u32(rows), u32(cols), 0, params.lanes_per_row_log2, u32(engine.tokens), 0}, int(groups), barrier = barrier)
 		}
 		groups, tiles := lfm3_vk_gemm_groups(rows, engine.tokens)
+		ink_vk_describe(&engine.command, view, rows, engine.tokens)
 		return ink_vk_dispatch(engine, engine.gemm[view.dtype], buffers,
 			{u32(rows), u32(cols), u32(engine.tokens), 0, 0}, int(groups), int(tiles), barrier = barrier)
 	}
@@ -170,6 +180,7 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 		name = engine.gemv_split[view.dtype]
 	}
 	if engine.tokens == 1 {
+		ink_vk_describe(&engine.command, view, rows, 1)
 		return ink_vk_dispatch(engine, name, buffers,
 			{u32(rows), u32(cols), 0, params.lanes_per_row_log2, params.reserved[0], 0}, int(groups), barrier = barrier)
 	}
@@ -180,6 +191,7 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 			ink_vk_barrier(engine)
 			buffers[1] = engine.single
 		}
+		ink_vk_describe(&engine.command, view, rows, 1)
 		ink_vk_dispatch(engine, name, buffers,
 			{u32(rows), u32(cols), u32(rows*token), params.lanes_per_row_log2, params.reserved[0], 0}, int(groups)) or_return
 	}
@@ -280,6 +292,7 @@ ink_vk_attention :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, sl
 	ink_vk_dispatch(engine, engine.prep, buffers, params, engine.tokens*(2*layer.heads+layer.kv_heads)) or_return
 	queries := engine.tokens*layer.heads
 	groups, tiles := lfm3_vk_gemm_groups(layer.rel_bias.rows, queries)
+	ink_vk_describe(&engine.command, layer.rel_bias, layer.rel_bias.rows, queries)
 	ink_vk_dispatch(engine, engine.gemm[.F32], {ink_vk_weight(engine, layer.rel_bias), engine.relative, engine.rel_table},
 		{u32(layer.rel_bias.rows), u32((cfg.relative+31)&~31), u32(queries), 0, 0}, int(groups), int(tiles)) or_return
 	attn := Lfm3_Vk_Attn_Params{
@@ -354,6 +367,7 @@ inkling2_vk_reset :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	ink_vk_begin(engine) or_return
 	defer vk.cmd_abandon_reuse(&engine.command)
 	for &slot in engine.slots {
+		vk.cmd_trace_layer(&engine.command, slot.physical)
 		for history in slot.history {
 			vk.cmd_fill_buffer(&engine.command, history) or_return
 		}
@@ -394,6 +408,7 @@ inkling2_vk_rollback :: proc(engine: ^Inkling2_Vk_Engine, position: int) -> vk.V
 	defer vk.cmd_abandon_reuse(&engine.command)
 	ink_vk_barrier(engine)
 	for &slot in engine.slots {
+		vk.cmd_trace_layer(&engine.command, slot.physical)
 		for history in slot.history {
 			count := int(history.size)/4/(1+INKLING2_ROLLBACK_DEPTH)
 			ink_vk_copy(engine, history, history, count, 0, (1+position%INKLING2_ROLLBACK_DEPTH)*count)
@@ -508,7 +523,7 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 
 @(private)
 ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false, images: []f32 = nil) -> vk.Vk_Error {
-	tracy.zone("inkling2.step")
+	tracy.zone("inkling2.step", u64(engine.host.position))
 	// Every token-sized buffer, the expert tile table and the indirect
 	// dispatch counts the GPU writes are sized for one prefill chunk.
 	if len(tokens) < 1 || len(tokens) > INKLING2_VK_PREFILL_CHUNK {
@@ -582,6 +597,7 @@ ink_vk_output :: proc(engine: ^Inkling2_Vk_Engine, score, greedy, last_only, cap
 	cfg := &weights.cfg
 	logits := engine.logits
 	tokens := engine.tokens
+	vk.cmd_trace_layer(&engine.command, nil)
 	if score || capture {
 		ink_vk_mix(engine, engine.branch, engine.blocks, engine.cur, weights.output_query, weights.output_norm,
 			engine.block_rows, 0, 9) or_return

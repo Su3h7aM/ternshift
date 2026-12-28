@@ -125,6 +125,16 @@ cmd_trace_layer :: proc(command: ^Command, layer: Maybe(int)) {
 	}
 }
 
+// cmd_traced_dispatches is the number of dispatches in the recording of
+// `command` until now. Zero: the buffer is not traced.
+cmd_traced_dispatches :: #force_inline proc(command: ^Command) -> u32 {
+	when tracy.ENABLED {
+		return trace_dispatches(command)
+	} else {
+		return 0
+	}
+}
+
 // cmd_describe_dispatch gives the shape of the next dispatch to its GPU zone.
 // `bytes` is the size of the stored weights that the kernel reads. Zero: not
 // known. The first call before a dispatch sets a value, a later one only adds.

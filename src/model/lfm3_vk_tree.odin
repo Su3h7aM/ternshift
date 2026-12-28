@@ -696,6 +696,7 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, gemv_set)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			lfm3_vk_describe(command, weight, tokens)
 			vk.cmd_dispatch(command, groups)
 			return
 		}
@@ -725,6 +726,7 @@ lfm3_vk_tree_record_slice :: proc(
 	layer_cap := ex.ctx.low_priority ? vk.MAX_LAYERS_PER_SUBMIT : LFM3_VK_PERFORMANCE_PREFILL_LAYERS
 	for layer_index in first_layer ..< end_layer {
 		vk.cmd_record_layer(command, cap = layer_cap, label = "lfm3_tree")
+		vk.cmd_trace_layer(command, layer_index)
 		layer := &ex.layers[layer_index]
 
 		if layer_index == 0 {
@@ -840,6 +842,7 @@ lfm3_vk_tree_record_slice :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, layer.ds_gate_up)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+			lfm3_vk_describe(command, layer.ffn_gate, m, layer.ffn_up.bytes)
 			vk.cmd_dispatch(command, groups)
 		} else if lfm3_vk_dispatch_gemm_gate_up(ex, command, layer, m) {
 			// Fused small-M gate + up + SwiGLU directly into acts.buf.
@@ -872,6 +875,7 @@ lfm3_vk_tree_record_slice :: proc(
 		}
 	}
 
+	vk.cmd_trace_layer(command, nil)
 	if end_layer < cfg.block_count {
 		return
 	}
@@ -890,7 +894,7 @@ lfm3_vk_tree_record_slice :: proc(
 			size = vulkan.DeviceSize(m * cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 		}
 		{
-			vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits", u64(copy_region.size))
 			vulkan.CmdCopyBuffer(command.buffer, s.verify_logits.handle, s.verify_logits_readback.handle, 1, &copy_region)
 		}
 	} else {
@@ -933,11 +937,13 @@ lfm3_vk_tree_commit :: proc(
 			if ex.layers[layer_index].kind != .ShortConv {
 				continue
 			}
+			vk.cmd_trace_layer(&command, layer_index)
 			vk.cmd_bind_pipeline(&command, &s.pipes.shortconv_commit)
 			lfm3_vk_bind_set(&command, s.ds_shortconv_commit[layer_index])
 			vk.cmd_push_constants(&command, &s.pipes.shortconv_commit, &commit_params, size_of(commit_params))
 			vk.cmd_dispatch(&command, groups, 1, 1)
 		}
+		vk.cmd_trace_layer(&command, nil)
 	}
 
 	// 2. Compact accepted KV rows into slots pos + 1 ..= pos + accepted_count.
@@ -1014,7 +1020,13 @@ lfm3_vk_tree_commit :: proc(
 		flush_batch :: proc(b: ^Copy_Batch) {
 			if b.count > 0 {
 				{
-					vk.gpu_zone(b.ctx, b.cb, "copy.kv")
+					bytes: u64
+					when tracy.ENABLED {
+						for region in b.regions[:b.count] {
+							bytes += u64(region.size)
+						}
+					}
+					vk.gpu_zone(b.ctx, b.cb, "copy.kv", bytes)
 					vulkan.CmdCopyBuffer(b.cb, b.src_buf, b.dst_buf, u32(b.count), &b.regions[0])
 				}
 				b.count = 0
@@ -1178,14 +1190,17 @@ lfm3_vk_tree_commit :: proc(
 							size      = vulkan.DeviceSize(v_row_bytes),
 						},
 					}
+					vk.cmd_trace_layer(&command, layer_index)
 					{
-						vk.gpu_zone(&ex.ctx, command.buffer, "copy.kv")
+						vk.gpu_zone(&ex.ctx, command.buffer, "copy.kv", u64(regions[0].size + regions[1].size))
 						vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
 					}
 				}
 			}
 		}
 	}
+
+	vk.cmd_trace_layer(&command, nil)
 
 	// 3. Compact accepted target taps into `accepted_taps_buf` for DFlash2 injection.
 	if num_taps := len(s.tap_layers); num_taps > 0 && s.tree_taps_buf.handle != 0 && s.accepted_taps_buf.handle != 0 {
@@ -1199,7 +1214,7 @@ lfm3_vk_tree_commit :: proc(
 			}
 		}
 		{
-			vk.gpu_zone(&ex.ctx, command.buffer, "copy.taps")
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.taps", u64(path_len) * tap_row_bytes)
 			vulkan.CmdCopyBuffer(command.buffer, s.tree_taps_buf.handle, s.accepted_taps_buf.handle, u32(path_len), &regions[0])
 		}
 

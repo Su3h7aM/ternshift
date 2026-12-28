@@ -18,7 +18,7 @@ lfm3_vk_record_overlay :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
 	for &region, index in ex.overlay_regions {
 		{
-			vk.gpu_zone(command.ctx, command.buffer, "copy.overlay")
+			vk.gpu_zone(command.ctx, command.buffer, "copy.overlay", u64(region.size))
 			vulkan.CmdCopyBuffer(
 				command.buffer,
 				ex.overlay_sources[index],

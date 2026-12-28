@@ -794,6 +794,7 @@ vision_vk_gemm_set :: proc(
 		tokens = u32(tokens),
 	}
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	lfm3_vk_describe(command, weight, tokens)
 	gx := u32((weight.rows + LFM3_VK_GEMM_ROWS - 1) / LFM3_VK_GEMM_ROWS)
 	gy := u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
 	vk.cmd_dispatch(command, gx, gy, 1)
@@ -1010,6 +1011,7 @@ vision_vk_record_block :: proc(
 	n := v.n_embd
 	ff := v.n_ff
 	vk.cmd_record_layer(command, label = "vision")
+	vk.cmd_trace_layer(command, block_index)
 
 	if block_index == 0 {
 		vision_vk_norm_rms_set(v, command, b.ds_ln1, n_tok, n) or_return
@@ -1263,7 +1265,7 @@ vision_vk_encode :: proc(
 		size      = vulkan.DeviceSize(u64(patch_floats) * size_of(f32)),
 	}
 	{
-		vk.gpu_zone(v.ctx, command.buffer, "copy.patch")
+		vk.gpu_zone(v.ctx, command.buffer, "copy.patch", u64(copy.size))
 		vulkan.CmdCopyBuffer(command.buffer, v.patches_staging.handle, v.act_buffer.handle, 1, &copy)
 	}
 	transfer_to_compute := vulkan.MemoryBarrier {

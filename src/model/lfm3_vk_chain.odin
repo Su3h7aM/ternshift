@@ -32,6 +32,8 @@ package model
 // a pipeline, one descriptor set, a host-visible sink and ShortConv checkpoints and must be
 // initialized with `lfm3_vk_chain_init` before its first forward.
 
+import "core:fmt"
+import "core:strings"
 import "core:time"
 import "vendor:vulkan"
 import tracy "../tracy"
@@ -208,11 +210,12 @@ lfm3_vk_chain_copy_conv :: proc(
 		1, &barrier, 0, nil, 0, nil,
 	)
 	offset := u64(checkpoint) * chain.conv_state_bytes
-	for layer in ex.layers {
+	for layer, layer_index in ex.layers {
 		if layer.kind != .ShortConv || layer.conv_state.rows == 0 {
 			continue
 		}
 		state := layer.conv_state
+		vk.cmd_trace_layer(command, layer_index)
 		if restore {
 			lfm3_vk_spec_copy(command, ex.conv_buffer.handle, chain.conv_checkpoints.handle, state.bytes, state.offset, offset)
 		} else {
@@ -220,6 +223,7 @@ lfm3_vk_chain_copy_conv :: proc(
 		}
 		offset += state.bytes
 	}
+	vk.cmd_trace_layer(command, nil)
 	if restore {
 		lfm3_vk_spec_barrier_from_transfer(command)
 	} else {
@@ -426,6 +430,11 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 			_ = lfm3_vk_discard_recording(ex)
 			return generated, record_err
 		}
+		// The dispatches of the buffer at the end of each step.
+		when tracy.ENABLED {
+			step_ends: [LFM3_VK_CHAIN_MAX_STEPS]u32
+			step_ends[0] = vk.cmd_traced_dispatches(&command)
+		}
 		for step in 1 ..< chunk {
 			if checkpoint_conv {
 				lfm3_vk_chain_copy_conv(ex, chain, &command, step - 1, false)
@@ -440,6 +449,9 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 				_ = lfm3_vk_discard_recording(ex)
 				return generated, record_err
 			}
+			when tracy.ENABLED {
+				step_ends[step] = vk.cmd_traced_dispatches(&command)
+			}
 		}
 		// Make the sink and the final argmax partials visible to the host.
 		vk.cmd_barrier_host_read(&command)
@@ -448,6 +460,11 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		submit_start := time.tick_now()
 		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 			return generated, submit_err
+		}
+		when tracy.ENABLED {
+			if tracy.connected() {
+				lfm3_vk_chain_trace(start_pos + chunk_start, step_ends[:chunk])
+			}
 		}
 		if wait_err := lfm3_vk_wait(ex, slot, sample = &chain.timing, label = "LFM3 decode"); wait_err != .None {
 			return generated, wait_err
@@ -501,6 +518,26 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		}
 	}
 	return generated, .None
+}
+
+// The message of one submitted chain. `step_ends[s]` is the number of dispatches
+// of the buffer at the end of step s. The message gives one number when all the
+// steps have it, else one number for each step.
+@(private)
+lfm3_vk_chain_trace :: proc(first: int, step_ends: []u32) {
+	same := true
+	for end, step in step_ends {
+		same &&= end == step_ends[0] * u32(step + 1)
+	}
+	buffer: [256]u8
+	text := strings.builder_from_bytes(buffer[:])
+	fmt.sbprintf(&text, "lfm3.chain first=%d steps=%d dispatches=%d", first, len(step_ends), step_ends[0])
+	if !same {
+		for step in 1 ..< len(step_ends) {
+			fmt.sbprintf(&text, ",%d", step_ends[step] - step_ends[step - 1])
+		}
+	}
+	tracy.message(strings.to_string(text))
 }
 
 @(private)

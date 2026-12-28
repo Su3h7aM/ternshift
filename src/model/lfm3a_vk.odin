@@ -1183,6 +1183,7 @@ lfm3a_vk_depth_pass_submit :: proc(
 		name_buf: [96]u8
 		name := lfm3_vk_shader_name(name_buf[:], "gemv", d.proj_in.dtype)
 		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.proj_in.dtype, rows = cb*n, cols = d.n_llm})
+		vk.cmd_describe_dispatch(&ex.command, u32(cb*n), u32(d.n_llm), 1, u64(len(d.proj_in.data)))
 		if derr := lfm3a_vk_dispatch_set(ex, &ex.command, name, ds.proj,
 			&params, size_of(params), int(groups)); derr != .None { return derr }
 	}
@@ -1201,36 +1202,46 @@ lfm3a_vk_depth_pass_submit :: proc(
 
 	for &bs, i in ds.blocks {
 		vk.cmd_record_layer(&ex.command, label = "depthformer")
+		vk.cmd_trace_layer(&ex.command, i)
 		sb := &d.blocks[i]
 		db := &ex.depth_blocks[i]
 		if sb.attn_q.dtype == .Q8_0 && sb.attn_k.dtype == .Q8_0 && sb.attn_v.dtype == .Q8_0 && sb.attn_gate.dtype == .Q8_0 {
 			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, cb*n); qerr != .None { return qerr }
 		}
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_q.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.q, n, n, cb, sb.attn_q.dtype, barrier = false); perr != .None { return perr }
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_k.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.k, kv_dim, n, cb, sb.attn_k.dtype, barrier = false); perr != .None { return perr }
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_v.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.v, kv_dim, n, cb, sb.attn_v.dtype, barrier = false); perr != .None { return perr }
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_gate.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.gate, n_head, n, cb, sb.attn_gate.dtype, barrier = true); perr != .None { return perr }
 		if qerr := lfm3a_vk_qk_dispatch(ex, bs.qk, cb, n_head, n_head_kv, head_dim, head_dim, 0, 0, d.eps, 1e6); qerr != .None { return qerr }
 		if aerr := lfm3a_vk_attn_dispatch(ex, bs.attn, true, cb, n_head, n_head_kv, head_dim, 0, 0, 0); aerr != .None { return aerr }
 		if sb.attn_out.dtype == .Q8_0 {
 			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, cb*n); qerr != .None { return qerr }
 		}
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_out.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.attn_out, n, n, cb, sb.attn_out.dtype, barrier = true); perr != .None { return perr }
 		if rerr := lfm3a_vk_res_dispatch(ex, bs.mid, cb, n, false, true, d.eps); rerr != .None { return rerr }
 
 		if sb.ffn_gate.dtype == .Q8_0 && sb.ffn_up.dtype == .Q8_0 {
 			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, cb*n); qerr != .None { return qerr }
 		}
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_gate.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_gate, n_ff, n, cb, sb.ffn_gate.dtype, barrier = false); perr != .None { return perr }
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_up.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_up, n_ff, n, cb, sb.ffn_up.dtype, barrier = true); perr != .None { return perr }
 		if serr := lfm3a_vk_swiglu_dispatch(ex, ds.swiglu, cb*n_ff); serr != .None { return serr }
 		if sb.ffn_down.dtype == .Q8_0 {
 			if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_ffn, cb*n_ff); qerr != .None { return qerr }
 		}
+		vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_down.data)))
 		if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_down, n, n_ff, cb, sb.ffn_down.dtype, barrier = true); perr != .None { return perr }
 		if rerr := lfm3a_vk_res_dispatch(ex, bs.tail, cb, n, false, true, d.eps); rerr != .None { return rerr }
 		_ = db
 	}
+	vk.cmd_trace_layer(&ex.command, nil)
 
 	picked: [mmproj.LFM3A_DEPTH_CODEBOOKS]bool
 	if len(selected) > 0 {
@@ -1262,6 +1273,7 @@ lfm3a_vk_depth_pass_submit :: proc(
 		name := lfm3_vk_shader_name(name_buf[:], "gemv", d.embd.dtype)
 		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.embd.dtype, rows = d.n_vocab, cols = n})
 		params.output_offset = u32(i*d.n_vocab)
+		vk.cmd_describe_dispatch(&ex.command, u32(d.n_vocab), u32(n), 1)
 		if lerr := lfm3a_vk_dispatch_set(ex, &ex.command, name, ds.logits[i],
 			&params, size_of(params), int(groups), barrier = false); lerr != .None { return lerr }
 	}
@@ -1465,6 +1477,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 		vk.submission_sample_begin(ex.ctx, buffer, .Split, first_layer, "codec")
 		vk.gpu_trace_begin(ex.ctx, buffer, ex.ctx.queue, .Split, first_layer)
 		ex.command = vk.Command{ctx = ex.ctx, buffer = buffer, active = true}
+		vk.cmd_trace_layer(&ex.command, nil)
 
 		if first_layer == 0 {
 			ink_vk_cmd_copy(&ex.command, ex.c_x, ex.c_input_stage, tokens*n)
@@ -1479,23 +1492,30 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 			bs := &ds.blocks[il]
 			sb := &w.blocks[il]
 			vk.cmd_record_layer(&ex.command, label = "codec")
+			vk.cmd_trace_layer(&ex.command, il)
 			if sb.is_conv {
 				if sb.conv_pw1.dtype == .Q8_0 {
 					if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 				}
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.conv_pw1.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.conv_pw1, 3*n, n, tokens, sb.conv_pw1.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 				if cerr := lfm3a_vk_shortconv_dispatch(ex, bs.conv, tokens, n, mmproj.LFM3A_CODEC_L_CACHE); cerr != .None { abort_slice(ex); record_failed = cerr; break }
 				if sb.conv_pw2.dtype == .Q8_0 {
 					if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 				}
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.conv_pw2.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.conv_pw2, n, n, tokens, sb.conv_pw2.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 			} else {
 				if sb.attn_q.dtype == .Q8_0 && sb.attn_k.dtype == .Q8_0 && sb.attn_v.dtype == .Q8_0 && sb.attn_gate.dtype == .Q8_0 {
 					if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 				}
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_q.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.q, n, n, tokens, sb.attn_q.dtype, barrier = false); perr != .None { abort_slice(ex); record_failed = perr; break }
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_k.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.k, kv_dim, n, tokens, sb.attn_k.dtype, barrier = false); perr != .None { abort_slice(ex); record_failed = perr; break }
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_v.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.v, kv_dim, n, tokens, sb.attn_v.dtype, barrier = false); perr != .None { abort_slice(ex); record_failed = perr; break }
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_gate.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.gate, n_head, n, tokens, sb.attn_gate.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 				if qerr := lfm3a_vk_qk_dispatch(ex, bs.qk, tokens, n_head, n_head_kv, head_dim, head_dim,
 					base_pos, LFM3A_VK_CODEC_KV_RING_MASK, mmproj.LFM3A_CODEC_EPS, 1e6); qerr != .None { abort_slice(ex); record_failed = qerr; break }
@@ -1504,28 +1524,34 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 				if sb.attn_out.dtype == .Q8_0 {
 					if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_mix, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 				}
+				vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.attn_out.data)))
 				if perr := lfm3a_vk_gemm_dispatch(ex, bs.attn_out, n, n, tokens, sb.attn_out.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 			}
 			if rerr := lfm3a_vk_res_dispatch(ex, bs.mid, tokens, n, true, true, mmproj.LFM3A_CODEC_EPS); rerr != .None { abort_slice(ex); record_failed = rerr; break }
 			if sb.ffn_gate.dtype == .Q8_0 && sb.ffn_up.dtype == .Q8_0 {
 				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_h, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 			}
+			vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_gate.data)))
 			if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_gate, n_ff, n, tokens, sb.ffn_gate.dtype, barrier = false); perr != .None { abort_slice(ex); record_failed = perr; break }
+			vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_up.data)))
 			if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_up, n_ff, n, tokens, sb.ffn_up.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 			if serr := lfm3a_vk_swiglu_dispatch(ex, ds.swiglu, tokens*n_ff); serr != .None { abort_slice(ex); record_failed = serr; break }
 			if sb.ffn_down.dtype == .Q8_0 {
 				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_gate, tokens*n_ff); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 			}
+			vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(sb.ffn_down.data)))
 			if perr := lfm3a_vk_gemm_dispatch(ex, bs.ffn_down, n, n_ff, tokens, sb.ffn_down.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 			if rerr := lfm3a_vk_res_dispatch(ex, bs.tail, tokens, n, true, true, mmproj.LFM3A_CODEC_EPS); rerr != .None { abort_slice(ex); record_failed = rerr; break }
 		}
 		if record_failed != .None {
 			break
 		}
+		vk.cmd_trace_layer(&ex.command, nil)
 		if end_layer == len(ds.blocks) {
 			if w.out_proj.dtype == .Q8_0 {
 				if qerr := lfm3a_vk_quant_dispatch(ex, ds.quant_x, tokens*n); qerr != .None { abort_slice(ex); record_failed = qerr; break }
 			}
+			vk.cmd_describe_dispatch(&ex.command, bytes = u64(len(w.out_proj.data)))
 			if perr := lfm3a_vk_gemm_dispatch(ex, ds.out_proj, width, n, tokens, w.out_proj.dtype, barrier = true); perr != .None { abort_slice(ex); record_failed = perr; break }
 			bias_params := Elementwise_Vk_Params{
 				count = u32(tokens*width), width = u32(width), op = u32(Elementwise_Op.Add),

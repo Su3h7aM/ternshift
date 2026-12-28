@@ -356,6 +356,7 @@ lfm3a_vk_matmul :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	lfm3_vk_describe(command, weight, tokens)
 	vk.cmd_dispatch(command, gx, gy)
 	return .None
 }
@@ -846,6 +847,7 @@ lfm3a_vk_layer_dispatch :: proc(
 	a := &ex.audio
 	b := &a.blocks[layer_index]
 	vk.cmd_record_layer(command, label = "audio_enc")
+	vk.cmd_trace_layer(command, layer_index)
 	if layer_index == 0 {
 		// h = rms_norm(x, ln1); later layers get h from the previous res_tail.
 		params_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
@@ -982,7 +984,7 @@ lfm3a_vk_save_left_row :: proc(
 		size      = vulkan.DeviceSize(dst.bytes),
 	}
 	{
-		vk.gpu_zone(&ex.ctx, command.buffer, "copy.left")
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.left", u64(copy.size))
 		vulkan.CmdCopyBuffer(command.buffer, a.act_buffer.handle, a.conv_buffer.handle, 1, &copy)
 	}
 	post := vulkan.MemoryBarrier{
