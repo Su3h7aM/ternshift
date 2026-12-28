@@ -8,7 +8,7 @@
 // order; core:encoding/json stores objects in maps. request.odin turns a body
 // into a Request. template.odin renders a conversation into a Prompt whose
 // `data` ranges mark request text, so the tokenizer can refuse control tokens
-// there. Qwen4 image markers are trusted template literals. Prompt.images
+// there. Image markers are trusted template literals. Prompt.images
 // borrows the request's inline image URIs in marker order.
 // multipart.odin splits a multipart/form-data body for the transcription
 // endpoint. speech.odin validates `/v1/audio/speech` bodies and template.odin's

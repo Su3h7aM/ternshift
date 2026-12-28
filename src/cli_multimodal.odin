@@ -92,7 +92,11 @@ prepare_image_prompt :: proc(
 	case .Qwen4:
 		pad = i32(session.qwen4.cfg.ple.image_token_id)
 	case .Lfm3:
-		return "LFM3 does not support images"
+		id, found := session.tokenizer.special_ids[chat.LFM3_IMAGE_MARKER]
+		if !found {
+			return "LFM3 images require the " + chat.LFM3_IMAGE_MARKER + " special token"
+		}
+		pad = id
 	}
 	if slice.count(tokens, pad) != len(images) {
 		return "the number of image placeholders must match the number of images"

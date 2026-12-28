@@ -158,6 +158,10 @@ ordered_image_parts :: proc(t: ^testing.T) {
 	for span, index in prompt.data {
 		testing.expect_value(t, prompt.text[span.start:span.end], message.parts[index*2].text)
 	}
-	_, refused := render(.Lfm3, request.messages, nil, {})
-	testing.expect(t, refused != "")
+	lfm3_prompt, lfm3_failure := render(.Lfm3, request.messages, nil, {})
+	testing.expect_value(t, lfm3_failure, "")
+	lfm3_marker :: "<|vision_start|><|image|><|vision_end|>"
+	testing.expect(t, strings.contains(lfm3_prompt.text, "<|image_pad|>"+lfm3_marker+"then"+lfm3_marker+lfm3_marker))
+	testing.expect_value(t, len(lfm3_prompt.images), 3)
+	testing.expect_value(t, lfm3_prompt.images[0], "data:image/png;base64,QQ==")
 }

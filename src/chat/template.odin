@@ -108,13 +108,6 @@ render :: proc(
 	case .Qwen4:
 		prompt.thinking, failure = render_qwen4(&renderer, messages, tools, options)
 	case .Lfm3:
-		for message in messages {
-			for part in message.parts {
-				if part.kind == .Image_Data_URI {
-					return {}, "image_url requires the Qwen4 or Inkling-2 template"
-				}
-			}
-		}
 		prompt.thinking, failure = render_lfm3(&renderer, messages, tools, options)
 	case .Inkling2:
 		prompt.thinking, failure = render_inkling2(&renderer, messages, tools, options)
@@ -513,18 +506,18 @@ render_lfm3 :: proc(renderer: ^Renderer, messages: []Message, tools: []Value, op
 }
 
 // lfm3_content prints a message's content. Text-only content is one data
-// range, as before. With audio parts, each prints the template's literal
-// `<|audio|>` and records its payload; text parts stay data.
+// range, as before. Image and audio parts print the template's markers and
+// record their payloads; text parts stay data.
 @(private)
 lfm3_content :: proc(renderer: ^Renderer, message: Message) {
-	has_audio := false
+	has_media := false
 	for part in message.parts {
-		if part.kind == .Audio_Data {
-			has_audio = true
+		if part.kind == .Audio_Data || part.kind == .Image_Data_URI {
+			has_media = true
 			break
 		}
 	}
-	if !has_audio {
+	if !has_media {
 		data(renderer, message.text)
 		return
 	}
@@ -536,6 +529,8 @@ lfm3_content :: proc(renderer: ^Renderer, message: Message) {
 			literal(renderer, LFM3_AUDIO_MARKER)
 			append(&renderer.audios, part.audio_data)
 		case .Image_Data_URI:
+			literal(renderer, "<|vision_start|>" + LFM3_IMAGE_MARKER + "<|vision_end|>")
+			append(&renderer.images, part.image_url)
 		}
 	}
 }
@@ -618,6 +613,9 @@ lfm3_render_value :: proc(renderer: ^Renderer, value: Value) {
 // LFM3_AUDIO_MARKER is the placeholder token the multimodal layer expands into
 // the encoder's rows.
 LFM3_AUDIO_MARKER :: "<|audio|>"
+
+// LFM3_IMAGE_MARKER is the placeholder token the vision encoder rows replace.
+LFM3_IMAGE_MARKER :: "<|image|>"
 
 // Asr_Style picks which ASR prompt render_lfm3_asr builds.
 Asr_Style :: enum u8 {

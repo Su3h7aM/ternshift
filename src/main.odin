@@ -110,7 +110,7 @@ usage:
   ternshift run <model.gguf> --prompt <text> [--max-tokens 64] [--temp 0]
       [--lora <adapter.gguf>]
       [--ngram <file.gguf>] [--mmproj <path>] [--image <path>]...
-      Repeat --image in prompt order. Images require Qwen4 or Inkling-2 and --mmproj.
+      Repeat --image in prompt order. Images require Qwen4, Inkling-2 or LFM3-VL and --mmproj.
       [--audio <file.wav>]...  LFM3-Audio clips (needs --mmproj; Vulkan or CPU);
       each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
@@ -122,7 +122,7 @@ usage:
   ternshift serve <model.gguf> [--host 127.0.0.1] [--port 9931] [--ctx 8192]
       [--alias <name>] [--api-key <key>] [--lora <adapter.gguf>]
       [--ngram <file.gguf>] [--mmproj <path>]
-      --mmproj enables Qwen4 or Inkling-2 chat images from inline data:image/ URLs.
+      --mmproj enables Qwen4, Inkling-2 or LFM3-VL chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--profile balanced] [--accuracy exact|fast]
       [--slab-limit N] [--mtp N] [--draft N | --draft-model <path> [--draft-tree N]] [--spec-gate / --no-spec-gate]

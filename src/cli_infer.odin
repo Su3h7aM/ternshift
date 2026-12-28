@@ -359,9 +359,13 @@ command_run :: proc(args: []string) {
 			markers := strings.repeat(templates.LFM3_AUDIO_MARKER, len(options.audios), context.temp_allocator)
 			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
 		}
-	} else if len(options.images) > 0 && !strings.contains(prompt, "<|image_pad|>") {
-		markers := strings.repeat("<|vision_start|><|image_pad|><|vision_end|>", len(options.images), context.temp_allocator)
-		prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
+	} else if len(options.images) > 0 {
+		pad := session.arch == .Lfm3 ? templates.LFM3_IMAGE_MARKER : "<|image_pad|>"
+		if !strings.contains(prompt, pad) {
+			marker := strings.concatenate({"<|vision_start|>", pad, "<|vision_end|>"}, context.temp_allocator)
+			markers := strings.repeat(marker, len(options.images), context.temp_allocator)
+			prompt = strings.concatenate({markers, prompt}, context.temp_allocator)
+		}
 	}
 	prompt_text := strings.clone(prompt)
 	if chat {
