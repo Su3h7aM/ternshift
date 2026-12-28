@@ -3,6 +3,7 @@ package mmproj
 import "core:math"
 import "core:mem"
 import cpu "../cpu"
+import tracy "../tracy"
 
 // inkling2v_sizes plans the `inkling2v` preprocessing of a `w x h` image with
 // `align = patch*merge`. The image keeps its size unless padding it to
@@ -224,6 +225,7 @@ encode_inkling2v :: proc(
 	img: Image_RGB,
 	allocator: mem.Allocator,
 ) -> (result: Encoded_Image, err: Error) {
+	tracy.zone("encoder.inkling2v")
 	cfg := p.vision
 	w := &p.inkling2v
 	work := context.allocator
@@ -339,30 +341,36 @@ encode_inkling2v :: proc(
 		}
 	}
 
-	for &b in w.blocks {
-		for t in 0..<n_pos {
-			layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, b.ln1_b, cfg.eps)
+	for &b, layer in w.blocks {
+		tracy.zone("encoder.inkling2v_layer", u64(layer))
+		{
+			tracy.zone("encoder.inkling2v_attention", u64(layer))
+			for t in 0..<n_pos {
+				layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, b.ln1_b, cfg.eps)
+			}
+			linear(&enc, tmp, b.attn_q, h, n_pos, b.attn_q_b) or_return
+			to_heads(q, tmp, cos_t, sin_t, n_pos, n_head, hd, true)
+			linear(&enc, tmp, b.attn_k, h, n_pos, b.attn_k_b) or_return
+			to_heads(k, tmp, cos_t, sin_t, n_pos, n_head, hd, true)
+			linear(&enc, tmp, b.attn_v, h, n_pos, b.attn_v_b) or_return
+			to_heads(v, tmp, cos_t, sin_t, n_pos, n_head, hd, false)
+			transpose_keys_heads(k_t, k, n_pos, n_head, hd)
+			attention_full(attn, q, k, v, k_t, scores, n_pos, n_head, hd, p.pool)
+			linear(&enc, h, b.attn_out, attn, n_pos, b.attn_out_b) or_return
+			add_scaled(x, h, b.ls1_w, n)
 		}
-		linear(&enc, tmp, b.attn_q, h, n_pos, b.attn_q_b) or_return
-		to_heads(q, tmp, cos_t, sin_t, n_pos, n_head, hd, true)
-		linear(&enc, tmp, b.attn_k, h, n_pos, b.attn_k_b) or_return
-		to_heads(k, tmp, cos_t, sin_t, n_pos, n_head, hd, true)
-		linear(&enc, tmp, b.attn_v, h, n_pos, b.attn_v_b) or_return
-		to_heads(v, tmp, cos_t, sin_t, n_pos, n_head, hd, false)
-		transpose_keys_heads(k_t, k, n_pos, n_head, hd)
-		attention_full(attn, q, k, v, k_t, scores, n_pos, n_head, hd, p.pool)
-		linear(&enc, h, b.attn_out, attn, n_pos, b.attn_out_b) or_return
-		add_scaled(x, h, b.ls1_w, n)
-
-		for t in 0..<n_pos {
-			layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, b.ln2_b, cfg.eps)
+		{
+			tracy.zone("encoder.inkling2v_mlp", u64(layer))
+			for t in 0..<n_pos {
+				layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, b.ln2_b, cfg.eps)
+			}
+			linear(&enc, ffn, b.ffn_up, h, n_pos, b.ffn_up_b) or_return
+			for &value in ffn {
+				value = gelu_erf(value)
+			}
+			linear(&enc, h, b.ffn_down, ffn, n_pos, b.ffn_down_b) or_return
+			add_scaled(x, h, b.ls2_w, n)
 		}
-		linear(&enc, ffn, b.ffn_up, h, n_pos, b.ffn_up_b) or_return
-		for &value in ffn {
-			value = gelu_erf(value)
-		}
-		linear(&enc, h, b.ffn_down, ffn, n_pos, b.ffn_down_b) or_return
-		add_scaled(x, h, b.ls2_w, n)
 	}
 
 	// Drop the CLS token (no post norm) and merge the patch windows.

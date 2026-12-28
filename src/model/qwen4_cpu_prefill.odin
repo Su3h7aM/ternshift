@@ -4,6 +4,7 @@ import "core:mem"
 import "core:slice"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 @(private)
 QWEN4_CPU_PREFILL_ROWS :: 512
@@ -132,6 +133,7 @@ qwen4_cpu_prefill_run :: proc(
 	tokens: []i32,
 	start_pos: int,
 ) -> bool {
+	tracy.zone("qwen4.prefill")
 	if start_pos == 0 {
 		state.ple.history = {-1, -1}
 	}
@@ -147,6 +149,7 @@ qwen4_cpu_prefill_run :: proc(
 			}
 		}
 		for &block, layer in weights.blocks {
+			tracy.zone("qwen4.prefill_layer", u64(layer))
 			if block.has_ple {
 				qwen4_cpu_prefill_ple(state, batch, &block, chunk, weights.lora) or_return
 			}
@@ -428,6 +431,7 @@ qwen4_cpu_prefill_gdn :: proc(
 	layer: int,
 	lora: ^LoRA_Adapter = nil,
 ) -> bool {
+	tracy.zone("qwen4.prefill_recurrent", u64(layer))
 	cfg := &state.cfg
 	s := &state.scratch
 	recurrent := &state.recurrent[layer]
@@ -557,6 +561,7 @@ qwen4_cpu_prefill_attention :: proc(
 	layer, start_pos: int,
 	lora: ^LoRA_Adapter = nil,
 ) -> bool {
+	tracy.zone("qwen4.prefill_attention", u64(layer))
 	s := &state.scratch
 	q_width := len(s.attn_q_packed)
 	kv_width := len(s.attn_k)
@@ -603,6 +608,7 @@ qwen4_cpu_prefill_moe :: proc(
 	block: ^Qwen4_Block_Weights,
 	layer, start_pos: int,
 ) -> bool {
+	tracy.zone("qwen4.prefill_moe", u64(layer))
 	cfg := &state.cfg
 	s := &state.scratch
 	count := batch.rows

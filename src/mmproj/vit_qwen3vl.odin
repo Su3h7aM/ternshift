@@ -9,6 +9,7 @@ import "core:slice"
 import "core:time"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // LINEAR_CHUNK is the number of token rows one `cpu.mat_mul` call processes.
 // It bounds the activation scratch independently of the image size.
@@ -416,6 +417,7 @@ encode_image :: proc(
 	img: Image_RGB,
 	allocator := context.allocator,
 ) -> (result: Encoded_Image, err: Error) {
+	tracy.zone("encoder.image")
 	if p == nil || .Vision not_in p.modalities {
 		return {}, .No_Vision_Encoder
 	}
@@ -442,6 +444,7 @@ encode_qwen3vl :: proc(
 	img: Image_RGB,
 	allocator: mem.Allocator,
 ) -> (result: Encoded_Image, err: Error) {
+	tracy.zone("encoder.qwen3vl")
 	cfg := p.vision
 	w := &p.qwen3vl
 	work := context.allocator
@@ -535,39 +538,45 @@ encode_qwen3vl :: proc(
 	scores := take(&buffers, threads*ATTENTION_QUERY_BLOCK*n_tok, work) or_return
 	k_t := take(&buffers, n_tok*n, work) or_return
 
-	for &b in w.blocks {
-		for t in 0..<n_tok {
-			layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, b.ln1_b, cfg.eps)
-		}
-		linear(&enc, qkv, b.qkv, h, n_tok, b.qkv_b) or_return
-		for t in 0..<n_tok {
-			row := qkv[t*3*n:]
-			for head in 0..<n_head {
-				dst := (head*n_tok + t)*hd
-				copy(q[dst:][:hd], row[head*hd:][:hd])
-				copy(k[dst:][:hd], row[n + head*hd:][:hd])
-				copy(v[dst:][:hd], row[2*n + head*hd:][:hd])
-				rope_neox_apply(q[dst:][:hd], cos_t[t*half:][:half], sin_t[t*half:][:half])
-				rope_neox_apply(k[dst:][:hd], cos_t[t*half:][:half], sin_t[t*half:][:half])
+	for &b, layer in w.blocks {
+		tracy.zone("encoder.qwen3vl_layer", u64(layer))
+		{
+			tracy.zone("encoder.qwen3vl_attention", u64(layer))
+			for t in 0..<n_tok {
+				layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, b.ln1_b, cfg.eps)
+			}
+			linear(&enc, qkv, b.qkv, h, n_tok, b.qkv_b) or_return
+			for t in 0..<n_tok {
+				row := qkv[t*3*n:]
+				for head in 0..<n_head {
+					dst := (head*n_tok + t)*hd
+					copy(q[dst:][:hd], row[head*hd:][:hd])
+					copy(k[dst:][:hd], row[n + head*hd:][:hd])
+					copy(v[dst:][:hd], row[2*n + head*hd:][:hd])
+					rope_neox_apply(q[dst:][:hd], cos_t[t*half:][:half], sin_t[t*half:][:half])
+					rope_neox_apply(k[dst:][:hd], cos_t[t*half:][:half], sin_t[t*half:][:half])
+				}
+			}
+			transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+			attention_full(attn, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
+			linear(&enc, h, b.attn_out, attn, n_tok, b.attn_out_b) or_return
+			for i in 0..<len(x) {
+				x[i] += h[i]
 			}
 		}
-		transpose_keys_heads(k_t, k, n_tok, n_head, hd)
-		attention_full(attn, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
-		linear(&enc, h, b.attn_out, attn, n_tok, b.attn_out_b) or_return
-		for i in 0..<len(x) {
-			x[i] += h[i]
-		}
-
-		for t in 0..<n_tok {
-			layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, b.ln2_b, cfg.eps)
-		}
-		linear(&enc, ffn, b.ffn_up, h, n_tok, b.ffn_up_b) or_return
-		for &value in ffn {
-			value = gelu_tanh(value)
-		}
-		linear(&enc, h, b.ffn_down, ffn, n_tok, b.ffn_down_b) or_return
-		for i in 0..<len(x) {
-			x[i] += h[i]
+		{
+			tracy.zone("encoder.qwen3vl_mlp", u64(layer))
+			for t in 0..<n_tok {
+				layer_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, b.ln2_b, cfg.eps)
+			}
+			linear(&enc, ffn, b.ffn_up, h, n_tok, b.ffn_up_b) or_return
+			for &value in ffn {
+				value = gelu_tanh(value)
+			}
+			linear(&enc, h, b.ffn_down, ffn, n_tok, b.ffn_down_b) or_return
+			for i in 0..<len(x) {
+				x[i] += h[i]
+			}
 		}
 	}
 

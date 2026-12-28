@@ -16,6 +16,7 @@ import model "./model"
 import quant "./quant"
 import tensor "./tensor"
 import tokenizer "./tokenizer"
+import tracy "./tracy"
 import vk "./vk"
 
 // Device names the backend a command asks for. `Auto` takes Vulkan when the
@@ -413,6 +414,7 @@ open_session :: proc(
 	session: ^Session,
 	ok: bool,
 ) {
+	tracy.zone("session.open")
 	load_started := time.tick_now()
 	created, allocation_err := new(Session)
 	if allocation_err != nil {

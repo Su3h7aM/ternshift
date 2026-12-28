@@ -3,6 +3,7 @@ package chat
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import tracy "../tracy"
 
 // Template names the chat template a model family ships. The engine runs a
 // few families, so the server renders their templates natively instead of running
@@ -88,6 +89,7 @@ render :: proc(
 	prompt: Prompt,
 	failure: string,
 ) {
+	tracy.zone("chat.render")
 	context.allocator = allocator
 	if template != .Lfm3 {
 		for message in messages {

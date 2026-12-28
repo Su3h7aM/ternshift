@@ -3,6 +3,7 @@ package cpu
 import "core:math"
 import "core:slice"
 import "../tensor"
+import "../tracy"
 
 // Qwen4exp constants from the observed checkpoint configuration.
 QWEN4_QSA_HEAD_DIM :: 128
@@ -310,6 +311,7 @@ qwen4_gdn_recurrent_batch :: proc(
 	pool: ^tensor.Thread_Pool = nil,
 	layout := Qwen4_GDN_Head_Layout.Grouped,
 ) {
+	tracy.zone("cpu.gdn_recurrent")
 	ensure(n_tokens >= 0, "invalid GDN token count")
 	if n_tokens == 0 {
 		return
@@ -961,6 +963,7 @@ qwen4_moe_route :: proc(
 	selected: []int,
 	selected_weights, logits, probability_scratch: []f32,
 ) -> int {
+	tracy.zone("cpu.moe_route")
 	n_experts := len(logits)
 	top_k := min(len(selected), len(selected_weights))
 	assert(n_experts > 0 && top_k > 0 && top_k <= n_experts, "MoE routing needs a valid expert top-k")

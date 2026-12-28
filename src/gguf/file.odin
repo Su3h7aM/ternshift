@@ -3,6 +3,7 @@ package gguf
 import "core:mem"
 import "core:os"
 import "core:strings"
+import tracy "../tracy"
 
 cold_read_aligned :: proc(shard: ^Shard, offset: u64, size: int, bounce: []u8) -> ([]u8, Error) {
 	if size < 0 || size > len(bounce) {
@@ -120,6 +121,7 @@ open_split_files :: proc(
 	allocator: mem.Allocator,
 	loc := #caller_location,
 ) -> (file: ^File, err: Error) {
+	tracy.zone("io.gguf_open")
 	if len(paths) == 0 {
 		return nil, .Invalid_Argument
 	}

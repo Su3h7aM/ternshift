@@ -22,6 +22,7 @@ import mmproj "./mmproj"
 import model "./model"
 import sse "./sse"
 import tokenizer "./tokenizer"
+import tracy "./tracy"
 
 // SERVE_BODY_LIMIT bounds a request body. Long agent conversations with many
 // tools reach a few MiB; anything far larger is refused before it is parsed.
@@ -699,6 +700,7 @@ serve_begin_stream :: proc(job: ^Serve_Job) {
 // prompt tokens and sampling settings.
 @(private)
 serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (failure: string) {
+	tracy.zone("serve.prepare")
 	context.allocator = job.allocator
 	session := state.session
 	request: chat.Request
@@ -1133,6 +1135,9 @@ session_follow_vram :: proc(session: ^Session) {
 // the session.
 @(private)
 serve_worker :: proc(state: ^Serve_State) {
+	when tracy.ENABLED {
+		tracy.thread_name("serve.worker")
+	}
 	for {
 		job: ^Serve_Job
 		if sync.mutex_guard(&state.mutex) {
@@ -1367,6 +1372,7 @@ serve_release_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 // serve_run generates one job's answer.
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	tracy.zone("serve.run")
 	context.allocator = job.allocator
 	session := state.session
 	if http.server_closing(&state.server) {
@@ -2041,6 +2047,7 @@ serve_reset :: proc(session: ^Session) -> string {
 
 @(private)
 serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy: bool) -> ([]f32, i32, string) {
+	tracy.zone("serve.decode_token")
 	#partial switch engine in session.engine {
 	case ^Lfm3_Vk_Engine:
 		if greedy {
@@ -2116,6 +2123,7 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 // state, and failing both the engine starts over.
 @(private)
 serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int, err: string) {
+	tracy.zone("serve.prefill")
 	session := state.session
 	common := 0
 	for common < min(len(prompt), len(state.cached)) && prompt[common] == state.cached[common] {
@@ -2370,6 +2378,7 @@ serve_model_name :: proc(job: ^Serve_Job) -> string {
 
 @(private)
 serve_send_event :: proc(output: ^Serve_Output, data: string) {
+	tracy.zone("serve.send")
 	clear(&output.event)
 	if sse.write_event(&output.event, data) != .None {
 		return

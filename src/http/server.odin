@@ -1,6 +1,7 @@
 package http
 
 import "core:bufio"
+import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:mem/virtual"
@@ -11,6 +12,7 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import tracy "../tracy"
 
 Server_Opts :: struct {
 	// Whether the server answers "Expect: 100-continue" with an interim 100
@@ -201,6 +203,10 @@ listen_and_serve :: proc(
 }
 
 _server_thread_init :: proc(server: ^Server, server_thread: ^Server_Thread) {
+	if server_thread != &server.threads[0] {
+		index := int((uintptr(server_thread) - uintptr(&server.threads[0]))/size_of(Server_Thread))
+		tracy.thread_name(fmt.tprintf("server.http.%d", index))
+	}
 	defer sync.wait_group_done(&server.threads_closed)
 	server_thread.err = _server_thread_run(server, server_thread)
 	if server_thread.err != nil { server_shutdown(server) }

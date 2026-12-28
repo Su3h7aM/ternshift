@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import tracy "../tracy"
 
 Expert_Key :: struct {
 	layer, expert: u32,
@@ -109,6 +110,7 @@ warm_expert_cache_unpin :: proc(cache: ^Warm_Expert_Cache, slot: ^Warm_Expert_Sl
 // Call once per completed miss. A rejected admission leaves the caller's
 // scratch as the streaming source. No incomplete fill is ever published.
 warm_expert_cache_admit :: proc(cache: ^Warm_Expert_Cache, key: Expert_Key, data: []u8) -> ^Warm_Expert_Slot {
+	tracy.zone("cache.warm_admit")
 	entry := warm_directory_entry(cache, key)
 	if entry == nil || entry^ > 0 || len(data) == 0 || len(data) > cache.stride {
 		return nil

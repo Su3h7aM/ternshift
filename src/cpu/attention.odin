@@ -6,6 +6,7 @@ import "core:math"
 import "core:slice"
 import "../quant"
 import "../tensor"
+import "../tracy"
 
 // Grouped-query attention matching LFM3: `n_head` query heads share `n_head_kv`
 // key/value heads (heads map contiguously: head h reads kv head
@@ -460,6 +461,7 @@ gqa_attention_step :: proc(
 	cfg: Attention_Config,
 	pool: ^tensor.Thread_Pool = nil,
 ) {
+	tracy.zone("cpu.attention_step")
 	assert(cache != nil, "cache must not be nil")
 	assert(cache.dtype == .F32 || cache.dtype == .F16, "unsupported KV dtype")
 	assert(cache.kv_dim == cfg.n_head_kv*cfg.head_dim, "cache shape mismatch")
@@ -577,6 +579,7 @@ gqa_attention_prefill :: proc(
 	cfg: Attention_Config,
 	pool: ^tensor.Thread_Pool = nil,
 ) {
+	tracy.zone("cpu.attention_prefill")
 	assert(cache != nil, "cache must not be nil")
 	assert(cache.dtype == .F32 || cache.dtype == .F16, "unsupported KV dtype")
 	assert(cache.kv_dim == cfg.n_head_kv*cfg.head_dim, "cache shape mismatch")

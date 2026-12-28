@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "core:slice"
 import "../quant"
 import "../tensor"
+import "../tracy"
 
 // A weight matrix stored row-major in its native GGML layout.
 //
@@ -813,6 +814,7 @@ mat_mul :: proc(
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> Matmul_Error {
+	tracy.zone("cpu.mat_mul")
 	validate_weight(weight)
 	assert(scratch != nil, "scratch must not be nil")
 	assert(n_tokens >= 0, "n_tokens must be non-negative")
@@ -911,6 +913,7 @@ mat_mul_prepared :: proc(
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
 ) {
+	tracy.zone("cpu.mat_mul_prepared")
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
 		return
 	}
@@ -1104,6 +1107,7 @@ mat_vec :: proc(
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> Matmul_Error {
+	tracy.zone("cpu.mat_vec")
 	assert(len(dst) >= weight.rows, "dst is too small")
 	assert(len(x) >= weight.cols, "x is too short")
 	return mat_mul(dst, weight, x, 1, scratch, pool)
@@ -1224,6 +1228,7 @@ mat_vec_pair :: proc(
 	scratch: ^Scratch,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> Matmul_Error {
+	tracy.zone("cpu.mat_vec_pair")
 	validate_weight(weight_a)
 	validate_weight(weight_b)
 	assert(scratch != nil, "scratch must not be nil")

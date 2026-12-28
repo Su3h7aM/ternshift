@@ -6,6 +6,7 @@ import "core:slice"
 import "core:strings"
 import gguf "../gguf"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // QWEN4_ARCHITECTURE_PREFIX is the family prefix of the `general.architecture`
 // value these loaders accept. The concrete architecture tag is a Qwen4 release
@@ -1001,6 +1002,7 @@ qwen4_weights_load :: proc(
 	weights: Qwen4_Weights,
 	err: Qwen4_Error,
 ) {
+	tracy.zone("load.qwen4_weights")
 	if file == nil {
 		return {}, .Missing_Tensor
 	}

@@ -3,6 +3,7 @@ package model
 import "core:fmt"
 import "core:mem"
 import gguf "../gguf"
+import tracy "../tracy"
 
 // DFLASH2_ARCHITECTURE is the `general.architecture` string shared by DFlash
 // draft checkpoints. DFlash2 is distinguished from Inkling2's Markov DFlash by
@@ -124,6 +125,7 @@ dflash2_weights_load :: proc(
 	weights: DFlash2_Weights,
 	failure: string,
 ) {
+	tracy.zone("load.dflash2_weights")
 	if file == nil {
 		return {}, "missing DFlash2 GGUF file"
 	}

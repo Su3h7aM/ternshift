@@ -3,6 +3,7 @@ package model
 import "core:mem"
 import gguf "../gguf"
 import tensor "../tensor"
+import tracy "../tracy"
 
 PLE_IO_DEPTH :: 64
 PLE_IO_RUN_MAX_BYTES :: 64 << 10
@@ -56,6 +57,7 @@ ple_io_read :: proc(
 	rows: []i32,
 	pool: ^tensor.Thread_Pool = nil,
 ) -> bool {
+	tracy.zone("io.ple_read")
 	state := &scratch.io
 	width := table.row_bytes
 	depth := min(PLE_IO_DEPTH, scratch.max_tokens)

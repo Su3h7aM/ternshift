@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:math/rand"
 import "core:strings"
 import "core:unicode/utf8"
+import tracy "../tracy"
 
 THINK_OPEN :: "<think>"
 THINK_CLOSE :: "</think>"
@@ -157,6 +158,7 @@ Delta_Builder :: struct {
 
 @(private)
 output_parser_step :: proc(parser: ^Output_Parser, final: bool) -> Delta {
+	tracy.zone("chat.output_parse")
 	out := Delta_Builder {
 		reasoning = strings.builder_make(),
 		content   = strings.builder_make(),

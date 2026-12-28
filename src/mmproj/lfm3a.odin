@@ -7,6 +7,7 @@ import "core:simd"
 import gguf "../gguf"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // LFM3-Audio input encoder (`lfm3a`), following llama.cpp
 // `tools/mtmd/models/lfm3a.cpp` at commit 2d69dd657e5e:
@@ -351,6 +352,7 @@ lfm3a_encode_mel :: proc(
 	frames: int,
 	allocator := context.allocator,
 ) -> (result: Encoded_Audio, err: Error) {
+	tracy.zone("encoder.audio_encoder")
 	if p == nil || .Audio not_in p.modalities {
 		return {}, .Unsupported_Encoder
 	}
@@ -473,51 +475,58 @@ lfm3a_encode_mel :: proc(
 	attn_cfg := cpu.attention_config(cfg.n_head, cfg.n_head_kv, head_dim, cfg.window_size)
 
 	mix_block_ms, mix_ffn_ms: f64
-	for &b in w.blocks {
+	for &b, layer in w.blocks {
+		tracy.zone("encoder.audio_layer", u64(layer))
 		block_start := time.tick_now()
 		for t in 0..<n_rows {
 			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1, cfg.eps)
 		}
-		if b.is_conv {
-			bcx := wide[:n_rows*3*n]
-			linear(&enc, bcx, b.conv_pw1, h, n_rows, nil) or_return
-			for &s in conv_state {
-				s = 0
+		{
+			tracy.zone("encoder.audio_mixer", u64(layer))
+			if b.is_conv {
+				bcx := wide[:n_rows*3*n]
+				linear(&enc, bcx, b.conv_pw1, h, n_rows, nil) or_return
+				for &s in conv_state {
+					s = 0
+				}
+				cpu.shortconv_prefill(conv_state, b.conv_dw, bcx, mix, n_rows, n, w.l_cache)
+				linear(&enc, h, b.conv_pw2, mix, n_rows, nil) or_return
+			} else {
+				q := wide[:n_rows*n]
+				linear(&enc, q, b.attn_q, h, n_rows, nil) or_return
+				linear(&enc, k, b.attn_k, h, n_rows, nil) or_return
+				linear(&enc, v, b.attn_v, h, n_rows, nil) or_return
+				for t in 0..<n_rows {
+					qt := q[t*n:][:n]
+					kt := k[t*kv_dim:][:kv_dim]
+					cpu.rms_norm_heads(qt, b.q_norm, cfg.n_head, head_dim, cfg.eps)
+					cpu.rms_norm_heads(kt, b.k_norm, cfg.n_head_kv, head_dim, cfg.eps)
+					cpu.rope_neox_heads(qt, t, cfg.n_head, head_dim, head_dim, LFM3A_ROPE_THETA)
+					cpu.rope_neox_heads(kt, t, cfg.n_head_kv, head_dim, head_dim, LFM3A_ROPE_THETA)
+				}
+				cpu.gqa_attention_cached_f32(mix, q, k, v, kv_dim, 0, n_rows, attn_cfg, p.pool)
+				linear(&enc, h, b.attn_out, mix, n_rows, nil) or_return
 			}
-			cpu.shortconv_prefill(conv_state, b.conv_dw, bcx, mix, n_rows, n, w.l_cache)
-			linear(&enc, h, b.conv_pw2, mix, n_rows, nil) or_return
-		} else {
-			q := wide[:n_rows*n]
-			linear(&enc, q, b.attn_q, h, n_rows, nil) or_return
-			linear(&enc, k, b.attn_k, h, n_rows, nil) or_return
-			linear(&enc, v, b.attn_v, h, n_rows, nil) or_return
-			for t in 0..<n_rows {
-				qt := q[t*n:][:n]
-				kt := k[t*kv_dim:][:kv_dim]
-				cpu.rms_norm_heads(qt, b.q_norm, cfg.n_head, head_dim, cfg.eps)
-				cpu.rms_norm_heads(kt, b.k_norm, cfg.n_head_kv, head_dim, cfg.eps)
-				cpu.rope_neox_heads(qt, t, cfg.n_head, head_dim, head_dim, LFM3A_ROPE_THETA)
-				cpu.rope_neox_heads(kt, t, cfg.n_head_kv, head_dim, head_dim, LFM3A_ROPE_THETA)
-			}
-			cpu.gqa_attention_cached_f32(mix, q, k, v, kv_dim, 0, n_rows, attn_cfg, p.pool)
-			linear(&enc, h, b.attn_out, mix, n_rows, nil) or_return
+			cpu.vec_add_inplace(x, h)
 		}
-		cpu.vec_add_inplace(x, h)
 		if prof.enabled {
 			now := time.tick_now()
 			mix_block_ms += time.duration_seconds(time.tick_diff(block_start, now))*1000
 			block_start = now
 		}
 
-		for t in 0..<n_rows {
-			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2, cfg.eps)
+		{
+			tracy.zone("encoder.audio_mlp", u64(layer))
+			for t in 0..<n_rows {
+				cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2, cfg.eps)
+			}
+			gate := wide[:n_rows*cfg.n_ff]
+			linear(&enc, gate, b.ffn_gate, h, n_rows, nil) or_return
+			linear(&enc, up, b.ffn_up, h, n_rows, nil) or_return
+			cpu.swiglu_simd(gate, gate, up)
+			linear(&enc, h, b.ffn_down, gate, n_rows, nil) or_return
+			cpu.vec_add_inplace(x, h)
 		}
-		gate := wide[:n_rows*cfg.n_ff]
-		linear(&enc, gate, b.ffn_gate, h, n_rows, nil) or_return
-		linear(&enc, up, b.ffn_up, h, n_rows, nil) or_return
-		cpu.swiglu_simd(gate, gate, up)
-		linear(&enc, h, b.ffn_down, gate, n_rows, nil) or_return
-		cpu.vec_add_inplace(x, h)
 		if prof.enabled {
 			mix_ffn_ms += time.duration_seconds(time.tick_diff(block_start, time.tick_now()))*1000
 		}
@@ -555,6 +564,7 @@ encode_audio :: proc(
 	samples: []f32,
 	allocator := context.allocator,
 ) -> (result: Encoded_Audio, err: Error) {
+	tracy.zone("encoder.audio_input")
 	if p == nil || .Audio not_in p.modalities || p.audio.projector_type != .LFM3A || p.lfm3a.blocks == nil {
 		return {}, .Unsupported_Encoder
 	}

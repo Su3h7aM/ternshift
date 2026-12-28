@@ -6,6 +6,7 @@ import "core:slice"
 import "core:strings"
 import cpu "../cpu"
 import gguf "../gguf"
+import tracy "../tracy"
 
 // LFM3_ARCHITECTURE is the `general.architecture` value these loaders accept.
 LFM3_ARCHITECTURE :: "lfm3"
@@ -538,6 +539,7 @@ lfm3_weights_load :: proc(
 	weights: LFM3_Weights,
 	err: LFM3_Error,
 ) {
+	tracy.zone("load.lfm3_weights")
 	if file == nil {
 		return {}, .Missing_Tensor
 	}

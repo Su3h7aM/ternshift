@@ -5,6 +5,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "../gguf"
+import tracy "../tracy"
 
 DFLASH_BLOCK :: 8
 
@@ -30,6 +31,7 @@ dflash_weights_destroy :: proc(weights: ^DFlash_Weights) {
 }
 
 dflash_weights_load :: proc(file: ^gguf.File, target: ^Inkling2_Weights, target_tokens: []string) -> (weights: DFlash_Weights, failure: string) {
+	tracy.zone("load.dflash_weights")
 	arch, _ := gguf.get_string(file, "general.architecture")
 	markov, _ := gguf.get_bool(file, "dflash.has_markov_context")
 	anchor, found := gguf.get_bool(file, "dflash.sample_from_anchor")

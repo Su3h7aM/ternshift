@@ -3,6 +3,7 @@ package cpu
 import "core:math"
 import "core:simd"
 import tensor "../tensor"
+import "../tracy"
 
 // ---------------------------------------------------------------------------
 // RMSNorm
@@ -561,6 +562,7 @@ silu_pool_body :: proc(start, end, _: int, data: rawptr) {
 }
 
 silu_inplace_pooled :: proc(x: []f32, pool: ^tensor.Thread_Pool) {
+	tracy.zone("cpu.silu_pooled")
 	ITEM :: 1024
 	items := (len(x) + ITEM - 1)/ITEM
 	if pool == nil || pool.num_threads <= 1 || items < pool.num_threads*2 {

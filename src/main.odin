@@ -31,6 +31,9 @@ PREFILL_CHUNK :: 512
 DEFAULT_CTX :: 2048
 
 main :: proc() {
+	when tracy.ENABLED {
+		tracy.thread_name("main")
+	}
 	args := os.args
 	if len(args) < 2 {
 		usage(os.stderr)
@@ -74,7 +77,7 @@ main :: proc() {
 	case "bench":
 		command_bench(rest)
 	case "quant-bench":
-		os.exit(cmd_quant_bench(rest))
+		tracy.exit(cmd_quant_bench(rest))
 	case "help", "--help", "-h":
 		usage(os.stdout)
 	case "version", "--version":

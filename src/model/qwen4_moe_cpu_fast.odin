@@ -4,6 +4,7 @@ import "core:mem"
 import "core:sync"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // Fast host-side Mixture-of-Experts runners for the CPU tier.
 //
@@ -421,6 +422,7 @@ qwen4_moe_cpu_decode :: proc(
 	share_down_encoding: bool,
 	hadamard: ^Qwen4_Hadamard = nil,
 ) -> bool {
+	tracy.zone("qwen4.moe_cpu_decode", u64(layer))
 	if ws == nil || block == nil || layer < 0 {
 		return false
 	}
@@ -525,6 +527,7 @@ qwen4_moe_cpu_run_buckets :: proc(
 	lora: ^LoRA_Adapter = nil,
 	hadamard: ^Qwen4_Hadamard = nil,
 ) -> bool {
+	tracy.zone("qwen4.moe_cpu_buckets", u64(layer))
 	if ws == nil || block == nil || routes == nil || layer < 0 {
 		return false
 	}

@@ -3,6 +3,7 @@ package model
 import "core:mem"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 @(private)
 PREFILL_TOKEN_BLOCK :: 128
@@ -329,6 +330,7 @@ forward_pass :: proc(
 	decision: ^Decision_Set = nil,
 	verify: ^LFM3_Cpu_DFlash2_State = nil,
 ) -> (logits: []f32, err: cpu.Matmul_Error) {
+	tracy.zone("lfm3.forward")
 	cfg := &w.cfg
 	count := len(tokens)
 	embedding := cfg.embedding_length
@@ -370,6 +372,7 @@ forward_pass :: proc(
 	}
 
 	for layer_index in 0 ..< len(w.layers) {
+		tracy.zone("lfm3.layer", u64(layer_index))
 		layer := &w.layers[layer_index]
 		ensure(layer.kind == lfm3_layer_kind(cfg, layer_index), "layer kind disagrees with the config")
 
@@ -380,6 +383,7 @@ forward_pass :: proc(
 
 		switch layer.kind {
 		case .ShortConv:
+			tracy.zone("lfm3.shortconv")
 			project(&kernels, rows.bcx, rows.h, layer.shortconv_in_proj) or_return
 			kernel, kernel_ok := float_vector(layer.shortconv_conv)
 			ensure(kernel_ok, "the ShortConv kernel must be F32")
@@ -421,6 +425,7 @@ forward_pass :: proc(
 			}
 			project(&kernels, rows.h, rows.conv_out, layer.shortconv_out_proj) or_return
 		case .Full_Attn, .SWA_Attn:
+			tracy.zone("lfm3.attention")
 			kv_heads := int(cfg.head_count_kv[layer_index])
 			kv_dim := kv_heads*cfg.value_length
 			if count == 1 {
@@ -518,18 +523,21 @@ forward_pass :: proc(
 		// `x` is dead once the residual add consumed it, so the FFN norm lands
 		// there and the residual stream moves to `h` until the FFN result is
 		// added back at the end of the block.
-		ffn_norm, ffn_norm_ok := float_vector(layer.ffn_norm)
-		ensure(ffn_norm_ok, "the FFN norm must be F32")
-		rows_norm(pool, rows.x, rows.h, ffn_norm, epsilon, count, embedding)
-		project_pair_swiglu(&kernels, rows, layer.ffn_gate, layer.ffn_up) or_return
-		project(&kernels, rows.conv_out, rows.ffn_gate, layer.ffn_down) or_return
+		{
+			tracy.zone("lfm3.mlp")
+			ffn_norm, ffn_norm_ok := float_vector(layer.ffn_norm)
+			ensure(ffn_norm_ok, "the FFN norm must be F32")
+			rows_norm(pool, rows.x, rows.h, ffn_norm, epsilon, count, embedding)
+			project_pair_swiglu(&kernels, rows, layer.ffn_gate, layer.ffn_up) or_return
+			project(&kernels, rows.conv_out, rows.ffn_gate, layer.ffn_down) or_return
 
-		if layer.has_post_ffw_norm {
-			post_ffw, post_ffw_ok := float_vector(layer.post_ffw_norm)
-			ensure(post_ffw_ok, "post FFN norm must be F32")
-			rows_norm(pool, rows.conv_out, rows.conv_out, post_ffw, epsilon, count, embedding)
+			if layer.has_post_ffw_norm {
+				post_ffw, post_ffw_ok := float_vector(layer.post_ffw_norm)
+				ensure(post_ffw_ok, "post FFN norm must be F32")
+				rows_norm(pool, rows.conv_out, rows.conv_out, post_ffw, epsilon, count, embedding)
+			}
+			rows_add(pool, rows.x, rows.conv_out, rows.h, count, embedding)
 		}
-		rows_add(pool, rows.x, rows.conv_out, rows.h, count, embedding)
 		if state != nil && len(state.tap_layers) > 0 && len(state.tap_buf) > 0 {
 			for layer_id, tap in state.tap_layers {
 				if int(layer_id) == layer_index {

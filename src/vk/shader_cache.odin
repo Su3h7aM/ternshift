@@ -10,6 +10,7 @@ import "core:mem"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import tracy "../tracy"
 
 RUNTIME_SHADERS :: #config(TERNSHIFT_RUNTIME_SHADERS, false)
 
@@ -145,6 +146,7 @@ compile_shader :: proc(
 	allocator: mem.Allocator,
 	features: []Bento_Feature = nil,
 ) -> (spirv: []u8, shader_err: Vk_Error) {
+	tracy.zone("vk.compile_shader")
 	compiler := embedded_bento()
 	options := Bento_Spirv_Options{
 		environment = fmt.tprintf("vulkan%s", target),

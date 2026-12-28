@@ -5,6 +5,7 @@ import "core:mem"
 import gguf "../gguf"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // Qwen4_Mtp_Weights borrows blk.40 and output.weight from the open GGUF map.
 Qwen4_Mtp_Weights :: struct {
@@ -24,6 +25,7 @@ qwen4_mtp_weights_load :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (weights: Qwen4_Mtp_Weights, err: Qwen4_Error) {
+	tracy.zone("load.qwen4_mtp_weights")
 	_ = allocator
 	_ = loc
 	if gf == nil || cfg.embedding_length <= 0 || cfg.trunk_block_count <= 0 {

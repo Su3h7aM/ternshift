@@ -5,6 +5,7 @@ import "core:mem"
 import gguf "../gguf"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // open loads an `mmproj*.gguf` file: its modality flags, vision and audio
 // configs, and the encoder weights of a supported vision projector. Projector
@@ -24,6 +25,7 @@ open :: proc(path: string, allocator := context.allocator) -> (p: Projector, err
 // open_file takes ownership of an already opened GGUF file and parses it as a
 // projector. On failure the file is closed.
 open_file :: proc(file: ^gguf.File, allocator := context.allocator) -> (p: Projector, err: Error) {
+	tracy.zone("load.mmproj")
 	p.file = file
 	p.allocator = allocator
 	defer if err != .None {

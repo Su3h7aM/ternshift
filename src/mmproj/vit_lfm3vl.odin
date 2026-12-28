@@ -5,6 +5,7 @@ import "core:math"
 import "core:time"
 import "core:mem"
 import cpu "../cpu"
+import tracy "../tracy"
 
 // lfm3vl_sizes plans the `lfm3vl` preprocessing of a `w x h` image. When
 // `input_max_pixels > 0` and the image is larger, it is first downscaled by
@@ -103,6 +104,7 @@ encode_lfm3vl :: proc(
 	img: Image_RGB,
 	allocator: mem.Allocator,
 ) -> (result: Encoded_Image, err: Error) {
+	tracy.zone("encoder.lfm3vl")
 	cfg := p.vision
 	w := &p.lfm3vl
 	work := context.allocator
@@ -187,7 +189,8 @@ encode_lfm3vl :: proc(
 	k_t := take(&buffers, n_tok*n, work) or_return
 
 	mix_block_ms, mix_ffn_ms, qkv_ms, qk_norm_ms, attn_ms, conv_ms, conv_lin_ms: f64
-	for &b in w.blocks {
+	for &b, layer in w.blocks {
+		tracy.zone("encoder.lfm3vl_layer", u64(layer))
 		block_start := time.tick_now()
 		t0 := block_start
 		for t in 0..<n_tok {

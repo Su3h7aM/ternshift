@@ -1,10 +1,12 @@
 package tensor
 
 import "base:intrinsics"
+import "core:fmt"
 import "core:mem"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import tracy "../tracy"
 
 // Work body run by parallel_for. `thread_idx` is stable for the lifetime of a
 // pool: 0 is the calling thread, 1 and up are the pool's helper threads.
@@ -203,8 +205,12 @@ parallel_for :: proc(
 	if body == nil || total_items <= 0 {
 		return
 	}
+	tracy.zone("pool.dispatch")
 	if pool == nil {
-		body(0, total_items, 0, user_data)
+		{
+			tracy.zone("pool.job")
+			body(0, total_items, 0, user_data)
+		}
 		return
 	}
 
@@ -215,20 +221,29 @@ parallel_for :: proc(
 	// that owes completions this call would consume. Running inline keeps both
 	// cases correct without a deadlock.
 	if !sync.mutex_try_lock(&pool.dispatch) {
-		body(0, total_items, 0, user_data)
+		{
+			tracy.zone("pool.job")
+			body(0, total_items, 0, user_data)
+		}
 		return
 	}
 	defer sync.unlock(&pool.dispatch)
 
 	// Re-checked under the lock: a destroy may have finished in between.
 	if pool.num_threads <= 1 || pool.spawned == 0 {
-		body(0, total_items, 0, user_data)
+		{
+			tracy.zone("pool.job")
+			body(0, total_items, 0, user_data)
+		}
 		return
 	}
 	chunks := min(total_items, min(pool.num_threads, pool.spawned + 1))
 	if chunks <= 1 {
 		// Nothing to hand out: one chunk is the calling thread's own work.
-		body(0, total_items, 0, user_data)
+		{
+			tracy.zone("pool.job")
+			body(0, total_items, 0, user_data)
+		}
 		return
 	}
 	pool.job = Pool_Job {
@@ -242,24 +257,30 @@ parallel_for :: proc(
 	}
 
 	start, end := chunk_bounds(0, total_items, chunks)
-	body(start, end, 0, user_data)
+	{
+		tracy.zone("pool.job")
+		body(start, end, 0, user_data)
+	}
 
-	spin_start := time.tick_now()
-	for &worker in pool.workers[:chunks-1] {
-		for sync.atomic_load_explicit(&worker.state, .Acquire) == .Ready {
-			if time.tick_since(spin_start) >= POOL_SPIN_US*time.Microsecond {
-				_, waiting := sync.atomic_compare_exchange_strong_explicit(&worker.state, .Ready, .Joining, .Acq_Rel, .Acquire)
-				if waiting {
-					for sync.atomic_load_explicit(&worker.state, .Acquire) == .Joining {
-						sync.futex_wait(cast(^sync.Futex)&worker.state, u32(Pool_Worker_State.Joining))
+	{
+		tracy.zone("pool.join")
+		spin_start := time.tick_now()
+		for &worker in pool.workers[:chunks-1] {
+			for sync.atomic_load_explicit(&worker.state, .Acquire) == .Ready {
+				if time.tick_since(spin_start) >= POOL_SPIN_US*time.Microsecond {
+					_, waiting := sync.atomic_compare_exchange_strong_explicit(&worker.state, .Ready, .Joining, .Acq_Rel, .Acquire)
+					if waiting {
+						for sync.atomic_load_explicit(&worker.state, .Acquire) == .Joining {
+							sync.futex_wait(cast(^sync.Futex)&worker.state, u32(Pool_Worker_State.Joining))
+						}
 					}
-				}
-				break
-			}
-			for _ in 0..<32 {
-				intrinsics.cpu_relax()
-				if sync.atomic_load_explicit(&worker.state, .Relaxed) != .Ready {
 					break
+				}
+				for _ in 0..<32 {
+					intrinsics.cpu_relax()
+					if sync.atomic_load_explicit(&worker.state, .Relaxed) != .Ready {
+						break
+					}
 				}
 			}
 		}
@@ -287,6 +308,7 @@ chunk_bounds :: proc(chunk, total, chunks: int) -> (start, end: int) {
 pool_worker_main :: proc(handle: ^thread.Thread) {
 	worker := (^Pool_Worker)(handle.data)
 	pool := worker.pool
+	tracy.thread_name(fmt.tprintf("pool.worker.%d", worker.index))
 	spin_us := POOL_SPIN_US
 	for {
 		switch sync.atomic_load_explicit(&worker.state, .Acquire) {
@@ -304,7 +326,10 @@ pool_worker_main :: proc(handle: ^thread.Thread) {
 		case .Ready, .Joining:
 			job := pool.job
 			start, end := chunk_bounds(worker.index, job.total, job.chunks)
-			job.body(start, end, worker.index, job.user_data)
+			{
+				tracy.zone("pool.job")
+				job.body(start, end, worker.index, job.user_data)
+			}
 		}
 		if sync.atomic_exchange_explicit(&worker.state, .Idle, .Release) == .Joining {
 			sync.futex_signal(cast(^sync.Futex)&worker.state)

@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "vendor:vulkan"
+import tracy "../tracy"
 
 // Storage-buffer bindings one pipeline can declare, matching
 // MAX_PIPELINE_BINDINGS in the descriptor helpers.
@@ -87,6 +88,7 @@ load_shader :: proc(
 	ctx: ^Compute_Context = nil,
 	extra_features: []Bento_Feature = nil,
 ) -> (shader: Shader_Bytecode, err: Vk_Error) {
+	tracy.zone("vk.load_shader")
 	override := os.get_env("TERNSHIFT_SHADER_DIR", context.temp_allocator)
 	runtime_shaders := RUNTIME_SHADERS && override == "" && ctx != nil
 	variant: Shader_Variant
@@ -351,6 +353,7 @@ create_loaded_compute_pipeline :: proc(
 	push_const_size: u32 = 0,
 	push_descriptors: bool = false,
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	tracy.zone("vk.pipeline_create")
 	spirv := shader.words
 	if len(spirv) == 0 {
 		return {}, .Shader_Empty

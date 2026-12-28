@@ -3,6 +3,7 @@ package model
 import "core:os"
 import gguf "../gguf"
 import tensor "../tensor"
+import tracy "../tracy"
 
 Cold_Expert_Ref :: struct {
 	file: ^gguf.File,
@@ -46,6 +47,7 @@ cold_expert_range :: proc(ref: Cold_Expert_Ref, expert: int, alignment: u64) -> 
 // Consume only our own completion; unrelated prefetch results remain queued.
 @(private)
 cold_expert_read :: proc(ring: ^Cold_IO_Ring, request: Cold_IO_Request) -> int {
+	tracy.zone("io.expert_read")
 	if ring != nil && cold_io_enqueue(ring, request) == .Accepted {
 		cold_io_submit(ring)
 		for &slot in ring.slots {
@@ -81,6 +83,7 @@ cold_expert_acquire :: proc(
 	cache: ^Warm_Expert_Cache, ring: ^Cold_IO_Ring, key: Expert_Key,
 	refs: [3]Cold_Expert_Ref, scratch, bounce: []u8,
 ) -> (Cold_Expert_Lease, bool) {
+	tracy.zone("io.cold_expert")
 	total := 0
 	for ref in refs {
 		if _, ok := cold_expert_range(ref, int(key.expert), 1); !ok || ref.expert_bytes > u64(max(int) - total) {

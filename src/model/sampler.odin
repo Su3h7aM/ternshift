@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:simd"
 import "core:slice"
+import tracy "../tracy"
 
 // DEFAULT_SAMPLER_PARAMS mirrors llama.cpp's usual text generation defaults and
 // is a sane starting point when a model file carries no sampling metadata.
@@ -147,6 +148,7 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 // by `sampler_init` covers the whole vocabulary, so no call here allocates.
 // With `top_k` set only the k selected candidates are written to it.
 sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
+	tracy.zone("sample")
 	ensure(sampler != nil, "sampler must not be nil")
 	if len(logits) == 0 {
 		return -1

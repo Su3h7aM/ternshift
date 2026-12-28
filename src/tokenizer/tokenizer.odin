@@ -2,6 +2,7 @@ package tokenizer
 
 import "core:unicode"
 import "core:unicode/utf8"
+import tracy "../tracy"
 
 // Pre_Type selects the pre-tokenizer: Lfm2 and Qwen4 are Llama-3 style
 // regexes, Inkling2 is the GPT-4o regex (split_gpt4o.odin).
@@ -431,6 +432,7 @@ encode :: proc(t: ^Tokenizer, text: string, parse_special: bool, allocator := co
 // parse_special off. Plain text between matches is encoded as one segment
 // across range borders, so the ranges change no merge.
 encode_protected :: proc(t: ^Tokenizer, text: string, protected: [][2]int, allocator := context.allocator) -> ([]i32, Tokenize_Error) {
+	tracy.zone("tok.encode")
 	ids := make([dynamic]i32, allocator)
 	if t.config.add_bos { append(&ids, t.config.bos_id) }
 	position, plain_start := 0, 0
@@ -492,6 +494,7 @@ decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> 
 // The returned string owns its bytes: the caller must `delete` it with the same
 // allocator. On error nothing is returned and nothing needs deleting.
 decode :: proc(t: ^Tokenizer, ids: []i32, allocator := context.allocator) -> (string, Tokenize_Error) {
+	tracy.zone("tok.decode")
 	out := make([dynamic]u8, allocator)
 	// One buffer for every token, so a long decode does not allocate per token.
 	scratch := make([dynamic]u8, allocator)

@@ -4,6 +4,7 @@ import "core:mem"
 import "core:slice"
 import gguf "../gguf"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // PLE_COLD_CACHE_DEFAULT_BYTES is the default bound of the L3 per-layer
 // embedding row cache: 64 MiB, i.e. 932067 IQ4_NL rows of 72 bytes.
@@ -1138,6 +1139,7 @@ residency_clear_slab :: proc(manager: ^Residency_Manager, slab_index: int) {
 
 @(private)
 residency_evict_slab :: proc(manager: ^Residency_Manager, slab_index: int, step: u64, for_borrow := false) {
+	tracy.zone("residency.evict")
 	slab := &manager.slabs[slab_index]
 	if !slab.occupant {
 		return
@@ -1296,6 +1298,7 @@ residency_admit_decode :: proc(
 	fill_cap := -1,
 	from_spare := false,
 ) -> Residency_Access {
+	tracy.zone("residency.admit_decode")
 	if step != manager.step {
 		manager.step = step
 		manager.promotions_this_step = 0
@@ -1401,6 +1404,7 @@ residency_prefill_admit :: proc(
 	count, margin: u32,
 	selected: []i32 = nil,
 ) -> bool {
+	tracy.zone("residency.admit_prefill")
 	if count == 0 || count < manager.promote_min_hits || manager.total_slabs == 0 {
 		return false
 	}

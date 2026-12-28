@@ -4,6 +4,7 @@ import "core:math"
 import "core:simd"
 import "core:sync"
 import tensor "../tensor"
+import tracy "../tracy"
 
 MEL_BINS :: 128
 MEL_WINDOW :: 400
@@ -135,6 +136,7 @@ mel_frames_body :: proc(start, end, _: int, user_data: rawptr) {
 // (201 bins against the 400-point periodic Hann window) and spreads frames
 // over `pool` when one is given.
 lfm3_audio_mel_pooled :: proc(samples, dst: []f32, pool: ^tensor.Thread_Pool) -> bool {
+	tracy.zone("encoder.mel")
 	frames := mel_frame_count(len(samples))
 	if frames == 0 || len(dst) != MEL_BINS * frames {
 		return false

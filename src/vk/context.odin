@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 import "vendor:vulkan"
+import tracy "../tracy"
 
 // Highest number of physical devices considered at init; a machine with more
 // than this (8) only needs the first GPU anyway.
@@ -262,6 +263,7 @@ vk_init :: proc(ctx: ^Compute_Context) -> Vk_Error {
 // releases whatever was already created, so a failed init leaves the context
 // zeroed and destroyable.
 vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk_Error {
+	tracy.zone("vk.init")
 	ensure(ctx != nil, "context must not be nil")
 	if ctx.instance != nil {
 		return .None
