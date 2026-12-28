@@ -2,7 +2,7 @@
 #MISE description="Build the Tracy client library and the headless tools under build/tracy (needs a C++ compiler and CMake)"
 set -eu
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-	echo "usage: scripts/tracy-lib   (gets Tracy v0.15.1, builds build/tracy/libTracyClient.a, bin/tracy-capture and bin/tracy-csvexport)"
+	echo "usage: scripts/tracy-lib   (gets Tracy v0.15.1, builds build/tracy/libTracyClient.a, bin/tracy-capture, bin/tracy-csvexport and bin/tracy-report)"
 	echo "  CXX selects the compiler of the client library. The first run downloads from github.com."
 	exit 0
 fi
@@ -22,9 +22,9 @@ lib=$root/libTracyClient.a
 mkdir -p "$root"
 exec 9>"$root/lock"
 flock 9
-stamp=$(sha256sum scripts/tracy-lib | cut -d' ' -f1)
+stamp=$(sha256sum scripts/tracy-lib scripts/lib/tracy-report/* | sha256sum | cut -d' ' -f1)
 if [ "$(cat "$root/stamp" 2>/dev/null)" = "$stamp" ] && [ -f "$lib" ] &&
-	[ -x "$root/bin/tracy-capture" ] && [ -x "$root/bin/tracy-csvexport" ]; then
+	[ -x "$root/bin/tracy-capture" ] && [ -x "$root/bin/tracy-csvexport" ] && [ -x "$root/bin/tracy-report" ]; then
 	exit 0
 fi
 rm -f -- "$root/stamp"
@@ -57,4 +57,8 @@ for tool in capture csvexport; do
 	cmake --build "$root/cmake-$tool" --target "tracy-$tool" --parallel "$(nproc)"
 	cp -- "$root/cmake-$tool/tracy-$tool" "$root/bin/"
 done
+cmake -S scripts/lib/tracy-report -B "$root/cmake-report" -DCMAKE_BUILD_TYPE=Release -DTRACY_SOURCE="$src" \
+	-DCPM_SOURCE_CACHE="$root/cpm" -DNO_ISA_EXTENSIONS=ON -DNO_LTO=ON -DNO_MOLD_LINKER=ON -DNO_CCACHE=ON
+cmake --build "$root/cmake-report" --target tracy-report --parallel "$(nproc)"
+cp -- "$root/cmake-report/tracy-report" "$root/bin/"
 echo "$stamp" >"$root/stamp"

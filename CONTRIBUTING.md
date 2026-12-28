@@ -28,6 +28,22 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 - Use a `type(scope): summary` commit title, as in `git log`.
 - [AGENTS.md](AGENTS.md) lists the engine rules that no check can enforce. They apply to people and coding agents alike.
 
+## Traces
+
+```sh
+mise run trace -- run MODEL.gguf --prompt "Hello"          # capture, save and summarize
+mise run trace --report FILE.tracy summary --by layer      # or --by phase, --top N, --json
+mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for each zone
+```
+
+The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
+
+- `busy_ms` is the time in which one or more dispatches run. `idle_ms` is the rest of `wall_ms`, which includes the time in a submission with no timed dispatch.
+- Dispatches can run at the same time, thus `sum_ms` can be larger than `busy_ms`. `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`. It is not the time that a kernel takes alone.
+- The idle gap table shows what the submitting thread did during each gap.
+- Tracing has a cost: timestamps and events make a run slower. Do not take benchmark numbers from a traced run.
+- Work that the engine cannot time (for example dispatches in a conditional block) is not in the kernel table. The summary counts the `untimed:` messages and the zones without times.
+
 ## Adding a test model
 
 Add a row to `testdata/models.tsv` and a member to `modeldir.Model`. Prefer the ISTA-DASLab quantization of a model, then the GGUF published by the lab that trained it. Pin a commit, not a branch, so that reference values stay valid.

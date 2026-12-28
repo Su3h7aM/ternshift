@@ -31,24 +31,37 @@ main :: proc() {
 		work()
 		thread.destroy(t)
 
-		location := tracy.Source_Location{"gpu work", "main", #file, #line, 0}
+		// Two dispatches of one submission that overlap on the GPU.
+		@(static) submit := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
+		@(static) a := tracy.Source_Location{"a", "prefill", "gpu", 4, 0}
+		@(static) b := tracy.Source_Location{"b", "prefill", "gpu", 0, 0}
+		name :: "queue"
 		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 1000, period = 1, ctx = 0, type = 2})
-		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&location)), query_id = 0, ctx = 0})
+		tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
+		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
+		for location, i in ([]^tracy.Source_Location{&a, &b}) {
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(location)), query_id = u16(2 + 2 * i), ctx = 0})
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = u16(3 + 2 * i), ctx = 0})
+		}
 		tracy.___tracy_emit_gpu_zone_end_serial({query_id = 1, ctx = 0})
-		tracy.___tracy_emit_gpu_time_serial({gpu_time = 2000, query_id = 0, ctx = 0})
-		tracy.___tracy_emit_gpu_time_serial({gpu_time = 7000, query_id = 1, ctx = 0})
+		for time, id in ([]i64{2000, 9000, 2000, 7000, 5000, 9000}) {
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = time, query_id = u16(id), ctx = 0})
+		}
+		tracy.message("untimed: copy")
 		tracy.exit(0)
 	}
 }
 `
 
-// It needs the output of scripts/tracy-lib and passes without it.
+// It needs the output of scripts/tracy-lib and passes without it. It also tests
+// the trace reader of scripts/lib/tracy-report.
 @(test)
 a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	root :: #directory + "../../"
 	capture :: root + "build/tracy/bin/tracy-capture"
 	export :: root + "build/tracy/bin/tracy-csvexport"
-	if !os.exists(capture) || !os.exists(export) || !os.exists(root + "build/tracy/libTracyClient.a") {
+	report :: root + "build/tracy/bin/tracy-report"
+	if !os.exists(capture) || !os.exists(export) || !os.exists(report) || !os.exists(root + "build/tracy/libTracyClient.a") {
 		return
 	}
 	dir, dir_err := os.make_directory_temp("", "ternshift-tracy-*", context.temp_allocator)
@@ -105,8 +118,20 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}
 	events, _ := run(t, {export, "-u", trace})
 	testing.expect_value(t, strings.count(events, "\nwork,"), 10)
-	gpu, _ := run(t, {export, "-g", trace})
-	testing.expectf(t, strings.contains(gpu, "gpu work,") && strings.contains(gpu, ",5000"), "GPU zone:\n%s", gpu)
+	rows, _ := run(t, {report, "zones", trace})
+	for want in ([]string{"gpu\tqueue\t1\tsubmit\ta\tprefill\tgpu\t4\t3\t", "gpu\tqueue\t1\tsubmit\tb\tprefill\tgpu\t0\t\t", "\t5000\t5000\t"}) {
+		testing.expectf(t, strings.contains(rows, want), "no %q in:\n%s", want, rows)
+	}
+	summary, _ := run(t, {report, "summary", trace, "--json"})
+	// The 2000 ns of overlap go in equal parts to a and b: 4000 + 3000 = busy.
+	for want in ([]string {
+		`"busy_ms":0.007000,"idle_ms":0.000000,"submissions":1`,
+		`"name":"a","count":1,"sum_ms":0.005000,"attr_ms":0.004000`,
+		`"name":"b","count":1,"sum_ms":0.004000,"attr_ms":0.003000`,
+		`{"text":"untimed: copy","count":1}`,
+	}) {
+		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
+	}
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello"), "messages:\n%s", messages)
 }
