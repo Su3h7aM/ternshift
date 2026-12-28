@@ -171,7 +171,6 @@ ink_vk_ensure_pipeline :: proc(ctx: ^vk.Compute_Context, pipes: ^map[string]vk.C
 	}
 	pipeline := vk.create_compute_pipeline(ctx, name, bindings, u32(words*4)) or_return
 	key = strings.clone(name)
-	pipeline.profile_name = vk.intern_name(key)
 	pipes[key] = pipeline
 	return key, .None
 }

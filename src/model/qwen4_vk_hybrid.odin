@@ -4874,7 +4874,6 @@ qwen4_vk_hybrid_create_pipeline_spec_m :: proc(
 		executor.last_vk_error = pipeline_err
 		return .Vulkan
 	}
-	pipeline.profile_name = vk.intern_name(shader_name)
 	dst^ = pipeline
 	return .None
 }

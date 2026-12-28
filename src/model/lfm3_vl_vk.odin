@@ -216,7 +216,6 @@ vision_vk_load_pipeline :: proc(
 	if pipeline_err != .None {
 		return .Pipeline_Failed
 	}
-	pipeline.profile_name = vk.intern_name(name)
 	out^ = pipeline
 	return .None
 }

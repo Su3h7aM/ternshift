@@ -44,6 +44,8 @@ shader_path_for :: proc(directory, name: string) -> string {
 // Compiled SPIR-V as read from disk. `bytes` owns the allocation; `words` is a
 // view of the same memory, word aligned for vkCreateShaderModule.
 Shader_Bytecode :: struct {
+	// The name given to load_shader, from intern_name. The pipeline takes it.
+	name: string,
 	properties: Shader_Properties,
 	bytes: []u8,
 	words: []u32,
@@ -185,6 +187,7 @@ load_shader :: proc(
 	shader.full_subgroups = variant.full_subgroups
 	shader.required_subgroup = variant.required_subgroup
 	shader.specialized_x = variant.specialized_x
+	shader.name = intern_name(name)
 	return shader, .None
 }
 
@@ -293,6 +296,7 @@ interned_names_mutex: sync.Mutex
 // intern_name returns a copy of `name` that lives until the process ends.
 // Pipeline names outlive the buffers they are built in: the trace and the flight
 // recorder read them at submit time. The set is bounded by the shader names.
+@(private)
 intern_name :: proc(name: string) -> string {
 	sync.guard(&interned_names_mutex)
 	context.allocator = runtime.heap_allocator()
@@ -329,9 +333,7 @@ create_named_compute_pipeline :: proc(
 ) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
 	shader := load_shader(name, ctx = ctx, extra_features = extra_features) or_return
 	defer destroy_shader(&shader)
-	pipeline = create_loaded_compute_pipeline(ctx, shader, bindings_count, push_const_size, push_descriptors) or_return
-	pipeline.profile_name = intern_name(name)
-	return pipeline, .None
+	return create_loaded_compute_pipeline(ctx, shader, bindings_count, push_const_size, push_descriptors)
 }
 
 @(private)
@@ -412,6 +414,7 @@ create_loaded_compute_pipeline :: proc(
 		bindingCount = u32(bindings_count),
 		pBindings    = &bindings[0],
 	}
+	pipeline.profile_name = shader.name
 	pipeline.push_descriptors = push_descriptors && bindings_count > 0 &&
 		ctx.cmd_push_descriptor_set != nil && u32(bindings_count) <= ctx.caps.max_push_descriptors
 	if pipeline.push_descriptors {
