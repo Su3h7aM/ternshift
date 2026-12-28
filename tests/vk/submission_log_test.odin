@@ -102,6 +102,7 @@ fake_context :: proc() -> Compute_Context {
 		device = vulkan.Device(rawptr(uintptr(1))),
 		compute_timestamp_bits = 64, transfer_timestamp_bits = 64, timestamp_period_ns = 1,
 		caps = {timestamp_supported = true, host_query_reset = true},
+		submission_log = {timed = true},
 	}
 }
 

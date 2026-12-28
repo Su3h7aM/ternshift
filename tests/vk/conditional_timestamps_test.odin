@@ -171,11 +171,17 @@ test_recording_has_only_permitted_measurements :: proc(t: ^testing.T) {
 	buffer := Buffer{handle = 1, size = 64}
 	slot := Command_Resources{buffer = vulkan.CommandBuffer(rawptr(&buffer)), fence = 1}
 
-	// The second round is a new recording of the same buffer.
-	for _ in 0 ..< 2 {
+	// The second round is a new recording of the same buffer. The third does not time
+	// submissions, as in normal use: a normal build then writes no timestamp.
+	for timed in ([3]bool{true, true, false}) {
+		ctx.submission_log.timed = timed
+		if !timed {
+			submission_sample_release(&ctx, slot.buffer)
+		}
+		edge := timed && tracy.ENABLED ? "TT" : timed || tracy.ENABLED ? "T" : ""
 		command, err := cmd_begin_reuse(&ctx, &slot)
 		testing.expect_value(t, err, Vk_Error.None)
-		testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TT" : "T")
+		testing.expect_value(t, take_recorded(), edge)
 		cmd_dispatch(&command, 1)
 		testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TDT" : "D")
 		for skip in ([2]bool{true, false}) {
@@ -194,7 +200,7 @@ test_recording_has_only_permitted_measurements :: proc(t: ^testing.T) {
 			testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TDT" : "D")
 		}
 		testing.expect_value(t, cmd_end_reuse(&ctx, &command, &slot), Vk_Error.None)
-		testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TT" : "T")
+		testing.expect_value(t, take_recorded(), edge)
 	}
 }
 

@@ -389,8 +389,9 @@ when tracy.ENABLED {
 		slot.conditional = false
 		slot.recorded = true
 		name := slot.phase
-		if sample, found := submission_owner(ctx).submission_log.slots[buffer]; found && sample.label != "" {
-			name = sample.label
+		// submission_sample_begin comes immediately before this call.
+		if label := submission_owner(ctx).submission_log.label; label != "" {
+			name = label
 		}
 		trace_open(ctx, slot, trace_location(slot, name))
 	}

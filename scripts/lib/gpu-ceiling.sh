@@ -65,7 +65,7 @@ measure() { # NAME MODEL OPTIONS...
 	if [ ! -f "$model" ]; then echo "gpu-ceiling: $name: skipped, no $model"; return; fi
 	# The performance profile records the longest submissions. The line covers the model
 	# load, the warm-up and the timed runs, with the submissions of normal use.
-	if ! build/ternshift bench "$model" --device vk --profile performance --pp 4096 --tg 32 --reps 1 \
+	if ! TERNSHIFT_GPU_SUBMISSION_TIMES=1 build/ternshift bench "$model" --device vk --profile performance --pp 4096 --tg 32 --reps 1 \
 		"$@" >"$report" 2>&1; then
 		echo "gpu-ceiling: $name: bench failed" >&2
 		tail -5 "$report" >&2

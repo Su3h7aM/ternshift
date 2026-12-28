@@ -36,9 +36,15 @@ Submission_Batch :: struct {
 	members: int,
 }
 
-// Submission_Log is in the context that owns the queue. Every command buffer
-// records two timestamps, and the log keeps the longest GPU duration.
+// Submission_Log is in the context that owns the queue. When `timed` is set,
+// every command buffer records two timestamps, and the log keeps the longest GPU
+// duration. Set it before the first recording. It is off in normal use: the
+// timestamps made Qwen4 decode, with about 80 submissions for each token, 14%
+// slower on an RX 580.
 Submission_Log :: struct {
+	timed:       bool,
+	// Label of the last recording that began.
+	label:       string,
 	slots:       map[vulkan.CommandBuffer]Submission_Slot,
 	spare:       [dynamic]Timestamp_Queries,
 	batches:     u64,
@@ -72,16 +78,17 @@ submission_sample_begin :: proc(
 	label := "",
 	transfer := false,
 ) {
-	valid_bits := transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits
-	if submission_status(ctx) != .None {
+	log := &submission_owner(ctx).submission_log
+	log.label = label
+	if !log.timed || submission_status(ctx) != .None {
 		return
 	}
+	valid_bits := transfer ? ctx.transfer_timestamp_bits : ctx.compute_timestamp_bits
 	// A transfer-only queue cannot record `CmdResetQueryPool`.
 	if valid_bits == 0 || (transfer ? !host_query_reset_enabled(ctx) : !ctx.caps.timestamp_supported) {
 		submission_sample_release(ctx, buffer)
 		return
 	}
-	log := &submission_owner(ctx).submission_log
 	slot, found := &log.slots[buffer]
 	if found {
 		submission_slot_settle(ctx, log, slot)
@@ -146,6 +153,7 @@ submission_sample_release :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandB
 }
 
 // submission_report returns the longest submission since the context was made.
+// Without `timed`, all submissions are unsampled.
 // Wait for the queues first: a submission that still runs counts as unsampled.
 submission_report :: proc(ctx: ^Compute_Context) -> Submission_Report {
 	log := &submission_owner(ctx).submission_log

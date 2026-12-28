@@ -11,7 +11,8 @@
 // shader_cache.odin links Bento modules on first use and caches SPIR-V by
 // target and a digest of the compiler, module bytes and link options.
 //
-// submission_log.odin times every submission in every build and keeps the longest.
+// submission_log.odin times every submission and keeps the longest, in every build
+// with TERNSHIFT_GPU_SUBMISSION_TIMES=1.
 // gpu_trace.odin has the hooks for a GPU profiler and gpu_zone for raw transfer
 // commands. gpu_trace_tracy.odin gives the zones to Tracy in a build with it.
 // work_budget.odin defines profile deadlines and adapts prefill batch sizes

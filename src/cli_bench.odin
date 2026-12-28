@@ -491,12 +491,13 @@ command_bench :: proc(args: []string) {
 	)
 }
 
-// bench_report_submissions prints the longest GPU submission since the model load.
+// bench_report_submissions prints the longest GPU submission since the model load,
+// with TERNSHIFT_GPU_SUBMISSION_TIMES=1.
 // scripts/lib/gpu-ceiling.sh reads this line: keep its format.
 @(private)
 bench_report_submissions :: proc(session: ^Session) {
 	ctx := session_vk_context(session)
-	if ctx == nil {
+	if ctx == nil || !ctx.submission_log.timed {
 		return
 	}
 	if err := vk.wait_queued_work(ctx, "submission report", true); err != .None {

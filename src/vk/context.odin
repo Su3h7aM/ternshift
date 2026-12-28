@@ -272,6 +272,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	ctx.on_submit_timeout = options.on_submit_timeout
 	trace_env, trace_ok := os.lookup_env("TERNSHIFT_GPU_TRACE", context.temp_allocator)
 	ctx.gpu_trace = ODIN_DEBUG || (trace_ok && trace_env == "1")
+	times_env, times_ok := os.lookup_env("TERNSHIFT_GPU_SUBMISSION_TIMES", context.temp_allocator)
+	ctx.submission_log.timed = ODIN_TEST || times_ok && times_env == "1"
 	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
 	ctx.gpu_sync_submits = sync_ok && sync_env == "1"
 	sync_prefill_env, sync_prefill_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_PREFILL", context.temp_allocator)
