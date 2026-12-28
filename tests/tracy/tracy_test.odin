@@ -193,6 +193,8 @@ main :: proc() {
 		tracy.message("gpu.buffer lane=compute seq=0 batch=1 parent=1 zones=2 untimed=0 missing=0")
 		tracy.message("gpu.buffer lane=compute seq=1 batch=1 parent=1 zones=1 untimed=1 missing=1")
 		tracy.message("gpu.buffer lane=transfer seq=0 batch=1 parent=1 zones=1 untimed=0 missing=0")
+		tracy.message("gpu.pipeline name=a vgprs=64 sgprs=32 spilled_vgprs=0 spilled_sgprs=0 code_bytes=1234")
+		tracy.message("gpu.pipeline name=b vgprs=32 sgprs=16 spilled_vgprs=4 spilled_sgprs=0 code_bytes=567")
 		// Two dispatches of one submission that overlap on the GPU.
 		@(static) submit := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
 		@(static) a := tracy.Source_Location{"a", "prefill", "gpu groups=4x1x1 rows=2 cols=3 batch=1 bytes=10000", 4, 0}
@@ -418,6 +420,17 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	room, _ := run(t, {report, "summary", trace, "--by", "shape", "--peak", "4", "--sort", "headroom"})
 	testing.expectf(t, strings.contains(room, "bytes=10000\t0.005\t2.000\t50.0\tn/a\tn/a\t"), "headroom:\n%s", room)
 	testing.expect(t, strings.count(shapes, "\n") <= 60)
+	shaders, _ := run(t, {report, "shaders", trace})
+	for want in ([]string {
+		"gpu_ms\tcount\tspill\tname\tcode_bytes\tsgprs\tspilled_sgprs\tspilled_vgprs\tvgprs\n",
+		"\t1\tno\ta\t1234\t32\t0\t0\t64\n",
+		"\t3\tyes\tb\t567\t16\t0\t4\t32\n",
+	}) {
+		testing.expectf(t, strings.contains(shaders, want), "no %q in:\n%s", want, shaders)
+	}
+	shaderJson, _ := run(t, {report, "shaders", trace, "--top", "1", "--json"})
+	testing.expectf(t, strings.contains(shaderJson, `"pipelines":[{"name":"b","gpu_ms":0.012000,"count":3,"spill":true,`) &&
+		!strings.contains(shaderJson, `"name":"a"`), "shaders JSON:\n%s", shaderJson)
 	tokens, _ := run(t, {report, "tokens", trace, "--name", "test.window"})
 	testing.expectf(t, strings.contains(tokens, "\tsum(missed)") && strings.count(tokens, "\t3\t0\t0\t0\t0\n") == 2, "tokens:\n%s", tokens)
 	plots, _ := run(t, {report, "plots", trace, "--name", "missed"})

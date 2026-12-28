@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@ const char* const usage =
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
+    "       tracy-report shaders FILE [--top N] [--json]\n"
     "       tracy-report diff BEFORE AFTER [--within NAME] [--top N] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n"
     "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n"
@@ -485,6 +487,134 @@ void PrintGpuStateJson( const std::map<std::string, GpuStat>& state )
         printf( "%s:{\"min\":%.3f,\"mean\":%.3f,\"max\":%.3f}", Json( name ).c_str(), at->second.min, at->second.Mean(), at->second.max );
     }
     putchar( '}' );
+}
+
+struct PipelineStat
+{
+    std::string key, value;
+};
+
+struct PipelineRecord
+{
+    std::string name;
+    std::vector<PipelineStat> stats;
+};
+
+std::vector<PipelineRecord> ReadPipelines( tracy::Worker& worker )
+{
+    std::vector<PipelineRecord> r;
+    for( auto& m : worker.GetMessages() )
+    {
+        const std::string text = Clean( worker.GetString( m->ref ) );
+        if( text.compare( 0, 12, "gpu.pipeline" ) != 0 || ( text.size() > 12 && text[12] != ' ' ) ) continue;
+        PipelineRecord p;
+        bool named = false;
+        size_t pos = 12;
+        while( pos < text.size() )
+        {
+            while( pos < text.size() && text[pos] == ' ' ) pos++;
+            if( pos >= text.size() ) break;
+            size_t end = text.find( ' ', pos );
+            if( end == std::string::npos ) end = text.size();
+            const auto token = text.substr( pos, end - pos );
+            const auto eq = token.find( '=' );
+            if( eq != std::string::npos && eq > 0 )
+            {
+                auto key = token.substr( 0, eq ), value = token.substr( eq + 1 );
+                if( key == "name" )
+                {
+                    p.name = value;
+                    named = true;
+                }
+                else p.stats.push_back( { std::move( key ), std::move( value ) } );
+            }
+            pos = end;
+        }
+        if( named ) r.push_back( std::move( p ) );
+    }
+    return r;
+}
+
+bool Spills( const PipelineRecord& p )
+{
+    for( auto& s : p.stats )
+    {
+        if( s.key.find( "spill" ) == std::string::npos ) continue;
+        char* end = nullptr;
+        const double value = strtod( s.value.c_str(), &end );
+        if( end != s.value.c_str() && value > 0 ) return true;
+    }
+    return false;
+}
+
+void Shaders( Reader& r, const Options& o )
+{
+    const auto pipelines = ReadPipelines( r.worker );
+    std::map<std::string, std::pair<int64_t, size_t>> times;
+    r.Walk( [&]( const Zone& z ) {
+        if( !z.gpu || z.depth == 0 || !z.leaf || z.pieces.empty() || Skipped( z ) ) return;
+        auto& t = times[z.name];
+        t.first += z.duration;
+        t.second++;
+    } );
+    struct Row
+    {
+        std::string name;
+        int64_t ns;
+        size_t calls;
+        const PipelineRecord* record;
+    };
+    std::vector<Row> rows;
+    for( auto& p : pipelines )
+    {
+        auto at = times.find( p.name );
+        rows.push_back( { p.name, at == times.end() ? 0 : at->second.first, at == times.end() ? 0 : at->second.second, &p } );
+    }
+    std::stable_sort( rows.begin(), rows.end(), []( const Row& a, const Row& b ) { return a.ns > b.ns; } );
+    if( o.top && rows.size() > o.top ) rows.resize( o.top );
+    if( o.json )
+    {
+        printf( "{\"pipelines\":[" );
+        for( size_t i = 0; i < rows.size(); i++ )
+        {
+            auto& row = rows[i];
+            printf( "%s{\"name\":%s,\"gpu_ms\":%.6f,\"count\":%zu,\"spill\":%s,\"stats\":{", i ? "," : "", Json( row.name ).c_str(), Ms( row.ns ), row.calls,
+                row.record && Spills( *row.record ) ? "true" : "false" );
+            if( row.record ) for( size_t j = 0; j < row.record->stats.size(); j++ )
+            {
+                auto& s = row.record->stats[j];
+                char* end = nullptr;
+                const double value = strtod( s.value.c_str(), &end );
+                const bool number = !s.value.empty() && end == s.value.c_str() + s.value.size() && std::isfinite( value );
+                printf( "%s%s:", j ? "," : "", Json( s.key ).c_str() );
+                if( number ) printf( "%s", s.value.c_str() );
+                else printf( "%s", Json( s.value ).c_str() );
+            }
+            printf( "}}" );
+        }
+        printf( "]}\n" );
+        return;
+    }
+    std::set<std::string> keySet;
+    for( auto& row : rows ) if( row.record ) for( auto& s : row.record->stats ) keySet.insert( s.key );
+    printf( "gpu_ms\tcount\tspill\tname" );
+    for( auto& key : keySet ) printf( "\t%s", key.c_str() );
+    putchar( '\n' );
+    for( auto& row : rows )
+    {
+        printf( "%.3f\t%zu\t%s\t%s", Ms( row.ns ), row.calls, row.record && Spills( *row.record ) ? "yes" : "no", row.name.c_str() );
+        for( auto& key : keySet )
+        {
+            const char* value = "-";
+            if( row.record ) for( auto& s : row.record->stats ) if( s.key == key )
+            {
+                value = s.value.c_str();
+                break;
+            }
+            printf( "\t%s", value );
+        }
+        putchar( '\n' );
+    }
 }
 
 // Why the trace does not hold the whole run. openZones comes from the last Walk.
@@ -2994,7 +3124,8 @@ int main( int argc, char** argv )
     const bool summary = command == "summary";
     const bool diff = command == "diff";
     const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
-    const bool report = memory || spec || requests || command == "experts" || command == "pool" || command == "transfers";
+    const bool shaders = command == "shaders";
+    const bool report = memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !diff && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -3018,8 +3149,8 @@ int main( int argc, char** argv )
         else if( v && summary && a == "--peak" && atof( v ) > 0 ) o.peak = atof( v );
         else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
         else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
-        else if( v && *v && a == "--within" && !memory && !requests && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && ( summary || memory || diff ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && *v && a == "--within" && !memory && !requests && !shaders && ( summary || o.within.empty() ) ) o.within.push_back( v );
+        else if( v && ( summary || memory || diff || shaders ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -3045,7 +3176,7 @@ int main( int argc, char** argv )
             fprintf( stderr, "tracy-report: cannot open %s\n", argv[2] );
             return 1;
         }
-        const bool plots = command == "plots" || command == "tokens" || report || summary;
+        const bool plots = command == "plots" || command == "tokens" || ( report && !shaders ) || summary;
         const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) | ( memory ? tracy::EventType::Memory : 0 ) );
         auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };
@@ -3059,6 +3190,7 @@ int main( int argc, char** argv )
                 if( !summary ) fprintf( stderr, "within %s: %zu windows, %.3f ms\n", within.c_str(), reader.windows.size(), Ms( Total( reader.windows ) ) );
             }
             if( summary ) Summary( reader, argv[2], within, o );
+            else if( shaders ) Shaders( reader, o );
             else if( spec ) Spec( reader, argv[2], within, o );
             else if( requests ) Requests( reader, o );
             else if( command == "zones" ) Zones( reader, o );

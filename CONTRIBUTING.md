@@ -44,6 +44,7 @@ mise run trace --report FILE.tracy transfers               # bytes, rate and tim
 mise run trace --report FILE.tracy spec --within bench.decode      # is speculative decoding a gain, and why
 mise run trace --report FILE.tracy requests                # one row for each serve request, with p50 and p95
 mise run trace --report BEFORE.tracy diff AFTER.tracy      # totals, kernels, CPU zones, memory and transfers
+mise run trace --report FILE.tracy shaders [--top N] [--json]     # GPU time and driver statistics for each pipeline
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
@@ -66,6 +67,8 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `experts` has no counts for the experts of the Qwen4 drafter.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - `diff` compares two traces and marks `noise` when the mean time for each call changes by less than 3%, or by less than 3 standard errors.
+- `shaders` gives one row for each compute pipeline: GPU time from the GPU zones of the same name, call count, the driver statistics, sorted by GPU time, and a `spill` mark when a spill statistic is not zero. A capture records one `gpu.pipeline` message for each pipeline when the device has `VK_KHR_pipeline_executable_properties`; the keys come from the driver statistic names.
+- `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR` must not change the compiled machine code, but the Vulkan specification permits it to disable pipeline caching or change pipeline creation time. RADV adds `keep_statistic_info` to the shader cache key, so a Tracy build does not share pipeline cache entries with a normal build. Only Tracy builds set this flag; a normal build is unchanged.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
 
 ## Adding a test model

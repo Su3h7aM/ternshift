@@ -499,6 +499,11 @@ create_loaded_compute_pipeline :: proc(
 		layout             = pipeline.layout,
 		basePipelineIndex  = -1,
 	}
+	when tracy.ENABLED {
+		if ctx.trace.pipeline_executable_info {
+			compute_info.flags = {.CAPTURE_STATISTICS_KHR}
+		}
+	}
 	result = vulkan.CreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &compute_info, nil, &pipeline.pipeline)
 	ctx.last_result = result
 	if result != .SUCCESS {
@@ -506,6 +511,7 @@ create_loaded_compute_pipeline :: proc(
 		vulkan.DestroyDescriptorSetLayout(ctx.device, pipeline.descriptor_set_layout, nil)
 		return {}, .Pipeline_Create_Failed
 	}
+	gpu_trace_pipeline(ctx, pipeline.pipeline, pipeline.profile_name)
 	ctx.pipelines_created += 1
 
 	pipeline.bindings = bindings_count

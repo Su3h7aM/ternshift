@@ -12,6 +12,12 @@ when !tracy.ENABLED {
 	Gpu_Trace :: struct {}
 }
 
+when tracy.ENABLED {
+	Pipeline_Executable_Features :: vulkan.PhysicalDevicePipelineExecutablePropertiesFeaturesKHR
+} else {
+	Pipeline_Executable_Features :: struct {}
+}
+
 // gpu_trace_begin starts the recording of `buffer`, immediately after
 // `BeginCommandBuffer`. An earlier recording of the buffer is no longer valid.
 @(disabled = !tracy.ENABLED)
@@ -95,6 +101,14 @@ gpu_trace_zone_begin :: proc(command: ^Command, groups: [3]u32 = {}) {
 gpu_trace_zone_end :: proc(command: ^Command) {
 	when tracy.ENABLED {
 		trace_dispatch_end(command)
+	}
+}
+
+// gpu_trace_pipeline records the executable statistics of a compute pipeline.
+@(private, disabled = !tracy.ENABLED)
+gpu_trace_pipeline :: proc(ctx: ^Compute_Context, pipeline: vulkan.Pipeline, name: string) {
+	when tracy.ENABLED {
+		trace_pipeline(ctx, pipeline, name)
 	}
 }
 

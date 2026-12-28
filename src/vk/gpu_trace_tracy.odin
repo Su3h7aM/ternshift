@@ -49,6 +49,7 @@ when tracy.ENABLED {
 		// Submissions and dispatches while a capture is connected, timed dispatches
 		// in the trace, and zones that a missing timestamp removed.
 		submissions, dispatches, timed, incomplete: u64,
+		pipeline_executable_info: bool,
 	}
 
 	// Why a lane or a buffer has no zones.
@@ -275,6 +276,118 @@ when tracy.ENABLED {
 				lane.name = number == 1 ? strings.clone(name) : fmt.aprintf("%s%d", name, number)
 			}
 		}
+	}
+
+	@(private = "file")
+	pipeline_stat_key :: proc(name: string, buffer: []u8) -> string {
+		length := 0
+		index := 0
+		for index < len(name) {
+			for index < len(name) && !pipeline_stat_alnum(name[index]) {
+				index += 1
+			}
+			if index >= len(name) {
+				break
+			}
+			word: [64]u8
+			word_length := 0
+			for index < len(name) && pipeline_stat_alnum(name[index]) {
+				c := name[index]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				if word_length < len(word) {
+					word[word_length] = c
+					word_length += 1
+				}
+				index += 1
+			}
+			value := word[:word_length]
+			if string(value) == "size" {
+				copy(word[:], "bytes")
+				value = word[:len("bytes")]
+			}
+			if length > 0 && length < len(buffer) {
+				buffer[length] = '_'
+				length += 1
+			}
+			room := len(buffer) - length
+			if len(value) > room {
+				value = value[:max(room, 0)]
+			}
+			copy(buffer[length:], value)
+			length += len(value)
+		}
+		return string(buffer[:length])
+	}
+
+	@(private = "file")
+	pipeline_stat_alnum :: proc(c: u8) -> bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+
+	@(private)
+	trace_pipeline :: proc(ctx: ^Compute_Context, pipeline: vulkan.Pipeline, name: string) {
+		if !ctx.trace.pipeline_executable_info || !tracy.connected() ||
+		   vulkan.GetPipelineExecutablePropertiesKHR == nil || vulkan.GetPipelineExecutableStatisticsKHR == nil {
+			return
+		}
+		pipeline_info := vulkan.PipelineInfoKHR {
+			sType    = .PIPELINE_INFO_KHR,
+			pipeline = pipeline,
+		}
+		count: u32
+		if vulkan.GetPipelineExecutablePropertiesKHR(ctx.device, &pipeline_info, &count, nil) != .SUCCESS || count == 0 {
+			return
+		}
+		allocator := runtime.heap_allocator()
+		properties := make([]vulkan.PipelineExecutablePropertiesKHR, int(count), allocator)
+		defer delete(properties, allocator)
+		for &property in properties {
+			property.sType = .PIPELINE_EXECUTABLE_PROPERTIES_KHR
+		}
+		if vulkan.GetPipelineExecutablePropertiesKHR(ctx.device, &pipeline_info, &count, raw_data(properties)) != .SUCCESS {
+			return
+		}
+		text: [4096]u8
+		builder := strings.builder_from_bytes(text[:])
+		fmt.sbprintf(&builder, "gpu.pipeline name=%s", name != "" ? name : "unnamed")
+		for index in 0 ..< int(count) {
+			executable := vulkan.PipelineExecutableInfoKHR {
+				sType           = .PIPELINE_EXECUTABLE_INFO_KHR,
+				pipeline        = pipeline,
+				executableIndex = u32(index),
+			}
+			stat_count: u32
+			if vulkan.GetPipelineExecutableStatisticsKHR(ctx.device, &executable, &stat_count, nil) != .SUCCESS || stat_count == 0 {
+				continue
+			}
+			stats := make([]vulkan.PipelineExecutableStatisticKHR, int(stat_count), allocator)
+			for &stat in stats {
+				stat.sType = .PIPELINE_EXECUTABLE_STATISTIC_KHR
+			}
+			if vulkan.GetPipelineExecutableStatisticsKHR(ctx.device, &executable, &stat_count, raw_data(stats)) == .SUCCESS {
+				for &stat in stats[:int(stat_count)] {
+					key_buffer: [128]u8
+					key := pipeline_stat_key(fixed_string(stat.name[:]), key_buffer[:])
+					if key == "" {
+						continue
+					}
+					switch stat.format {
+					case .BOOL32:
+						fmt.sbprintf(&builder, " %s=%d", key, int(stat.value.b32 != false))
+					case .INT64:
+						fmt.sbprintf(&builder, " %s=%d", key, stat.value.i64)
+					case .UINT64:
+						fmt.sbprintf(&builder, " %s=%d", key, stat.value.u64)
+					case .FLOAT64:
+						fmt.sbprintf(&builder, " %s=%.6g", key, stat.value.f64)
+					}
+				}
+			}
+			delete(stats, allocator)
+		}
+		tracy.message(strings.to_string(builder))
 	}
 
 	// One message for each reason, lane and capture.

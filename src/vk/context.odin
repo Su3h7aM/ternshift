@@ -912,6 +912,19 @@ query_caps :: proc(ctx: ^Compute_Context, choice: Device_Choice) {
 		vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME,
 	)
 	ctx.caps.conditional_rendering = has_conditional_rendering && bool(conditional_features.conditionalRendering)
+	when tracy.ENABLED {
+		if device_extension_supported(physical, vulkan.KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) {
+			executable := vulkan.PhysicalDevicePipelineExecutablePropertiesFeaturesKHR {
+				sType = .PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+			}
+			query := vulkan.PhysicalDeviceFeatures2 {
+				sType = .PHYSICAL_DEVICE_FEATURES_2,
+				pNext = &executable,
+			}
+			vulkan.GetPhysicalDeviceFeatures2(physical, &query)
+			ctx.trace.pipeline_executable_info = bool(executable.pipelineExecutableInfo)
+		}
+	}
 }
 
 @(private)
@@ -1000,11 +1013,17 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	core_13 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_3
 	core_14 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_4
 
-	extension_names: [10]cstring
+	extension_names: [11]cstring
 	extension_count := 0
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
 		extension_count += 1
+	}
+	when tracy.ENABLED {
+		if ctx.trace.pipeline_executable_info {
+			extension_names[extension_count] = vulkan.KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME
+			extension_count += 1
+		}
 	}
 	calibrated_extension: cstring
 	switch {
@@ -1035,6 +1054,17 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	}
 	features_11.pNext = features.pNext
 	features.pNext = &features_11
+	executable_features: Pipeline_Executable_Features
+	when tracy.ENABLED {
+		if ctx.trace.pipeline_executable_info {
+			executable_features.sType = .PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR
+			executable_features.pipelineExecutableInfo = true
+			executable_features.pNext = features_11.pNext
+			features_11.pNext = &executable_features
+		}
+	} else {
+		_ = executable_features
+	}
 
 	subgroup_control := vulkan.PhysicalDeviceSubgroupSizeControlFeatures {
 		sType                = .PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
