@@ -22,6 +22,11 @@ work :: proc() {
 	}
 }
 
+pool_worker :: proc() {
+	tracy.thread_name("pool.worker.1")
+	tracy.zone("pool.job")
+}
+
 submit_location := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
 cut := tracy.Source_Location{"cut", "main", "main.odin", 1, 0}
 
@@ -107,6 +112,22 @@ main :: proc() {
 				tracy.plot("missed", 2)
 				time.sleep(time.Millisecond)
 			}
+		}
+		{
+			// One dispatch of a pool, then two decode tokens.
+			tracy.zone("pool.dispatch")
+			{
+				tracy.zone("pool.job")
+			}
+			worker := thread.create_and_start(pool_worker)
+			thread.destroy(worker)
+			tracy.zone("pool.join")
+		}
+		for misses in ([]f64{1, 3}) {
+			tracy.zone("qwen4.vk_token")
+			tracy.plot("moe.tokens", 1)
+			tracy.plot("moe.hits", 4 - misses)
+			tracy.plot("moe.misses", misses)
 		}
 		tracy.message("untimed: copy")
 		tracy.exit(0)
@@ -220,9 +241,15 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(shapes, "\ta\tgroups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t2.000\n"), "shapes:\n%s", shapes)
 	testing.expect(t, strings.count(shapes, "\n") <= 60)
 	tokens, _ := run(t, {report, "tokens", trace, "--name", "test.window"})
-	testing.expectf(t, strings.contains(tokens, "\tsum(missed)") && strings.count(tokens, "\t3\t0\n") == 2, "tokens:\n%s", tokens)
+	testing.expectf(t, strings.contains(tokens, "\tsum(missed)") && strings.count(tokens, "\t3\t0\t0\t0\t0\n") == 2, "tokens:\n%s", tokens)
 	plots, _ := run(t, {report, "plots", trace, "--name", "missed"})
 	testing.expect_value(t, strings.count(plots, "missed\t"), 4)
+	experts, _ := run(t, {report, "experts", trace, "--json"})
+	for want in ([]string{`"phase":"decode","samples":2,"tokens":2,"hit_rate":0.500000`, `"moe.misses":{"total":4,"mean_per_token":2.000000,"p95_per_token":3.000000}`, `"low_misses":1.000000`, `"high_misses":3.000000`}) {
+		testing.expectf(t, strings.contains(experts, want), "no %q in:\n%s", want, experts)
+	}
+	pool, _ := run(t, {report, "pool", trace, "--json"})
+	testing.expectf(t, strings.contains(pool, `"jobs_with_no_dispatch":0`) && strings.contains(pool, `"phase":"other","dispatches":1,"single_job":0`), "pool:\n%s", pool)
 	short, _ := run(t, {report, "summary", cut})
 	testing.expectf(t, strings.has_prefix(short, "INCOMPLETE: no trace.end") && strings.contains(short, "1 open zones"), "cut run:\n%s", short)
 	// The outer zone gives one row for each window, with one id.

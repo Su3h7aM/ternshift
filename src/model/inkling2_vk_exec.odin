@@ -524,6 +524,7 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 @(private)
 ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false, images: []f32 = nil) -> vk.Vk_Error {
 	tracy.zone("inkling2.step", u64(engine.host.position))
+	defer ink_vk_trace_experts(engine, len(tokens), len(tokens) > 1 && last_only)
 	// Every token-sized buffer, the expert tile table and the indirect
 	// dispatch counts the GPU writes are sized for one prefill chunk.
 	if len(tokens) < 1 || len(tokens) > INKLING2_VK_PREFILL_CHUNK {

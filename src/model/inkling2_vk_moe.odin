@@ -1,6 +1,7 @@
 package model
 
 import "core:slice"
+import "../tracy"
 import "../vk"
 
 @(private)
@@ -358,6 +359,12 @@ ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int, update_heat
 			ink_vk_stage(engine, physical, id, victim*cache.stride, cache.buffer) or_return
 			if owner := cache.owners[victim]; owner != 0 {
 				mirror[owner-1] = -1
+				when tracy.ENABLED {
+					engine.expert_evictions += 1
+				}
+			}
+			when tracy.ENABLED {
+				engine.expert_fills += 1
 			}
 			cache.owners[victim] = id+1
 			mirror[id] = i32(victim)

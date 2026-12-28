@@ -6555,6 +6555,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	tracy.zone("qwen4.vk_chunk", u64(start_pos))
+	defer qwen4_trace_experts(executor, len(tokens), mode == .Prefill)
 	cfg := &weights.cfg
 	tokens_count := len(tokens)
 	batch := executor.batch

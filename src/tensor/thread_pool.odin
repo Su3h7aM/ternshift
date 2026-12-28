@@ -222,6 +222,9 @@ parallel_for :: proc(
 	// cases correct without a deadlock.
 	if !sync.mutex_try_lock(&pool.dispatch) {
 		{
+			when tracy.ENABLED {
+				sync.atomic_add_explicit(&pool_inline_fallbacks, 1, .Relaxed)
+			}
 			tracy.zone("pool.job")
 			body(0, total_items, 0, user_data)
 		}

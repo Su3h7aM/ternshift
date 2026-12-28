@@ -1025,6 +1025,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	host_reclaimed_bytes: u64,
 	vram_accounted_bytes: u64,
 	counters:          Qwen4_Vk_Hybrid_Counters,
+	expert_trace:      Expert_Trace,
 	// verify_route re-runs the router on the CPU for every MoE block and counts
 	// top-k disagreements. It is off by default and exists so a parity run can
 	// prove the device routing agrees with the CPU before it reports
@@ -3122,6 +3123,9 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	argmax_out: ^i32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	tracy.zone("qwen4.vk_token", u64(pos))
+	defer if executor != nil {
+		qwen4_trace_experts(executor, 1, executor.residency_phase != .Decode)
+	}
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -3447,6 +3451,9 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	tracy.zone("qwen4.vk_token", u64(pos))
+	defer if executor != nil {
+		qwen4_trace_experts(executor, 1, executor.residency_phase != .Decode)
+	}
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument

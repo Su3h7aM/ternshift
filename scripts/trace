@@ -11,6 +11,7 @@ usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
        mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer|shape] [--json]]
        mise run trace --report FILE.tracy zones|plots [--name TEXT] [--from NS] [--to NS]
        mise run trace --report FILE.tracy tokens [--name ZONE]
+       mise run trace --report FILE.tracy experts|pool [--within ZONE] [--json]
 The first form builds build/ternshift-tracy when its sources changed, runs it under tracy-capture,
 saves the trace and prints the summary on stderr. It exits with the code of ternshift.
 TRACE_MEMORY_PERCENT (default 25) limits the memory of the capture, in percent of the RAM.
@@ -34,7 +35,7 @@ while (($#)); do
 		if [ "$1" = --report ]; then file=${2:?--report needs a file}; shift 2; else file=${1#*=}; shift; fi
 		if [ "${1:-}" = -- ]; then shift; fi
 		command=summary
-		case "${1:-}" in summary | zones | plots | tokens) command=$1; shift ;; esac
+		case "${1:-}" in summary | zones | plots | tokens | experts | pool) command=$1; shift ;; esac
 		"$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
 		exec "$root/build/tracy/bin/tracy-report" "$command" "$file" "$@"
 		;;

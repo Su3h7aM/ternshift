@@ -18,6 +18,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Tracy captures show CPU zones for important host work, thread names and expert I/O.
 - Tracy captures show the host stages of the Qwen4 GPU and hybrid path and plot CPU expert misses and streamed bytes. Dense prefill submissions have the phase `prefill-dense`, not `split`.
 - Tracy captures show the host stages of the LFM3, DFlash2 and Inkling 2 GPU paths and of the vision and audio encoders. LFM3 prefill submissions have the phase `prefill-dense`, not `split`.
+- `mise run trace --report` has the commands `experts` (expert cache and prefetch) and `pool` (imbalance, wake delay and join time of the thread pool).
 
 ### Changed
 

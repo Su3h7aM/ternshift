@@ -67,6 +67,9 @@ Inkling2_Vk_Engine :: struct {
 	router, ids, probs, meta, plans, gate_up, activated, down: ^vk.Buffer,
 	residency, wave, indirect, ready, routes, bucket, tiles, sorted, row_ids: ^vk.Buffer,
 	resident_hits, total_routes: u64,
+	// Slab fills and evictions of the expert cache. Only a Tracy build counts them.
+	expert_fills, expert_evictions: u64,
+	expert_trace: Expert_Trace,
 	logits, readback, partials, captures, single: ^vk.Buffer,
 	tap_visits: [4]int,
 	dflash: DFlash_Vk_Engine,

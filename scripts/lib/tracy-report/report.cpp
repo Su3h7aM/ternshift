@@ -25,6 +25,8 @@ const char* const usage =
     "usage: tracy-report zones FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
     "       tracy-report plots FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
     "       tracy-report tokens FILE [--name ZONE] [--within NAME]    (ZONE: qwen4.vk_token)\n"
+    "       tracy-report experts FILE [--within NAME] [--json]\n"
+    "       tracy-report pool FILE [--within NAME] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
 
 struct Options
@@ -454,6 +456,280 @@ void Tokens( Reader& r, const Options& o )
         putchar( '\n' );
     }
     if( tokens.empty() ) fprintf( stderr, "tracy-report: no CPU zone %s\n", name.c_str() );
+    Warn( r.worker, r.openZones );
+}
+
+// One sample of the expert plots: the rows that one call of the engine ran.
+struct Sample
+{
+    int64_t time;
+    bool prefill;
+    double rows;
+    std::map<std::string, double> values;
+    int64_t start = 0, end = 0; // of the token zone, end 0: none
+};
+
+// The samples in time order, each with its token zone. Calls f for each CPU zone.
+template<class F>
+std::vector<Sample> Samples( Reader& r, F&& f )
+{
+    std::vector<Sample> samples;
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name == "moe.tokens" || name == "moe.prefill_tokens" ) samples.push_back( { time, name == "moe.prefill_tokens", value, {} } );
+    } );
+    std::stable_sort( samples.begin(), samples.end(), []( auto& a, auto& b ) { return a.time < b.time; } );
+    // The other plots of a sample follow its first one.
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name == "moe.tokens" || name == "moe.prefill_tokens" ) return;
+        if( name.rfind( "moe.", 0 ) && name.rfind( "prefetch.", 0 ) && name != "pool.inline_fallbacks" ) return;
+        auto at = std::upper_bound( samples.begin(), samples.end(), time, []( int64_t t, const Sample& s ) { return t < s.time; } );
+        if( at != samples.begin() ) ( at - 1 )->values[name] += value;
+    } );
+    std::vector<std::pair<int64_t, int64_t>> tokens;
+    // All zones: --within selects the samples, and must not clip a token.
+    const Intervals windows = std::move( r.windows );
+    r.windows.clear();
+    r.Walk( [&]( const Zone& z ) {
+        if( z.gpu ) return;
+        if( z.name == "qwen4.vk_token" || z.name == "qwen4.vk_chunk" || z.name == "inkling2.step" ) tokens.emplace_back( z.rawStart, z.rawEnd );
+        f( z );
+    } );
+    r.windows = windows;
+    std::sort( tokens.begin(), tokens.end() );
+    for( auto& s : samples )
+    {
+        auto at = std::upper_bound( tokens.begin(), tokens.end(), std::make_pair( s.time, INT64_MAX ) );
+        if( at == tokens.begin() || ( at - 1 )->second < s.time ) continue;
+        s.start = ( at - 1 )->first;
+        s.end = ( at - 1 )->second;
+    }
+    return samples;
+}
+
+bool Selected( const Reader& r, const Options& o, int64_t time )
+{
+    return InRange( o, time, time ) && !Clip( r.windows, time, time ).empty();
+}
+
+struct Spread
+{
+    std::vector<double> v;
+    double total = 0;
+
+    void Add( double x )
+    {
+        v.push_back( x );
+        total += x;
+    }
+    double Mean() const { return v.empty() ? 0 : total / v.size(); }
+    double P95()
+    {
+        if( v.empty() ) return 0;
+        std::sort( v.begin(), v.end() );
+        const size_t rank = ( v.size() * 95 + 99 ) / 100;
+        return v[rank ? rank - 1 : 0];
+    }
+};
+
+void Experts( Reader& r, const Options& o )
+{
+    auto samples = Samples( r, []( const Zone& ) {} );
+    if( o.json ) printf( "{\"phases\":[" );
+    size_t phases = 0;
+    for( const bool prefill : { true, false } )
+    {
+        std::map<std::string, double> totals, rows;  // of each metric, and the rows that have it
+        std::map<std::string, Spread> perToken;
+        size_t count = 0;
+        double tokens = 0;
+        std::vector<std::pair<double, double>> timed; // misses and ms for each token
+        for( auto& s : samples )
+        {
+            if( s.prefill != prefill || s.rows <= 0 || !Selected( r, o, s.time ) ) continue;
+            count++;
+            tokens += s.rows;
+            for( auto& [name, value] : s.values )
+            {
+                totals[name] += value;
+                rows[name] += s.rows;
+                perToken[name].Add( value / s.rows );
+            }
+            const auto misses = s.values.find( "moe.misses" );
+            if( misses != s.values.end() && s.end > s.start ) timed.emplace_back( misses->second / s.rows, Ms( s.end - s.start ) / s.rows );
+        }
+        if( !count ) continue;
+        const char* phase = prefill ? "prefill" : "decode";
+        const double hits = totals["moe.hits"], misses = totals["moe.misses"];
+        const double ready = totals["prefetch.ready_hits"], late = totals["prefetch.late"], wrong = totals["prefetch.wrong"];
+        const double scored = ready + late + wrong;
+        std::stable_sort( timed.begin(), timed.end(), []( auto& a, auto& b ) { return a.first < b.first; } );
+        const size_t quarter = timed.empty() ? 0 : std::max<size_t>( 1, timed.size() / 4 );
+        double low[2] = {}, high[2] = {};
+        for( size_t i = 0; i < quarter; i++ )
+        {
+            low[0] += timed[i].first / quarter;
+            low[1] += timed[i].second / quarter;
+            high[0] += timed[timed.size() - 1 - i].first / quarter;
+            high[1] += timed[timed.size() - 1 - i].second / quarter;
+        }
+        if( o.json )
+        {
+            printf( "%s{\"phase\":\"%s\",\"samples\":%zu,\"tokens\":%.0f", phases ? "," : "", phase, count, tokens );
+            if( hits + misses > 0 ) printf( ",\"hit_rate\":%.6f", hits / ( hits + misses ) );
+            printf( ",\"metrics\":{" );
+            size_t n = 0;
+            for( auto& [name, total] : totals )
+            {
+                if( !rows.count( name ) ) continue;
+                printf( "%s%s:{\"total\":%.0f,\"mean_per_token\":%.6f,\"p95_per_token\":%.6f}", n++ ? "," : "", Json( name ).c_str(), total, total / rows[name], perToken[name].P95() );
+            }
+            printf( "}" );
+            if( scored > 0 ) printf( ",\"prefetch\":{\"ready_share\":%.6f,\"late_share\":%.6f,\"wrong_share\":%.6f,\"wasted_bytes\":%.0f}", ready / scored, late / scored, wrong / scored, totals["prefetch.wrong_bytes"] );
+            if( quarter ) printf( ",\"token_time\":{\"quarter_samples\":%zu,\"low_misses\":%.6f,\"low_ms\":%.6f,\"high_misses\":%.6f,\"high_ms\":%.6f}", quarter, low[0], low[1], high[0], high[1] );
+            printf( "}" );
+        }
+        else
+        {
+            printf( "%s%s: %zu samples, %.0f tokens", phases ? "\n" : "", phase, count, tokens );
+            if( hits + misses > 0 ) printf( ", hit rate %.1f%% (%.0f hits, %.0f misses)", 100 * hits / ( hits + misses ), hits, misses );
+            printf( "\nplot\ttotal\tmean_per_token\tp95_per_token\n" );
+            for( auto& [name, total] : totals )
+            {
+                if( rows.count( name ) ) printf( "%s\t%.0f\t%.3f\t%.3f\n", name.c_str(), total, total / rows[name], perToken[name].P95() );
+            }
+            if( scored > 0 ) printf( "prefetch: ready %.1f%%, late %.1f%%, wrong %.1f%% of %.0f; %.0f bytes wasted\n", 100 * ready / scored, 100 * late / scored, 100 * wrong / scored, scored, totals["prefetch.wrong_bytes"] );
+            if( quarter ) printf( "token time (%zu samples in each quarter): fewest misses %.2f/token %.3f ms/token, most misses %.2f/token %.3f ms/token\n", quarter, low[0], low[1], high[0], high[1] );
+        }
+        phases++;
+    }
+    if( o.json ) printf( "]}\n" );
+    else if( !phases ) puts( "No expert plots in the trace (or none in the windows)." );
+    Warn( r.worker, r.openZones );
+}
+
+struct Span
+{
+    int64_t start, end;
+    uint64_t tid;
+};
+
+void Pool( Reader& r, const Options& o )
+{
+    std::vector<Span> dispatches, joins, own, workers;
+    Intervals bench[2]; // prefill, decode
+    const auto samples = Samples( r, [&]( const Zone& z ) {
+        const Span span { z.rawStart, z.rawEnd, z.tid };
+        if( z.name == "pool.dispatch" ) dispatches.push_back( span );
+        else if( z.name == "pool.join" ) joins.push_back( span );
+        else if( z.name == "pool.job" ) ( z.thread->rfind( "pool.worker.", 0 ) == 0 && z.depth == 0 ? workers : own ).push_back( span );
+        else if( z.name == "bench.prefill" ) bench[0].emplace_back( z.rawStart, z.rawEnd );
+        else if( z.name == "bench.decode" ) bench[1].emplace_back( z.rawStart, z.rawEnd );
+    } );
+    // The phase of a time: a timed part of bench, else the token zone of a sample.
+    Intervals phaseTimes[2];
+    if( bench[0].empty() && bench[1].empty() )
+    {
+        for( auto& s : samples ) if( s.end > s.start ) phaseTimes[s.prefill ? 0 : 1].emplace_back( s.start, s.end );
+    }
+    else
+    {
+        phaseTimes[0] = bench[0];
+        phaseTimes[1] = bench[1];
+    }
+    for( auto& p : phaseTimes ) p = Merge( std::move( p ) );
+    auto phase = [&]( int64_t t ) { return !Clip( phaseTimes[0].empty() ? Intervals { { 0, 0 } } : phaseTimes[0], t, t ).empty() ? 0
+        : !Clip( phaseTimes[1].empty() ? Intervals { { 0, 0 } } : phaseTimes[1], t, t ).empty() ? 1 : 2; };
+    auto byStart = []( const Span& a, const Span& b ) { return a.start < b.start; };
+    std::sort( dispatches.begin(), dispatches.end(), byStart );
+    // The caller zones of a dispatch are on its thread.
+    std::map<uint64_t, std::vector<size_t>> byThread;
+    for( size_t i = 0; i < dispatches.size(); i++ ) byThread[dispatches[i].tid].push_back( i );
+    auto caller = [&]( const Span& s ) -> int64_t {
+        auto& list = byThread[s.tid];
+        auto at = std::upper_bound( list.begin(), list.end(), s.start, [&]( int64_t t, size_t i ) { return t < dispatches[i].start; } );
+        // Innermost first: a dispatch can run inline in another one.
+        while( at != list.begin() )
+        {
+            --at;
+            if( s.end <= dispatches[*at].end ) return int64_t( *at );
+        }
+        return -1;
+    };
+    std::vector<std::vector<int64_t>> jobs( dispatches.size() ), wakes( dispatches.size() );
+    std::vector<int64_t> join( dispatches.size(), -1 );
+    for( auto& s : joins ) if( const auto i = caller( s ); i >= 0 ) join[i] = s.end - s.start;
+    for( auto& s : own ) if( const auto i = caller( s ); i >= 0 ) jobs[i].push_back( s.end - s.start );
+    // A worker job belongs to the last dispatch with a join that holds it.
+    std::vector<size_t> parallel;
+    for( size_t i = 0; i < dispatches.size(); i++ ) if( join[i] >= 0 ) parallel.push_back( i );
+    size_t lost = 0;
+    for( auto& s : workers )
+    {
+        auto at = std::upper_bound( parallel.begin(), parallel.end(), s.start, [&]( int64_t t, size_t i ) { return t < dispatches[i].start; } );
+        bool found = false;
+        // Only a few pools dispatch at one time.
+        for( int back = 0; back < 8 && at != parallel.begin() && !found; back++ )
+        {
+            --at;
+            if( s.end > dispatches[*at].end ) continue;
+            jobs[*at].push_back( s.end - s.start );
+            wakes[*at].push_back( s.start - dispatches[*at].start );
+            found = true;
+        }
+        if( !found ) lost++;
+    }
+    struct Totals
+    {
+        size_t dispatches = 0, single = 0;
+        Spread imbalance, wake, join, duration;
+        double fallbacks = 0;
+    } totals[3];
+    for( size_t i = 0; i < dispatches.size(); i++ )
+    {
+        const auto& d = dispatches[i];
+        if( !Selected( r, o, d.start ) ) continue;
+        auto& t = totals[phase( d.start )];
+        if( join[i] < 0 )
+        {
+            t.single++;
+            continue;
+        }
+        t.dispatches++;
+        t.duration.Add( Ms( d.end - d.start ) );
+        t.join.Add( Ms( join[i] ) );
+        int64_t longest = 0, sum = 0;
+        for( auto j : jobs[i] )
+        {
+            longest = std::max( longest, j );
+            sum += j;
+        }
+        if( !jobs[i].empty() ) t.imbalance.Add( Ms( longest - double( sum ) / jobs[i].size() ) );
+        for( auto w : wakes[i] ) t.wake.Add( Ms( w ) );
+    }
+    bool plotted = false;
+    for( auto& s : samples )
+    {
+        const auto at = s.values.find( "pool.inline_fallbacks" );
+        if( at == s.values.end() || !Selected( r, o, s.time ) ) continue;
+        totals[phase( s.time )].fallbacks += at->second;
+        plotted = true;
+    }
+    const char* const names[3] = { "prefill", "decode", "other" };
+    if( o.json ) printf( "{\"inline_fallbacks_measured\":%s,\"jobs_with_no_dispatch\":%zu,\"phases\":[", plotted ? "true" : "false", lost );
+    else puts( "phase\tdispatches\tsingle_job\tinline_fallbacks\tdispatch_ms\tjoin_ms\tjoin_mean_ms\timbalance_ms\timbalance_mean_ms\timbalance_p95_ms\twake_mean_ms\twake_p95_ms" );
+    size_t n = 0;
+    for( int i = 0; i < 3; i++ )
+    {
+        auto& t = totals[i];
+        if( !t.dispatches && !t.single ) continue;
+        if( o.json ) printf( "%s{\"phase\":\"%s\",\"dispatches\":%zu,\"single_job\":%zu,\"inline_fallbacks\":%.0f,\"dispatch_ms\":%.6f,\"join_ms\":%.6f,\"join_mean_ms\":%.6f,\"imbalance_ms\":%.6f,\"imbalance_mean_ms\":%.6f,\"imbalance_p95_ms\":%.6f,\"wake_mean_ms\":%.6f,\"wake_p95_ms\":%.6f}",
+            n++ ? "," : "", names[i], t.dispatches, t.single, t.fallbacks, t.duration.total, t.join.total, t.join.Mean(), t.imbalance.total, t.imbalance.Mean(), t.imbalance.P95(), t.wake.Mean(), t.wake.P95() );
+        else printf( "%s\t%zu\t%zu\t%s\t%.3f\t%.3f\t%.4f\t%.3f\t%.4f\t%.4f\t%.4f\t%.4f\n", names[i], t.dispatches, t.single,
+            plotted ? std::to_string( int64_t( t.fallbacks ) ).c_str() : "-", t.duration.total, t.join.total, t.join.Mean(), t.imbalance.total, t.imbalance.Mean(), t.imbalance.P95(), t.wake.Mean(), t.wake.P95() );
+    }
+    if( o.json ) printf( "]}\n" );
+    else if( dispatches.empty() ) puts( "No pool.dispatch zones in the trace." );
+    else if( lost ) printf( "%zu worker jobs are in no dispatch\n", lost );
     Warn( r.worker, r.openZones );
 }
 
@@ -947,7 +1223,8 @@ int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
-    if( !summary && command != "zones" && command != "plots" && command != "tokens" )
+    const bool report = command == "experts" || command == "pool";
+    if( !summary && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
         return 2;
@@ -956,11 +1233,11 @@ int main( int argc, char** argv )
     for( int i = 3; i < argc; i++ )
     {
         const std::string a = argv[i];
-        if( summary && a == "--json" ) { o.json = true; continue; }
+        if( ( summary || report ) && a == "--json" ) { o.json = true; continue; }
         const char* v = i + 1 < argc ? argv[++i] : nullptr;
-        if( v && !summary && a == "--name" ) o.name = v;
-        else if( v && !summary && a == "--from" ) o.from = atoll( v );
-        else if( v && !summary && a == "--to" ) o.to = atoll( v );
+        if( v && !summary && !report && a == "--name" ) o.name = v;
+        else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
+        else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
         else if( v && *v && a == "--within" && ( summary || o.within.empty() ) ) o.within.push_back( v );
         else if( v && summary && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
@@ -978,7 +1255,7 @@ int main( int argc, char** argv )
             fprintf( stderr, "tracy-report: cannot open %s\n", argv[2] );
             return 1;
         }
-        const bool plots = command == "plots" || command == "tokens";
+        const bool plots = command == "plots" || command == "tokens" || report;
         const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) );
         auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };
@@ -994,6 +1271,8 @@ int main( int argc, char** argv )
             if( summary ) Summary( reader, argv[2], within, o );
             else if( command == "zones" ) Zones( reader, o );
             else if( command == "plots" ) PrintPlots( reader, o );
+            else if( command == "experts" ) Experts( reader, o );
+            else if( command == "pool" ) Pool( reader, o );
             else Tokens( reader, o );
         }
     }
