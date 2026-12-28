@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+#MISE description="Build the Tracy client library and the headless tools under build/tracy (needs a C++ compiler and CMake)"
+set -eu
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+	echo "usage: scripts/tracy-lib   (gets Tracy v0.15.1, builds build/tracy/libTracyClient.a, bin/tracy-capture and bin/tracy-csvexport)"
+	echo "  CXX selects the compiler of the client library. The first run downloads from github.com."
+	exit 0
+fi
+cd "$(dirname "$0")/.."
+commit=460c346d4ffae20469ce628e102ba13aace947e7 # tag v0.15.1
+# The defines of the client, in this one place. src/tracy/tracy.odin must agree
+# with TRACY_ON_DEMAND (it changes the zone context struct) and with the absence
+# of TRACY_MANUAL_LIFETIME. TRACY_ON_DEMAND keeps memory bounded when no capture
+# is connected. Never define TRACY_NO_EXIT: the program then cannot exit.
+defines=(
+	TRACY_ENABLE TRACY_ON_DEMAND TRACY_ONLY_LOCALHOST TRACY_NO_BROADCAST
+	TRACY_NO_SAMPLING TRACY_NO_SYSTEM_TRACING TRACY_NO_CONTEXT_SWITCH TRACY_NO_CALLSTACK
+	TRACY_NO_CRASH_HANDLER TRACY_NO_CODE_TRANSFER TRACY_NO_FRAME_IMAGE
+)
+root=$PWD/build/tracy
+lib=$root/libTracyClient.a
+mkdir -p "$root"
+exec 9>"$root/lock"
+flock 9
+stamp=$(sha256sum scripts/tracy-lib | cut -d' ' -f1)
+if [ "$(cat "$root/stamp" 2>/dev/null)" = "$stamp" ] && [ -f "$lib" ] &&
+	[ -x "$root/bin/tracy-capture" ] && [ -x "$root/bin/tracy-csvexport" ]; then
+	exit 0
+fi
+rm -f -- "$root/stamp"
+
+src=$root/src
+if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$commit" ] || [ -n "$(git -C "$src" status --porcelain)" ]; then
+	rm -rf -- "$src"
+	git init -q "$src"
+	git -C "$src" fetch -q --depth 1 https://github.com/wolfpld/tracy "$commit"
+	git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+fi
+got=$(git -C "$src" rev-parse HEAD)
+if [ "$got" != "$commit" ]; then
+	echo "tracy-lib: the source is at $got, not at $commit" >&2
+	exit 1
+fi
+
+"${CXX:-c++}" -std=c++17 -O3 -fPIC -fno-omit-frame-pointer "${defines[@]/#/-D}" \
+	-c "$src/public/TracyClient.cpp" -o "$root/TracyClient.o"
+rm -f -- "$lib"
+ar rcs "$lib" "$root/TracyClient.o"
+
+# The tools get their dependencies (capstone, zstd, PPQSort, json) through CPM, at
+# the versions that Tracy pins. All of them stay in build/tracy.
+mkdir -p "$root/bin"
+for tool in capture csvexport; do
+	cmake -S "$src/$tool" -B "$root/cmake-$tool" -DCMAKE_BUILD_TYPE=Release \
+		-DCPM_SOURCE_CACHE="$root/cpm" -DNO_ISA_EXTENSIONS=ON -DNO_LTO=ON \
+		-DNO_MOLD_LINKER=ON -DNO_CCACHE=ON
+	cmake --build "$root/cmake-$tool" --target "tracy-$tool" --parallel "$(nproc)"
+	cp -- "$root/cmake-$tool/tracy-$tool" "$root/bin/"
+done
+echo "$stamp" >"$root/stamp"

@@ -13,6 +13,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import model "./model"
+@(require) import "tracy"
 import "vk"
 
 // VERSION is the release date, YY.MM.DD, with a letter for a second release on the

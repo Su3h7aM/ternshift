@@ -6,6 +6,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+### Added
+
+- `scripts/build --tracy` makes `build/ternshift-tracy`, a release build with the Tracy 0.15.1 profiler.
+
 ### Changed
 
 - The README is shorter and starts with a download and a first run.
