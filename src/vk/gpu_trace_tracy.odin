@@ -293,7 +293,7 @@ when tracy.ENABLED {
 		case slot.depth > 1:
 			trace_untimed(slot, name, "in another zone")
 		case indirect && command.skip_indirect_timestamps:
-			trace_untimed(slot, name, "indirect dispatch without timestamps")
+			trace_untimed(slot, name, "indirect dispatch, timestamps are off for an unknown reason (not tested)")
 		case:
 			trace_open(command.ctx, slot, trace_location(name, slot.phase, slot.line), dispatch = true)
 		}
@@ -499,10 +499,16 @@ when tracy.ENABLED {
 		return true
 	}
 
+	// The connection can still change between this call and the next event.
+	@(private = "file")
+	trace_connection_is :: proc(connection: u64) -> bool {
+		return tracy.connected() && tracy.connection_id() == connection
+	}
+
 	// A group is balanced: each zone has its begin, its end and its two times, or
 	// it is not in the trace. Tracy drops all events while there is no connection,
 	// and a new connection must not get the end of a zone that it does not know.
-	// Thus the group stops when the connection goes. The two query ids of a zone are
+	// Thus the group stops when the connection changes. The two query ids of a zone are
 	// free again after its times, so a group needs only four.
 	@(private = "file")
 	trace_emit :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, slot: ^Trace_Slot, connection: u64) {
@@ -524,7 +530,7 @@ when tracy.ENABLED {
 		if parent.end != TRACE_NO_QUERY && trace.results[parent.end].available != 0 {
 			trace_observe(ctx, lane, trace.results[parent.end].ticks, bits)
 		}
-		if !trace_sync(ctx, trace, lane, bits, connection) {
+		if !trace_connection_is(connection) || !trace_sync(ctx, trace, lane, bits, connection) {
 			return
 		}
 		if trace.told_connection != connection {
@@ -548,13 +554,16 @@ when tracy.ENABLED {
 			tracy.___tracy_emit_gpu_time_serial({gpu_time = end, query_id = id + 1, ctx = lane.id})
 		}
 		parent_start, parent_end, parent_ok := times(trace, lane, parent, bits)
+		if !trace_connection_is(connection) {
+			return
+		}
 		if parent_ok {
 			begin(lane, parent, 0)
 		} else {
 			trace.incomplete += 1
 		}
 		for zone in slot.zones[1:] {
-			if !tracy.connected() {
+			if !trace_connection_is(connection) {
 				return
 			}
 			start, stop, ok := times(trace, lane, zone, bits)
@@ -566,7 +575,7 @@ when tracy.ENABLED {
 			end(lane, 2, start, stop)
 			trace.timed += u64(zone.dispatch)
 		}
-		if parent_ok && tracy.connected() {
+		if parent_ok && trace_connection_is(connection) {
 			end(lane, 0, parent_start, parent_end)
 		}
 	}

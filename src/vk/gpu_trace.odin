@@ -90,9 +90,10 @@ gpu_trace_destroy :: proc(ctx: ^Compute_Context) {
 }
 
 // gpu_trace_zone_begin is immediately before a dispatch. `command` has the
-// kernel name in `profile_name`. Timestamps, query resets and barriers hang RADV
-// on GFX8 while `command.conditional_depth` is positive, and in an indirect
-// dispatch with `command.skip_indirect_timestamps`: it records nothing there.
+// kernel name in `profile_name`. It records nothing while
+// `command.conditional_depth` is positive (one hang was seen on RADV GFX8, the
+// cause is not proven), or in an indirect dispatch with
+// `command.skip_indirect_timestamps` (the reason is not known and not tested).
 @(private, disabled = !tracy.ENABLED)
 gpu_trace_zone_begin :: proc(command: ^Command, indirect := false) {
 	when tracy.ENABLED {

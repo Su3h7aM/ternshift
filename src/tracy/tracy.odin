@@ -84,6 +84,8 @@ when ENABLED {
 		___tracy_emit_frame_mark_end :: proc(name: cstring) ---
 		___tracy_emit_message_appinfo :: proc(text: [^]u8, size: uint) ---
 		___tracy_connected :: proc() -> i32 ---
+		// From scripts/lib/tracy-client.cpp.
+		ternshift_tracy_connection_id :: proc() -> u64 ---
 		___tracy_get_time :: proc() -> i64 ---
 
 		___tracy_emit_gpu_zone_begin :: proc(data: Gpu_Zone_Begin_Data) ---
@@ -228,6 +230,15 @@ connected :: #force_inline proc "contextless" () -> bool {
 		return ___tracy_connected() != 0
 	} else {
 		return false
+	}
+}
+
+// The id of the connection that gets the events now, as in Zone_Context.
+connection_id :: #force_inline proc "contextless" () -> u64 {
+	when ENABLED {
+		return ternshift_tracy_connection_id()
+	} else {
+		return 0
 	}
 }
 

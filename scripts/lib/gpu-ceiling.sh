@@ -10,7 +10,7 @@ report=$(mktemp)
 trap 'rm -f -- "$report"' EXIT
 failed=0 measured=0
 measure() { # NAME MODEL OPTIONS...
-	local name=$1 model=$2 line longest samples
+	local name=$1 model=$2 line longest samples unsampled
 	shift 2
 	if [ ! -f "$model" ]; then echo "gpu-ceiling: $name: skipped, no $model"; return; fi
 	# The performance profile records the longest submissions. The line covers the model
@@ -24,11 +24,15 @@ measure() { # NAME MODEL OPTIONS...
 		line=$(sed -nE 's/^gpu submissions: (max_ms=[0-9.]+ samples=[0-9]+ .*)$/\1/p' "$report" | tail -1)
 		longest=$(sed -E 's/^max_ms=([0-9.]+) .*/\1/' <<<"$line")
 		samples=$(sed -E 's/.* samples=([0-9]+) .*/\1/' <<<"$line")
+		unsampled=$(sed -E 's/.* unsampled=([0-9]+) .*/\1/' <<<"$line")
 		if [ "${samples:-0}" = 0 ]; then
 			echo "gpu-ceiling: $name: no GPU timestamps" >&2
 			failed=1
 		elif jq -en "$longest > $ceiling_ms" >/dev/null; then
 			echo "gpu-ceiling: $name: a submission took $longest ms, the ceiling is $ceiling_ms ms ($line)" >&2
+			failed=1
+		elif [ "$unsampled" != 0 ]; then
+			echo "gpu-ceiling: $name: $unsampled submissions have no GPU duration, thus they can be longer than the ceiling ($line)" >&2
 			failed=1
 		else
 			echo "gpu-ceiling: $name: longest submission $longest ms ($line)"

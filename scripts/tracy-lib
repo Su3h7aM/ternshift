@@ -22,7 +22,7 @@ lib=$root/libTracyClient.a
 mkdir -p "$root"
 exec 9>"$root/lock"
 flock 9
-stamp=$(sha256sum scripts/tracy-lib scripts/lib/tracy-report/* | sha256sum | cut -d' ' -f1)
+stamp=$(sha256sum scripts/tracy-lib scripts/lib/tracy-client.cpp scripts/lib/tracy-report/* | sha256sum | cut -d' ' -f1)
 if [ "$(cat "$root/stamp" 2>/dev/null)" = "$stamp" ] && [ -f "$lib" ] &&
 	[ -x "$root/bin/tracy-capture" ] && [ -x "$root/bin/tracy-csvexport" ] && [ -x "$root/bin/tracy-report" ]; then
 	exit 0
@@ -43,7 +43,7 @@ if [ "$got" != "$commit" ]; then
 fi
 
 "${CXX:-c++}" -std=c++17 -O3 -fPIC -fno-omit-frame-pointer "${defines[@]/#/-D}" \
-	-c "$src/public/TracyClient.cpp" -o "$root/TracyClient.o"
+	-I"$src/public" -c scripts/lib/tracy-client.cpp -o "$root/TracyClient.o"
 rm -f -- "$lib"
 ar rcs "$lib" "$root/TracyClient.o"
 

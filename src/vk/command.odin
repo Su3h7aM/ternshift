@@ -21,11 +21,12 @@ Command :: struct {
 	active: bool,
 	layer_count: int,
 	profile_name: string,
-	// A profiler must record nothing around an indirect dispatch.
+	// A profiler records nothing around an indirect dispatch. The reason is not
+	// known and was not tested.
 	skip_indirect_timestamps: bool,
 	// Open `cmd_begin_conditional` blocks. Record no timestamps, query resets
-	// or barriers for a measurement while it is positive: RADV on GFX8 hangs
-	// when those sit inside conditional rendering.
+	// or barriers for a measurement while it is positive: one hang was seen on
+	// RADV GFX8 with those inside conditional rendering. The cause is not proven.
 	conditional_depth: int,
 	// Flight-recorder dispatch summary (populated when ctx.gpu_trace is true).
 	trace_dispatches:     u32,

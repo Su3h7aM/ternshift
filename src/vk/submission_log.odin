@@ -141,6 +141,10 @@ submission_report :: proc(ctx: ^Compute_Context) -> Submission_Report {
 
 @(private)
 submission_log_destroy :: proc(ctx: ^Compute_Context) {
+	// A borrowed context is a copy that points to its owner.
+	if ctx.submission_owner != nil {
+		return
+	}
 	log := &ctx.submission_log
 	if ctx.device != nil {
 		for _, &slot in log.slots {

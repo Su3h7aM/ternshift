@@ -53,7 +53,7 @@ done
 binary=${TERNSHIFT_TRACE_BIN:-$root/build/ternshift-tracy}
 if [ -n "${TERNSHIFT_TRACE_BIN:-}" ]; then build=false; fi
 if $build; then
-	if [ ! -x "$binary" ] || [ -n "$(find "$root/src" "$root/shaders" "$root/scripts/build" "$root/scripts/tracy-lib" -newer "$binary" -print -quit)" ]; then
+	if [ ! -x "$binary" ] || [ -n "$(find "$root/src" "$root/shaders" "$root/scripts/build" "$root/scripts/tracy-lib" "$root/scripts/lib/tracy-client.cpp" -newer "$binary" -print -quit)" ]; then
 		{ "$root/scripts/bento-lib" && "$root/scripts/build" --tracy; } >&2 || die "build failed"
 	fi
 fi
