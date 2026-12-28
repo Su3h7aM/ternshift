@@ -1,5 +1,6 @@
 package tracy
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -28,6 +29,64 @@ pool_worker :: proc() {
 	tracy.zone("pool.job")
 }
 
+// Two decode steps. The second has parts that overlap, with a known priority.
+latency :: proc() {
+	when tracy.ENABLED {
+		@(static) submit := tracy.Source_Location{"submit", "decode", "gpu", 0, 0}
+		@(static) dispatch := tracy.Source_Location{"a", "decode", "gpu", 0, 0}
+		@(static) upload := tracy.Source_Location{"copy.expert_upload", "decode", "gpu bytes=8192", 0, 0}
+		name :: "compute"
+		start := time.tick_now()
+		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 0, type = 2})
+		tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
+		// The GPU time of now.
+		stamp :: proc(start: time.Tick, query: u16) {
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = i64(time.tick_since(start)), query_id = query, ctx = 0})
+		}
+		tracy.zone("bench.decode")
+		{
+			tracy.zone("qwen4.vk_token")
+			time.sleep(time.Millisecond)
+		}
+		tracy.zone("qwen4.vk_token")
+		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
+		{
+			// A read and a wait while a dispatch runs: GPU busy.
+			tracy.zone("gpu.wait")
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&dispatch)), query_id = 1, ctx = 0})
+			stamp(start, 0)
+			stamp(start, 1)
+			{
+				tracy.zone("io.expert_read")
+				time.sleep(60 * time.Millisecond)
+			}
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = 2, ctx = 0})
+			stamp(start, 2)
+			// Then a read with no dispatch, then only the wait.
+			{
+				read := tracy.zone("io.expert_read")
+				tracy.zone_bytes(read, 4096)
+				time.sleep(20 * time.Millisecond)
+			}
+			time.sleep(20 * time.Millisecond)
+		}
+		{
+			// An upload with no dispatch over the first half of host work.
+			tracy.zone("work.host")
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&upload)), query_id = 3, ctx = 0})
+			stamp(start, 3)
+			time.sleep(20 * time.Millisecond)
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = 4, ctx = 0})
+			stamp(start, 4)
+			time.sleep(20 * time.Millisecond)
+		}
+		tracy.___tracy_emit_gpu_zone_end_serial({query_id = 5, ctx = 0})
+		stamp(start, 5)
+		time.sleep(20 * time.Millisecond)
+		tracy.plot("moe.misses", 3)
+	}
+}
+
 Diff_Child :: struct {
 	loc: ^tracy.Source_Location,
 	dur: i64,
@@ -38,6 +97,10 @@ cut := tracy.Source_Location{"cut", "main", "main.odin", 1, 0}
 
 main :: proc() {
 	when tracy.ENABLED {
+		if len(os.args) > 1 && os.args[1] == "latency" {
+			latency()
+			tracy.exit(0)
+		}
 		if len(os.args) > 1 && os.args[1] == "mem" {
 			// Synthetic memory and transfer records.
 			{
@@ -518,6 +581,45 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(unknown, `"result":"unknown","weak":false,"ms_per_token":5.333333}`) && strings.contains(unknown, " plain decode steps"), "spec:\n%s", unknown)
 	rounds, _ := run(t, {report, "tokens", speculative, "--name", "test.round"})
 	testing.expectf(t, strings.contains(rounds, "\tmtp\t2\t2\t2\t3\t2000000\t12000000\t1000000\n"), "rounds:\n%s", rounds)
+	latency_trace := fmt.tprintf("%s/latency.tracy", dir)
+	if !record(t, capture, program, latency_trace, "latency") {
+		return
+	}
+	divided, _ := run(t, {report, "latency", latency_trace, "--json"})
+	Latency :: struct {
+		steps, tokens: int,
+		wall_ms:       f64,
+		parts:         []struct {
+			name:     string,
+			total_ms: f64,
+		},
+		slowest_steps: []struct {
+			step, expert_misses, read_bytes, upload_bytes: f64,
+		},
+	}
+	latency: Latency
+	if testing.expectf(t, json.unmarshal_string(divided, &latency, allocator = context.temp_allocator) == nil, "latency:\n%s", divided) {
+		parts: map[string]f64
+		defer delete(parts)
+		sum: f64
+		for part in latency.parts {
+			parts[part.name] = part.total_ms
+			sum += part.total_ms
+		}
+		testing.expect_value(t, latency.steps, 2)
+		testing.expectf(t, abs(sum - latency.wall_ms) < 0.001, "parts %v, wall %v", sum, latency.wall_ms)
+		// A sleep can be long, thus the parts have only low limits. A read under
+		// the dispatch must not be in expert_load.
+		testing.expectf(t, parts["gpu_busy"] >= 59 && parts["expert_load"] >= 39 && parts["expert_load"] < 70 &&
+			parts["gpu_wait"] >= 19 && parts["cpu:work.host"] >= 19 && parts["no_name"] >= 19 && len(parts) == 5, "latency:\n%s", divided)
+		if testing.expect(t, len(latency.slowest_steps) == 2) {
+			slowest := latency.slowest_steps[0]
+			testing.expectf(t, slowest.step == 1 && slowest.expert_misses == 3 && slowest.read_bytes == 4096 && slowest.upload_bytes == 8192, "latency:\n%s", divided)
+		}
+	}
+	// The tokens of a speculative run come from its records.
+	spec_diff, _ := run(t, {report, "diff", speculative, speculative, "--json"})
+	testing.expectf(t, strings.contains(spec_diff, `"tokens":{"before":14,`), "spec diff:\n%s", spec_diff)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello") && strings.contains(messages, "run.info arch=lfm3") && strings.contains(messages, "run.prompt tokens=3 hash=0123456789abcdef"), "messages:\n%s", messages)
 

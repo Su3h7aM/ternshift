@@ -1,5 +1,6 @@
 // Reads a .tracy file: "zones", "plots" and "tokens" print TSV rows, "summary"
-// prints the totals, "spec" compares speculative rounds with plain steps. All times are on the one clock of the trace. The engine
+// prints the totals, "spec" compares speculative rounds with plain steps,
+// "latency" divides the time of each decode step. All times are on the one clock of the trace. The engine
 // sends the gpu.*, spec.* and trace.end messages that this file reads.
 #include <algorithm>
 #include <cmath>
@@ -30,6 +31,7 @@ const char* const usage =
     "       tracy-report experts|pool|transfers FILE [--within NAME] [--json]\n"
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
+    "       tracy-report latency FILE [--within NAME] [--top N] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
     "       tracy-report shaders FILE [--top N] [--json]\n"
     "       tracy-report diff BEFORE AFTER [--within NAME] [--top N] [--json]\n"
@@ -37,7 +39,12 @@ const char* const usage =
     "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n"
     "diff marks a row that is in both traces as noise when its mean time for each call changes by less\n"
     "than 3% of the mean before, or by less than 3 standard errors of the difference of the two means.\n"
-    "One pair of traces is not a statistical proof.\n";
+    "One pair of traces is not a statistical proof.\n"
+    "latency divides the time of each decode step (plain token, speculative round or LFM3 chain) in --within,\n"
+    "else in bench.decode. A step lasts to the start of the next one. Each moment goes to the first part that fits:\n"
+    "gpu_busy (a dispatch runs), expert_load (io.expert_read, io.cold_expert or an upload copy), gpu_wait (the\n"
+    "thread of the step is in gpu.wait), cpu:NAME (the innermost zone of that thread), no_name. diff takes its\n"
+    "tokens and ms_per_token from the same steps.\n";
 
 struct Options
 {
@@ -83,6 +90,7 @@ std::string Json( const std::string& s )
 }
 
 double Ms( double ns ) { return ns / 1e6; }
+double MiB( double bytes ) { return bytes / ( 1 << 20 ); }
 
 using Intervals = std::vector<std::pair<int64_t, int64_t>>;
 
@@ -1793,7 +1801,6 @@ struct Phase
     double ms = 0, rssEnd = 0, rssPeak = 0, major = 0, minor = 0;
 };
 
-double MiB( double bytes ) { return bytes / ( 1 << 20 ); }
 
 void Memory( Reader& r, const Options& o )
 {
@@ -2067,6 +2074,361 @@ void Transfers( Reader& r, const Options& o )
     if( noBytes ) printf( "%zu GPU copies have no size.\n", noBytes );
 }
 
+// The part of the intervals a that is not in b. Both are sorted and disjoint.
+Intervals Minus( const Intervals& a, const Intervals& b );
+
+// The parts of [s, e) that the sorted, disjoint intervals cover.
+Intervals Inside( const Intervals& v, int64_t s, int64_t e )
+{
+    return v.empty() ? Intervals {} : Clip( v, s, e );
+}
+
+// One decode step: a plain token, a speculative round or an LFM3 chain.
+struct Step
+{
+    int64_t start, end, tokens;
+    uint64_t tid;
+};
+
+struct Decode
+{
+    const char* kind = "";
+    std::vector<Step> steps;
+    // For each thread: the parts of the gpu.wait zones, and the self time of
+    // the CPU zones with the name that the time has.
+    std::map<uint64_t, Intervals> waits;
+    std::map<uint64_t, std::map<std::string, Intervals>> work;
+    Intervals compute, load;
+    std::vector<std::pair<int64_t, int64_t>> read, upload; // time, bytes
+
+    int64_t Tokens() const
+    {
+        int64_t n = 0;
+        for( auto& s : steps ) n += s.tokens;
+        return n;
+    }
+    int64_t Time() const
+    {
+        int64_t n = 0;
+        for( auto& s : steps ) n += s.end - s.start;
+        return n;
+    }
+};
+
+// The zones of one plain decode step, the first that the trace has wins.
+const char* const STEP_ZONES[] = { "serve.decode_token", "qwen4.vk_token", "inkling2.step", "lfm3.step", "qwen4.token", "lfm3.forward" };
+
+// Zones that hold a whole step. Their own time has no name.
+bool Container( const std::string& name )
+{
+    for( const char* zone : STEP_ZONES ) if( name == zone ) return true;
+    return name == "bench.decode" || name == "serve.run" || name == "lfm3.chain" || name == "qwen4.spec_round" || name == "lfm3.spec_round";
+}
+
+// The decode steps in --within, else in bench.decode, else in the whole trace.
+// In a window, a step lasts to the start of the next step, thus the steps of a
+// window add up to its wall time.
+Decode ReadDecode( Reader& r )
+{
+    Decode d;
+    Intervals windows = std::move( r.windows ), bench;
+    r.windows.clear();
+    std::map<std::string, std::vector<Step>> zones;
+    std::vector<std::string> names; // the name that the time of each open zone has
+    r.Walk( [&]( const Zone& z ) {
+        if( z.pieces.empty() ) return;
+        if( z.gpu )
+        {
+            if( z.depth == 0 || !z.leaf || Skipped( z ) ) return;
+            const bool copy = z.name.compare( 0, 4, "copy" ) == 0;
+            if( !copy && z.name != "fill" && z.name != "update" ) d.compute.emplace_back( z.rawStart, z.rawEnd );
+            else if( copy && EndsWith( z.name, "upload" ) )
+            {
+                d.load.emplace_back( z.rawStart, z.rawEnd );
+                d.upload.emplace_back( z.rawStart, atoll( Field( z.file, "bytes" ).c_str() ) );
+            }
+            return;
+        }
+        std::string name = z.depth > 0 ? names[z.depth - 1] : "";
+        if( name.empty() ? !Container( z.name ) && z.name != "gpu.wait" : !Container( z.name ) && z.name != "gpu.wait" && z.name.compare( 0, 5, "pool." ) != 0 ) name = z.name;
+        names.resize( z.depth );
+        names.push_back( name );
+        if( z.name == "gpu.wait" ) d.waits[z.tid].emplace_back( z.rawStart, z.rawEnd );
+        else if( !name.empty() )
+        {
+            auto& list = d.work[z.tid][name];
+            for( auto& part : Minus( { { z.rawStart, z.rawEnd } }, z.children ) ) list.push_back( part );
+        }
+        if( z.name == "io.expert_read" || z.name == "io.cold_expert" )
+        {
+            d.load.emplace_back( z.rawStart, z.rawEnd );
+            d.read.emplace_back( z.rawStart, atoll( Field( " " + z.text, "bytes" ).c_str() ) );
+        }
+        if( z.name == "bench.decode" ) bench.emplace_back( z.rawStart, z.rawEnd );
+        else if( Container( z.name ) ) zones[z.name].push_back( { z.rawStart, z.rawEnd, 1, z.tid } );
+    } );
+    d.compute = Merge( std::move( d.compute ) );
+    d.load = Merge( std::move( d.load ) );
+    for( auto& [_, v] : d.waits ) v = Merge( std::move( v ) );
+    for( auto& [_, list] : d.work ) for( auto& [__, v] : list ) v = Merge( std::move( v ) );
+    if( windows.empty() ) windows = Merge( std::move( bench ) );
+    r.windows = windows;
+
+    for( auto& row : ReadSpec( r ) ) d.steps.push_back( { row.start, row.end, row.emitted, row.tid } );
+    if( !d.steps.empty() ) d.kind = "speculative round";
+    else if( !zones["lfm3.chain"].empty() )
+    {
+        // A chain zone holds several submissions. One ends with the wait that
+        // follows its message.
+        d.kind = "LFM3 chain";
+        for( auto& m : r.worker.GetMessages() )
+        {
+            const std::string text = Clean( r.worker.GetString( m->ref ) );
+            if( text.rfind( "lfm3.chain ", 0 ) != 0 || Inside( windows, m->time, m->time + 1 ).empty() && !windows.empty() ) continue;
+            const auto tid = r.worker.DecompressThread( m->thread );
+            auto& waits = d.waits[tid];
+            const auto at = std::partition_point( waits.begin(), waits.end(), [&]( auto& w ) { return w.second <= m->time; } );
+            const int64_t end = at == waits.end() ? m->time : at->second;
+            int64_t start = d.steps.empty() ? INT64_MIN : d.steps.back().end;
+            for( auto& z : zones["lfm3.chain"] ) if( z.tid == tid && z.start <= m->time && m->time <= z.end ) start = std::max( start, z.start );
+            d.steps.push_back( { start, end, std::max<int64_t>( 1, atoll( Field( text, "steps" ).c_str() ) ), tid } );
+        }
+    }
+    else
+    {
+        d.kind = "plain token";
+        for( const char* name : STEP_ZONES )
+        {
+            for( auto& z : zones[name] ) if( windows.empty() || !Inside( windows, z.start, z.start + 1 ).empty() ) d.steps.push_back( z );
+            if( !d.steps.empty() ) break;
+        }
+    }
+    std::stable_sort( d.steps.begin(), d.steps.end(), []( auto& a, auto& b ) { return a.start < b.start; } );
+    for( auto& [from, to] : windows )
+    {
+        const auto first = std::partition_point( d.steps.begin(), d.steps.end(), [from = from]( auto& s ) { return s.end <= from; } );
+        for( auto it = first; it != d.steps.end() && it->start < to; ++it )
+        {
+            if( it == first ) it->start = from;
+            const auto next = it + 1;
+            it->end = next != d.steps.end() && next->start < to ? next->start : to;
+        }
+    }
+    return d;
+}
+
+// The time of one step in each part. The parts do not overlap.
+struct StepParts
+{
+    Step step;
+    int64_t gpu = 0, load = 0, wait = 0, other = 0; // other: no name
+    std::map<std::string, int64_t> cpu;
+    double misses = 0;
+    int64_t read = 0, upload = 0;
+    std::vector<int64_t> parts; // in the order of the printed parts
+};
+
+StepParts Divide( const Decode& d, const Step& step )
+{
+    StepParts p;
+    p.step = step;
+    const auto s = step.start, e = step.end;
+    auto taken = Inside( d.compute, s, e );
+    p.gpu = Total( taken );
+    auto take = [&]( const Intervals& v ) {
+        const auto add = Minus( Inside( v, s, e ), taken );
+        const auto n = Total( add );
+        taken.insert( taken.end(), add.begin(), add.end() );
+        taken = Merge( std::move( taken ) );
+        return n;
+    };
+    p.load = take( d.load );
+    if( const auto at = d.waits.find( step.tid ); at != d.waits.end() ) p.wait = take( at->second );
+    const auto rest = Minus( { { s, e } }, taken );
+    p.other = Total( rest );
+    if( const auto at = d.work.find( step.tid ); at != d.work.end() ) for( auto& [name, list] : at->second )
+    {
+        int64_t n = 0;
+        for( auto& [from, to] : rest ) n += Covered( list, from, to );
+        if( n ) p.cpu[name] = n;
+        p.other -= n;
+    }
+    return p;
+}
+
+void Latency( Reader& r, const Options& o )
+{
+    const Decode d = ReadDecode( r );
+    if( d.steps.empty() )
+    {
+        fprintf( stderr, "tracy-report: no decode step in the trace\n" );
+        return;
+    }
+    std::vector<StepParts> steps;
+    std::map<std::string, int64_t> cpu;
+    for( auto& s : d.steps )
+    {
+        steps.push_back( Divide( d, s ) );
+        for( auto& [name, ns] : steps.back().cpu ) cpu[name] += ns;
+    }
+    bool misses = false;
+    auto sumIn = [&]( const std::vector<std::pair<int64_t, int64_t>>& v, const Step& s ) {
+        int64_t n = 0;
+        for( auto& [time, bytes] : v ) if( time >= s.start && time < s.end ) n += bytes;
+        return n;
+    };
+    for( auto& p : steps )
+    {
+        p.read = sumIn( d.read, p.step );
+        p.upload = sumIn( d.upload, p.step );
+    }
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name != "moe.misses" ) return;
+        misses = true;
+        for( auto& p : steps ) if( time >= p.step.start && time < p.step.end ) p.misses += value;
+    } );
+    // The largest CPU names get a part, the others are one part.
+    std::vector<std::pair<int64_t, std::string>> names;
+    for( auto& [name, ns] : cpu ) names.emplace_back( -ns, name );
+    std::sort( names.begin(), names.end() );
+    constexpr size_t MaxNames = 8;
+    std::vector<std::string> parts { "gpu_busy", "expert_load", "gpu_wait" };
+    for( size_t i = 0; i < std::min( names.size(), MaxNames ); i++ ) parts.push_back( "cpu:" + names[i].second );
+    if( names.size() > MaxNames ) parts.push_back( "cpu:other" );
+    parts.push_back( "no_name" );
+    for( auto& p : steps )
+    {
+        p.parts = { p.gpu, p.load, p.wait };
+        int64_t named = 0;
+        for( size_t i = 0; i < std::min( names.size(), MaxNames ); i++ )
+        {
+            const int64_t ns = p.cpu.count( names[i].second ) ? p.cpu[names[i].second] : 0;
+            p.parts.push_back( ns );
+            named += ns;
+        }
+        if( names.size() > MaxNames )
+        {
+            int64_t all = 0;
+            for( auto& [_, ns] : p.cpu ) all += ns;
+            p.parts.push_back( all - named );
+        }
+        p.parts.push_back( p.other );
+    }
+
+    const size_t n = steps.size();
+    const int64_t wall = d.Time(), tokens = d.Tokens();
+    struct Row
+    {
+        std::string name;
+        int64_t total = 0, p50 = 0, p95 = 0, p99 = 0;
+    };
+    std::vector<Row> rows;
+    for( size_t i = 0; i <= parts.size(); i++ )
+    {
+        Row row { i < parts.size() ? parts[i] : "total" };
+        std::vector<int64_t> v;
+        for( auto& p : steps )
+        {
+            v.push_back( i < parts.size() ? p.parts[i] : p.step.end - p.step.start );
+            row.total += v.back();
+        }
+        std::sort( v.begin(), v.end() );
+        row.p50 = Rank( v, 50 );
+        row.p95 = Rank( v, 95 );
+        row.p99 = Rank( v, 99 );
+        rows.push_back( row );
+    }
+
+    // The slowest 10% of the steps, and as many steps around the median.
+    std::vector<size_t> order( n );
+    for( size_t i = 0; i < n; i++ ) order[i] = i;
+    auto time = [&]( size_t i ) { return steps[i].step.end - steps[i].step.start; };
+    std::stable_sort( order.begin(), order.end(), [&]( size_t a, size_t b ) { return time( a ) < time( b ); } );
+    const size_t k = ( n + 9 ) / 10;
+    struct Group
+    {
+        double ms = 0, tokens = 0, misses = 0, read = 0, upload = 0;
+        std::vector<double> parts;
+    };
+    auto group = [&]( size_t from ) {
+        Group g;
+        g.parts.resize( parts.size() );
+        for( size_t j = from; j < from + k; j++ )
+        {
+            const auto& p = steps[order[j]];
+            g.ms += Ms( time( order[j] ) ) / k;
+            g.tokens += double( p.step.tokens ) / k;
+            g.misses += p.misses / k;
+            g.read += double( p.read ) / k;
+            g.upload += double( p.upload ) / k;
+            for( size_t i = 0; i < parts.size(); i++ ) g.parts[i] += Ms( p.parts[i] ) / k;
+        }
+        return g;
+    };
+    const Group median = group( ( n - k ) / 2 ), slow = group( n - k );
+    const size_t top = std::min( n, o.top ? o.top : 5 );
+
+    if( o.json )
+    {
+        printf( "{\"step_kind\":%s,\"steps\":%zu,\"tokens\":%" PRId64 ",\"wall_ms\":%.6f,\"ms_per_token\":%.6f,\"parts\":[", Json( d.kind ).c_str(), n, tokens, Ms( wall ), Ms( wall ) / tokens );
+        for( size_t i = 0; i < parts.size(); i++ )
+        {
+            auto& row = rows[i];
+            printf( "%s{\"name\":%s,\"total_ms\":%.6f,\"ms_per_step\":%.6f,\"ms_per_token\":%.6f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"p99_ms\":%.6f,\"share_percent\":%.3f}", i ? "," : "",
+                Json( row.name ).c_str(), Ms( row.total ), Ms( row.total ) / n, Ms( row.total ) / tokens, Ms( row.p50 ), Ms( row.p95 ), Ms( row.p99 ), wall ? 100.0 * row.total / wall : 0 );
+        }
+        printf( "],\"compare_steps\":%zu", k );
+        for( auto& [name, g] : { std::make_pair( "median", &median ), std::make_pair( "slowest", &slow ) } )
+        {
+            printf( ",\"%s\":{\"ms\":%.6f,\"tokens\":%.3f,\"expert_misses\":%s,\"read_bytes\":%.0f,\"upload_bytes\":%.0f,\"parts_ms\":{", name, g->ms, g->tokens,
+                misses ? std::to_string( g->misses ).c_str() : "null", g->read, g->upload );
+            for( size_t i = 0; i < parts.size(); i++ ) printf( "%s%s:%.6f", i ? "," : "", Json( parts[i] ).c_str(), g->parts[i] );
+            printf( "}}" );
+        }
+        printf( ",\"slowest_steps\":[" );
+        for( size_t j = 0; j < top; j++ )
+        {
+            const size_t i = order[n - 1 - j];
+            const auto& p = steps[i];
+            printf( "%s{\"step\":%zu,\"from_ns\":%" PRId64 ",\"to_ns\":%" PRId64 ",\"ms\":%.6f,\"tokens\":%" PRId64 ",\"expert_misses\":%s,\"read_bytes\":%" PRId64 ",\"upload_bytes\":%" PRId64 ",\"parts_ms\":{",
+                j ? "," : "", i, p.step.start, p.step.end, Ms( time( i ) ), p.step.tokens, misses ? std::to_string( p.misses ).c_str() : "null", p.read, p.upload );
+            for( size_t q = 0; q < parts.size(); q++ ) printf( "%s%s:%.6f", q ? "," : "", Json( parts[q] ).c_str(), Ms( p.parts[q] ) );
+            printf( "}}" );
+        }
+        printf( "]}\n" );
+        Warn( r.worker, r.openZones );
+        return;
+    }
+    printf( "Step: %s. %zu steps, %" PRId64 " tokens, %.3f ms, %.3f ms/token, %.2f tok/s\n\n", d.kind, n, tokens, Ms( wall ), Ms( wall ) / tokens, wall ? tokens * 1e9 / wall : 0 );
+    puts( "part\tms/step\tms/token\tp50_ms\tp95_ms\tp99_ms\tshare%" );
+    for( auto& row : rows )
+        printf( "%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.1f\n", row.name.c_str(), Ms( row.total ) / n, Ms( row.total ) / tokens, Ms( row.p50 ), Ms( row.p95 ), Ms( row.p99 ), wall ? 100.0 * row.total / wall : 0 );
+    printf( "\nMean of the %zu slowest steps against the %zu median steps\n", k, k );
+    puts( "part\tmedian\tslowest\tmore" );
+    auto line = [&]( const char* name, double a, double b ) { printf( "%s\t%.3f\t%.3f\t%.3f\n", name, a, b, b - a ); };
+    line( "ms", median.ms, slow.ms );
+    for( size_t i = 0; i < parts.size(); i++ ) line( ( parts[i] + "_ms" ).c_str(), median.parts[i], slow.parts[i] );
+    line( "tokens", median.tokens, slow.tokens );
+    if( misses ) line( "expert_misses", median.misses, slow.misses );
+    line( "read_MiB", MiB( median.read ), MiB( slow.read ) );
+    line( "upload_MiB", MiB( median.upload ), MiB( slow.upload ) );
+    printf( "\nThe %zu slowest steps (zones --from FROM --to TO shows one)\n", top );
+    puts( "step\tfrom_ns\tto_ns\tms\ttokens\texpert_misses\tread_MiB\tupload_MiB\tlargest_parts_ms" );
+    for( size_t j = 0; j < top; j++ )
+    {
+        const size_t i = order[n - 1 - j];
+        const auto& p = steps[i];
+        printf( "%zu\t%" PRId64 "\t%" PRId64 "\t%.3f\t%" PRId64 "\t%s\t%.2f\t%.2f\t", i, p.step.start, p.step.end, Ms( time( i ) ), p.step.tokens,
+            misses ? std::to_string( int64_t( p.misses ) ).c_str() : "-", MiB( p.read ), MiB( p.upload ) );
+        std::vector<std::pair<int64_t, size_t>> largest;
+        for( size_t q = 0; q < parts.size(); q++ ) largest.emplace_back( -p.parts[q], q );
+        std::sort( largest.begin(), largest.end() );
+        for( size_t q = 0; q < 3 && largest[q].first < 0; q++ ) printf( "%s%s=%.3f", q ? " " : "", parts[largest[q].second].c_str(), Ms( -largest[q].first ) );
+        putchar( '\n' );
+    }
+    Warn( r.worker, r.openZones );
+}
+
 // Compares two traces: totals, GPU kernels, CPU zones, memory, transfers and
 // run identity. One trace is read at a time.
 struct Snapshot
@@ -2118,10 +2480,15 @@ int ReadSnapshot( const std::string& path, const std::string& within, Snapshot& 
         if( !within.empty() && !r.Within( within ) ) return 1;
         const Records records = ReadRecords( *worker );
         std::map<std::string, Stat> kernels, cpu;
+        {
+            Reader decode { *worker, {}, r.windows };
+            const Decode d = ReadDecode( decode );
+            snap.tokensKnown = !d.steps.empty();
+            snap.tokens = d.Tokens();
+            snap.tokenNs = d.Time();
+        }
         std::vector<Context> ctx( worker->GetGpuData().size() );
         std::vector<std::vector<Parent>> parents( ctx.size() );
-        Intervals tokenIntervals, chainIntervals;
-        int64_t tokenZones = 0, chainZones = 0;
         std::map<std::string, int64_t> transferBytes;
         int64_t transferTotal = 0;
         bool sawTransfer = false;
@@ -2133,16 +2500,6 @@ int ReadSnapshot( const std::string& path, const std::string& within, Snapshot& 
         r.Walk( [&]( const Zone& z ) {
             if( !z.gpu )
             {
-                if( z.name == "qwen4.vk_token" )
-                {
-                    tokenZones++;
-                    tokenIntervals.insert( tokenIntervals.end(), z.pieces.begin(), z.pieces.end() );
-                }
-                else if( z.name == "lfm3.chain" )
-                {
-                    chainZones++;
-                    chainIntervals.insert( chainIntervals.end(), z.pieces.begin(), z.pieces.end() );
-                }
                 auto& s = cpu[z.name];
                 s.name = z.name;
                 s.Add( z.duration );
@@ -2228,25 +2585,6 @@ int ReadSnapshot( const std::string& path, const std::string& within, Snapshot& 
         snap.kernels = std::move( kernels );
         snap.cpu = std::move( cpu );
 
-        if( !tokenIntervals.empty() )
-        {
-            snap.tokensKnown = true;
-            snap.tokens = tokenZones;
-            snap.tokenNs = Total( Merge( std::move( tokenIntervals ) ) );
-        }
-        else if( chainZones > 0 )
-        {
-            int64_t steps = 0;
-            for( auto& m : worker->GetMessages() )
-            {
-                const std::string text = Clean( worker->GetString( m->ref ) );
-                if( text.rfind( "lfm3.chain ", 0 ) != 0 || Clip( r.windows, m->time, m->time ).empty() ) continue;
-                steps += atoll( Field( text, "steps" ).c_str() );
-            }
-            snap.tokensKnown = true;
-            snap.tokens = steps > 0 ? steps : chainZones;
-            snap.tokenNs = Total( Merge( std::move( chainIntervals ) ) );
-        }
         snap.incomplete = Incomplete( records, r.openZones );
         snap.hasTransfers = sawTransfer;
         snap.transferBytes = std::move( transferBytes );
@@ -3124,8 +3462,8 @@ int main( int argc, char** argv )
     const bool summary = command == "summary";
     const bool diff = command == "diff";
     const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
-    const bool shaders = command == "shaders";
-    const bool report = memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
+    const bool shaders = command == "shaders", latency = command == "latency";
+    const bool report = latency || memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !diff && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -3150,7 +3488,7 @@ int main( int argc, char** argv )
         else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
         else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
         else if( v && *v && a == "--within" && !memory && !requests && !shaders && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && ( summary || memory || diff || shaders ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && ( summary || memory || diff || shaders || latency ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -3192,6 +3530,7 @@ int main( int argc, char** argv )
             if( summary ) Summary( reader, argv[2], within, o );
             else if( shaders ) Shaders( reader, o );
             else if( spec ) Spec( reader, argv[2], within, o );
+            else if( latency ) Latency( reader, o );
             else if( requests ) Requests( reader, o );
             else if( command == "zones" ) Zones( reader, o );
             else if( command == "plots" ) PrintPlots( reader, o );

@@ -43,6 +43,7 @@ mise run trace --report FILE.tracy memory                  # pools, use by purpo
 mise run trace --report FILE.tracy transfers               # bytes, rate and time with no compute of each copy
 mise run trace --report FILE.tracy spec --within bench.decode      # is speculative decoding a gain, and why
 mise run trace --report FILE.tracy requests                # one row for each serve request, with p50 and p95
+mise run trace --report FILE.tracy latency                 # where the time of each decode token goes
 mise run trace --report BEFORE.tracy diff AFTER.tracy      # totals, kernels, CPU zones, memory and transfers
 mise run trace --report FILE.tracy shaders [--top N] [--json]     # GPU time and driver statistics for each pipeline
 ```
@@ -63,6 +64,7 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `spec` compares the rounds with the plain steps of the same trace. With fewer than 8 of these, give `--plain FILE`, a trace of the same model and prompt with no speculation, made with the same load on the machine.
 - `summary` shows the run record and the minimum, mean and maximum of each GPU state plot. `spec --plain` warns when the model, prompt hash or device differ between the two traces.
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
+- `latency` gives each moment of a decode step to one part; `--help` gives the priority rule. `diff` takes its `tokens` and `ms_per_token` from the same steps.
 - `requests` reads the `serve.request` messages of `serve`; the times agree with the response `timings` fields.
 - `experts` has no counts for the experts of the Qwen4 drafter.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
