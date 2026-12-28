@@ -207,7 +207,6 @@ cmd_dispatch :: proc(
 	group_count_x: u32,
 	group_count_y: u32 = 1,
 	group_count_z: u32 = 1,
-	read_bytes: u64 = 0,
 ) {
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return

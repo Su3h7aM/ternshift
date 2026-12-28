@@ -26,7 +26,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -40,7 +40,6 @@ command_perplexity :: proc(args: []string) {
 	threads := option_threads(&options)
 	device := option_device(&options)
 	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
-	profile := option_flag(&options, "profile-vk")
 	if ctx < 8 {
 		fail("--ctx must be at least 8")
 	}
@@ -57,7 +56,7 @@ command_perplexity :: proc(args: []string) {
 	// The scored half of each chunk needs that many all-rows logits on Vulkan;
 	// the CPU path needs no such sizing and ignores `score_batch`.
 	session, opened := open_session(
-		path, ctx, threads, device, exec_profile, profile,
+		path, ctx, threads, device, exec_profile,
 		score_batch = ctx - ctx / 2,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
@@ -72,7 +71,6 @@ command_perplexity :: proc(args: []string) {
 	if freeze_residency_requested(&options) {
 		freeze_residency(session)
 	}
-
 	// The window must fit the context the engine was actually sized for, which
 	// is `--ctx` clamped to the model's trained context.
 	if ctx > session.ctx {
@@ -124,9 +122,6 @@ command_perplexity :: proc(args: []string) {
 		wanted,
 		ctx,
 	)
-	if profile {
-		session_print_profile(session)
-	}
 	fmt.printfln("PPL %.4f +/- %.5f (%d tokens, %.2f s, Peak RSS %.0f MiB)", ppl, sigma*ppl, acc.count, wall, peak_rss_mib())
 	quality_finish(&quality)
 }
@@ -179,7 +174,7 @@ bench_options :: proc(args: []string) -> Options {
 		[]string{
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
-			"profile-vk", NGRAM_OPTION,
+			NGRAM_OPTION,
 			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION,
 			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
@@ -213,7 +208,6 @@ command_bench :: proc(args: []string) {
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
 	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
-	profile := option_flag(&options, "profile-vk")
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
@@ -243,7 +237,7 @@ command_bench :: proc(args: []string) {
 
 	vram_before, vram_known := vram_used_bytes()
 	session, opened := open_session(
-		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
+		path, prompt_tokens + gen_tokens, threads, device, exec_profile,
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_mtp_reserve = reserve_mtp || drafts > 0,
 		qwen4_mtp_resident = mtp_resident,
@@ -410,9 +404,6 @@ command_bench :: proc(args: []string) {
 	chain_out := make([]i32, gen_tokens)
 	defer delete(chain_out)
 
-	// Timestamps drain the queue, so the timed reps run with them off. The GPU
-	// profile comes from one extra pass after the reps.
-	session_profile_set(session, false)
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
 	bench_pass(
 		session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
@@ -447,11 +438,10 @@ command_bench :: proc(args: []string) {
 		)
 		if prefetch != nil {
 			fmt.eprintfln(
-				"bench rep %d router Q8 prefetch: tokens %d predictions %d proposed %d admitted %d published %d ready_hits %d late %d wrong %d busy %d bytes %d promotions %d late_promotions %d evictions %d reuse_hits %d normal_async_bytes %d | CPU predict %.3f ms stage+submit %.3f ms poll %.3f ms",
+				"bench rep %d router Q8 prefetch: tokens %d predictions %d proposed %d admitted %d published %d ready_hits %d late %d wrong %d busy %d bytes %d promotions %d late_promotions %d evictions %d reuse_hits %d normal_async_bytes %d",
 				rep+1, prefetch.tokens, prefetch.predictions, prefetch.proposed, prefetch.admitted, prefetch.published,
 				prefetch.ready_hits, prefetch.late, prefetch.wrong, prefetch.busy, prefetch.bytes,
 				prefetch.promotions, prefetch.late_promotions, prefetch.evictions, prefetch.reuse_hits, prefetch.normal_bytes,
-				f64(prefetch.predict_ns)/1e6, f64(prefetch.stage_submit_ns)/1e6, f64(prefetch.poll_ns)/1e6,
 			)
 		}
 		if use_dflash {
@@ -461,15 +451,6 @@ command_bench :: proc(args: []string) {
 		} else if spec_ptr != nil {
 			bench_report_spec(spec_ptr)
 		}
-	}
-	if profile && session_on_gpu(session) {
-		session_profile_set(session, true)
-		if spec_active || use_dflash {
-			bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
-		} else {
-			bench_pass(session, prompt, gen_tokens, nil, nil)
-		}
-		session_print_profile(session)
 	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)

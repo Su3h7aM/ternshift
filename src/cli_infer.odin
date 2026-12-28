@@ -170,7 +170,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", "profile-vk", NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "profile", NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -185,7 +185,6 @@ command_dump_logits :: proc(args: []string) {
 	threads := option_threads(&options)
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
-	profile := option_flag(&options, "profile-vk")
 
 	ids := parse_token_ids(token_text)
 	defer delete(ids)
@@ -194,7 +193,7 @@ command_dump_logits :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, len(ids), threads, device, exec_profile, profile,
+		path, len(ids), threads, device, exec_profile,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
 	)
@@ -218,9 +217,6 @@ command_dump_logits :: proc(args: []string) {
 	logits := session_forward_tokens(session, ids, 0, true)
 	if logits == nil {
 		fail("the forward pass produced no logits")
-	}
-	if profile {
-		session_print_profile(session)
 	}
 	payload := slice.reinterpret([]u8, logits)
 	write_err := os.write_entire_file(out_path, payload)
@@ -257,7 +253,6 @@ run_options :: proc(args: []string) -> Options {
 			"ctx",
 			"device",
 			"profile",
-			"profile-vk",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			"slab-limit",
 			"mtp",
@@ -298,7 +293,6 @@ command_run :: proc(args: []string) {
 	ctx := option_int(&options, "ctx", DEFAULT_CTX)
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
-	profile := option_flag(&options, "profile-vk")
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
 	}
@@ -331,7 +325,7 @@ command_run :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, threads, device, exec_profile, profile,
+		path, ctx, threads, device, exec_profile,
 		qwen4_mtp = mtp_drafts > 0,
 		draft_path = draft_path,
 		qwen4_slab_limit = slab_limit,
@@ -519,7 +513,7 @@ command_run :: proc(args: []string) {
 	// tokens from a chained LFM3 submission or a verified Qwen4 round.
 	device_greedy := greedy_on_device(session, params)
 	chain: Greedy_Chain
-	if device_greedy && !profile && !prompt_lookup.ready && !use_dflash2 {
+	if device_greedy && !prompt_lookup.ready && !use_dflash2 {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
@@ -634,9 +628,6 @@ command_run :: proc(args: []string) {
 			fail(fmt.tprintf("cannot write generated token IDs to %s: %v", token_path, write_err))
 		}
 	}
-	if profile {
-		session_print_profile(session)
-	}
 	if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok && engine.exec.verify_route {
 		counters := engine.exec.counters
 		fmt.eprintfln("route check: %d of %d MoE blocks (%.2f%%) chose a different top-k set than the F32 CPU router",
@@ -651,9 +642,6 @@ command_run :: proc(args: []string) {
 		stats := session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
 		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
 			stats.accepted, stats.steps, stats.avg_tokens_per_step)
-		if session.lfm_dflash2 != nil && profile {
-			fmt.eprintfln("DFlash2 stages: %s", model.lfm3_vk_dflash2_profile_summary(session.lfm_dflash2.profile))
-		}
 	} else if use_dflash {
 		fmt.eprintfln("DSpark: %d/%d drafts accepted (%.1f%%)", session.dflash.accepted, session.dflash.drafted,
 			100*f64(session.dflash.accepted)/f64(max(1, session.dflash.drafted)))
@@ -922,9 +910,6 @@ greedy_mtp_round :: proc(
 	sampler: ^model.Sampler = nil,
 	spec_history: []i32 = nil,
 ) -> int {
-	drafted := spec.stats.mtp_drafted
-	accepted := spec.stats.mtp_accepted
-	verify_ns := spec.stats.verify_ns
 	token := history[position]
 	written, err := model.qwen4_vk_spec_round(spec, &engine.scratch, &engine.pool, token, out, stop_tokens, sampler, spec_history)
 	if err != .None {
@@ -937,10 +922,6 @@ greedy_mtp_round :: proc(
 			fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))
 		}
 		fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(err)))
-	}
-	if engine.exec.profile_enabled {
-		fmt.eprintfln("MTP pos %d, accepted %d/%d, verify %.3f ms, emitted %d", position,
-			spec.stats.mtp_accepted-accepted, spec.stats.mtp_drafted-drafted, f64(spec.stats.verify_ns-verify_ns)/1e6, written)
 	}
 	return written
 }

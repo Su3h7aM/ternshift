@@ -361,7 +361,7 @@ lfm3_vk_spec_init :: proc(
 	if !ngram_drafter_init(&s.drafter, max_tokens, max_draft, s.allocator) {
 		return .Out_Of_Memory
 	}
-	if s.gate.enabled && !exec.profile.enabled {
+	if s.gate.enabled {
 		lfm3_vk_chain_init(exec, &s.plain_chain) or_return
 	}
 
@@ -734,7 +734,7 @@ lfm3_vk_spec_dispatch_gemv_m :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups, read_bytes = weight.bytes)
+	vk.cmd_dispatch(command, groups)
 }
 
 @(private)
@@ -794,7 +794,7 @@ lfm3_vk_spec_record_verify :: proc(
 				vk.cmd_bind_pipeline(command, pipeline)
 				lfm3_vk_bind_set(command, sets.ds_proj_conv)
 				vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-				vk.cmd_dispatch(command, groups, read_bytes = layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
+				vk.cmd_dispatch(command, groups)
 			} else {
 				lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_in_proj_g, layer.shortconv_in_proj, m)
 				in_proj_lora_applied: bool
@@ -921,7 +921,7 @@ lfm3_vk_spec_record_verify :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, layer.ds_gate_up)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-			vk.cmd_dispatch(command, groups, read_bytes = layer.ffn_gate.bytes + layer.ffn_up.bytes)
+			vk.cmd_dispatch(command, groups)
 		} else {
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_gate_g, layer.ffn_gate, m)
 			lfm3_vk_spec_dispatch_gemv_m(spec, command, layer.ds_ffn_up_g, layer.ffn_up, m)
@@ -1067,12 +1067,11 @@ lfm3_vk_spec_finish_slot :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_Stat
 
 // lfm3_vk_spec_prediction_matches reports whether the other submission slot
 // already holds a verify pass recorded for this spec state, window width and
-// position. Plain decode predictions (width 0), other spec states and profiled
-// runs never match.
+// position. Plain decode predictions (width 0) and other spec states never
+// match.
 @(private)
 lfm3_vk_spec_prediction_matches :: proc(ex: ^LFM3_Vk_Executor, spec: ^LFM3_Vk_Spec_State, m, pos: int) -> bool {
 	return(
-		!ex.profile.enabled &&
 		spec != nil &&
 		ex.recorded_slot >= 0 &&
 		ex.recorded_spec_owner == spec &&
@@ -1153,14 +1152,13 @@ lfm3_vk_spec_verify :: proc(
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
 	}
-	// Timestamps live in one query pool, so a profiled run records inline. The
-	// guess must fit the KV arena as it is: growth would discard it anyway.
+	// The guess must fit the KV arena as it is: growth would discard it anyway.
 	// Sampling rounds omit pre-recording because greedy predictions do not copy
 	// full logits back to host memory.
 	next_pos := pos + m
 	next_slot := slot ~ 1
 	recorded_next := false
-	if !readback_logits && !ex.profile.enabled && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
+	if !readback_logits && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			verify_err := lfm3_vk_spec_record_verify(
 				ex, spec, &command, m, next_pos, 0, ex.cfg.block_count,

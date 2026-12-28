@@ -22,7 +22,6 @@ package model
 
 import "core:math"
 import "core:mem"
-import "core:time"
 import "vendor:vulkan"
 import vk "../vk"
 
@@ -696,7 +695,7 @@ lfm3_vk_tree_dispatch_matmul :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, gemv_set)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-			vk.cmd_dispatch(command, groups, read_bytes = weight.bytes)
+			vk.cmd_dispatch(command, groups)
 			return
 		}
 	}
@@ -839,7 +838,7 @@ lfm3_vk_tree_record_slice :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, layer.ds_gate_up)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-			vk.cmd_dispatch(command, groups, read_bytes = layer.ffn_gate.bytes + layer.ffn_up.bytes)
+			vk.cmd_dispatch(command, groups)
 		} else if lfm3_vk_dispatch_gemm_gate_up(ex, command, layer, m) {
 			// Fused small-M gate + up + SwiGLU directly into acts.buf.
 		} else {
@@ -1213,7 +1212,7 @@ lfm3_vk_tree_commit :: proc(
 // lfm3_vk_tree_verify_and_commit verifies `tree` against the target model at
 // starting position `pos`, runs greedy or sampled tree verification, commits
 // the accepted ShortConv state, KV rows, and target taps, and returns the
-// accepted path plus bonus token. The time of each stage is added to `profile`.
+// accepted path plus bonus token.
 lfm3_vk_tree_verify_and_commit :: proc(
 	ex: ^LFM3_Vk_Executor,
 	s: ^LFM3_Vk_Tree_State,
@@ -1222,7 +1221,6 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	sampler: ^Sampler = nil,
 	history: []i32 = nil,
 	inject_drafter: ^DFlash2_Vk_Engine = nil,
-	profile: ^LFM3_Vk_DFlash2_Profile = nil,
 ) -> (
 	res: DFlash2_Verify_Result,
 	err: LFM3_Vk_Error,
@@ -1269,7 +1267,6 @@ lfm3_vk_tree_verify_and_commit :: proc(
 		meta[i] = {u32(anc), u32(anc >> 32), d, 0}
 	}
 
-	verify_start := time.tick_now()
 	// Execute trunk + head in sliced, double-buffered submissions so GPU work stays short.
 	ex.prefill_timing[0].duration = {}
 	ex.prefill_timing[1].duration = {}
@@ -1309,7 +1306,6 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	lfm3_vk_tree_observe_slice(s, max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns))
 	ex.active_slot = slot
 
-	sample_start := time.tick_now()
 	// Verify draft tree against target predictions.
 	if sampling {
 		vocab := cfg.vocab_size
@@ -1326,13 +1322,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 		res = dflash2_verify_tree_greedy(tree, argmax[:m])
 	}
 
-	commit_start := time.tick_now()
 	// Commit accepted ShortConv state, KV rows, and target taps (plus optional fused inject).
 	lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
-	if profile != nil {
-		profile.verify += time.tick_diff(verify_start, sample_start)
-		profile.sample += time.tick_diff(sample_start, commit_start)
-		profile.commit += time.tick_since(commit_start)
-	}
 	return res, .None
 }

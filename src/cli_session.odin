@@ -380,8 +380,7 @@ Session :: struct {
 // worker threads; zero means the execution profile's thread count (all physical
 // cores). `device` picks the backend and `exec_profile` selects the
 // Balanced/Performance policy, which also decides the Vulkan queue priority and
-// prefill submission slicing. `vk_profile` turns on GPU timestamps for the
-// Vulkan backend.
+// prefill submission slicing.
 // `score_batch` (0 by default) sizes the Vulkan all-rows logits scorer that
 // `session_forward_all_logits` needs; perplexity passes its scored-token count
 // and every other command leaves it at zero so no scorer memory is allocated.
@@ -400,7 +399,6 @@ open_session :: proc(
 	threads: int,
 	device: Device,
 	exec_profile: model.Execution_Profile,
-	vk_profile: bool,
 	score_batch: int = 0,
 	cache_before_load: ^Maybe(u64) = nil,
 	qwen4_mtp: bool = false,
@@ -612,7 +610,7 @@ open_session :: proc(
 			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return nil, false
 			}
-		} else if vk_err := open_vk_engine(session, positions, vk_profile, score_batch, resources.gpu.low_priority, options); vk_err != .None {
+		} else if vk_err := open_vk_engine(session, positions, score_batch, resources.gpu.low_priority, options); vk_err != .None {
 			if selected_device == .Vk {
 				fmt.eprintfln("ternshift: --device vk needs a Vulkan compute device: %s", model.lfm3_vk_error_string(vk_err))
 				return nil, false
@@ -699,7 +697,6 @@ open_session :: proc(
 			resources.threads,
 			qwen4_vk_vram_budget_for(resources),
 			resources.ram_budget_bytes,
-			vk_profile,
 			resources.gpu.low_priority,
 			mtp_reserve,
 			qwen4_slab_limit,
@@ -724,10 +721,6 @@ open_session :: proc(
 			return nil, false
 		}
 	}
-	if vk_profile && !session_on_gpu(session) {
-		fmt.eprintfln("ternshift: --profile-vk needs the Vulkan backend; ignored on the CPU")
-	}
-
 	loaded, tokenizer_err := model.load_tokenizer(file)
 	if tokenizer_err != .None {
 		fmt.eprintfln("ternshift: cannot build the tokenizer: %v", tokenizer_err)
@@ -923,7 +916,6 @@ DECISION_MAX_READOUTS :: decision.MAX_POSITIONS
 open_vk_engine :: proc(
 	session: ^Session,
 	budget: int,
-	profile: bool,
 	score_batch_in: int,
 	low_priority: bool,
 	options: Session_Options,
@@ -949,7 +941,6 @@ open_vk_engine :: proc(
 		model.LFM3_Vk_Options{
 			max_seq      = budget,
 			max_batch    = max_batch,
-			profile      = profile,
 			low_priority = low_priority,
 			score_batch  = score_batch,
 			cache_type_k = options.cache_type_k,
@@ -1019,7 +1010,6 @@ open_qwen4_cpu_engine :: proc(session: ^Session, budget, threads: int, ram_budge
 qwen4_vk_exec_options :: proc(
 	vram_budget_bytes: u64,
 	threads: int,
-	profile: bool,
 	low_priority: bool,
 	accuracy: Accuracy = .Exact,
 ) -> model.Qwen4_Vk_Hybrid_Options {
@@ -1027,15 +1017,13 @@ qwen4_vk_exec_options :: proc(
 		vram_total_bytes = vram_budget_bytes,
 		cpu_threads = threads,
 		low_priority = low_priority,
-		profile = profile,
 		quantized_router = accuracy == .Fast,
 	}
 }
 
 // open_qwen4_vk_engine uploads the dense trunk and the routed-expert slabs to a
 // Vulkan device and keeps the host side of the hybrid driver (state, kernel
-// workspace and pool) beside it. `profile` turns on the executor's wall-clock
-// stage counters. `vram_budget_bytes` is already mapped by
+// workspace and pool) beside it. `vram_budget_bytes` is already mapped by
 // `qwen4_vk_vram_budget_for`. `low_priority` asks the driver for a low global
 // queue priority, which is what a Balanced run needs to keep the desktop
 // responsive. It returns an empty string on success; on failure every part
@@ -1048,7 +1036,6 @@ open_qwen4_vk_engine :: proc(
 	threads: int,
 	vram_budget_bytes: u64,
 	ram_budget_bytes: u64,
-	profile: bool,
 	low_priority: bool,
 	mtp_reserve: u64,
 	slab_limit: int,
@@ -1087,7 +1074,7 @@ open_qwen4_vk_engine :: proc(
 			fmt.eprintfln("ternshift: expert heat profile %q rejected (%v), starting cold", engine.profile_path, load_err)
 		}
 	}
-	options := qwen4_vk_exec_options(vram_budget_bytes, threads, profile, low_priority, cli_accuracy)
+	options := qwen4_vk_exec_options(vram_budget_bytes, threads, low_priority, cli_accuracy)
 	options.prefetch_router_q8 = cli_prefetch_router_q8 && mtp_reserve == 0
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
@@ -1682,134 +1669,6 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 		)
 		qwen4_vk_check(err, "perplexity scoring", &engine.exec)
 	}
-}
-
-// session_profile_set turns GPU timestamps on or off for the Vulkan backend. Turning
-// them on clears the accumulated timings; turning them off keeps what was recorded
-// so it can still be printed. It does nothing on the CPU.
-session_profile_set :: proc(session: ^Session, enabled: bool) {
-	switch engine in session.engine {
-	case ^Lfm3_Vk_Engine:
-		if enabled {
-			model.lfm3_vk_profile_reset(&engine.exec)
-		}
-		model.lfm3_vk_profile_enable(&engine.exec, enabled)
-	case ^Qwen4_Vk_Engine:
-		if enabled {
-			model.qwen4_vk_hybrid_profile_reset(&engine.exec)
-		}
-		engine.exec.profile_enabled = enabled
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
-	}
-}
-
-// session_print_profile writes the per-op GPU timing table to stderr. Times are
-// averaged over the forwards recorded since the last reset.
-session_print_profile :: proc(session: ^Session) {
-	switch engine in session.engine {
-	case ^Lfm3_Vk_Engine:
-		lfm3_print_profile(engine)
-	case ^Qwen4_Vk_Engine:
-		qwen4_print_profile(engine)
-	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State, ^Inkling2_Vk_Engine:
-	}
-}
-
-// lfm3_print_profile writes the LFM3 per-op table.
-@(private)
-lfm3_print_profile :: proc(engine: ^Lfm3_Vk_Engine) {
-	profile := &engine.exec.profile
-	if profile.forwards == 0 {
-		fmt.eprintfln("vk profile: no GPU timestamps were recorded (timestamp queries unavailable?)")
-		return
-	}
-
-	total: u64 = 0
-	for ns in profile.ns {
-		total += ns
-	}
-	forwards := f64(profile.forwards)
-	fmt.eprintfln(
-		"vk profile: %d forwards, GPU %.3f ms per forward",
-		profile.forwards,
-		f64(total)/forwards/1e6,
-	)
-	fmt.eprintfln("  %-12s %10s %12s %14s %8s", "op", "dispatches", "total ms", "us/forward", "share")
-	for index in 0 ..< model.LFM3_VK_OP_COUNT {
-		op := model.LFM3_Vk_Op(index)
-		if profile.calls[op] == 0 {
-			continue
-		}
-		share := total > 0 ? f64(profile.ns[op])/f64(total)*100 : 0
-		fmt.eprintfln(
-			"  %-12s %10d %12.3f %14.1f %7.1f%%",
-			model.lfm3_vk_op_name(op),
-			profile.calls[op],
-			f64(profile.ns[op])/1e6,
-			f64(profile.ns[op])/forwards/1e3,
-			share,
-		)
-	}
-}
-
-// qwen4_print_profile writes the Qwen4 hybrid stage table. Stages overlap (the
-// CPU expert tier runs beside the GPU submission), so the rows are wall-clock
-// spans, not a partition of the forward.
-@(private)
-qwen4_print_profile :: proc(engine: ^Qwen4_Vk_Engine) {
-	profile := model.qwen4_vk_hybrid_profile(&engine.exec)
-	if profile.forwards == 0 {
-		fmt.eprintfln("vk profile: no Qwen4 forwards were recorded since the last reset")
-		return
-	}
-	forwards := f64(profile.forwards)
-	fmt.eprintfln(
-		"vk profile: %d forwards, %.3f ms per forward",
-		profile.forwards,
-		f64(profile.total_ns)/forwards/1e6,
-	)
-	fmt.eprintfln("  %-14s %12s %14s", "stage", "total ms", "us/forward")
-	stages := [?]struct {
-		name: string,
-		ns:   u64,
-	}{
-		{"route", profile.route_ns},
-		{"upload", profile.upload_ns},
-		{"gpu experts", profile.gpu_experts_ns},
-		{"cpu experts", profile.cpu_experts_ns},
-		{"wait", profile.wait_ns},
-		{"combine", profile.combine_ns},
-		{"trunk", profile.trunk_ns},
-		{"moe", profile.moe_ns},
-		{"head", profile.head_ns},
-		{"logits", profile.logits_ns},
-	}
-	for stage in stages {
-		if stage.ns == 0 {
-			continue
-		}
-		fmt.eprintfln(
-			"  %-14s %12.3f %14.1f",
-			stage.name,
-			f64(stage.ns)/1e6,
-			f64(stage.ns)/forwards/1e3,
-		)
-	}
-	counters := model.qwen4_vk_hybrid_counters(&engine.exec)
-	fmt.eprintfln(
-		"  experts: %d gpu, %d cpu on the last step; %d uploads",
-		counters.last_gpu_experts,
-		counters.last_cpu_experts,
-		counters.uploads,
-	)
-	fmt.eprintfln(
-		"  totals: %d gpu experts, %d cpu experts, %d expert dispatches, %d batched blocks; %d resident slabs",
-		counters.gpu_experts,
-		counters.cpu_experts,
-		counters.expert_dispatches,
-		counters.batched_blocks,
-		counters.resident_slabs,
-	)
 }
 
 // session_vocab_size is the vocabulary width the sampler and the scoring

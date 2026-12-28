@@ -51,7 +51,6 @@ test_qwen4_perplexity_matches_llama_reference :: proc(t: ^testing.T) {
 		8,
 		.Vk,
 		.Performance,
-		false,
 		ngram_path = ngram,
 	)
 	if !testing.expect(t, opened, "Qwen4 Vulkan session must open") {

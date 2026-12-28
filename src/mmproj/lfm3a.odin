@@ -1,7 +1,6 @@
 package mmproj
 
 import "core:fmt"
-import "core:time"
 import "core:mem"
 import "core:simd"
 import gguf "../gguf"
@@ -397,7 +396,6 @@ lfm3a_encode_mel :: proc(
 		return buf, .None
 	}
 
-	prof := encoder_profile_begin()
 	// Downsampler, one piece of at most LFM3A_MAX_FRAMES frames at a time.
 	x := take(&buffers, n_rows*n, work) or_return
 	{
@@ -432,23 +430,15 @@ lfm3a_encode_mel :: proc(
 				}
 			}
 			lfm3a_conv_down_t(s0, in0, left0, w.conv_w_t[0], w.conv_b[0], cur, MEL_BINS, 1, ch, false, p.pool)
-			encoder_profile_mark(&prof, "ds_conv0")
 			cpu.silu_inplace_pooled(s0[:c1*(MEL_BINS/2)*ch], p.pool)
-			encoder_profile_mark(&prof, "ds_silu0")
 			lfm3a_conv_down_t(d1, s0, left1, w.conv_w_t[2], w.conv_b[2], c1, MEL_BINS/2, ch, ch, true, p.pool)
-			encoder_profile_mark(&prof, "ds_conv1")
 			pw3 := cpu.Mat_Weight{data = mem.slice_to_bytes(w.conv_w[3]), dtype = .F32, rows = ch, cols = ch}
 			linear(&enc, s1, pw3, d1, c2*(MEL_BINS/4), w.conv_b[3]) or_return
-			encoder_profile_mark(&prof, "ds_pw3")
 			cpu.silu_inplace_pooled(s1[:c2*(MEL_BINS/4)*ch], p.pool)
-			encoder_profile_mark(&prof, "ds_silu1")
 			lfm3a_conv_down_t(d2, s1, left2, w.conv_w_t[5], w.conv_b[5], c2, MEL_BINS/4, ch, ch, true, p.pool)
-			encoder_profile_mark(&prof, "ds_conv2")
 			pw6 := cpu.Mat_Weight{data = mem.slice_to_bytes(w.conv_w[6]), dtype = .F32, rows = ch, cols = ch}
 			linear(&enc, s2, pw6, d2, c3*(MEL_BINS/8), w.conv_b[6]) or_return
-			encoder_profile_mark(&prof, "ds_pw6")
 			cpu.silu_inplace_pooled(s2[:c3*(MEL_BINS/8)*ch], p.pool)
-			encoder_profile_mark(&prof, "ds_silu2")
 			// Flatten each time step channel-major: feature `c*16 + f`.
 			F :: MEL_BINS/8
 			for t in 0..<c3 {
@@ -464,7 +454,6 @@ lfm3a_encode_mel :: proc(
 		assert(out_row == n_rows)
 	}
 
-	encoder_profile_mark(&prof, "downsample")
 	h := take(&buffers, n_rows*n, work) or_return
 	mix := take(&buffers, n_rows*n, work) or_return
 	wide := take(&buffers, n_rows*max(3*n, cfg.n_ff), work) or_return
@@ -474,10 +463,8 @@ lfm3a_encode_mel :: proc(
 	conv_state := take(&buffers, max(w.l_cache - 1, 0)*n, work) or_return
 	attn_cfg := cpu.attention_config(cfg.n_head, cfg.n_head_kv, head_dim, cfg.window_size)
 
-	mix_block_ms, mix_ffn_ms: f64
 	for &b, layer in w.blocks {
 		tracy.zone("encoder.audio_layer", u64(layer))
-		block_start := time.tick_now()
 		for t in 0..<n_rows {
 			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1, cfg.eps)
 		}
@@ -509,11 +496,7 @@ lfm3a_encode_mel :: proc(
 			}
 			cpu.vec_add_inplace(x, h)
 		}
-		if prof.enabled {
-			now := time.tick_now()
-			mix_block_ms += time.duration_seconds(time.tick_diff(block_start, now))*1000
-			block_start = now
-		}
+		cpu.vec_add_inplace(x, h)
 
 		{
 			tracy.zone("encoder.audio_mlp", u64(layer))
@@ -527,15 +510,7 @@ lfm3a_encode_mel :: proc(
 			linear(&enc, h, b.ffn_down, gate, n_rows, nil) or_return
 			cpu.vec_add_inplace(x, h)
 		}
-		if prof.enabled {
-			mix_ffn_ms += time.duration_seconds(time.tick_diff(block_start, time.tick_now()))*1000
-		}
 	}
-	if prof.enabled {
-		fmt.eprintfln("encoder %-12s %.1f ms", "blocks_mix", mix_block_ms)
-		fmt.eprintfln("encoder %-12s %.1f ms", "blocks_ffn", mix_ffn_ms)
-	}
-	encoder_profile_mark(&prof, "blocks")
 
 	LFM3A_PROJECTOR_EPS :: f32(1e-5)
 	for t in 0..<n_rows {
@@ -543,17 +518,14 @@ lfm3a_encode_mel :: proc(
 		cpu.rms_norm(row, row, w.post_ln, cfg.eps)
 		layer_norm(row, row, w.mm0_w, w.mm0_b, LFM3A_PROJECTOR_EPS)
 	}
-	encoder_profile_mark(&prof, "norms")
 	mid := take(&buffers, n_rows*hidden, work) or_return
 	linear(&enc, mid, w.mm1, x, n_rows, w.mm1_b) or_return
 	cpu.gelu_erf_simd_inplace(mid)
-	encoder_profile_mark(&prof, "mm1_gelu")
 	embeddings := alloc_f32(n_rows*proj, allocator) or_return
 	if lerr := linear(&enc, embeddings, w.mm3, mid, n_rows, w.mm3_b); lerr != .None {
 		delete(embeddings, allocator)
 		return {}, lerr
 	}
-	encoder_profile_mark(&prof, "mm3")
 	return Encoded_Audio{embeddings = embeddings, n_tokens = n_rows, n_embd = proj, allocator = allocator}, .None
 }
 
@@ -574,11 +546,9 @@ encode_audio :: proc(
 	}
 	mel := alloc_f32(frames*MEL_BINS, context.allocator) or_return
 	defer delete(mel, context.allocator)
-	mel_prof := encoder_profile_begin()
 	if !lfm3_audio_mel_pooled(samples, mel, p.pool) {
 		return {}, .Bad_Audio
 	}
-	encoder_profile_mark(&mel_prof, "mel")
 	return lfm3a_encode_mel(p, mel, frames, allocator)
 }
 

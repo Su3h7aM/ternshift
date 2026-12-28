@@ -66,7 +66,7 @@ command_infer_batch :: proc(args: []string) {
 	started := time.tick_now()
 	cache_before: Maybe(u64)
 	session, opened := open_session(
-		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
+		path, requested_ctx, option_threads(&options), option_device(&options), option_profile(&options),
 		cache_before_load = &cache_before, ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options), draft_path = draft_path,
 	)

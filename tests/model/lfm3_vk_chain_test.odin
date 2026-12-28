@@ -40,7 +40,7 @@ chain_test_init :: proc(
 	if lfm3_path == "" {
 		return false
 	}
-	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, max_batch, false) {
+	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, max_batch) {
 		return false
 	}
 	err := lfm3_vk_chain_init(ex, chain)

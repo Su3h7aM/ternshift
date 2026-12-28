@@ -1,12 +1,9 @@
 package mmproj
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
-import "core:os"
 import "core:simd"
 import "core:slice"
-import "core:time"
 import cpu "../cpu"
 import tensor "../tensor"
 import tracy "../tracy"
@@ -16,36 +13,6 @@ import tracy "../tracy"
 @(private)
 LINEAR_CHUNK :: 2048
 
-
-// Encoder_Profile is the opt-in per-stage timing hook enabled by
-// TERNSHIFT_ENCODER_PROFILE. It prints stage milliseconds to stderr when set;
-// when unset it costs one environment lookup per encode.
-@(private)
-Encoder_Profile :: struct {
-	enabled: bool,
-	last:    time.Tick,
-}
-
-@(private)
-encoder_profile_begin :: proc() -> Encoder_Profile {
-	p: Encoder_Profile
-	if os.get_env("TERNSHIFT_ENCODER_PROFILE", context.temp_allocator) != "" {
-		p.enabled = true
-		p.last = time.tick_now()
-	}
-	return p
-}
-
-@(private)
-encoder_profile_mark :: proc(p: ^Encoder_Profile, label: string) {
-	if !p.enabled {
-		return
-	}
-	now := time.tick_now()
-	ms := time.duration_seconds(time.tick_diff(p.last, now))*1000
-	p.last = now
-	fmt.eprintfln("encoder %-12s %.1f ms", label, ms)
-}
 
 // encoded_image_destroy releases the embeddings. Destroying a zero value is a
 // no-op.

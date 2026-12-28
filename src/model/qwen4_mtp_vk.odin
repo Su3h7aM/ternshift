@@ -6,7 +6,6 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:sys/linux"
-import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
 import quant "../quant"
@@ -461,23 +460,6 @@ Qwen4_Mtp_Vk_Buffers :: struct {
 	argmax_partials: vk.Buffer,
 }
 
-// Qwen4_Mtp_Vk_Profile accumulates wall-clock nanoseconds over every draft since
-// init. `pre_ns` and `post_ns` cover the two blocking submissions, GPU time
-// included, and `fences` counts them (two per draft). `route_ns` is the host
-// router time and `routed_ns` the host routed-expert time. Without a resident
-// bank both run between the submissions; in hybrid mode `post_ns` spans the
-// asynchronous GPU-hit submission through the combine submission, and the
-// CPU misses (`routed_ns`) run inside it while the GPU works.
-Qwen4_Mtp_Vk_Profile :: struct {
-	drafts:   u64,
-	fences:   u64,
-	total_ns: u64,
-	pre_ns:   u64,
-	post_ns:  u64,
-	routed_ns: u64,
-	route_ns: u64,
-}
-
 // Qwen4_Mtp_Vk_State is one block-40 drafter: device buffers, KV and indexer
 // caches, router, host routed-expert scratch, and position cursor.
 // It borrows the GGUF mapping through its weights, which must outlive it.
@@ -535,8 +517,8 @@ Qwen4_Mtp_Vk_State :: struct {
 	// qwen4_vk_spec_init; nil for a standalone drafter.
 	owner_executor:     ^Qwen4_Vk_Hybrid_Executor,
 	pos:                int,
+	drafts:             u64,
 	shortlist_capacity: int,
-	profile:            Qwen4_Mtp_Vk_Profile,
 	vram_device_bytes:  u64,
 	vram_host_bytes:    u64,
 	err:                Qwen4_Mtp_Vk_Error,
@@ -991,8 +973,6 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 
 	state.err = .None
-	step_start := time.tick_now()
-	defer state.profile.total_ns += mtp_elapsed(step_start)
 	b := &state.bufs
 	width := dims.width
 	streams := dims.streams
@@ -1120,7 +1100,7 @@ qwen4_mtp_vk_run_step :: proc(
 			mtp_dispatch(state, &cmd, &state.pipes.route, binds[:], &params, size_of(params), 1, 1)
 		}
 		vk.cmd_barrier_host_read(&cmd)
-		if submit_err := mtp_submit(state, &cmd, &state.profile.pre_ns); submit_err != .None {
+		if submit_err := mtp_submit(state, &cmd); submit_err != .None {
 			return {}, submit_err
 		}
 		route_err: Qwen4_Mtp_Vk_Error
@@ -1155,7 +1135,6 @@ qwen4_mtp_vk_run_step :: proc(
 		// Queue the resident hits and the shared expert now, without waiting:
 		// the CPU misses run while the GPU computes them, and the rest of the
 		// draft goes into the second slot, ordered behind this one on the queue.
-		post_start := time.tick_now()
 		if state.err != .None {
 			vk.cmd_abandon_reuse(&cmd)
 			return {}, state.err
@@ -1163,7 +1142,6 @@ qwen4_mtp_vk_run_step :: proc(
 		if submit_err := vk.cmd_end_and_submit_reuse(&state.ctx, &cmd, &state.submit); submit_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, submit_err)
 		}
-		state.profile.post_ns += mtp_elapsed(post_start)
 		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit_post)
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
@@ -1239,7 +1217,7 @@ qwen4_mtp_vk_run_step :: proc(
 		if submit_err := mtp_submit_hybrid_post(state, &cmd, pool, cpu_experts); submit_err != .None {
 			return {}, submit_err
 		}
-	} else if submit_err := mtp_submit(state, &cmd, &state.profile.post_ns); submit_err != .None {
+	} else if submit_err := mtp_submit(state, &cmd); submit_err != .None {
 		return {}, submit_err
 	}
 
@@ -1290,20 +1268,8 @@ qwen4_mtp_vk_run_step :: proc(
 		result.h_nextn = h_nextn_out
 	}
 	state.pos = pos + 1
-	state.profile.drafts += 1
+	state.drafts += 1
 	return result, .None
-}
-
-// qwen4_mtp_vk_profile_reset clears the accumulated profile counters.
-qwen4_mtp_vk_profile_reset :: proc(state: ^Qwen4_Mtp_Vk_State) {
-	if state != nil {
-		state.profile = {}
-	}
-}
-
-@(private)
-mtp_elapsed :: proc(start: time.Tick) -> u64 {
-	return u64(time.duration_nanoseconds(time.tick_diff(start, time.tick_now())))
 }
 
 // qwen4_mtp_vk_argmax_groups is the workgroup count `argmax_partial` needs
@@ -1534,8 +1500,6 @@ qwen4_mtp_vk_host_route :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread
 	width := dims.width
 	mixed_ffn := qwen4_mtp_vk_host_mixed(state)
 	top := dims.top_k_experts
-	route_start := time.tick_now()
-	defer state.profile.route_ns += mtp_elapsed(route_start)
 	non_finite: bool
 	hybrid := qwen4_mtp_hybrid(state)
 	if hybrid || state.router_mode == .Q8_0_GPU {
@@ -1592,12 +1556,10 @@ qwen4_mtp_vk_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Threa
 	width := state.dims.width
 	cpu_partial := mtp_host_f32(state.bufs.cpu_partial, width)
 	mem.zero_slice(cpu_partial)
-	routed_start := time.tick_now()
 	routed_ok := qwen4_moe_cpu_run_decode(
 		&state.moe, &state.block, state.dims.layer, qwen4_mtp_vk_host_mixed(state),
 		state.route_refs[:count], cpu_partial, pool,
 	)
-	state.profile.routed_ns += mtp_elapsed(routed_start)
 	return .None if routed_ok else .Invalid_Argument
 }
 
@@ -2388,20 +2350,17 @@ mtp_barrier :: proc(cmd: ^vk.Command) {
 }
 
 // mtp_submit ends the reusable command buffer, submits it and blocks on its
-// reused fence, charging the elapsed time to `bucket` and counting the fence.
+// reused fence.
 @(private)
-mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, bucket: ^u64) -> Qwen4_Mtp_Vk_Error {
+mtp_submit :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) -> Qwen4_Mtp_Vk_Error {
 	if state.err != .None {
 		vk.cmd_abandon_reuse(cmd)
 		return state.err
 	}
-	start := time.tick_now()
 	err := vk.cmd_end_and_submit_reuse(&state.ctx, cmd, &state.submit)
 	if err == .None {
 		err = vk.cmd_wait_reuse(&state.ctx, &state.submit)
 	}
-	bucket^ += mtp_elapsed(start)
-	state.profile.fences += 1
 	if err != .None {
 		return qwen4_mtp_vk_fail(state, err)
 	}
@@ -2418,8 +2377,6 @@ mtp_submit_hybrid_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, poo
 		vk.cmd_abandon_reuse(cmd)
 		return state.err
 	}
-	start := time.tick_now()
-	defer state.profile.post_ns += mtp_elapsed(start)
 	if err := vk.cmd_end_reuse(&state.ctx, cmd, &state.submit_post); err != .None {
 		return qwen4_mtp_vk_fail(state, err)
 	}
@@ -2437,7 +2394,6 @@ mtp_submit_hybrid_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, poo
 	if err == .None {
 		err = vk.cmd_wait_reuse(&state.ctx, &state.submit)
 	}
-	state.profile.fences += 1
 	if err != .None {
 		return qwen4_mtp_vk_fail(state, err)
 	}

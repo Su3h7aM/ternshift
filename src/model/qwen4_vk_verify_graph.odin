@@ -218,7 +218,7 @@ qwen4_vk_verify_graph_record_plan :: proc(
 	vk.cmd_bind_pipeline(command, &graph.plan)
 	qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
 	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, 1, read_bytes = 3*u64(tokens*cfg.expert_used_count)*size_of(u32))
+	vk.cmd_dispatch(command, 1)
 	return .None
 }
 
@@ -391,15 +391,12 @@ qwen4_vk_verify_graph_cpu :: proc(
 		mem.zero(batch.ffn_read_b.mapped, bytes)
 		return .None
 	}
-	moe_start := qwen4_vk_hybrid_tick(executor)
-	route_start := qwen4_vk_hybrid_tick(executor)
 	misses := slice.from_ptr((^Qwen4_Vk_Verify_Miss)(&result[2]), count)
 	if !qwen4_vk_verify_graph_build_misses(&batch.routes, tokens, misses, batch.moe_cpu.route_present) {
 		return .Unsupported_Weights
 	}
 	ffn := batch.ffn_host_ram[:elements]
 	mem.copy(raw_data(ffn), batch.ffn_read_b.mapped, bytes)
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	// These routes hold only the CPU misses, so present slots overwrite their
 	// partials and the reduction can skip every untouched GPU slot instead of
 	// zeroing and folding the whole M*top_k slab.
@@ -419,8 +416,6 @@ qwen4_vk_verify_graph_cpu :: proc(
 		slots.cpu_ns_per_miss = f64(max(time.duration_nanoseconds(time.tick_since(start)), 0))/f64(count)
 	}
 	mem.copy(batch.ffn_read_b.mapped, raw_data(batch.cpu_partial), bytes)
-	qwen4_vk_hybrid_cpu_elapsed(executor, job.start, graph.layers[layer].experts.buffer, job.end)
-	qwen4_vk_hybrid_elapsed(executor, moe_start, &executor.profile.moe_ns)
 	return .None
 }
 
@@ -560,7 +555,6 @@ qwen4_vk_verify_graph_run :: proc(
 	qwen4_vk_verify_graph_record_route(executor, 0, pos, tokens, snap, &combine) or_return
 	qwen4_vk_verify_graph_record_experts(executor, 0, tokens) or_return
 	for &slots, layer in graph.layers {
-		dense_start := qwen4_vk_hybrid_tick(executor)
 		graph.ready_value += 1
 		if submit_err := vk.cmd_submit_reuse(ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -575,24 +569,17 @@ qwen4_vk_verify_graph_run :: proc(
 		} else {
 			qwen4_vk_verify_graph_record_tail(executor, &combine, snap, skip_argmax) or_return
 		}
-		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value, "Qwen4 verify routes", layer, qwen4_vk_decode_spin_ns(executor)); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
-		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
-		qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
 		qwen4_vk_verify_graph_cpu(executor, layer, tokens, pool, pos) or_return
 	}
 	if submit_err := vk.cmd_submit_reuse(ctx, &graph.tail); submit_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 	}
 	graph.pending = &graph.tail
-	route_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_verify_graph_account(executor, tokens)
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
-	wait_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_verify_graph_wait(executor) or_return
-	qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 	graph.account_epoch = snap != nil ? executor.verify_epoch : 0
 	return .None
 }

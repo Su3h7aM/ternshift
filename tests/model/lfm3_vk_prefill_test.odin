@@ -42,7 +42,7 @@ test_lfm3_vk_wide_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 512, 512, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 512, 512) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -73,7 +73,7 @@ test_lfm3_vk_balanced_prefill_parity :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

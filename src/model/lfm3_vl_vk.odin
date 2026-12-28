@@ -790,7 +790,7 @@ vision_vk_gemm_set :: proc(
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	gx := u32((weight.rows + LFM3_VK_GEMM_ROWS - 1) / LFM3_VK_GEMM_ROWS)
 	gy := u32((tokens + LFM3_VK_GEMM_TILE - 1) / LFM3_VK_GEMM_TILE)
-	vk.cmd_dispatch(command, gx, gy, 1, read_bytes = u64(gy) * weight.bytes)
+	vk.cmd_dispatch(command, gx, gy, 1)
 	return .None
 }
 

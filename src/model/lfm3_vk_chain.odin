@@ -244,8 +244,7 @@ lfm3_vk_chain_copy_conv :: proc(
 //
 // The caller inserts the barrier between steps (argmax writes must be
 // published before the next step's indirect embed reads the partials) and
-// after the embedding. The forward disables GPU timestamps while it records: a
-// chain is a throughput path and each timestamp drains the pipeline.
+// after the embedding.
 @(private)
 lfm3_vk_chain_record_step :: proc(
 	ex: ^LFM3_Vk_Executor,
@@ -374,11 +373,6 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 	if start_pos != chain.next_position {
 		chain.token_ns = 0
 	}
-	// Timestamps would write into the step path's query pool without its reset
-	// and drain the pipeline at every op; the chain records without them.
-	profile_enabled := ex.profile.enabled
-	ex.profile.enabled = false
-	defer ex.profile.enabled = profile_enabled
 
 	for generated < len(out_tokens) {
 		chunk_start := generated
@@ -415,7 +409,6 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		// A prefill may have left the final norm pointing at its last row.
 		lfm3_vk_bind_final_row(ex, 0)
 
-		record_start := time.tick_now()
 		slot := ex.active_slot
 		command, command_err := lfm3_vk_cmd_begin(ex, slot)
 		if command_err != .None {
@@ -449,7 +442,6 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		// Make the sink and the final argmax partials visible to the host.
 		vk.cmd_barrier_host_read(&command)
 		vk.cmd_end_submission_sample(&command, &chain.timing)
-		ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, time.tick_now())))
 
 		submit_start := time.tick_now()
 		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
@@ -458,7 +450,6 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 		if wait_err := lfm3_vk_wait(ex, slot, sample = &chain.timing, label = "LFM3 decode"); wait_err != .None {
 			return generated, wait_err
 		}
-		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
 		elapsed_ns := chain.timing.duration.gpu_ns
 		if elapsed_ns == 0 {
 			elapsed_ns = u64(time.duration_nanoseconds(time.tick_since(submit_start)))

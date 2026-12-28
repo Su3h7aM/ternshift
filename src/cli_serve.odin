@@ -260,7 +260,7 @@ command_serve :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, option_threads(&options), option_device(&options), option_profile(&options), false,
+		path, ctx, option_threads(&options), option_device(&options), option_profile(&options),
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_mtp_reserve = reserve_mtp || ngram_drafts > 0,
 		qwen4_mtp_resident = mtp_resident,

@@ -64,7 +64,6 @@ vk_test_executor_init :: proc(
 	ex: ^LFM3_Vk_Executor,
 	path: string,
 	max_seq, max_batch: int,
-	profile: bool,
 ) -> bool {
 	file, open_err := gguf.open(path, .Auto)
 	if open_err != .None {
@@ -79,7 +78,7 @@ vk_test_executor_init :: proc(
 	}
 	defer lfm3_weights_destroy(&weights)
 
-	options := LFM3_Vk_Options{max_seq = max_seq, max_batch = max_batch, profile = profile}
+	options := LFM3_Vk_Options{max_seq = max_seq, max_batch = max_batch}
 	err := lfm3_vk_init(ex, &weights, options)
 	if err != .None {
 		fmt.printfln("skipping device test: %s", lfm3_vk_error_string(err))
@@ -98,7 +97,7 @@ test_lfm3_vk_forward_short :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -202,7 +201,7 @@ test_lfm3_vk_prefill_across_gemm_tiles :: proc(t: ^testing.T) {
 	// Two full tiles plus a two-token tail.
 	TOKENS :: 130
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 512, 256, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 512, 256) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -286,7 +285,7 @@ test_lfm3_vk_decode_pipeline :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -363,7 +362,7 @@ test_lfm3_vk_decode_determinism :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 256, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 256, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -481,7 +480,7 @@ test_lfm3_vk_argmax_matches_logits_after_reset :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -528,7 +527,7 @@ test_lfm3_vk_in_proj_conv_parity :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 64, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -602,7 +601,7 @@ test_lfm3_vk_attn_fused_parity :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, 512, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, 512, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -656,7 +655,7 @@ test_lfm3_vk_attn_split_parity :: proc(t: ^testing.T) {
 	PROMPT_LEN :: LFM3_VK_ATTN_SPLIT_MIN_KEYS + 9
 	LONG_POS :: 32_768
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, lfm3_path, LONG_POS+1, LFM3_VK_GEMM_TILE, false) {
+	if !vk_test_executor_init(t, &ex, lfm3_path, LONG_POS+1, LFM3_VK_GEMM_TILE) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)
@@ -759,7 +758,7 @@ test_lfm3_vk_swa_wrap :: proc(t: ^testing.T) {
 		return
 	}
 	ex: LFM3_Vk_Executor
-	if !vk_test_executor_init(t, &ex, path, 512, 64, false) {
+	if !vk_test_executor_init(t, &ex, path, 512, 64) {
 		return
 	}
 	defer lfm3_vk_destroy(&ex)

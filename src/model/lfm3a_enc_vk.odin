@@ -355,7 +355,7 @@ lfm3a_vk_matmul :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, gx, gy, read_bytes = u64(gy) * weight.bytes)
+	vk.cmd_dispatch(command, gx, gy)
 	return .None
 }
 
@@ -897,8 +897,7 @@ lfm3a_vk_layer_dispatch :: proc(
 		lfm3_vk_bind_set(command, b.ds_attn)
 		vk.cmd_push_constants(command, &a.pipes.attn_prefill, &attn_params, size_of(attn_params))
 		groups := lfm3_vk_attn_prefill_groups(attn_params, false)
-		kv_bytes := u64(min(n_rows, a.window_size)) * u64(a.kv_dim) * 2
-		vk.cmd_dispatch(command, groups, 1, 1, read_bytes = 2 * kv_bytes)
+		vk.cmd_dispatch(command, groups, 1, 1)
 		vk.cmd_barrier_compute(command)
 
 		lfm3a_vk_matmul(ex, command, b.ds_attn_out, b.attn_out, n_rows) or_return

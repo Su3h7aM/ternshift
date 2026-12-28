@@ -535,7 +535,6 @@ qwen4_vk_hybrid_test_init :: proc(
 	options: Qwen4_Vk_Hybrid_Options,
 ) -> bool {
 	opts := options
-	opts.profile = true
 	opts.cpu_threads = fx.pool.num_threads
 	err := qwen4_vk_hybrid_init(executor, &fx.weights, opts)
 	switch err {

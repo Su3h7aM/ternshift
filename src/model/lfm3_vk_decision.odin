@@ -185,9 +185,6 @@ lfm3_vk_decision_run :: proc(
 	for buffer in submitted[:ended] {
 		vk.gpu_trace_retire(&ex.ctx, buffer)
 	}
-	if ex.profile.enabled {
-		lfm3_vk_profile_collect(ex)
-	}
 
 	vocab := ex.cfg.vocab_size
 	count_out := readouts * vocab

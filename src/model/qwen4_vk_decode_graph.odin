@@ -602,7 +602,7 @@ qwen4_vk_decode_graph_plan :: proc(
 		qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
 	}
 	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, 1, read_bytes = 3*u64(cfg.expert_used_count)*size_of(u32))
+	vk.cmd_dispatch(command, 1)
 	if command.conditional_depth == 0 {
 		vk.cmd_barrier_host_read(command)
 	}
@@ -660,7 +660,7 @@ qwen4_vk_decode_graph_dispatch_route_fused :: proc(
 		qwen4_vk_hybrid_bind_set(command, &graph.route_fused, graph.route_fused_set)
 	}
 	vk.cmd_push_constants(command, &graph.route_fused, &params, u32(size_of(params)))
-	vk.cmd_dispatch(command, 1, read_bytes = u64(cfg.expert_count)*size_of(f32))
+	vk.cmd_dispatch(command, 1)
 	if command.conditional_depth == 0 {
 		vk.cmd_barrier_host_read(command)
 	}
@@ -1536,7 +1536,6 @@ qwen4_vk_decode_graph_cpu :: proc(
 	qwen4_vk_hybrid_run_cpu_phase(executor, layer, mixed, cpu_count, scratch, pool, share_down_encoding = true) or_return
 	end := time.tick_now()
 	slots.cpu_miss_ns = f64(max(time.duration_nanoseconds(time.tick_diff(start, end)), 0))/f64(cpu_count)
-	qwen4_vk_hybrid_cpu_elapsed(executor, start, slots.experts.buffer, end)
 	mem.copy(executor.buffers.cpu_partial.mapped, raw_data(executor.cpu_partial_host), cfg.embedding_length*size_of(f32))
 	return .None
 }
@@ -1634,7 +1633,6 @@ qwen4_vk_decode_graph_run :: proc(
 	qwen4_vk_decode_graph_wait(executor) or_return
 	qwen4_vk_decode_graph_init(executor) or_return
 	qwen4_vk_hybrid_poll_promotions(executor) or_return
-	total_start := qwen4_vk_hybrid_tick(executor)
 	graph := &executor.decode_graph
 	graph.stream_used = false
 	graph.token_protected_count = 0
@@ -1708,23 +1706,18 @@ qwen4_vk_decode_graph_run :: proc(
 	if executor.router_prefetch.ticket > executor.promotion_ring.retired {
 		qwen4_prefetch_poll(executor) or_return
 	}
-	route_start := qwen4_vk_hybrid_tick(executor)
 	count = qwen4_vk_decode_graph_account_residency(executor, promotions[:])
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	qwen4_vk_decode_graph_wait(executor) or_return
 	if executor.router_prefetch.matched {
 		qwen4_prefetch_commit(executor)
 	}
 	if count > 0 {
-		upload_start := qwen4_vk_hybrid_tick(executor)
 		for slab in promotions[:count] {
 			queued += 1
 			qwen4_vk_hybrid_queue_promotion(executor, slab) or_return
 		}
-		qwen4_vk_hybrid_elapsed(executor, upload_start, &executor.profile.upload_ns)
 	}
 	_ = qwen4_vk_hybrid_drain_borrow_refill(executor) or_return
-	qwen4_vk_hybrid_elapsed(executor, total_start, &executor.profile.total_ns)
 	return .None
 }
 
@@ -1755,14 +1748,12 @@ qwen4_vk_decode_graph_run_per_layer :: proc(
 		if layer == len(graph.layers)-1 {
 			qwen4_vk_decode_graph_record_tail(executor, state.hidden, compute_logits, argmax) or_return
 		}
-		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.wait_timeline_semaphore(
 			&executor.ctx, graph.ready, graph.ready_value, "Qwen4 decode routes", layer,
 			qwen4_vk_decode_spin_ns(executor),
 		); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
-		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 		qwen4_vk_decode_graph_cpu(executor, layer, state.scratch.mixed, scratch, pool, pos) or_return
 	}
 	if submit_err := vk.cmd_submit_reuse(&executor.ctx, &graph.tail); submit_err != .None {
@@ -1820,9 +1811,7 @@ qwen4_vk_decode_graph_run_predicated :: proc(
 			graph.pending = &graph.tail
 			tail_queued = true
 		}
-		wait_start := qwen4_vk_hybrid_tick(executor)
 		qwen4_vk_decode_graph_retire_layer(executor, checked) or_return
-		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 		if ready[checked+1] == 1 {
 			checked += 1
 			continue

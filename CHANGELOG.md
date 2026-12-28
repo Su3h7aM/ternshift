@@ -22,6 +22,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Removed
 
 - The options `--metrics`, `--metrics-json` and `--metrics-window`.
+- The `--profile-vk` flag and its per-op GPU timing table.
 
 ## 26.12.27
 

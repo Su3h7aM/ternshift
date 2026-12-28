@@ -139,7 +139,7 @@ test_lfm3_vk_decision_golden :: proc(t: ^testing.T) {
 	cfg := &weights.cfg
 
 	ex: LFM3_Vk_Executor
-	options := LFM3_Vk_Options{max_seq = 4096, max_batch = 512, score_batch = 256, profile = false}
+	options := LFM3_Vk_Options{max_seq = 4096, max_batch = 512, score_batch = 256}
 	if !testing.expect_value(t, lfm3_vk_init(&ex, &weights, options), LFM3_Vk_Error.None) {
 		return
 	}
@@ -457,7 +457,7 @@ test_lfm3_decision_image_golden :: proc(t: ^testing.T) {
 	check_image_golden(t, plan, cpu_answer, "cpu", cfg)
 
 	ex: LFM3_Vk_Executor
-	options := LFM3_Vk_Options{max_seq = 1024, max_batch = 512, score_batch = 256, profile = false}
+	options := LFM3_Vk_Options{max_seq = 1024, max_batch = 512, score_batch = 256}
 	if !testing.expect_value(t, lfm3_vk_init(&ex, &weights, options), LFM3_Vk_Error.None) {
 		return
 	}

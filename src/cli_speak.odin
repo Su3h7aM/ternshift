@@ -266,7 +266,7 @@ command_speak :: proc(args: []string) {
 	}
 
 	session, opened := open_session(
-		path, ctx, threads, device, profile, false,
+		path, ctx, threads, device, profile,
 		ngram_path = option_string(&options, NGRAM_OPTION, ""),
 		options = session_options(&options),
 	)

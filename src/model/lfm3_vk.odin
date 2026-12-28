@@ -78,7 +78,6 @@ import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sys/linux"
-import "core:time"
 import "vendor:vulkan"
 import quant "../quant"
 import tensor "../tensor"
@@ -165,10 +164,6 @@ LFM3_VK_KV_INITIAL_ROWS :: 4096
 // LFM3_VK_KV_GROW_ALIGN_ROWS rounds a budget-limited growth step, so a cache
 // that cannot double still grows in whole steps instead of one row at a time.
 LFM3_VK_KV_GROW_ALIGN_ROWS :: 1024
-
-// LFM3_VK_PROFILE_MAX_OPS bounds the per-forward timestamp count: one op per
-// layer stage (four norms, five projections, mixer, SwiGLU).
-LFM3_VK_PROFILE_MAX_OPS :: 512
 
 // LFM3_VK_STAGING_BYTES is the bounce buffer used for uploads and the device-side
 // zero fill. Keeping it small bounds Peak RSS during load.
@@ -257,57 +252,11 @@ lfm3_vk_error_string :: proc(err: LFM3_Vk_Error) -> string {
 	return "unknown error"
 }
 
-// LFM3_Vk_Op is one profiled stage. The timestamp profiler accumulates GPU
-// nanoseconds per member across a forward pass.
-LFM3_Vk_Op :: enum u8 {
-	Embed,
-	Norm,
-	Qkv,
-	Qk_Norm_Rope,
-	Attn,
-	Shortconv,
-	Ffn_Gate_Up,
-	Ffn_Down,
-	Lm_Head,
-	Argmax,
-}
-
-// LFM3_VK_OP_COUNT is the number of profiled stages.
-LFM3_VK_OP_COUNT :: 10
-
-// lfm3_vk_op_name is the label the benchmark prints for each stage.
-lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
-	switch op {
-	case .Embed:
-		return "embed"
-	case .Norm:
-		return "rms_norm"
-	case .Qkv:
-		return "qkv_gemv"
-	case .Qk_Norm_Rope:
-		return "qk_norm_rope"
-	case .Attn:
-		return "attn"
-	case .Shortconv:
-		return "shortconv"
-	case .Ffn_Gate_Up:
-		return "ffn_gate_up"
-	case .Ffn_Down:
-		return "ffn_down"
-	case .Lm_Head:
-		return "lm_head"
-	case .Argmax:
-		return "argmax"
-	}
-	return "unknown"
-}
-
 // LFM3_Vk_Options configures a device executor.
 //
 // `max_seq` is the longest sequence the executor accepts (0 selects
 // min(context_length, 4096)), `max_batch` the deepest prefill (0 selects 512), and
-// `profile` enables the GPU timestamp pass. Larger values cost VRAM, never
-// correctness.
+// larger values cost VRAM, never correctness.
 //
 // The KV cache does not reserve `max_seq` rows up front: it starts at
 // `kv_initial_rows` (0 selects min(max_seq, max(4096, 2 * max_batch))) and grows
@@ -329,7 +278,6 @@ lfm3_vk_op_name :: proc(op: LFM3_Vk_Op) -> string {
 LFM3_Vk_Options :: struct {
 	max_seq:      int,
 	max_batch:    int,
-	profile:      bool,
 	low_priority: bool,
 	score_batch:  int,
 	kv_initial_rows: int,
@@ -682,27 +630,6 @@ LFM3_Vk_LoRA_Runtime :: struct {
 	pairs:      map[string]LFM3_Vk_LoRA_Pair,
 }
 
-// LFM3_Vk_Profile is the optional GPU timestamp pass. `ns` holds the accumulated
-// nanoseconds per stage over every forward recorded since the last reset.
-LFM3_Vk_Profile :: struct {
-	enabled:    bool,
-	queries:    vk.Timestamp_Queries,
-	ns:         [LFM3_VK_OP_COUNT]u64,
-	calls:      [LFM3_VK_OP_COUNT]u64,
-	forwards:   u64,
-	slots_used: u32,
-	open_index: u32,
-	open:       bool,
-	op_slots:   [LFM3_VK_PROFILE_MAX_OPS]LFM3_Vk_Op,
-	scratch:    [LFM3_VK_PROFILE_MAX_OPS * 2]u64,
-	// Host-side split of a forward, in nanoseconds: recording the command buffer
-	// and the submit-and-wait round trip. Useful because a decode token is
-	// mostly GPU-bound and the two host phases are what is left over.
-	record_ns:  u64,
-	submit_ns:  u64,
-	queue_ns:   u64,
-}
-
 // LFM3_Vk_Executor is the device-resident LFM3 model plus every buffer a forward
 // pass needs.
 //
@@ -845,7 +772,6 @@ LFM3_Vk_Executor :: struct {
 	tap_max_tokens:   int,
 
 	kernels_ready: bool,
-	profile:       LFM3_Vk_Profile,
 	// Optional LFM3-Audio encoder attached by `lfm3a_vk_init_audio`.
 	audio: LFM3A_Vk_State,
 	lora:  LFM3_Vk_LoRA_Runtime,
@@ -1186,9 +1112,9 @@ lfm3_vk_make_set :: proc(
 // lfm3_vk_dispatch_gemv launches a one-vector GEMV grid of `groups` workgroups,
 // checked against the device limit cached in the vk caps.
 @(private)
-lfm3_vk_dispatch_gemv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, groups: u32, read_bytes: u64 = 0) {
+lfm3_vk_dispatch_gemv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, groups: u32) {
 	ensure(groups <= ex.ctx.caps.max_compute_workgroup_count[0], "GEMV grid exceeds device limit")
-	vk.cmd_dispatch_gemv(command, vk.Gemv_Dispatch_Plan{batch = 1, groups = {groups, 1, 1}}, read_bytes)
+	vk.cmd_dispatch_gemv(command, vk.Gemv_Dispatch_Plan{batch = 1, groups = {groups, 1, 1}})
 }
 
 @(private)
@@ -1276,11 +1202,6 @@ lfm3_vk_init :: proc(
 	if build_err := lfm3_vk_build_graph(ex); build_err != .None {
 		return build_err
 	}
-	if options.profile {
-		if prof_err := lfm3_vk_profile_init(ex); prof_err != .None {
-			return prof_err
-		}
-	}
 	last_result := ex.ctx.last_result
 	ex.prefill_timing[0].queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
 	ex.prefill_timing[1].queries, _ = vk.create_timestamp_queries(&ex.ctx, 2)
@@ -1320,9 +1241,6 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		}
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[0].queries)
 		vk.destroy_timestamp_queries(&ex.ctx, &ex.prefill_timing[1].queries)
-		if ex.profile.queries.pool != 0 {
-			vk.destroy_timestamp_queries(&ex.ctx, &ex.profile.queries)
-		}
 		pipes := &ex.pipes
 		for &pipeline in pipes.embed {
 			vk.destroy_compute_pipeline(&ex.ctx, &pipeline)
@@ -2755,111 +2673,6 @@ lfm3_vk_bind_final_row :: proc(ex: ^LFM3_Vk_Executor, row: int) {
 }
 
 // ---------------------------------------------------------------------------
-// Profiling
-// ---------------------------------------------------------------------------
-
-@(private)
-lfm3_vk_profile_init :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
-	if !ex.ctx.caps.timestamp_supported {
-		ex.profile.enabled = false
-		return .None
-	}
-	queries, query_err := vk.create_timestamp_queries(&ex.ctx, LFM3_VK_PROFILE_MAX_OPS * 2)
-	if query_err != .None {
-		// Timing is a diagnostic, never a correctness requirement.
-		ex.profile.enabled = false
-		return .None
-	}
-	ex.profile.queries = queries
-	ex.profile.enabled = true
-	return .None
-}
-
-@(private)
-lfm3_vk_profile_begin :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, op: LFM3_Vk_Op) {
-	profile := &ex.profile
-	if !profile.enabled || profile.open || profile.slots_used >= LFM3_VK_PROFILE_MAX_OPS {
-		return
-	}
-	profile.op_slots[profile.slots_used] = op
-	profile.open_index = profile.slots_used * 2
-	profile.slots_used += 1
-	profile.open = true
-	vk.cmd_write_timestamp(command, &profile.queries, profile.open_index)
-}
-
-@(private)
-lfm3_vk_profile_end :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
-	profile := &ex.profile
-	if !profile.enabled || !profile.open {
-		return
-	}
-	vk.cmd_write_timestamp(command, &profile.queries, profile.open_index + 1)
-	profile.open = false
-}
-
-@(private)
-lfm3_vk_profile_collect :: proc(ex: ^LFM3_Vk_Executor) {
-	profile := &ex.profile
-	if !profile.enabled || profile.slots_used == 0 {
-		return
-	}
-	count := profile.slots_used * 2
-	result := vulkan.GetQueryPoolResults(
-		ex.ctx.device,
-		profile.queries.pool,
-		0,
-		count,
-		int(count) * size_of(u64),
-		&profile.scratch[0],
-		vulkan.DeviceSize(size_of(u64)),
-		{._64},
-	)
-	if result != .SUCCESS {
-		profile.slots_used = 0
-		profile.open = false
-		return
-	}
-	period := f64(ex.ctx.timestamp_period_ns)
-	for index in 0 ..< profile.slots_used {
-		begin_ticks := profile.scratch[index * 2]
-		end_ticks := profile.scratch[index * 2 + 1]
-		op := profile.op_slots[index]
-		profile.calls[op] += 1
-		if end_ticks > begin_ticks {
-			profile.ns[op] += u64(f64(end_ticks - begin_ticks) * period)
-		}
-	}
-	profile.forwards += 1
-	profile.slots_used = 0
-	profile.open = false
-}
-
-// lfm3_vk_profile_enable turns the timestamp pass on or off. Timing must be off
-// while throughput is measured: each timestamp drains the pipeline.
-lfm3_vk_profile_enable :: proc(ex: ^LFM3_Vk_Executor, enabled: bool) {
-	if ex == nil || ex.profile.queries.pool == 0 {
-		return
-	}
-	ex.profile.enabled = enabled
-	ex.profile.open = false
-	ex.profile.slots_used = 0
-}
-
-// lfm3_vk_profile_reset clears the accumulated timings.
-lfm3_vk_profile_reset :: proc(ex: ^LFM3_Vk_Executor) {
-	if ex == nil {
-		return
-	}
-	profile := &ex.profile
-	profile.ns = {}
-	profile.calls = {}
-	profile.forwards = 0
-	profile.slots_used = 0
-	profile.open = false
-}
-
-// ---------------------------------------------------------------------------
 // Submission
 // ---------------------------------------------------------------------------
 
@@ -3024,13 +2837,11 @@ lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error 
 		commandBufferCount = 1,
 		pCommandBuffers    = &submitted,
 	}
-	submit_start := time.tick_now()
 	result = vk.queue_submit(&ex.ctx, ex.ctx.queue, &submit_info, ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
-	ex.profile.queue_ns = u64(time.duration_nanoseconds(time.tick_since(submit_start)))
 	return .None
 }
 
@@ -3151,7 +2962,7 @@ lfm3_vk_dispatch_matmul :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			lfm3_vk_bind_set(command, gemv_split_set)
 			vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-			lfm3_vk_dispatch_gemv(ex, command, groups, weight.bytes)
+			lfm3_vk_dispatch_gemv(ex, command, groups)
 			return
 		}
 		pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
@@ -3159,7 +2970,7 @@ lfm3_vk_dispatch_matmul :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		lfm3_vk_bind_set(command, gemv_set)
 		vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-		lfm3_vk_dispatch_gemv(ex, command, groups, weight.bytes)
+		lfm3_vk_dispatch_gemv(ex, command, groups)
 		return
 	}
 	pipeline := lfm3_vk_gemm_pipeline(ex, kernel)
@@ -3182,7 +2993,7 @@ lfm3_vk_dispatch_matmul :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, gemm_set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups_x, groups_y, splits, read_bytes = u64(groups_y) * weight.bytes)
+	vk.cmd_dispatch(command, groups_x, groups_y, splits)
 	if splits > 1 {
 		ensure(ex.gemm_merge_count < len(ex.gemm_merges), "too many K-split matmuls before a barrier")
 		params.row_id_base = splits
@@ -3267,7 +3078,7 @@ lfm3_vk_dispatch_gemm_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, layer.ds_gemm_gate_up)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	vk.cmd_dispatch(command, groups_x, groups_y, read_bytes = u64(groups_y) * (layer.ffn_gate.bytes + layer.ffn_up.bytes))
+	vk.cmd_dispatch(command, groups_x, groups_y)
 	return true
 }
 
@@ -3565,13 +3376,10 @@ lfm3_vk_dispatch_attn :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn)
 	lfm3_vk_bind_set(command, layer.ds_attn)
 	vk.cmd_push_constants(command, &ex.pipes.attn, &params, size_of(params))
-	visible := pos + 1
 	if params.swa_window > 0 {
-		visible = min(visible, int(params.swa_window))
 		command.profile_name = "attn_gqa_decode.spv (SWA)"
 	}
-	kv_bytes := u64(visible) * (layer.k_cache.bytes + layer.v_cache.bytes) / u64(max(layer.k_cache.rows, 1))
-	vk.cmd_dispatch(command, u32(tokens * cfg.head_count), read_bytes = kv_bytes)
+	vk.cmd_dispatch(command, u32(tokens * cfg.head_count))
 }
 
 @(private)
@@ -3654,22 +3462,12 @@ lfm3_vk_dispatch_attn_split :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
 	lfm3_vk_bind_set(command, layer.ds_attn_split)
 	vk.cmd_push_constants(command, &ex.pipes.attn_split, &params, size_of(params))
-	visible_sum: u64
-	for row in 1 ..= tokens {
-		keys := pos + row
-		if window > 0 {
-			keys = min(keys, window)
-		}
-		visible_sum += u64(keys)
-	}
-	kv_bytes := visible_sum * (layer.k_cache.bytes + layer.v_cache.bytes) / u64(max(layer.k_cache.rows, 1))
-	vk.cmd_dispatch(command, params.n_head_kv, splits, u32(tokens), read_bytes = kv_bytes)
+	vk.cmd_dispatch(command, params.n_head_kv, splits, u32(tokens))
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_merge)
 	lfm3_vk_bind_set(command, layer.ds_attn_merge)
 	vk.cmd_push_constants(command, &ex.pipes.attn_merge, &params, size_of(params))
-	partial_bytes := u64(splits) * u64(tokens * ex.cfg.head_count) * (128 + 2) * size_of(f32)
-	vk.cmd_dispatch(command, u32(ex.cfg.head_count), LFM3_VK_ATTN_MERGE_GROUPS, u32(tokens), read_bytes = partial_bytes)
+	vk.cmd_dispatch(command, u32(ex.cfg.head_count), LFM3_VK_ATTN_MERGE_GROUPS, u32(tokens))
 }
 
 // lfm3_vk_attn_fused_ok reports whether a forward of `tokens` rows can run QK
@@ -3805,7 +3603,7 @@ lfm3_vk_dispatch_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.gate_up)
 	lfm3_vk_bind_set(command, layer.ds_gate_up)
 	vk.cmd_push_constants(command, &ex.pipes.gate_up, &params, size_of(params))
-	lfm3_vk_dispatch_gemv(ex, command, groups, layer.ffn_gate.bytes + layer.ffn_up.bytes)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
 // lfm3_vk_dispatch_gate_up_lora runs the fused Q4_K gate/up + SwiGLU decode
@@ -3844,16 +3642,7 @@ lfm3_vk_dispatch_gate_up_lora :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	local_params := params
 	vk.cmd_push_constants(command, pipeline, &local_params, size_of(local_params))
-	read_bytes := layer.ffn_gate.bytes + layer.ffn_up.bytes
-	if params.use_b_delta != 0 {
-		if params.gate_active != 0 {
-			read_bytes += u64(params.n) * u64(params.b_stride)
-		}
-		if params.up_active != 0 {
-			read_bytes += u64(params.n) * u64(params.b_stride)
-		}
-	}
-	lfm3_vk_dispatch_gemv(ex, command, groups, read_bytes)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 	return .None
 }
 
@@ -3894,7 +3683,7 @@ lfm3_vk_dispatch_in_proj_conv :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	vk.cmd_bind_pipeline(command, &ex.pipes.in_proj_conv)
 	lfm3_vk_bind_set(command, layer.ds_in_proj_c)
 	vk.cmd_push_constants(command, &ex.pipes.in_proj_conv, &params, size_of(params))
-	lfm3_vk_dispatch_gemv(ex, command, groups, layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 }
 
 // lfm3_vk_dispatch_argmax reduces the logits vector to one candidate per
@@ -3909,7 +3698,7 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vk.cmd_bind_pipeline(command, &ex.pipes.argmax)
 	lfm3_vk_bind_set(command, ex.ds_argmax)
 	vk.cmd_push_constants(command, &ex.pipes.argmax, &params, size_of(params))
-	vk.cmd_dispatch(command, u32(ex.argmax_groups), read_bytes = u64(ex.cfg.vocab_size) * size_of(f32))
+	vk.cmd_dispatch(command, u32(ex.argmax_groups))
 }
 
 // lfm3_vk_lora_format maps an adapter operand dtype to the LFM3 LoRA shader
@@ -4775,7 +4564,6 @@ lfm3_vk_apply_lora_batch :: proc(
 			tmp_stride = first.tmp_stride,
 			count      = u32(count),
 		}
-		total_read := u64(0)
 		for index in 0 ..< count {
 			item := prepared[index]
 			switch index {
@@ -4792,9 +4580,6 @@ lfm3_vk_apply_lora_batch :: proc(
 				params.a_off3 = item.params.a_offset
 				params.tmp_off3 = item.params.tmp_offset
 			}
-			total_read += u64(item.params.cols) * u64(size_of(f32)) +
-				u64(item.params.rank) *
-					u64(lfm3_vk_lora_bytes(item.a_format, int(item.params.cols)))
 		}
 		pipeline := &ex.pipes.lora_a_multi[int(prepared[0].a_format)]
 		if err := vk.cmd_push_descriptor_ranges(command, pipeline, prepared[0].bindings[:]); err != .None {
@@ -4802,7 +4587,7 @@ lfm3_vk_apply_lora_batch :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, prepared[0].a_groups, u32(count), read_bytes = total_read)
+		vk.cmd_dispatch(command, prepared[0].a_groups, u32(count))
 	} else {
 		for index in 0 ..< count {
 			apply := &prepared[index]
@@ -4813,10 +4598,7 @@ lfm3_vk_apply_lora_batch :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			params := apply.params
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-			read_bytes := u64(params.tokens) * u64(params.cols) * u64(size_of(f32)) +
-				u64(params.rank) *
-					u64(lfm3_vk_lora_bytes(apply.a_format, int(params.cols)))
-			vk.cmd_dispatch(command, apply.a_groups, read_bytes = read_bytes)
+			vk.cmd_dispatch(command, apply.a_groups)
 		}
 	}
 	dst_buffers := [5]^vk.Buffer{}
@@ -4846,7 +4628,6 @@ lfm3_vk_apply_lora_batch :: proc(
 			count      = u32(count),
 			overwrite  = first.overwrite,
 		}
-		total_read := u64(0)
 		group_x := u32(0)
 		for index in 0 ..< count {
 			item := prepared[index]
@@ -4881,10 +4662,6 @@ lfm3_vk_apply_lora_batch :: proc(
 				params.tmp_off3 = item.params.tmp_offset
 				params.scale3 = item.params.scale
 			}
-			total_read += u64(item.params.tokens) * u64(item.params.rank) * u64(size_of(f32)) +
-				u64(item.params.rows) *
-					u64(lfm3_vk_lora_bytes(item.b_format, int(item.params.rank))) +
-				u64(item.params.tokens) * u64(item.params.rows) * u64(size_of(f32))
 		}
 		pipeline := &ex.pipes.lora_b_multi[int(prepared[0].b_format)]
 		if err := vk.cmd_push_descriptor_ranges(command, pipeline, prepared[0].bindings[:]); err != .None {
@@ -4892,7 +4669,7 @@ lfm3_vk_apply_lora_batch :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(command, group_x, prepared[0].b_y, u32(count), read_bytes = total_read)
+		vk.cmd_dispatch(command, group_x, prepared[0].b_y, u32(count))
 	} else {
 		for index in 0 ..< count {
 			apply := &prepared[index]
@@ -4903,11 +4680,7 @@ lfm3_vk_apply_lora_batch :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			params := apply.params
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-			read_bytes := u64(params.tokens) * u64(params.rank) * u64(size_of(f32)) +
-				u64(params.rows) *
-					u64(lfm3_vk_lora_bytes(apply.b_format, int(params.rank))) +
-				u64(params.tokens) * u64(params.rows) * u64(size_of(f32))
-			vk.cmd_dispatch(command, apply.b_x, apply.b_y, read_bytes = read_bytes)
+			vk.cmd_dispatch(command, apply.b_x, apply.b_y)
 		}
 	}
 	vk.cmd_barrier_compute_buffers(command, dst_buffers[1:dst_count])
@@ -4930,9 +4703,7 @@ lfm3_vk_lora_record_a :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	params := apply.params
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	read_bytes := u64(params.tokens) * u64(params.cols) * u64(size_of(f32)) +
-		u64(params.rank) * u64(lfm3_vk_lora_bytes(apply.a_format, int(params.cols)))
-	vk.cmd_dispatch(command, apply.a_groups, read_bytes = read_bytes)
+	vk.cmd_dispatch(command, apply.a_groups)
 	return .None
 }
 
@@ -5011,9 +4782,7 @@ lfm3_vk_dispatch_in_proj_conv_lora :: proc(
 	}
 	vk.cmd_bind_pipeline(command, pipeline)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	read_bytes := layer.shortconv_in_proj.bytes + layer.shortconv_conv.bytes +
-		u64(3) * u64(params.d_inner) * u64(params.b_stride)
-	lfm3_vk_dispatch_gemv(ex, command, groups, read_bytes)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 	return .None
 }
 
@@ -5123,12 +4892,7 @@ lfm3_vk_lora_gate_up_fused :: proc(
 		}
 		vk.cmd_bind_pipeline(command, pipeline)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-		a_row_bytes := u64(lfm3_vk_lora_bytes(gate_apply.a_format, int(a.cols)))
-		read_bytes := u64(a.tokens) * u64(a.cols) * u64(size_of(f32)) +
-			u64(a.rank) * a_row_bytes +
-			u64(b.tokens) * u64(b.cols) * u64(size_of(f32)) +
-			u64(b.rank) * a_row_bytes
-		vk.cmd_dispatch(command, gate_apply.a_groups, 2, read_bytes = read_bytes)
+		vk.cmd_dispatch(command, gate_apply.a_groups, 2)
 	} else {
 		if gate_found {
 			if record_err := lfm3_vk_lora_record_a(ex, command, &gate_apply); record_err != .None {
@@ -5389,9 +5153,7 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 		// h = rms_norm(x, attn_norm) of the first layer; the fused tail of every
 		// layer already produced the following layer's `h`.
 		if layer_index == 0 {
-			lfm3_vk_profile_begin(ex, command, .Norm)
 			lfm3_vk_dispatch_norm(ex, command, layer.ds_norm, tokens)
-			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
 		}
 
@@ -5411,26 +5173,19 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 				if fused &&
 				   int(apply.params.rows) == layer.shortconv_in_proj.rows &&
 				   int(apply.params.cols) == layer.shortconv_in_proj.cols {
-					lfm3_vk_profile_begin(ex, command, .Qkv)
 					lfm3_vk_lora_record_a(ex, command, &apply) or_return
-					lfm3_vk_profile_end(ex, command)
 					tmp_buffers := [1]^vk.Buffer{&ex.lora.tmp}
 					vk.cmd_barrier_compute_buffers(command, tmp_buffers[:])
-					lfm3_vk_profile_begin(ex, command, .Shortconv)
 					lfm3_vk_dispatch_in_proj_conv_lora(ex, command, layer, &apply) or_return
-					lfm3_vk_profile_end(ex, command)
 					vk.cmd_barrier_compute(command)
 					in_proj_handled = true
 				}
 			}
 			if !in_proj_handled && tokens == 1 && layer.has_fused_in_proj_conv && !in_proj_lora {
 				// in_proj and the per-channel conv in one dispatch.
-				lfm3_vk_profile_begin(ex, command, .Qkv)
 				lfm3_vk_dispatch_in_proj_conv(ex, command, layer)
-				lfm3_vk_profile_end(ex, command)
 				vk.cmd_barrier_compute(command)
 			} else if !in_proj_handled {
-				lfm3_vk_profile_begin(ex, command, .Qkv)
 				lfm3_vk_dispatch_matmul(ex, command, layer.ds_in_proj_g, layer.ds_in_proj_m, layer.shortconv_in_proj, tokens)
 				in_proj_lora_applied: bool
 				lfm3_vk_apply_lora_item(
@@ -5442,18 +5197,14 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 					),
 					&in_proj_lora_applied,
 				) or_return
-				lfm3_vk_profile_end(ex, command)
 				if !in_proj_lora_applied {
 					vk.cmd_barrier_compute(command)
 				}
 
-				lfm3_vk_profile_begin(ex, command, .Shortconv)
 				lfm3_vk_dispatch_conv(ex, command, layer.ds_conv, tokens)
-				lfm3_vk_profile_end(ex, command)
 				vk.cmd_barrier_compute(command)
 			}
 
-			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_out_proj_g, layer.ds_out_proj_m, layer.shortconv_out_proj, tokens)
 			out_proj_lora_applied: bool
 			lfm3_vk_apply_lora_item(
@@ -5466,13 +5217,11 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 				),
 				&out_proj_lora_applied,
 			) or_return
-			lfm3_vk_profile_end(ex, command)
 			if !out_proj_lora_applied {
 				vk.cmd_barrier_compute(command)
 			}
 		case .Full_Attn, .SWA_Attn:
 			// q, k, v and the gate are independent: one barrier covers all four.
-			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_q_g, layer.ds_q_m, layer.attn_q, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_k_g, layer.ds_k_m, layer.attn_k, tokens)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_v_g, layer.ds_v_m, layer.attn_v, tokens)
@@ -5498,7 +5247,6 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			}
 			attn_lora_applied: bool
 			lfm3_vk_apply_lora_batch(ex, command, attn_lora[:], &attn_lora_applied) or_return
-			lfm3_vk_profile_end(ex, command)
 			if !attn_lora_applied {
 				vk.cmd_barrier_compute(command)
 			}
@@ -5510,13 +5258,10 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			split_attn := tokens == 1 && pos + 1 >= split_min && lfm3_vk_attn_split_layer(ex, layer)
 			fused_attn := !ex.unfused_qk_attn && lfm3_vk_attn_fused_ok(cfg, tokens)
 			if !fused_attn {
-				lfm3_vk_profile_begin(ex, command, .Qk_Norm_Rope)
 				lfm3_vk_dispatch_qk_norm(ex, command, layer, tokens, pos)
-				lfm3_vk_profile_end(ex, command)
 				vk.cmd_barrier_compute(command)
 			}
 
-			lfm3_vk_profile_begin(ex, command, .Attn)
 			// Use tiled Flash-Attention when its selected variant is legal. The
 			// batch-aware decode kernel remains the constrained-device fallback.
 			if tokens > 1 && lfm3_vk_attn_prefill_ok(ex, cfg) {
@@ -5526,10 +5271,8 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			} else {
 				lfm3_vk_dispatch_attn(ex, command, layer, tokens, pos, fused_attn)
 			}
-			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
 
-			lfm3_vk_profile_begin(ex, command, .Qkv)
 			lfm3_vk_dispatch_matmul(ex, command, layer.ds_attn_out_g, layer.ds_attn_out_m, layer.attn_output, tokens)
 			attn_out_lora_applied: bool
 			lfm3_vk_apply_lora_item(
@@ -5542,14 +5285,12 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 				),
 				&attn_out_lora_applied,
 			) or_return
-			lfm3_vk_profile_end(ex, command)
 			if !attn_out_lora_applied {
 				vk.cmd_barrier_compute(command)
 			}
 		}
 
 		// Post attention norm, attention residual and FFN norm in one dispatch.
-		lfm3_vk_profile_begin(ex, command, .Norm)
 		lfm3_vk_dispatch_res_norm(
 			ex,
 			command,
@@ -5558,12 +5299,10 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			layer.has_post_attention_norm,
 			true,
 		)
-		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
 		// One dispatch for gate, up and SwiGLU on the single-token path; the
 		// tiled GEMMs and the separate SwiGLU kernel otherwise.
-		lfm3_vk_profile_begin(ex, command, .Ffn_Gate_Up)
 		if tokens == 1 && layer.has_fused_gate_up && !gate_lora && !up_lora {
 			lfm3_vk_dispatch_gate_up(ex, command, layer)
 		} else if tokens == 1 && layer.has_fused_gate_up && (gate_lora || up_lora) {
@@ -5621,10 +5360,8 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			}
 			lfm3_vk_dispatch_swiglu(ex, command, layer.ds_swiglu, tokens * ff)
 		}
-		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 
-		lfm3_vk_profile_begin(ex, command, .Ffn_Down)
 		lfm3_vk_dispatch_matmul(
 			ex,
 			command,
@@ -5645,13 +5382,11 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			),
 			&ffn_down_lora_applied,
 		) or_return
-		lfm3_vk_profile_end(ex, command)
 		if !ffn_down_lora_applied {
 			vk.cmd_barrier_compute(command)
 		}
 
 		// Post FFN norm, FFN residual and the next layer's attention norm.
-		lfm3_vk_profile_begin(ex, command, .Norm)
 		lfm3_vk_dispatch_res_norm(
 			ex,
 			command,
@@ -5660,7 +5395,6 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 			layer.has_post_ffw_norm,
 			layer_index + 1 < cfg.block_count,
 		)
-		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_compute(command)
 		if len(ex.tap_layers) > 0 && ex.tap_buffer.handle != 0 {
 			lfm3_vk_record_layer_taps(
@@ -5676,12 +5410,9 @@ lfm3_vk_record_trunk :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens
 // the LM head into the device logits.
 @(private)
 lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3_Vk_Error {
-	lfm3_vk_profile_begin(ex, command, .Norm)
 	lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-	lfm3_vk_profile_end(ex, command)
 	vk.cmd_barrier_compute(command)
 
-	lfm3_vk_profile_begin(ex, command, .Lm_Head)
 	kernel, supported := lfm3_vk_kernel(ex.output.dtype)
 	ensure(supported, "LM head dtype has no LFM3 kernel")
 	pipeline := lfm3_vk_gemv_pipeline(ex, kernel)
@@ -5689,14 +5420,13 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, ex.ds_lm_head)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
-	lfm3_vk_dispatch_gemv(ex, command, groups, ex.output.bytes)
+	lfm3_vk_dispatch_gemv(ex, command, groups)
 	lfm3_vk_apply_lora_buffers(
 		ex, command, "output.weight",
 		&ex.act_buffer, ex.acts.lm_in.offset, ex.cfg.embedding_length,
 		&ex.logits_buffer, 0, ex.cfg.vocab_size,
 		1,
 	) or_return
-	lfm3_vk_profile_end(ex, command)
 	return .None
 }
 
@@ -5705,12 +5435,9 @@ lfm3_vk_record_head :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3
 // host-visible staging buffer.
 @(private)
 lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_set: vulkan.DescriptorSet, rows: int) -> LFM3_Vk_Error {
-	lfm3_vk_profile_begin(ex, command, .Norm)
 	lfm3_vk_dispatch_norm(ex, command, norm_set, rows)
-	lfm3_vk_profile_end(ex, command)
 	vk.cmd_barrier_compute(command)
 
-	lfm3_vk_profile_begin(ex, command, .Lm_Head)
 	lfm3_vk_dispatch_matmul(ex, command, ex.ds_score_head, ex.ds_score_head, ex.output, rows)
 	lfm3_vk_apply_lora_buffers(
 		ex, command, "output.weight",
@@ -5718,7 +5445,6 @@ lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_s
 		&ex.score_logits, 0, ex.cfg.vocab_size,
 		rows,
 	) or_return
-	lfm3_vk_profile_end(ex, command)
 
 	barrier := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
@@ -5755,16 +5481,8 @@ lfm3_vk_record :: proc(
 	cfg := &ex.cfg
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
 
-	if ex.profile.enabled && first_layer == 0 {
-		ex.profile.slots_used = 0
-		ex.profile.open = false
-		vk.cmd_reset_timestamps(command, &ex.profile.queries)
-	}
-
 	if first_layer == 0 {
-		lfm3_vk_profile_begin(ex, command, .Embed)
 		lfm3_vk_dispatch_embed(ex, command, tokens)
-		lfm3_vk_profile_end(ex, command)
 		if len(ex.overlay_regions) > 0 && ex.overlay_tokens == tokens && ex.overlay_pos == pos {
 			lfm3_vk_record_overlay(ex, command)
 		}
@@ -5789,9 +5507,7 @@ lfm3_vk_record :: proc(
 		// Audio slots need only the post-norm hidden row; skip the 128k-token
 		// LM head GEMV and its readback.
 		if compute_last_hidden && ex.copy_hidden && ex.hidden_buffer.handle != 0 {
-			lfm3_vk_profile_begin(ex, command, .Norm)
 			lfm3_vk_dispatch_norm(ex, command, ex.ds_final_norm, 1)
-			lfm3_vk_profile_end(ex, command)
 			vk.cmd_barrier_compute(command)
 			barrier := vulkan.MemoryBarrier {
 				sType         = .MEMORY_BARRIER,
@@ -5813,9 +5529,7 @@ lfm3_vk_record :: proc(
 
 	if run_argmax {
 		vk.cmd_barrier_compute(command)
-		lfm3_vk_profile_begin(ex, command, .Argmax)
 		lfm3_vk_dispatch_argmax(ex, command)
-		lfm3_vk_profile_end(ex, command)
 		vk.cmd_barrier_host_read(command)
 		return .None
 	}
@@ -6017,7 +5731,6 @@ lfm3_vk_run_step :: proc(
 	compute_last_hidden: bool = false,
 	prerecord: bool = true,
 ) -> LFM3_Vk_Error {
-	record_start := time.tick_now()
 	slot := ex.active_slot
 	if prefill {
 		ex.prefill_timing[0].duration = {}
@@ -6026,7 +5739,6 @@ lfm3_vk_run_step :: proc(
 		// Ping-pong layer slices across the two command
 		// slots so the next slice is recorded and queued while the previous
 		// slice is still executing on the GPU (zero GPU-idle gaps).
-		overlap := !ex.profile.enabled
 		prev_slot := -1
 		prev_first_layer := 0
 		slice_layers := LFM3_VK_BALANCED_PREFILL_LAYERS
@@ -6062,16 +5774,12 @@ lfm3_vk_run_step :: proc(
 				}
 				return submit_err
 			}
-			if overlap {
-				if prev_slot >= 0 {
-					lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot]) or_return
-				}
-				prev_slot = slot
-				prev_first_layer = first_layer
-				slot ~= 1
-			} else {
-				lfm3_vk_wait(ex, slot, first_layer, cur_sample) or_return
+			if prev_slot >= 0 {
+				lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot]) or_return
 			}
+			prev_slot = slot
+			prev_first_layer = first_layer
+			slot ~= 1
 		}
 		if prev_slot >= 0 {
 			lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot]) or_return
@@ -6080,10 +5788,6 @@ lfm3_vk_run_step :: proc(
 		ex.prefill_timing[0].duration.gpu_ns += ex.prefill_timing[1].duration.gpu_ns
 		ex.prefill_timing[0].duration.submissions += ex.prefill_timing[1].duration.submissions
 		ex.prefill_timing[0].duration.max_gpu_ns = max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns)
-		ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_start)))
-		if ex.profile.enabled {
-			lfm3_vk_profile_collect(ex)
-		}
 		return .None
 	}
 	sample: ^vk.Submission_Sample = nil
@@ -6111,15 +5815,12 @@ lfm3_vk_run_step :: proc(
 		}
 	}
 	ex.active_slot = slot
-	record_end := time.tick_now()
-	ex.profile.record_ns = u64(time.duration_nanoseconds(time.tick_diff(record_start, record_end)))
 	if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
 		return submit_err
 	}
-	// Timestamps live in one query pool, so the profiled path records inline. A
-	// scoring step carries a batch-shaped tail, so only a plain decode step is
-	// worth predicting.
-	if prerecord && !prefill && !ex.profile.enabled && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity &&
+	// A scoring step carries a batch-shaped tail, so only a plain decode step
+	// is worth predicting.
+	if prerecord && !prefill && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity &&
 	   (len(ex.tap_layers) == 0 || ex.tap_buffer.handle == 0) {
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
@@ -6141,10 +5842,6 @@ lfm3_vk_run_step :: proc(
 	}
 	if wait_err := lfm3_vk_wait(ex, slot, sample = sample); wait_err != .None {
 		return wait_err
-	}
-	ex.profile.submit_ns = u64(time.duration_nanoseconds(time.tick_since(record_end)))
-	if ex.profile.enabled {
-		lfm3_vk_profile_collect(ex)
 	}
 	return .None
 }

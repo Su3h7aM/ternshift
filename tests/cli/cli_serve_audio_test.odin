@@ -136,7 +136,7 @@ serve_transcribes_and_chats_over_http :: proc(t: ^testing.T) {
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, .Cpu, .Performance, false, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, .Cpu, .Performance, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, opened) {
 		return
 	}
@@ -272,7 +272,7 @@ serve_speech_on_vulkan :: proc(t: ^testing.T) {
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, .Vk, .Performance, false, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, .Vk, .Performance, options = {mmproj_path = mmproj_path})
 	if !opened {
 		return
 	}

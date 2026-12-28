@@ -158,28 +158,6 @@ lfm3_dflash2_gov_record :: proc(g: ^LFM3_DFlash2_Governor, nodes: int, path: []i
 	}
 }
 
-// LFM3_Vk_DFlash2_Profile sums the host-side time of each stage of a round, for
-// `--profile-vk`. The stages of drafted rounds are draft, verify, sample and commit
-// (which injects the accepted taps into the drafter).
-LFM3_Vk_DFlash2_Profile :: struct {
-	draft_rounds, plain_rounds:             int,
-	drafted_tokens:                         int,
-	draft, verify, sample, commit, plain: time.Duration,
-}
-
-// lfm3_vk_dflash2_profile_summary formats the stage means since the last prefill.
-lfm3_vk_dflash2_profile_summary :: proc(p: LFM3_Vk_DFlash2_Profile, allocator := context.temp_allocator) -> string {
-	drafted, plain := f64(max(p.draft_rounds, 1)), f64(max(p.plain_rounds, 1))
-	ms := time.duration_milliseconds
-	return fmt.aprintf(
-		"%d drafted rounds (%.2f tokens/round; draft %.2f ms, verify %.2f ms, sample %.2f ms, commit %.2f ms), %d plain (%.2f ms)",
-		p.draft_rounds, f64(p.drafted_tokens) / drafted,
-		ms(p.draft) / drafted, ms(p.verify) / drafted, ms(p.sample) / drafted, ms(p.commit) / drafted,
-		p.plain_rounds, ms(p.plain) / plain,
-		allocator = allocator,
-	)
-}
-
 // Plain steps whose taps wait for one shared injection. Injecting token by
 // token costs a submission each; plain steps only need the drafter's cache to be
 // complete when drafting resumes.
@@ -206,7 +184,6 @@ LFM3_Vk_DFlash2_State :: struct {
 	// fixed_size drafts `tree_nodes` nodes every round instead of asking `governor`.
 	fixed_size:       bool,
 	stats:            Spec_Stats,
-	profile:          LFM3_Vk_DFlash2_Profile,
 	governor:         LFM3_DFlash2_Governor,
 	tree:             DFlash2_Tree,
 }
@@ -357,7 +334,6 @@ lfm3_vk_dflash2_prefill :: proc(
 		return .Pipeline_Failed
 	}
 	s.stats = {}
-	s.profile = {}
 
 	chunk_cap := min(len(prompt), ex.max_batch)
 	if chunk_cap <= 0 {
@@ -450,8 +426,6 @@ lfm3_vk_dflash2_round :: proc(
 			return 0, false, .Invalid_Argument
 		}
 		elapsed := time.tick_since(round_start)
-		s.profile.plain_rounds += 1
-		s.profile.plain += elapsed
 		out_tokens[0] = next
 		hit_stop = lfm3_vk_is_stop_token(next, stop_ids)
 		if max_nodes > 0 {
@@ -467,8 +441,7 @@ lfm3_vk_dflash2_round :: proc(
 	if !dflash2_vk_draft(&s.drafter, anchor_token, pos, active_nodes, &s.tree) {
 		return 0, false, .Pipeline_Failed
 	}
-	s.profile.draft += time.tick_since(round_start)
-	res := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter, &s.profile) or_return
+	res := lfm3_vk_tree_verify_and_commit(ex, &s.tree_state, &s.tree, pos, sampler, history, &s.drafter) or_return
 
 	accepted := res.accepted_count
 	written = res.accepted_count + 1
@@ -488,8 +461,6 @@ lfm3_vk_dflash2_round :: proc(
 		hit_stop = lfm3_vk_is_stop_token(res.bonus_token, stop_ids)
 	}
 	lfm3_dflash2_gov_record(&s.governor, active_nodes, res.path_nodes[1:][:res.accepted_count], f64(time.tick_since(round_start)))
-	s.profile.draft_rounds += 1
-	s.profile.drafted_tokens += written
 
 	spec_stats_record(&s.stats, max(s.tree.count - 1, 0), {
 		accepted_count = accepted,

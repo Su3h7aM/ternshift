@@ -32,7 +32,7 @@ spec_test_init :: proc(
 	if lfm3_path == "" {
 		return false
 	}
-	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, 512, false) {
+	if !vk_test_executor_init(t, ex, lfm3_path, max_seq, 512) {
 		return false
 	}
 	err := lfm3_vk_spec_init(spec, ex, 4096, 4, disable_gate = disable_gate)

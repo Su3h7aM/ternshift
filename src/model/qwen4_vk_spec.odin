@@ -195,9 +195,6 @@ Qwen4_Vk_Spec_Stats :: struct {
 	// The first QWEN4_VK_SPEC_M1_SAMPLE_LOG M=1 trunk steps, in order, for
 	// the round summary.
 	m1_first_ns:     [QWEN4_VK_SPEC_M1_SAMPLE_LOG]u64,
-	// Executor stage time spent inside verification (non-zero with
-	// `--profile-vk`): GPU route/trunk waits, CPU experts, host routing.
-	verify_profile:  Qwen4_Vk_Hybrid_Profile,
 	fallback_steps: int,
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
@@ -1545,7 +1542,6 @@ qwen4_vk_spec_round :: proc(
 		}
 	}
 	verify_start := time.tick_now()
-	profile_before := executor.profile
 	logits_out: []f32
 	if sampling && !executor.trunk_enabled {
 		logits_out = spec.verify_logits_scratch[:len(inputs)*spec.vocab]
@@ -1554,7 +1550,6 @@ qwen4_vk_spec_round :: proc(
 		executor, state, inputs, logits_out, nil, scratch, pool, snap_arg,
 		skip_argmax = sampling,
 	)
-	qwen4_vk_spec_add_profile(&spec.stats.verify_profile, profile_before, executor.profile)
 	if verify_err != .None {
 		spec.last_hybrid_err = verify_err
 		return 0, .Hybrid
@@ -1810,23 +1805,8 @@ qwen4_vk_spec_gate_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := cont
 	return strings.to_string(b)
 }
 
-// qwen4_vk_spec_add_profile adds the executor stage time between two
-// profile snapshots into `into`.
-@(private)
-qwen4_vk_spec_add_profile :: proc(into: ^Qwen4_Vk_Hybrid_Profile, before, after: Qwen4_Vk_Hybrid_Profile) {
-	into.route_ns += after.route_ns - before.route_ns
-	into.wait_ns += after.wait_ns - before.wait_ns
-	into.trunk_ns += after.trunk_ns - before.trunk_ns
-	into.moe_ns += after.moe_ns - before.moe_ns
-	into.cpu_experts_ns += after.cpu_experts_ns - before.cpu_experts_ns
-	into.gpu_experts_ns += after.gpu_experts_ns - before.gpu_experts_ns
-	into.combine_ns += after.combine_ns - before.combine_ns
-	into.upload_ns += after.upload_ns - before.upload_ns
-}
-
 // qwen4_vk_spec_round_summary splits the mean speculative round into
-// draft, verify and commit time, next to the mean M=1 step, and (with
-// `--profile-vk`) verify's executor stages.
+// draft, verify and commit time, next to the mean M=1 step.
 qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := context.allocator) -> string {
 	st := &spec.stats
 	b := strings.builder_make(allocator)
@@ -1864,11 +1844,6 @@ qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := con
 				fmt.sbprintf(&b, " %d/%d", st.mtp_accepted_at[index], proposed)
 			}
 		}
-	}
-	p := &st.verify_profile
-	if p.trunk_ns+p.wait_ns+p.moe_ns > 0 {
-		fmt.sbprintf(&b, "; verify stages per round: trunk %.2f, wait %.2f, cpu experts %.2f, route %.2f ms",
-			f64(p.trunk_ns)/rounds/1e6, f64(p.wait_ns)/rounds/1e6, f64(p.moe_ns)/rounds/1e6, f64(p.route_ns)/rounds/1e6)
 	}
 	return strings.to_string(b)
 }

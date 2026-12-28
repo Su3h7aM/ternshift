@@ -867,7 +867,6 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	}
 	testing.expect_value(t, rt.generation, old_generation+1)
 	pos_before := adapted_state.pos
-	fences_before := adapted_state.profile.fences
 	testing.expect_value(
 		t,
 		qwen4_mtp_vk_prefill_kv_gpu(
@@ -876,7 +875,6 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		Qwen4_Mtp_Vk_Error.Invalid_Argument,
 	)
 	testing.expect_value(t, adapted_state.pos, pos_before)
-	testing.expect_value(t, adapted_state.profile.fences, fences_before)
 	testing.expect_value(
 		t,
 		qwen4_mtp_vk_append_kv_host(
@@ -890,7 +888,6 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	)
 	testing.expect_value(t, run_rejected, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 	testing.expect_value(t, adapted_state.pos, pos_before)
-	testing.expect_value(t, adapted_state.profile.fences, fences_before)
 
 	qwen4_mtp_vk_reset(&adapted_state)
 	if !testing.expect_value(

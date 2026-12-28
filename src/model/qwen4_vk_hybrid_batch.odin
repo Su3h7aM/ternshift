@@ -1673,9 +1673,6 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	for &value, index in row_ids[batch.row_ids_identity:] {
 		value = u32(index)
 	}
-	if executor.profile_enabled {
-		fmt.eprintfln("Qwen4 expert row table: %d KiB, memory %v", batch.row_ids_b.size >> 10, batch.row_ids_b.memory_flags)
-	}
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.q_packed_b, &batch.gdn_conv_in_b, 2*q_dim*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.attn_out_b, &batch.gdn_out_b, q_dim*max_tok)
 	qwen4_vk_hybrid_batch_alias_buffer(&batch.sh_gate_b, &batch.moe_gate_b, cfg.shared_ff_len*max_tok)
@@ -2834,7 +2831,7 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
-	vk.cmd_dispatch_gemv(command, grid, qwen4_vk_hybrid_gemv_read_bytes(kernel, rows, cols, 1, tokens))
+	vk.cmd_dispatch_gemv(command, grid)
 	return .None
 }
 
@@ -4189,7 +4186,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			executor, batch, command, layer, bucket, gpu_offset,
 			gate_kernel, up_kernel, down_kernel, sets,
 		) or_return
-		if executor.profile_enabled && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		if count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 		   (qwen4_vk_hybrid_batch_is_iq_gemm_kernel(gate_kernel) ||
 		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(up_kernel) ||
 		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(down_kernel)) {
@@ -4918,11 +4915,9 @@ qwen4_vk_hybrid_batch_wait_and_begin_expert :: proc(
 	layer: int,
 ) -> (command: vk.Command, err: Qwen4_Vk_Hybrid_Error) {
 	if slot.in_flight {
-		wait_start := qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, slot); wait_err != .None {
 			return {}, qwen4_vk_hybrid_vk_failure(executor, wait_err)
 		}
-		qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
 	}
 	begin_err: vk.Vk_Error
 	command, begin_err = vk.cmd_begin_reuse(&executor.ctx, slot)
@@ -5052,9 +5047,7 @@ qwen4_vk_hybrid_batch_submit_batched_resident :: proc(
 			if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, slot); submit_err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 			}
-			if executor.profile_enabled {
-				executor.counters.prefill_grouped_rows += u64(part[0].count)
-			}
+			executor.counters.prefill_grouped_rows += u64(part[0].count)
 			last_experts^ = slot.buffer
 			slot_index^ = 1-slot_index^
 			qwen4_vk_hybrid_batch_seed_sdma(executor, batch, layer, sdma_seed) or_return
@@ -5256,11 +5249,9 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	}
 	dispatch(executor, batch, command, slot, 2, kernels.down, width, ff, chunk_ranges[2], sets)
 	executor.counters.prefill_grouped_gemm_rows += u64(wave_rows)
-	if executor.profile_enabled {
-		for entry in wave {
-			if entry.bucket.slab_index >= 0 && entry.bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-				executor.counters.prefill_slab_iq_gemm_rows += u64(entry.bucket.count)
-			}
+	for entry in wave {
+		if entry.bucket.slab_index >= 0 && entry.bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+			executor.counters.prefill_slab_iq_gemm_rows += u64(entry.bucket.count)
 		}
 	}
 	return .None
@@ -5984,8 +5975,6 @@ Qwen4_Vk_Hybrid_Batch_Moe :: struct {
 	experts_pending:   bool,
 	layer:             int,
 	last_experts:      vulkan.CommandBuffer,
-	start:             time.Tick,
-	gpu_start:         time.Tick,
 	expert_start:      time.Tick,
 	expert_end:        time.Tick,
 	wait_ns:           u64,
@@ -6009,10 +5998,6 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	width := cfg.embedding_length
 	layer_data := &executor.layers[layer]
 	routes := &batch.routes
-	if moe.last_experts == nil {
-		moe.start = qwen4_vk_hybrid_tick(executor)
-	}
-	route_start := qwen4_vk_hybrid_tick(executor)
 	router_on_gpu := qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens)
 	ffn_copied := false
 	if !router_on_gpu {
@@ -6056,14 +6041,12 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	if !ffn_copied && (moe.cpu_entries > 0 || !shared_bias_gpu) {
 		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens*width*size_of(f32))
 	}
-	qwen4_vk_hybrid_elapsed(executor, route_start, &executor.profile.route_ns)
 	route_count := tokens*cfg.expert_used_count
 	moe.batched_resident = executor.batched_experts && len(batch.batched_sets) > 0 &&
 		(!batch.borrowed || tokens <= qwen4_vk_hybrid_resident_chunk(executor)) &&
 		!qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
 		route_count <= len(batch.batched_slabs) &&
 		((mode == .Verify && layer_data.routed_batch != .None) || layer_data.routed_batch == .IQ)
-	combine_start := qwen4_vk_hybrid_tick(executor)
 	combine_routes := slice.from_ptr((^Qwen4_Vk_Hybrid_Batch_Combine_Route)(batch.combine_routes_b.mapped), route_count)
 	batched_slabs, batched_slots: []int
 	if moe.batched_resident {
@@ -6076,15 +6059,11 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	moe.resident_entries = qwen4_vk_hybrid_batch_plan_outputs(
 		routes, cfg.expert_used_count, combine_routes, batched_slabs, batched_slots, moe.resident_gemm_min,
 	)
-	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	combine^ = {
 		width = u32(width),
 		tokens = u32(tokens),
 		top_k = u32(cfg.expert_used_count),
 		has_cpu_partial = moe.cpu_entries > 0 ? 1 : 0,
-	}
-	if moe.last_experts == nil {
-		moe.gpu_start = qwen4_vk_hybrid_tick(executor)
 	}
 	if mode == .Verify && (layer_data.shared_gpu || moe.gpu_entries > 0) {
 		slot := &batch.verify_experts
@@ -6193,8 +6172,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 		) or_return
 	}
 	// CPU tier runs beside the GPU submission.
-	cpu_start := qwen4_vk_hybrid_cpu_tick(executor)
-	cpu_end: time.Tick
 	if cpu_entries > 0 && mode == .Prefill && !cpu_dispatched {
 		qwen4_vk_hybrid_batch_cpu_job(&cpu_job)
 	}
@@ -6226,13 +6203,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			copy(shared_out[token*width:][:width], executor.cpu_down[:width])
 		}
 	}
-	if mode == .Verify && (cpu_entries > 0 || !layer_data.shared_gpu) {
-		qwen4_vk_hybrid_cpu_elapsed(executor, cpu_start, moe.last_experts)
-	}
-	if mode == .Prefill && !layer_data.shared_gpu {
-		cpu_end = qwen4_vk_hybrid_cpu_tick(executor)
-	}
-	combine_start := qwen4_vk_hybrid_tick(executor)
 	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
 	if !shared_bias_gpu {
 		shared_gates := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens)
@@ -6258,7 +6228,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			}
 		}
 	}
-	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	if cpu_entries > 0 {
 		if mode == .Prefill {
 			if cpu_dispatched {
@@ -6268,19 +6237,8 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			if !cpu_job.ok {
 				return .Unsupported_Weights
 			}
-			if layer_data.shared_gpu || time.tick_diff(cpu_start, cpu_job.start) < 0 {
-				cpu_start = cpu_job.start
-			}
-			if cpu_end == {} || time.tick_diff(cpu_end, cpu_job.end) > 0 {
-				cpu_end = cpu_job.end
-			}
 		}
-		cpu_copy_start := qwen4_vk_hybrid_tick(executor)
 		copy(slice.from_ptr((^f32)(batch.ffn_read_b.mapped), tokens*width), batch.cpu_partial[:tokens*width])
-		qwen4_vk_hybrid_elapsed(executor, cpu_copy_start, &executor.profile.combine_ns)
-	}
-	if mode == .Prefill && cpu_end != {} {
-		qwen4_vk_hybrid_cpu_elapsed(executor, cpu_start, moe.last_experts, cpu_end)
 	}
 	moe.layer = layer
 	moe.expert_start = expert_start
@@ -6302,7 +6260,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			qwen4_vk_hybrid_batch_record_prefill_moe_stats(executor, batch, moe)
 		}
 	}
-	qwen4_vk_hybrid_elapsed(executor, moe.start, &executor.profile.moe_ns)
 	executor.counters.gpu_experts += u64(gpu_entries)
 	executor.counters.cpu_experts += u64(cpu_entries)
 	executor.counters.last_gpu_experts = gpu_entries
@@ -6327,7 +6284,6 @@ qwen4_vk_hybrid_batch_record_pending_post :: proc(
 	layer: int,
 	params: ^Qwen4_Vk_Hybrid_Batch_Combine_Params,
 ) {
-	combine_start := qwen4_vk_hybrid_tick(executor)
 	qwen4_vk_hybrid_host_to_compute(command)
 	expert_barrier := vulkan.MemoryBarrier{
 		sType         = .MEMORY_BARRIER,
@@ -6341,7 +6297,6 @@ qwen4_vk_hybrid_batch_record_pending_post :: proc(
 	vk.cmd_push_constants(command, pipeline, params, u32(size_of(params^)))
 	vk.cmd_dispatch(command, u32(qwen4_vk_hybrid_batch_ceil(int(params.width), 64)), params.tokens)
 	vk.cmd_barrier_compute(command)
-	qwen4_vk_hybrid_elapsed(executor, combine_start, &executor.profile.combine_ns)
 	qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2+1], 1, int(params.tokens))
 	vk.cmd_barrier_compute(command)
 }
@@ -6645,7 +6600,6 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	}
 	state.pos = start_pos+tokens_count
 	executor.counters.tokens += u64(tokens_count)
-	executor.profile.forwards += 1
 	return .None
 }
 
@@ -6709,7 +6663,6 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 				sample.duration.max_gpu_ns = 0
 			}
 		}
-		dense_start := qwen4_vk_hybrid_tick(executor)
 		dense_slot := 0
 		split_layer := split_dense && !head && (executor.weights.blocks[layer].kind != .Recurrent || qwen4_vk_hybrid_batch_should_split_dense(batch, tokens_count, executor.ctx.low_priority))
 		batch.submit.phase = split_layer ? .Split : (mode == .Prefill ? .Prefill_Dense : .Dense)
@@ -6737,18 +6690,13 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			vk.cmd_barrier_host_read(&command)
 		}
 		if mode == .Verify && layer > 0 {
-			if !head {
-				qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
-			}
 			qwen4_vk_hybrid_batch_moe_finish(executor, batch, layer-1, tokens_count, work_scratch, pool, mode, &moe) or_return
-			dense_start = qwen4_vk_hybrid_tick(executor)
 		}
 		trunk_submitted = true
 		final_submit := qwen4_vk_hybrid_batch_dense_slot(batch, dense_slot)
 		if submit_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &command, final_submit); submit_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
 		}
-		wait_start := qwen4_vk_hybrid_tick(executor)
 		if !head && prefill_experts_pending {
 			// Retire layer-1's expert submissions while the GPU executes
 			// combine(layer-1) + dense(layer) back-to-back on the same queue.
@@ -6764,14 +6712,10 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 				qwen4_vk_hybrid_batch_observe_expert_safety(batch, layer_expert_max)
 			}
 			moe.wait_ns = u64(max(time.duration_nanoseconds(time.tick_diff(expert_wait_start, time.tick_now())), 0))
-			qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
-			qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
 			qwen4_vk_hybrid_batch_record_prefill_moe_stats(executor, batch, &moe)
 			prefill_experts_pending = false
 		}
 		if mode == .Prefill && !head && executor.layers[layer].shared_gpu {
-			next_moe.start = qwen4_vk_hybrid_tick(executor)
-			next_moe.gpu_start = next_moe.start
 			for &sample, index in batch.expert_timing {
 				next_moe.expert_max_saved[index] = sample.duration.max_gpu_ns
 				sample.duration.max_gpu_ns = 0
@@ -6780,7 +6724,6 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			qwen4_vk_hybrid_batch_submit_shared(executor, batch, layer, tokens_count) or_return
 			next_moe.last_experts = batch.expert_submits[0].buffer
 		}
-		wait_start = qwen4_vk_hybrid_tick(executor)
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, final_submit); wait_err != .None {
 			if (wait_err == .Submit_Timed_Out || wait_err == .Device_Lost) && batch.verify_experts.in_flight {
 				fmt.eprintfln("Vulkan note: verify_experts (layer=%v) was still in flight when %s wait failed",
@@ -6824,19 +6767,13 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 				qwen4_vk_hybrid_batch_observe_expert_safety(batch, layer_expert_max)
 			}
 			moe.wait_ns = u64(max(time.duration_nanoseconds(time.tick_diff(expert_wait_start, time.tick_now())), 0))
-			qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
 			qwen4_vk_hybrid_batch_record_prefill_moe_stats(executor, batch, &moe)
 			prefill_experts_pending = false
-		}
-		if !head {
-			qwen4_vk_hybrid_elapsed(executor, dense_start, &executor.profile.trunk_ns)
 		}
 		if batch.verify_experts.in_flight {
 			if wait_err := qwen4_vk_hybrid_batch_retire_verify_experts(executor); wait_err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 			}
-			qwen4_vk_hybrid_elapsed(executor, wait_start, &executor.profile.wait_ns)
-			qwen4_vk_hybrid_elapsed(executor, moe.gpu_start, &executor.profile.gpu_experts_ns)
 		}
 	}
 	return .None

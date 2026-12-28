@@ -13,7 +13,6 @@ Qwen4_Router_Prefetch_Stats :: struct {
 	tokens, predictions, proposed, admitted, published: u64,
 	ready_hits, late, wrong, busy, bytes: u64,
 	promotions, late_promotions, evictions, reuse_hits, normal_bytes: u64,
-	predict_ns, stage_submit_ns, poll_ns: u64,
 }
 
 Qwen4_Router_Prefetch :: struct {
@@ -106,8 +105,6 @@ qwen4_prefetch_completed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
 
 @(private)
 qwen4_prefetch_poll :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_Error {
-	start := time.tick_now()
-	defer executor.router_prefetch.stats.poll_ns += u64(time.tick_since(start))
 	return qwen4_vk_hybrid_poll_promotions(executor)
 }
 
@@ -204,7 +201,6 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	}
 	qwen4_prefetch_rank(executor.router_logits_host, ids)
 	state.cost_ns = u64(time.tick_since(start))
-	state.stats.predict_ns += state.cost_ns
 	state.stats.predictions += 1
 	expert := qwen4_prefetch_candidate(executor, target, ids)
 	if expert < 0 {
@@ -225,7 +221,6 @@ qwen4_prefetch_try :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, target: int, mix
 	start = time.tick_now()
 	defer {
 		stage_ns := u64(time.tick_since(start))
-		state.stats.stage_submit_ns += stage_ns
 		state.cost_ns += stage_ns
 	}
 	staging := vk.transfer_ring_staging(ring)

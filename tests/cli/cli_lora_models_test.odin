@@ -482,7 +482,7 @@ lora_models_cpu_reference :: proc(
 	prompt, window: []i32,
 ) -> (base_cpu, f16_cpu, q8_cpu: Lora_Models_Capture, ok: bool) {
 	// --- CPU: base -> F16 -> zero scale -> Q8_0 -> rollback -> unload ---
-	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, false, ngram_path = ngram)
+	cpu, cpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Cpu, .Performance, ngram_path = ngram)
 	if !testing.expect(t, cpu_opened, family + " CPU base session must open") {
 		return
 	}
@@ -587,7 +587,7 @@ lfm3_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	}
 
 	// --- Vulkan: base -> F16 -> zero scale -> Q8_0 -> rollback -> unload ---
-	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false)
+	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance)
 	if !testing.expect(t, gpu_opened, "LFM3 Vulkan base session must open") {
 		return
 	}
@@ -719,7 +719,7 @@ qwen4_lora_real_adapters_cpu_and_vk :: proc(t: ^testing.T) {
 	}
 
 	// --- Vulkan: base -> F16 -> zero scale rejection -> Q8_0 -> verify/rollback -> unload ---
-	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, false, ngram_path = ngram)
+	gpu, gpu_opened := open_session(base, LORA_MODELS_CTX, 8, .Vk, .Performance, ngram_path = ngram)
 	if !testing.expect(t, gpu_opened, "Qwen4 Vulkan base session must open") {
 		return
 	}

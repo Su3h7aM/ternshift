@@ -188,7 +188,7 @@ realtime_jfk_speech_to_speech :: proc(t: ^testing.T, device: Device) {
 	if path == "" || mmproj_path == "" {
 		return
 	}
-	session, opened := open_session(path, 512, 8, device, .Performance, false, options = {mmproj_path = mmproj_path})
+	session, opened := open_session(path, 512, 8, device, .Performance, options = {mmproj_path = mmproj_path})
 	if !testing.expect(t, opened) {
 		return
 	}

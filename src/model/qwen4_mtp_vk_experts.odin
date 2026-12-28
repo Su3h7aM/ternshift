@@ -273,14 +273,14 @@ qwen4_mtp_gpu_begin_heat :: proc(state: ^Qwen4_Mtp_Vk_State, weights: ^Qwen4_Mtp
 @(private)
 qwen4_mtp_gpu_save_heat :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	gpu := &state.gpu
-	if !state.ready || state.err != .None || state.profile.drafts == 0 || gpu.heat_path == "" {
+	if !state.ready || state.err != .None || state.drafts == 0 || gpu.heat_path == "" {
 		return
 	}
 	counts := mtp_host_u32(gpu.heat_buffer, state.dims.experts)
 	for &score, expert in gpu.heat.scores {
 		score = RESIDENCY_PROFILE_PRIOR_WEIGHT*score + f32(counts[expert])
 	}
-	residency_profile_record_tokens(&gpu.heat, state.profile.drafts)
+	residency_profile_record_tokens(&gpu.heat, state.drafts)
 	_, _ = residency_profile_save_atomic(gpu.heat_path, &gpu.heat)
 }
 

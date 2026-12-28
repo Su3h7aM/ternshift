@@ -114,7 +114,7 @@ usage:
       each <|audio|> in the prompt takes one clip, else they go in front.
       [--top-k 50] [--top-p 1.0] [--repeat-penalty 1.0] [--seed 1]
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]] [--chat [--system <text>]]
+      [--accuracy exact|fast] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]] [--chat [--system <text>]]
       [--freeze-residency]
       [--slab-limit N] [--prefetch-router-q8]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
@@ -141,11 +141,11 @@ usage:
   ternshift dump-logits <model.gguf> --tokens <id1,id2,...> --out <logits.bin>
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile balanced]
-      [--accuracy exact|fast] [--profile-vk]
+      [--accuracy exact|fast]
   ternshift perplexity <model.gguf> --file <corpus.txt> [--ctx 512] [--chunks 3]
       [--ngram <file.gguf>]
       [--threads N] [--device auto] [--profile performance]
-      [--accuracy exact|fast] [--profile-vk]
+      [--accuracy exact|fast]
       [--freeze-residency] [--save-logits <ref.bin> | --kld <ref.bin>]
       --save-logits stores each scored row's top-64 log-probs as a reference;
       --kld scores this run against one: KLD mean/p99/max, top-1 agreement,
@@ -154,7 +154,6 @@ usage:
       [--ngram <file.gguf>]
       [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
       [--device auto] [--profile performance] [--accuracy exact|fast]
-      [--profile-vk]
       [--mtp N] [--draft N | --draft-model <path> [--draft-steps N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
@@ -238,7 +237,6 @@ options:
     device-local allocations. --ram-limit-mib N limits the available RAM
     estimate, not process RSS. Both default to 0 (no simulation) for
     run, dump-logits, perplexity and bench.
-  --profile-vk prints a per-op GPU timing table for the Vulkan backend.
   --cache-type-k <type> and --cache-type-v <type> set key and value cache
       precision independently for run (including chat), serve, infer-batch,
       dump-logits, perplexity and bench. Types are case-insensitive.
@@ -323,7 +321,7 @@ PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"all", "profile-vk", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
@@ -531,7 +529,7 @@ option_bool_value :: proc(name, value: string) -> string {
 	fail(fmt.tprintf("option --%s needs 1/0, true/false, yes/no or on/off, got %q", name, value))
 }
 
-// option_flag reports whether a no-value flag such as `--profile-vk` was given.
+// option_flag reports whether a no-value flag such as `--chat` was given.
 // An explicit `=0` or `=false` turns it off.
 option_flag :: proc(options: ^Options, name: string) -> bool {
 	value, found := options.named[name]

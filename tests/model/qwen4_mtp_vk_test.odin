@@ -918,7 +918,6 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 	n16 := qwen4_mtp_vk_build_shortlist(shortlist_16k, nil, vocab)
 
 	qwen4_mtp_vk_test_inputs(h_trunk, 7)
-	qwen4_mtp_vk_profile_reset(&gpu)
 	token := i32(1)
 	for step in 0 ..< QWEN4_MTP_VK_TEST_STEPS {
 		qwen4_mtp_vk_test_embedding(&model, token, embedding)
@@ -968,21 +967,15 @@ qwen4_mtp_vk_gpu_argmax_matches_host :: proc(t: ^testing.T) {
 		token = next_token
 	}
 
-	// Two runs (requested + fast) per mode per step, two fences each.
-	p := gpu.profile
-	testing.expectf(t, p.drafts == 18 && p.fences == 36, "expected 18 drafts and 36 fences, got %d drafts and %d fences", p.drafts, p.fences)
-
 	// Wrong-sized output slices are rejected before any submission runs.
 	bad := make([]f32, 3)
 	defer delete(bad)
 	pos_before := gpu.pos
-	fences_before := gpu.profile.fences
 	_, bad_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, logits_out = bad)
 	testing.expect_value(t, bad_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 	_, bad_h_err := qwen4_mtp_vk_step(&gpu, &pool, h_trunk, embedding, h_nextn_out = bad)
 	testing.expect_value(t, bad_h_err, Qwen4_Mtp_Vk_Error.Invalid_Argument)
 	testing.expect_value(t, gpu.pos, pos_before)
-	testing.expect_value(t, gpu.profile.fences, fences_before)
 }
 
 @(test)
@@ -1140,7 +1133,6 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 			testing.expectf(t, warm.logits == nil && warm.h_nextn == nil, "%s warm-up: fast path must not request outputs", mode.name)
 		}
 		qwen4_mtp_vk_reset(&gpu)
-		qwen4_mtp_vk_profile_reset(&gpu)
 		start := time.now()
 		last: Qwen4_Mtp_Vk_Result
 		for _ in 0 ..< BENCH_DRAFTS {
@@ -1151,29 +1143,16 @@ qwen4_mtp_vk_latency_and_vram :: proc(t: ^testing.T) {
 			last = step
 		}
 		elapsed_ms := time.duration_milliseconds(time.since(start))
-		p := gpu.profile
-		// Wall-clock phases are reported, never asserted: concurrent GPU
-		// workers on the same machine legitimately move them. The fence
-		// count below is structural and is asserted.
 		fmt.printf(
-			"[qwen4-mtp-vk] bench mode=%s ms/draft=%.3f drafts=%d fences=%d draft=%d argmax_value=%.4f | per draft ms: gpu_pre=%.3f cpu_moe=%.3f (route=%.3f routed=%.3f) gpu_post_lmhead=%.3f total=%.3f\n",
+			"[qwen4-mtp-vk] bench mode=%s ms/draft=%.3f drafts=%d draft=%d argmax_value=%.4f\n",
 			mode.name,
 			elapsed_ms/f64(BENCH_DRAFTS),
 			BENCH_DRAFTS,
-			p.fences,
 			last.draft_token,
 			last.argmax_value,
-			f64(p.pre_ns)/1e6/f64(p.drafts),
-			f64(p.route_ns+p.routed_ns)/1e6/f64(p.drafts),
-			f64(p.route_ns)/1e6/f64(p.drafts),
-			f64(p.routed_ns)/1e6/f64(p.drafts),
-			f64(p.post_ns)/1e6/f64(p.drafts),
-			f64(p.total_ns)/1e6/f64(p.drafts),
 		)
-		testing.expectf(t, p.fences == 2*p.drafts, "%s: expected exactly 2 blocking fences per draft, got %d for %d drafts", mode.name, p.fences, p.drafts)
 		testing.expectf(t, last.logits == nil && last.h_nextn == nil, "%s: fast path returned requested outputs", mode.name)
 		testing.expectf(t, last.draft_token >= 0 && int(last.draft_token) < vocab, "%s: draft token %d outside vocabulary", mode.name, last.draft_token)
-		qwen4_mtp_vk_profile_reset(&gpu)
 	}
 
 	weights_scratch := qwen4_mtp_vk_vram_excluding_output(&gpu) - qwen4_mtp_vk_cache_bytes(&gpu)
