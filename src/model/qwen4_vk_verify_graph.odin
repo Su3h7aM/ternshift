@@ -281,7 +281,6 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	defer vk.cmd_abandon_reuse(&command)
-	command.skip_indirect_timestamps = true
 	vk.cmd_barrier_compute_to_indirect(&command)
 	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, &command, layer, tokens, true) or_return
 	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return

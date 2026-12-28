@@ -124,9 +124,10 @@ restore_recording :: proc(saved: Saved_Procs) {
 	vulkan.ResetQueryPool = saved.host_reset
 }
 
-// One hang was seen on RADV GFX8 with measurements inside a conditional block.
+// One hang was seen on RADV GFX8 with a query reset, a barrier and timestamps
+// inside a conditional block. The measurements of the engine stay out of it.
 @(test)
-test_no_timestamps_inside_conditional :: proc(t: ^testing.T) {
+test_no_engine_measurements_inside_conditional :: proc(t: ^testing.T) {
 	test_exclusive()
 	saved := stub_recording()
 	defer restore_recording(saved)
@@ -153,7 +154,9 @@ test_no_timestamps_inside_conditional :: proc(t: ^testing.T) {
 }
 
 // A complete recording with all its measurements. The test compares the exact
-// commands, thus one more write, reset or barrier at any position fails it. A
+// commands, thus one more write, reset or barrier at any position fails it, and
+// a split of a conditional block too. In a block, the trace writes the two
+// timestamps of each dispatch and fill, and nothing else. A
 // normal build runs it without the Tracy hooks, and gpu_trace_records_safely
 // runs it with them.
 @(test)
@@ -184,17 +187,17 @@ test_recording_has_only_permitted_measurements :: proc(t: ^testing.T) {
 		testing.expect_value(t, take_recorded(), edge)
 		cmd_dispatch(&command, 1)
 		testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TDT" : "D")
-		for skip in ([2]bool{true, false}) {
-			command.skip_indirect_timestamps = skip
+		// The second block is as the first.
+		for _ in 0 ..< 2 {
 			cmd_begin_conditional(&command, &buffer, 0)
 			cmd_dispatch(&command, 1)
 			cmd_dispatch_indirect(&command, &buffer, 0)
 			cmd_fill_buffer(&command, &buffer)
 			cmd_dispatch(&command, 1)
 			cmd_end_conditional(&command)
-			testing.expect_value(t, take_recorded(), tracy.ENABLED ? "T(DIFD)T" : "(DIFD)")
+			testing.expect_value(t, take_recorded(), tracy.ENABLED ? "(TDTTITTFTTDT)" : "(DIFD)")
 			cmd_dispatch_indirect(&command, &buffer, 0)
-			testing.expect_value(t, take_recorded(), tracy.ENABLED && !skip ? "TIT" : "I")
+			testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TIT" : "I")
 			// The direct dispatch after it has its timestamps again.
 			cmd_dispatch(&command, 1)
 			testing.expect_value(t, take_recorded(), tracy.ENABLED ? "TDT" : "D")
@@ -228,7 +231,7 @@ gpu_trace_is_safe :: proc(t: ^testing.T) -> bool {
 		append(&build, "timeout", "300", "odin", "build", "src/vk", "-build-mode:test", "-debug",
 			"-overlay:build/test-overlay.json", "-define:TERNSHIFT_TRACY=true", "-define:TERNSHIFT_RUNTIME_SHADERS=true",
 			"-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-			"-define:ODIN_TEST_NAMES=test_no_timestamps_inside_conditional,test_recording_has_only_permitted_measurements",
+			"-define:ODIN_TEST_NAMES=test_no_engine_measurements_inside_conditional,test_recording_has_only_permitted_measurements",
 			fmt.tprintf("-out:%s/program", dir))
 		when .Address in ODIN_SANITIZER_FLAGS {
 			append(&build, "-sanitize:address")

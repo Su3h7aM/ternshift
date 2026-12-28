@@ -57,8 +57,8 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `tokens` uses the zone `qwen4.vk_token`. For LFM3, add `--name lfm3.chain`: one zone holds several tokens. The warm-up of `bench` also gives rows.
 - `spec` compares the rounds with the plain steps of the same trace. With fewer than 8 of these, give `--plain FILE`, a trace of the same model and prompt with no speculation, made with the same load on the machine.
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
-- With `--mtp`, the GPU expert dispatches of the Qwen4 verify pass have no times.
 - `experts` has no hits and misses for Inkling2 prefill and no counts for the experts of the Qwen4 drafter.
+- `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) is the cost of the timestamps and is in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
 
 ## Adding a test model

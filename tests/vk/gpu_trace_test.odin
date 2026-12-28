@@ -68,6 +68,10 @@ main :: proc() {
 		vk.cmd_barrier_compute(&command)
 		vk.cmd_dispatch(&command, 1)
 		vk.cmd_end_conditional(&command)
+		// The predicate of this block is zero.
+		vk.cmd_begin_conditional(&command, &predicate, 4)
+		vk.cmd_dispatch(&command, 1)
+		vk.cmd_end_conditional(&command)
 	}
 	ensure(vk.cmd_end_reuse(&ctx, &command, &slot) == .None)
 
@@ -161,7 +165,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	// gpu.wait, thus all GPU times of the round are in it.
 	Round :: struct {
 		start, end:                      i64,
-		submissions, dispatches, blocks: int,
+		submissions, dispatches, skipped: int,
 		other_layer, shapes, named:      int,
 	}
 	submits, waits: [dynamic][2]i64
@@ -201,13 +205,13 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 				inside = true
 				switch {
 				case field[2] == "0" && field[4] == "experts": round.submissions += 1
+				case field[3] == "experts" && field[6] == "gpu skipped groups=1x1x1": round.skipped += 1
 				case field[3] == "experts" && field[4] == "vec_add.spv":
 					round.named += int(field[5] == "named")
 					round.dispatches += 1
 					round.other_layer += int(field[8] == "2")
 					round.shapes += int(field[6] == "gpu groups=1x1x1 rows=2 cols=128 bytes=1024")
 					testing.expect(t, field[8] == "2" || field[8] == "6" && field[6] == "gpu groups=1x1x1", line)
-				case field[3] == "experts" && field[4] == "conditional vec_add.spv": round.blocks += 1
 				}
 			}
 			testing.expectf(t, inside, "not in a round: %s, rounds: %v", line, rounds)
@@ -227,14 +231,17 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	for want in ([]string{"within: buffers=3 ", " missing=0 lost=0", "groups=1x1x1 rows=2 cols=128 bytes=1024"}) {
 		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
 	}
+	testing.expect(t, !conditional || strings.contains(summary, "\nSkipped: 2 dispatches "), summary)
 	for bad in ([]string{"INCOMPLETE", "UNKNOWN"}) {
 		testing.expectf(t, !strings.contains(summary, bad), "%s in:\n%s", bad, summary)
 	}
 	messages, _ := run(t, {root + "build/tracy/bin/tracy-csvexport", "-m", trace})
-	for round in rounds {
+	for round, index in rounds {
+		// Without a retire call, the value of the predicate is not sure.
+		skipped := int(conditional && index != 1)
+		testing.expect_value(t, round.skipped, skipped)
 		testing.expect_value(t, round.submissions, 1)
-		testing.expect_value(t, round.dispatches, 70)
-		testing.expect_value(t, round.blocks, int(conditional))
+		testing.expect_value(t, round.dispatches, 70 + 3 * int(conditional) - skipped)
 		testing.expect_value(t, round.other_layer, 10)
 		testing.expect_value(t, round.shapes, 1)
 		testing.expect_value(t, round.named, 1)
@@ -245,12 +252,12 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	for line in strings.split_lines_iterator(&text) {
 		buffers += int(strings.contains(line, "gpu.batch lane=") && strings.contains(line, " buffers=1 "))
 	}
-	records := fmt.tprintf(" parent=1 zones=%d untimed=%d missing=0", 70 + int(conditional), 2 * int(conditional))
+	records := fmt.tprintf(" parent=1 zones=%d untimed=0 missing=0", 70 + 3 * int(conditional))
 	testing.expect_value(t, strings.count(messages, records), 3)
 	testing.expect_value(t, strings.count(messages, "gpu.buffer lane="), buffers)
 	testing.expect(t, strings.contains(messages, "gpu.clock lane=compute mode="), messages)
 	testing.expect_value(t, strings.count(messages, "gpu.lost "), 0)
-	testing.expect_value(t, strings.count(messages, "untimed: vec_add.spv in a conditional block"), int(conditional))
+	testing.expect_value(t, strings.count(messages, "untimed: "), 0)
 }
 
 @(test)

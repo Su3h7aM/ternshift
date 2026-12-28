@@ -81,30 +81,30 @@ gpu_trace_destroy :: proc(ctx: ^Compute_Context) {
 }
 
 // gpu_trace_zone_begin is immediately before a dispatch. `command` has the
-// kernel name in `profile_name`. It records nothing while
-// `command.conditional_depth` is positive (one hang was seen on RADV GFX8, the
-// cause is not proven), or in an indirect dispatch with
-// `command.skip_indirect_timestamps` (the reason is not known and not tested).
+// kernel name in `profile_name`. In a conditional block it writes the same two
+// timestamps and nothing else: no query reset, no barrier and no split of the
+// block (see `Command.conditional_depth`).
 @(private, disabled = !tracy.ENABLED)
-gpu_trace_zone_begin :: proc(command: ^Command, groups: [3]u32 = {}, indirect := false) {
+gpu_trace_zone_begin :: proc(command: ^Command, groups: [3]u32 = {}) {
 	when tracy.ENABLED {
-		trace_dispatch_begin(command, groups, indirect)
+		trace_dispatch_begin(command, groups)
 	}
 }
 
 @(private, disabled = !tracy.ENABLED)
-gpu_trace_zone_end :: proc(command: ^Command, indirect := false) {
+gpu_trace_zone_end :: proc(command: ^Command) {
 	when tracy.ENABLED {
-		trace_dispatch_end(command, indirect)
+		trace_dispatch_end(command)
 	}
 }
 
-// One zone holds a complete conditional block. These hooks are outside the
-// block: before its begin and after its end.
+// These hooks are outside a conditional block: before its begin and after its end.
+// The trace marks the dispatches of a skipped block. For that, a mapped predicate
+// must keep its value until gpu_trace_retire.
 @(private, disabled = !tracy.ENABLED)
-gpu_trace_conditional_begin :: proc(command: ^Command) {
+gpu_trace_conditional_begin :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
 	when tracy.ENABLED {
-		trace_conditional_begin(command)
+		trace_conditional_begin(command, predicate, offset)
 	}
 }
 

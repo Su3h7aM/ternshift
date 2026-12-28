@@ -21,12 +21,11 @@ Command :: struct {
 	active: bool,
 	layer_count: int,
 	profile_name: string,
-	// A profiler records nothing around an indirect dispatch. The reason is not
-	// known and was not tested.
-	skip_indirect_timestamps: bool,
-	// Open `cmd_begin_conditional` blocks. Record no timestamps, query resets
-	// or barriers for a measurement while it is positive: one hang was seen on
-	// RADV GFX8 with those inside conditional rendering. The cause is not proven.
+	// Open `cmd_begin_conditional` blocks. Record no query reset and no barrier
+	// for a measurement while it is positive: one hang was seen on RADV GFX8 with
+	// a reset, a barrier and timestamps inside conditional rendering. Which one
+	// caused it is not proven. Only the trace (gpu_trace.odin) writes timestamps
+	// there, and nothing else.
 	conditional_depth: int,
 	// Flight-recorder dispatch summary (populated when ctx.gpu_trace is true).
 	trace_dispatches:     u32,
@@ -234,9 +233,9 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return
 	}
-	gpu_trace_zone_begin(command, indirect = true)
+	gpu_trace_zone_begin(command)
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
-	gpu_trace_zone_end(command, indirect = true)
+	gpu_trace_zone_end(command)
 	if command.ctx != nil {
 		owner := submission_owner(command.ctx)
 		if owner.gpu_trace {
@@ -287,7 +286,7 @@ cmd_barrier_to_conditional :: proc(command: ^Command) {
 // so every begin needs its `cmd_end_conditional` before the next one.
 cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
 	ensure(command.conditional_depth == 0, "conditional rendering is already active")
-	gpu_trace_conditional_begin(command)
+	gpu_trace_conditional_begin(command, predicate, offset)
 	command.conditional_depth += 1
 	info := vulkan.ConditionalRenderingBeginInfoEXT {
 		sType  = .CONDITIONAL_RENDERING_BEGIN_INFO_EXT,

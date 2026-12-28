@@ -165,6 +165,10 @@ struct Zone
     int64_t rawStart = -1, rawEnd = -1, emitted = 0;
 };
 
+// A dispatch whose conditional block did not run. Its time is the cost of the
+// timestamps, not work.
+bool Skipped( const Zone& z ) { return z.gpu && z.file.compare( 0, 11, "gpu skipped" ) == 0; }
+
 struct Reader
 {
     tracy::Worker& worker;
@@ -463,7 +467,7 @@ void Tokens( Reader& r, const Options& o )
         {
             if( z.pieces.empty() ) return;
             occupied.emplace_back( z.rawStart, z.rawEnd );
-            if( z.depth > 0 ) busy.emplace_back( z.rawStart, z.rawEnd );
+            if( z.depth > 0 && !Skipped( z ) ) busy.emplace_back( z.rawStart, z.rawEnd );
         }
         else if( z.name == name && InRange( o, z.rawStart, z.rawEnd ) ) tokens.push_back( z );
     } );
@@ -951,7 +955,8 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
     std::map<std::string, Stat> kernels, cpu;
     std::vector<Context> ctx( r.worker.GetGpuData().size() );
     std::vector<std::vector<Parent>> parents( ctx.size() );
-    size_t untimedZones = 0;
+    size_t untimedZones = 0, skipped = 0;
+    double skippedTime = 0;
     r.Walk( [&]( const Zone& z ) {
         if( !z.gpu )
         {
@@ -976,6 +981,12 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         c.occupied.insert( c.occupied.end(), z.pieces.begin(), z.pieces.end() );
         // A buffer with no dispatch zone is not a kernel.
         if( z.depth == 0 || !z.leaf ) return;
+        if( Skipped( z ) )
+        {
+            skipped++;
+            skippedTime += z.duration;
+            return;
+        }
         const std::string group = o.by == "phase" ? z.function : o.by == "shape" ? ( z.file.size() > 4 ? z.file.substr( 4 ) : "" )
             : o.by == "layer" && z.layer >= 0 ? std::to_string( z.layer ) : "";
         auto& s = kernels[z.name + '\t' + group];
@@ -1168,7 +1179,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
                 Ms( x.longestBuffer ), Ms( x.longestBatch ), Ms( Rank( x.delays, 50 ) ), Ms( Rank( x.delays, 95 ) ), Rank( x.outstanding, 50 ), Rank( x.outstanding, 100 ),
                 Json( clock( r.contexts[i] ) ).c_str() );
         }
-        printf( "],\"kernels\":[" );
+        printf( "],\"skipped\":{\"dispatches\":%zu,\"ms\":%.6f},\"kernels\":[", skipped, Ms( skippedTime ) );
         for( size_t i = 0; i < kn; i++ )
         {
             auto& s = *k[i];
@@ -1227,6 +1238,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         for( auto& u : unknown ) printf( "Coverage UNKNOWN: %s\n", u.c_str() );
         for( auto& l : records.lost ) printf( "Lost: %s\n", l.c_str() );
     }
+    if( skipped ) printf( "Skipped: %zu dispatches in conditional blocks that did not run, %.3f ms (in uncovered_ms)\n", skipped, Ms( skippedTime ) );
     if( !k.empty() )
     {
         printf( "\nGPU kernels (%zu of %zu, by attr_ms)\nattr_ms\tshare%%\tsum_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tname%s\n",

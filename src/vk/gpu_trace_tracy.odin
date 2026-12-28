@@ -94,6 +94,8 @@ when tracy.ENABLED {
 		location:   ^Trace_Location,
 		start, end: u32,
 		dispatch:   bool,
+		// Number of its conditional block in the recording. Zero: none.
+		block:      u32,
 	}
 
 	Trace_Untimed :: struct {
@@ -130,8 +132,8 @@ when tracy.ENABLED {
 		recorded:    bool,
 		depth:       int,
 		conditional: bool,
-		// First kernel in the conditional block.
-		first:       string,
+		// The host address of the predicate of each conditional block. nil: none.
+		predicates:  [dynamic]^u32,
 		pending:     bool,
 		// The connection at the submission. Zero: none.
 		connection:  u64,
@@ -152,11 +154,14 @@ when tracy.ENABLED {
 		name, function: string,
 		line:           u32,
 		shape:          Trace_Shape,
+		skipped:        bool,
 	}
 
 	Trace_Location :: struct {
 		using source: tracy.Source_Location,
 		key:          Trace_Location_Key,
+		// The location of the same dispatch in a skipped block. nil: not made.
+		skipped:      ^Trace_Location,
 	}
 
 	// Tracy reads a source location by its address at any later time, so they live
@@ -172,11 +177,11 @@ when tracy.ENABLED {
 	@(private = "file")
 	owners: u32
 
-	// The location of zone `zone` in the recording, default the next one.
+	// The location of the next zone in the recording.
 	@(private = "file")
-	trace_location :: proc(slot: ^Trace_Slot, name: string, shape: Trace_Shape = {}, zone := -1) -> ^Trace_Location {
-		index := zone < 0 ? len(slot.zones) : zone
-		key := Trace_Location_Key{name != "" ? name : "unnamed", slot.phase, slot.zone_line, shape}
+	trace_location :: proc(slot: ^Trace_Slot, name: string, shape: Trace_Shape = {}) -> ^Trace_Location {
+		index := len(slot.zones)
+		key := Trace_Location_Key{name != "" ? name : "unnamed", slot.phase, slot.zone_line, shape, false}
 		if index < len(slot.known) && slot.known[index] != nil && slot.known[index].key == key {
 			return slot.known[index]
 		}
@@ -204,7 +209,7 @@ when tracy.ENABLED {
 		}
 		text: [160]u8
 		file := strings.builder_from_bytes(text[:])
-		fmt.sbprint(&file, "gpu")
+		fmt.sbprint(&file, key.skipped ? "gpu skipped" : "gpu")
 		shape := key.shape
 		if shape.groups != {} {
 			fmt.sbprintf(&file, " groups=%dx%dx%d", shape.groups.x, shape.groups.y, shape.groups.z)
@@ -224,7 +229,7 @@ when tracy.ENABLED {
 		context.allocator = runtime.heap_allocator()
 		name, function := strings.clone_to_cstring(key.name), strings.clone_to_cstring(key.function)
 		key.name, key.function = string(name), string(function)
-		location := new_clone(Trace_Location{{name, function, strings.clone_to_cstring(strings.to_string(file)), key.line, 0}, key})
+		location := new_clone(Trace_Location{{name, function, strings.clone_to_cstring(strings.to_string(file)), key.line, 0}, key, nil})
 		locations[key] = location
 		return location
 	}
@@ -333,7 +338,9 @@ when tracy.ENABLED {
 	@(private = "file")
 	trace_open :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot, location: ^Trace_Location, dispatch := false) {
 		context.allocator = runtime.heap_allocator()
-		append(&slot.zones, Trace_Zone{location, trace_write(ctx, slot, .TOP_OF_PIPE), TRACE_NO_QUERY, dispatch})
+		append(&slot.zones, Trace_Zone{
+			location, trace_write(ctx, slot, .TOP_OF_PIPE), TRACE_NO_QUERY, dispatch, slot.conditional ? u32(len(slot.predicates)) : 0,
+		})
 	}
 
 	@(private = "file")
@@ -390,6 +397,7 @@ when tracy.ENABLED {
 		slot.zone_line = slot.line
 		slot.depth = 0
 		slot.conditional = false
+		clear(&slot.predicates)
 		slot.recorded = true
 		name := slot.phase
 		// submission_sample_begin comes immediately before this call.
@@ -416,7 +424,7 @@ when tracy.ENABLED {
 		if slot.depth == 1 {
 			trace_open(ctx, slot, trace_location(slot, name, {bytes = bytes}))
 		} else {
-			trace_untimed(slot, name, slot.conditional ? "in a conditional block" : "in another zone")
+			trace_untimed(slot, name, "in another zone")
 		}
 	}
 
@@ -469,7 +477,7 @@ when tracy.ENABLED {
 	}
 
 	@(private)
-	trace_dispatch_begin :: proc(command: ^Command, groups: [3]u32, indirect: bool) {
+	trace_dispatch_begin :: proc(command: ^Command, groups: [3]u32) {
 		slot := trace_recording(command.ctx, command.buffer)
 		if slot == nil {
 			return
@@ -480,61 +488,32 @@ when tracy.ENABLED {
 		slot.shape = {}
 		slot.dispatches += 1
 		slot.depth += 1
-		switch {
-		case slot.conditional || command.conditional_depth > 0:
-			if slot.first == "" {
-				slot.first = name
-			}
-			trace_untimed(slot, name, "in a conditional block")
-		case slot.depth > 1:
-			trace_untimed(slot, name, "in another zone")
-		case indirect && command.skip_indirect_timestamps:
-			trace_untimed(slot, name, "indirect dispatch, timestamps are off for an unknown reason (not tested)")
-		case:
-			trace_open(command.ctx, slot, trace_location(slot, name, shape), dispatch = true)
-		}
-	}
-
-	@(private)
-	trace_dispatch_end :: proc(command: ^Command, indirect: bool) {
-		slot := trace_recording(command.ctx, command.buffer)
-		if slot == nil {
-			return
-		}
-		if slot.depth == 1 && (command.conditional_depth > 0 || indirect && command.skip_indirect_timestamps) {
-			slot.depth = 0
-			return
-		}
-		trace_close(command.ctx, slot, .COMPUTE_SHADER)
-	}
-
-	@(private)
-	trace_conditional_begin :: proc(command: ^Command) {
-		slot := trace_recording(command.ctx, command.buffer)
-		if slot == nil {
-			return
-		}
-		slot.depth += 1
-		slot.conditional = true
-		slot.first = ""
 		if slot.depth == 1 {
-			trace_open(command.ctx, slot, nil)
+			trace_open(command.ctx, slot, trace_location(slot, name, shape), dispatch = true)
+		} else {
+			trace_untimed(slot, name, "in another zone")
+		}
+	}
+
+	@(private)
+	trace_dispatch_end :: proc(command: ^Command) {
+		trace_close(command.ctx, trace_recording(command.ctx, command.buffer), .COMPUTE_SHADER)
+	}
+
+	@(private)
+	trace_conditional_begin :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
+		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
+			slot.conditional = true
+			context.allocator = runtime.heap_allocator()
+			append(&slot.predicates, predicate.mapped != nil ? cast(^u32)(uintptr(predicate.mapped) + uintptr(offset)) : nil)
 		}
 	}
 
 	@(private)
 	trace_conditional_end :: proc(command: ^Command) {
-		slot := trace_recording(command.ctx, command.buffer)
-		if slot == nil || !slot.conditional {
-			return
+		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
+			slot.conditional = false
 		}
-		slot.conditional = false
-		if slot.depth == 1 {
-			text: [256]u8
-			name := slot.first == "" ? "conditional" : fmt.bprintf(text[:], "conditional %s", slot.first)
-			slot.zones[len(slot.zones)-1].location = trace_location(slot, name, zone = len(slot.zones) - 1)
-		}
-		trace_close(command.ctx, slot, .BOTTOM_OF_PIPE)
 	}
 
 	@(private)
@@ -598,7 +577,7 @@ when tracy.ENABLED {
 	@(private)
 	trace_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
 		if slot := trace_slot(ctx, buffer); slot != nil {
-			trace_settle(ctx, slot)
+			trace_settle(ctx, slot, retired = true)
 		}
 	}
 
@@ -653,6 +632,7 @@ when tracy.ENABLED {
 			delete(slot.zones)
 			delete(slot.untimed)
 			delete(slot.known)
+			delete(slot.predicates)
 			free(slot, runtime.heap_allocator())
 		}
 		delete(trace.idle)
@@ -665,8 +645,10 @@ when tracy.ENABLED {
 
 	// The submission of `slot` is complete. Thus the earlier submissions of its
 	// queue are complete too, and they go first: Tracy wants the times in order.
+	// `retired`: the engine waited for `slot` now, thus its predicates are in memory
+	// and have the values that the queue read. At a later time neither is sure.
 	@(private = "file")
-	trace_settle :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot) {
+	trace_settle :: proc(ctx: ^Compute_Context, slot: ^Trace_Slot, retired := false) {
 		if !slot.pending {
 			return
 		}
@@ -687,7 +669,7 @@ when tracy.ENABLED {
 				break
 			}
 			count += 1
-			if trace_collect(ctx, lane, other, other == slot, zone) {
+			if trace_collect(ctx, lane, other, other == slot, retired, zone) {
 				other.pending = false
 			} else {
 				lane.pending[kept] = other
@@ -704,7 +686,7 @@ when tracy.ENABLED {
 	// changes nothing when the device is lost, or when a result is missing and the
 	// caller is not `sure` that the submission is complete.
 	@(private = "file")
-	trace_collect :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, slot: ^Trace_Slot, sure: bool, zone: tracy.Zone) -> bool {
+	trace_collect :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, slot: ^Trace_Slot, sure, retired: bool, zone: tracy.Zone) -> bool {
 		trace := &submission_owner(ctx).trace
 		live := zone.active != 0 && slot.connection == zone.connection_id
 		if live || !sure {
@@ -741,7 +723,7 @@ when tracy.ENABLED {
 				}
 			}
 			if live {
-				trace_emit(ctx, trace, lane, slot, zone.connection_id)
+				trace_emit(ctx, trace, lane, slot, zone.connection_id, retired)
 				if submission_status(ctx) != .None {
 					return false
 				}
@@ -757,26 +739,27 @@ when tracy.ENABLED {
 		return true
 	}
 
+	@(private = "file")
+	trace_times :: proc(trace: ^Gpu_Trace, zone: Trace_Zone, bits: u32) -> (start: u64, length: i64, ok: bool) {
+		if zone.location == nil || zone.start == TRACE_NO_QUERY || zone.end == TRACE_NO_QUERY {
+			return
+		}
+		first, last := trace.results[zone.start], trace.results[zone.end]
+		length = tick_delta(first.ticks, last.ticks, bits)
+		ok = first.available != 0 && last.available != 0 && first.ticks != 0 && last.ticks != 0 && length >= 0
+		return first.ticks, length, ok
+	}
+
 	// Tracy drops all events while there is no connection, and a new connection must
 	// not get a part of a group. Thus the record of the buffer and all its zones go
 	// in one call, which examines the connection. A zone without two valid times is
 	// not in the trace, and without the times of the submission no zone is.
 	@(private = "file")
-	trace_emit :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, slot: ^Trace_Slot, connection: u64) {
+	trace_emit :: proc(ctx: ^Compute_Context, trace: ^Gpu_Trace, lane: ^Trace_Lane, slot: ^Trace_Slot, connection: u64, retired: bool) {
 		bits := slot.lane == 0 ? ctx.compute_timestamp_bits : ctx.transfer_timestamp_bits
-		times :: proc(trace: ^Gpu_Trace, zone: Trace_Zone, bits: u32) -> (start: u64, length: i64, ok: bool) {
-			if zone.location == nil || zone.start == TRACE_NO_QUERY || zone.end == TRACE_NO_QUERY {
-				return
-			}
-			first, last := trace.results[zone.start], trace.results[zone.end]
-			length = tick_delta(first.ticks, last.ticks, bits)
-			ok = first.available != 0 && last.available != 0 && first.ticks != 0 && last.ticks != 0 && length >= 0
-			return first.ticks, length, ok
-		}
-
 		trace_connect(trace, connection)
 		parent := slot.zones[0]
-		parent_raw, parent_length, ok := times(trace, parent, bits)
+		parent_raw, parent_length, ok := trace_times(trace, parent, bits)
 		if ok {
 			trace_observe(ctx, trace, lane, slot.submitted_ns, trace.results[parent.end].ticks, parent_length, bits)
 		}
@@ -801,10 +784,22 @@ when tracy.ENABLED {
 			start := trace_unwrap(lane.known, slot.submitted_ns, parent_raw, bits, f64(ctx.timestamp_period_ns))
 			append(&trace.group, tracy.Gpu_Zone{parent.location, start, start + parent_length})
 			for zone in slot.zones[1:] {
-				raw, length, valid := times(trace, zone, bits)
+				raw, length, valid := trace_times(trace, zone, bits)
 				if valid {
+					location := zone.location
+					// The queue writes the timestamps also when the predicate is zero, and
+					// it does not skip a copy or a fill.
+					predicate := retired && zone.dispatch && zone.block != 0 ? slot.predicates[zone.block-1] : nil
+					if predicate != nil && sync.atomic_load(predicate) == 0 {
+						if location.skipped == nil {
+							key := location.key
+							key.skipped = true
+							location.skipped = trace_intern(key)
+						}
+						location = location.skipped
+					}
 					first := start + tick_delta(parent_raw, raw, bits)
-					append(&trace.group, tracy.Gpu_Zone{zone.location, first, first + length})
+					append(&trace.group, tracy.Gpu_Zone{location, first, first + length})
 					timed += u64(zone.dispatch)
 				}
 			}
