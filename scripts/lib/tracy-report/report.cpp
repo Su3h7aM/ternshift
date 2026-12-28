@@ -106,7 +106,9 @@ struct Reader
             if( worker.HasZoneExtra( ev ) && worker.GetZoneExtra( ev ).text.Active() )
             {
                 z.text = Clean( worker.GetString( worker.GetZoneExtra( ev ).text ) );
-                if( !z.text.empty() && z.text.size() < 10 && z.text.find_first_not_of( "0123456789" ) == std::string::npos ) z.layer = std::stoll( z.text );
+                // Tracy stores the zone value 6 as the text "6 [0x6]".
+                const auto digits = z.text.find_first_not_of( "0123456789" );
+                if( digits > 0 && digits < 10 && z.text.compare( digits, 4, " [0x" ) == 0 ) z.layer = std::stoll( z.text );
             }
             z.self = z.duration;
             if( ev.HasChildren() )
