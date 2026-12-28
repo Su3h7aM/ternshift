@@ -8,6 +8,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Added
 
+- A Tracy trace plots `io.read_bytes` and `host.copy_bytes`, the completed file read and host copy bytes since the last sample. `mise run trace --report FILE transfers` prints the total of each and the bytes for each decode token, and reports `fill` with the direction `GPU fill`.
 - `mise run trace --report FILE latency [--within ZONE] [--top N] [--json]` divides the time of each decode step (plain token, speculative round or LFM3 chain) into GPU busy, expert load, GPU wait, CPU zones and time with no name, compares the slowest 10% of the steps with the median ones and lists the slowest steps. `diff` now counts the tokens of speculative runs, Inkling2 and LFM3 single steps, and only in `bench.decode` when the trace has it.
 - `mise run trace --report FILE summary --by shape` gives for each kernel the share of the memory peak, the FLOPs per byte of matrix kernels and the time that it saves at the peak (`--peak GB/s`, `--peak-gflops N`, `--sort headroom`), and the part of the GPU time that has bytes. Qwen4 and LFM3 attention, norm, mixer and activation dispatches now have bytes, and attention has `ctx=N`.
 - A Tracy trace records the run that made it (architecture, model name, quantization, model bytes, device, build and sampling settings), the prompt token count and hash, and the GPU clock, memory clock, temperature and power from hwmon at most one time each second. `summary` prints the `Run:` and `GPU state:` lines (minimum, mean and maximum) and has both in `--json`. `spec --plain` warns when the model, prompt hash or device differ. Old traces without these records still work.
@@ -39,6 +40,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- LFM3 initial KV and state buffers report as `kv`, vision output slots that the encode allocates report as `encoder`, and the multimodal overlay buffer reports as `staging` in `memory`.
 - After a timestamp read reports that the GPU device is lost, the engine submits no more GPU work.
 - `mise run test --models` measures the GPU submissions of a new release build, not of an old one.
 - `bench` with an LFM3-DFlash2 `--draft-model` measures the DFlash2 decode, not the plain decode, and prints the accepted and drafted tokens. It accepts `--draft-tree`.

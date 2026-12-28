@@ -4459,6 +4459,7 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 			mem.set(rawptr(start+uintptr(used)), 0, int(capacities[index])-used)
 		}
 	}
+	trace_host_copy_bytes(u64(len(payload[0]) + len(payload[1]) + len(payload[2])))
 	return .None
 }
 

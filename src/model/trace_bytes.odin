@@ -2,6 +2,21 @@ package model
 
 import gguf "../gguf"
 import tracy "../tracy"
+@(require) import vk "../vk"
+
+@(private, disabled = !tracy.ENABLED)
+trace_read_bytes :: proc(bytes: u64) {
+	when tracy.ENABLED {
+		vk.trace_read_bytes(bytes)
+	}
+}
+
+@(private, disabled = !tracy.ENABLED)
+trace_host_copy_bytes :: proc(bytes: u64) {
+	when tracy.ENABLED {
+		vk.trace_host_copy_bytes(bytes)
+	}
+}
 
 // Gives a load zone the size of the file that it maps. The pages of the file are
 // read later, when the engine reads or uploads the weights.

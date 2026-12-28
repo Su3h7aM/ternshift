@@ -2137,21 +2137,24 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	ex.act_buffer = act_buffer
 
 	// KV arena at the initial capacity; ShortConv histories in their own buffer.
-	lfm3_vk_layout_state(ex)
-	if ex.state_bytes > 0 {
-		lfm3_vk_kv_budget_warn(ex, ex.state_bytes, ex.kv_capacity)
-		state_buffer, state_err := vk.create_buffer(&ex.ctx, ex.state_bytes, .Device_Local)
-		if state_err != .None {
-			return .Buffer_Failed
+	{
+		vk.mem_use(.Kv)
+		lfm3_vk_layout_state(ex)
+		if ex.state_bytes > 0 {
+			lfm3_vk_kv_budget_warn(ex, ex.state_bytes, ex.kv_capacity)
+			state_buffer, state_err := vk.create_buffer(&ex.ctx, ex.state_bytes, .Device_Local)
+			if state_err != .None {
+				return .Buffer_Failed
+			}
+			ex.state_buffer = state_buffer
 		}
-		ex.state_buffer = state_buffer
-	}
-	if ex.conv_bytes > 0 {
-		conv_buffer, conv_err := vk.create_buffer(&ex.ctx, ex.conv_bytes, .Device_Local)
-		if conv_err != .None {
-			return .Buffer_Failed
+		if ex.conv_bytes > 0 {
+			conv_buffer, conv_err := vk.create_buffer(&ex.ctx, ex.conv_bytes, .Device_Local)
+			if conv_err != .None {
+				return .Buffer_Failed
+			}
+			ex.conv_buffer = conv_buffer
 		}
-		ex.conv_buffer = conv_buffer
 	}
 
 	logits_buffer, logits_err := vk.create_buffer(

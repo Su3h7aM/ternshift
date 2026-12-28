@@ -118,6 +118,8 @@ main :: proc() {
 				tracy.message("decode.tokens n=2")
 				read := tracy.zone("io.expert_read")
 				tracy.zone_bytes(read, 4096)
+				tracy.plot("io.read_bytes", 4096)
+				tracy.plot("host.copy_bytes", 2048)
 			}
 			@(static) submit := tracy.Source_Location{"submit", "decode", "gpu", 0, 0}
 			@(static) copy := tracy.Source_Location{"copy.expert_upload", "decode", "gpu bytes=2000", 0, 0}
@@ -419,6 +421,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	transfers, _ := run(t, {report, "transfers", records, "--json"})
 	for want in ([]string {
 		`"decode_tokens":2,"gpu_copies_without_bytes":0`,
+		`"io_read_bytes":4096,"host_copy_bytes":2048,"io_read_bytes_per_token":2048,"host_copy_bytes_per_token":1024,`,
 		`"direction":"host->GPU","purpose":"copy.expert_upload","count":1,"bytes":2000,"ms":0.001000,"gb_s":2.000,`,
 		`"direction":"file->host","purpose":"io.expert_read","count":1,"bytes":4096,`,
 		`"decode_bytes_per_token":2048,`,

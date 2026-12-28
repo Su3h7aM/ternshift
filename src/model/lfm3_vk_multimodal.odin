@@ -125,6 +125,7 @@ lfm3_vk_forward_multimodal :: proc(
 	}
 	width := u64(ex.cfg.embedding_length)
 	if len(input.embed_spans) > 0 && ex.overlay_buffer.handle == 0 {
+		vk.mem_use(.Staging)
 		ex.overlay_buffer = lfm3_vk_create_cached_buffer(ex, u64(ex.max_batch) * width * size_of(f32)) or_return
 	}
 	if last_hidden != nil && ex.hidden_buffer.handle == 0 {

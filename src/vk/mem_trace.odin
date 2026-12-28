@@ -55,9 +55,13 @@ when tracy.ENABLED {
 		use, reported:  [Mem_Use][Mem_Pool]u64,
 		declared:       bool,
 		plots:          [5]f64,
+		io_sampled:     [2]u64,
 	}
 	@(private)
 	mem_state: Mem_State
+
+	@(private)
+	mem_read_bytes, mem_host_copy_bytes: u64
 
 	@(private, thread_local)
 	mem_current_use: Mem_Use
@@ -71,11 +75,35 @@ when tracy.ENABLED {
 			state.reported = {}
 			state.declared = false
 			state.plots = -1
+			state.io_sampled = {
+				sync.atomic_load_explicit(&mem_read_bytes, .Relaxed),
+				sync.atomic_load_explicit(&mem_host_copy_bytes, .Relaxed),
+			}
 		}
 	}
 } else {
 	@(private)
 	Buffer_Trace :: struct {}
+}
+
+// The completed bytes of file reads and host copies, for the plots io.read_bytes
+// and host.copy_bytes.
+@(disabled = !tracy.ENABLED)
+trace_read_bytes :: proc(bytes: u64) {
+	when tracy.ENABLED {
+		if bytes > 0 {
+			sync.atomic_add_explicit(&mem_read_bytes, bytes, .Relaxed)
+		}
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+trace_host_copy_bytes :: proc(bytes: u64) {
+	when tracy.ENABLED {
+		if bytes > 0 {
+			sync.atomic_add_explicit(&mem_host_copy_bytes, bytes, .Relaxed)
+		}
+	}
 }
 
 // mem_use gives the purpose of the allocations until the end of the scope.
@@ -201,6 +229,20 @@ mem_sample :: proc(ctx: ^Compute_Context = nil) {
 		if v := f64(minor); v != last[4] {
 			last[4] = v
 			tracy.plot("mem.page_faults_minor", v)
+		}
+		for &value, index in mem_state.io_sampled {
+			counter := index == 0 ? &mem_read_bytes : &mem_host_copy_bytes
+			now := sync.atomic_load_explicit(counter, .Relaxed)
+			if now == value {
+				continue
+			}
+			change := now - value
+			value = now
+			if index == 0 {
+				tracy.plot("io.read_bytes", f64(change))
+			} else {
+				tracy.plot("host.copy_bytes", f64(change))
+			}
 		}
 	}
 }

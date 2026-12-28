@@ -1107,6 +1107,7 @@ vision_vk_record_projector :: proc(
 
 @(private)
 vision_vk_acquire_out_slot :: proc(v: ^Vision_Vk, bytes: u64) -> (slot: ^Vision_Vk_Out_Slot, err: LFM3_Vk_Error) {
+	vk.mem_use(.Encoder)
 	for slot_candidate in v.out_slots {
 		if slot_candidate.in_use {
 			continue

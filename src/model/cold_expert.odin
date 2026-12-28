@@ -63,13 +63,16 @@ cold_expert_read :: proc(ring: ^Cold_IO_Ring, request: Cold_IO_Request) -> int {
 			slot = {}
 			if count >= 0 {
 				tracy.zone_bytes(zone, u64(count))
+				trace_read_bytes(u64(count))
 				return count
 			}
 			break
 		}
 	}
 	count, _ := os.read_at(request.file, request.dst, i64(request.offset))
-	tracy.zone_bytes(zone, u64(max(0, count)))
+	size := max(0, count)
+	tracy.zone_bytes(zone, u64(size))
+	trace_read_bytes(u64(size))
 	return count
 }
 

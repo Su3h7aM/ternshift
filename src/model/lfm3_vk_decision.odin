@@ -105,6 +105,7 @@ lfm3_vk_decision_run :: proc(
 		span_end = span.start + span.count
 	}
 	if len(embed_spans) > 0 && ex.overlay_buffer.handle == 0 {
+		vk.mem_use(.Staging)
 		ex.overlay_buffer = lfm3_vk_create_cached_buffer(
 			ex,
 			u64(ex.max_batch) * u64(width) * size_of(f32),
@@ -129,6 +130,7 @@ lfm3_vk_decision_run :: proc(
 	}
 	ex.decision_pass = true
 	defer ex.decision_pass = false
+	defer vk.mem_sample(&ex.ctx)
 
 	// Record the whole pass, including the ShortConv reset and the readout
 	// gather/norm/LM head, as a chain of short layer-slice submissions.

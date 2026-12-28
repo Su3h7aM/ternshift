@@ -1972,6 +1972,7 @@ void Memory( Reader& r, const Options& o )
 // The direction of a GPU copy comes from its name.
 const char* CopyDirection( const std::string& name )
 {
+    if( name == "fill" ) return "GPU fill";
     if( EndsWith( name, "upload" ) || name == "copy.patch" || name == "update" ) return "host->GPU";
     if( EndsWith( name, "readback" ) || name == "copy.logits" || name == "copy.readout" || name == "copy.hidden" ) return "GPU->host";
     if( name == "copy" ) return "unknown";
@@ -2031,6 +2032,22 @@ void Transfers( Reader& r, const Options& o )
     }
     if( tokens == 0 ) tokens = decodeZones;
 
+    int64_t readTotal = 0, copyTotal = 0, readDecode = 0, copyDecode = 0;
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name != "io.read_bytes" && name != "host.copy_bytes" ) return;
+        const bool inside = !decode.empty() && !Clip( decode, time, time ).empty();
+        if( name == "io.read_bytes" )
+        {
+            readTotal += int64_t( value );
+            if( inside ) readDecode += int64_t( value );
+        }
+        else
+        {
+            copyTotal += int64_t( value );
+            if( inside ) copyDecode += int64_t( value );
+        }
+    } );
+
     std::vector<std::pair<std::pair<std::string, std::string>, FlowStat>> rows;
     for( auto& [key, list] : flows )
     {
@@ -2051,7 +2068,9 @@ void Transfers( Reader& r, const Options& o )
     auto rate = []( const std::string& purpose, const FlowStat& s ) { return purpose.compare( 0, 5, "load." ) == 0 || !s.time ? 0.0 : double( s.bytes ) / s.time; };
     if( o.json )
     {
-        printf( "{\"decode_tokens\":%" PRId64 ",\"gpu_copies_without_bytes\":%zu,\"transfers\":[", tokens, noBytes );
+        printf( "{\"decode_tokens\":%" PRId64 ",\"gpu_copies_without_bytes\":%zu,\"io_read_bytes\":%" PRId64 ",\"host_copy_bytes\":%" PRId64
+                ",\"io_read_bytes_per_token\":%.0f,\"host_copy_bytes_per_token\":%.0f,\"transfers\":[",
+            tokens, noBytes, readTotal, copyTotal, tokens ? double( readDecode ) / tokens : 0, tokens ? double( copyDecode ) / tokens : 0 );
         for( size_t i = 0; i < rows.size(); i++ )
         {
             auto& [key, s] = rows[i];
@@ -2063,6 +2082,10 @@ void Transfers( Reader& r, const Options& o )
         return;
     }
     printf( "Transfers by alone_ms: the time with no GPU compute work, a possible delay. overlap_ms: during compute. decode tokens: %" PRId64 "\n", tokens );
+    printf( "io.read_bytes total %" PRId64 " bytes (%.2f MiB), ", readTotal, MiB( readTotal ) );
+    if( tokens ) printf( "%.1f KiB/decode token\n", readDecode / 1024.0 / tokens ); else puts( "-" );
+    printf( "host.copy_bytes total %" PRId64 " bytes (%.2f MiB), ", copyTotal, MiB( copyTotal ) );
+    if( tokens ) printf( "%.1f KiB/decode token\n", copyDecode / 1024.0 / tokens ); else puts( "-" );
     puts( "direction\tpurpose\tcount\tMiB\tms\tGB/s\tdecode_KiB/token\toverlap_ms\talone_ms" );
     for( auto& [key, s] : rows )
     {

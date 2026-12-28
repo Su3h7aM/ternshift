@@ -68,6 +68,9 @@ cold_io_linux_reap :: proc(ring: ^Cold_IO_Ring, wait: u32) {
 		slot := &ring.slots[event.user_data]
 		slot.bytes = int(event.res)
 		slot.state = .Done
+		if slot.request.priority == .Prefetch && event.res > 0 {
+			trace_read_bytes(u64(event.res))
+		}
 	}
 	ring.backend.pending -= int(count)
 }

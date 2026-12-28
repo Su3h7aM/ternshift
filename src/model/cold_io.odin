@@ -104,6 +104,9 @@ cold_io_submit :: proc(ring: ^Cold_IO_Ring) {
 		size, err := os.read_at(request.file, request.dst, i64(request.offset))
 		slot.bytes = -1 if err != nil && size == 0 else size
 		slot.state = .Done
+		if request.priority == .Prefetch && slot.bytes > 0 {
+			trace_read_bytes(u64(slot.bytes))
+		}
 	}
 }
 

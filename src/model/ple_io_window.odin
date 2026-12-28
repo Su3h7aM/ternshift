@@ -66,6 +66,7 @@ ple_io_read :: proc(
 		return false
 	}
 	tracy.zone_bytes(zone, u64(width * len(rows)))
+	trace_read_bytes(u64(width * len(rows)))
 	if len(state.raw) < width * depth {
 		raw, err := make([]u8, width * depth, scratch.allocator)
 		if err != nil {
