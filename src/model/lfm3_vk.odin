@@ -1317,6 +1317,7 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_split)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_merge)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_prefill)
+		vk.destroy_compute_pipeline(&ex.ctx, &pipes.attn_prefill_scope)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.shortconv)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.gate_up)
 		vk.destroy_compute_pipeline(&ex.ctx, &pipes.in_proj_conv)

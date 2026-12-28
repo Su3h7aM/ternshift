@@ -201,7 +201,7 @@ websocket_server_echoes_fragments_ping_and_closes :: proc(t: ^testing.T) {
 	defer {
 		ws_fixture_stop(&fixture)
 		for message in fixture.user.messages {
-			delete(message)
+			delete(message, runtime.heap_allocator())
 		}
 		delete(fixture.user.messages)
 	}
