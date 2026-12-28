@@ -258,7 +258,7 @@ qwen4_forward_token :: proc(
 	compute_logits := true,
 	residency: ^Residency_Manager = nil,
 ) -> (logits: []f32, ok: bool) {
-	tracy.zone("qwen4.token")
+	tracy.zone("qwen4.token", u64(pos))
 	ensure(weights != nil && state != nil && scratch != nil, "Qwen4 forward needs weights, state and scratch")
 	ensure(pos >= 0 && pos < state.max_seq, "Qwen4 position is outside the state")
 	ensure(int(token_id) >= 0 && int(token_id) < weights.cfg.vocab_size, "Qwen4 token id is outside the vocabulary")
@@ -572,7 +572,7 @@ qwen4_gdn_layer :: proc(
 	block: ^Qwen4_Block_Weights,
 	layer: int,
 ) {
-	tracy.zone("qwen4.recurrent")
+	tracy.zone("qwen4.recurrent", u64(layer))
 	s := &state.scratch
 	qwen4_project_vec(weights, s.gdn_projected, block.attn_qkv_gate, s.mixed, scratch, pool)
 	qwen4_project_vec(weights, s.gdn_beta_alpha, block.ssm_beta_alpha, s.mixed, scratch, pool)
@@ -663,7 +663,7 @@ qwen4_attention_layer :: proc(
 	layer: int,
 	pos: int,
 ) {
-	tracy.zone("qwen4.attention")
+	tracy.zone("qwen4.attention", u64(layer))
 	s := &state.scratch
 	projected := Qwen4_Attention_Projected{s.attn_q_packed, s.attn_k, s.attn_v, s.idx_q, s.idx_k_raw}
 	qwen4_project_vec(weights, projected.q_packed, block.attn_q, s.mixed, scratch, pool)
@@ -826,7 +826,7 @@ qwen4_moe_layer :: proc(
 	pos: int,
 	residency: ^Residency_Manager,
 ) -> bool {
-	tracy.zone("qwen4.moe")
+	tracy.zone("qwen4.moe", u64(layer))
 	cfg := &state.cfg
 	s := &state.scratch
 	width := state.width

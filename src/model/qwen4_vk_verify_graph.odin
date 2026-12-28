@@ -246,6 +246,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 	qwen4_vk_hybrid_barrier_all(&command)
 	if layer == 0 {
 		qwen4_vk_hybrid_host_to_compute(&command)
+		vk.cmd_trace_layer(&command, nil)
 		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &command, batch.expand_set, 2, tokens)
 		vk.cmd_barrier_compute(&command)
 	} else {

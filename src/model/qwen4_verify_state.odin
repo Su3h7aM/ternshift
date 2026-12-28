@@ -139,6 +139,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, begin_err)
 	}
 	defer vk.cmd_abandon_reuse(&command)
+	vk.cmd_trace_layer(&command, nil)
 	defer if err != .None {
 		bind.poisoned = true
 	}
@@ -171,6 +172,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 				if set == 0 {
 					continue
 				}
+				vk.cmd_trace_layer(&command, layer)
 				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
 					base = {
 						n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
@@ -189,6 +191,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 				if set == 0 {
 					continue
 				}
+				vk.cmd_trace_layer(&command, layer)
 				params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
 					base = {
 						n_qk_heads = n_qk, n_v_heads = n_v, head_dim = u32(cfg.ssm_state_size),
@@ -211,6 +214,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 				if set == 0 {
 					continue
 				}
+				vk.cmd_trace_layer(&command, layer)
 				params := Qwen4_Vk_Hybrid_Gdn_Trunk_Params{
 					base = {
 						n_qk_heads   = u32(cfg.head_count),

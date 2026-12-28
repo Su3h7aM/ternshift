@@ -691,11 +691,13 @@ qwen4_vk_decode_graph_record_route :: proc(
 	cfg := &executor.weights.cfg
 	has_ple := block.has_ple
 	if layer == 0 {
+		vk.cmd_trace_layer(&command, nil)
 		qwen4_vk_decode_graph_begin_predicate(executor, &command, layer)
 		qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.expand_set, 2)
 		qwen4_vk_decode_graph_end_predicate(executor, &command)
 		qwen4_vk_hybrid_barrier_compute_buffers(&command, {&executor.trunk_buffers.res_hc})
 	} else {
+		vk.cmd_trace_layer(&command, layer-1)
 		qwen4_vk_decode_graph_begin_predicate(executor, &command, layer)
 		qwen4_vk_hybrid_dispatch_combine(executor, &command, cfg.embedding_length, cfg.expert_used_count, false, device_route = true) or_return
 		qwen4_vk_decode_graph_end_predicate(executor, &command)
@@ -776,6 +778,7 @@ qwen4_vk_decode_graph_record_tail :: proc(
 	defer vk.cmd_abandon_reuse(&command)
 	qwen4_vk_decode_graph_head_barrier(executor, &command)
 	cfg := &executor.weights.cfg
+	vk.cmd_trace_layer(&command, len(executor.layers)-1)
 	qwen4_vk_decode_graph_begin_predicate(executor, &command, len(executor.decode_graph.layers))
 	qwen4_vk_hybrid_dispatch_combine(executor, &command, cfg.embedding_length, cfg.expert_used_count, false, device_route = true) or_return
 	qwen4_vk_decode_graph_end_predicate(executor, &command)

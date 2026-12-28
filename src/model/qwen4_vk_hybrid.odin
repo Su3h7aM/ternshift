@@ -2094,9 +2094,11 @@ qwen4_vk_hybrid_dispatch_batched :: proc(
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, params, params_size)
 	if indirect != nil {
+		vk.cmd_describe_dispatch(command, u32(n), u32(k))
 		vk.cmd_dispatch_indirect(command, indirect, indirect_offset)
 		return .None
 	}
+	qwen4_trace_matrix(command, kernel, n, k, count, matrices*count)
 	vk.cmd_dispatch_gemv(command, plan)
 	return .None
 }
@@ -2238,6 +2240,7 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	layer: int,
 	indirect := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	vk.cmd_trace_layer(command, layer)
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
@@ -2378,6 +2381,7 @@ qwen4_vk_hybrid_record_gpu_experts :: proc(
 	   !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) {
 		return qwen4_vk_hybrid_record_gpu_experts_batched(executor, command, layer)
 	}
+	vk.cmd_trace_layer(command, layer)
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	top_k := cfg.expert_used_count
@@ -2756,6 +2760,7 @@ qwen4_vk_hybrid_moe_combine_begin :: proc(
 		return {}, qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	executor.decode_submits[QWEN4_VK_HYBRID_COMBINE_SLOT].layer = executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT].layer
+	vk.cmd_trace_layer(&command, executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT].layer)
 	qwen4_vk_hybrid_host_to_compute(&command)
 	qwen4_vk_hybrid_barrier_all(&command)
 	width := executor.weights.cfg.embedding_length
@@ -3044,6 +3049,7 @@ qwen4_vk_hybrid_warmup :: proc(
 		if command_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, command_err)
 		}
+		vk.cmd_trace_layer(&command, 0)
 		qwen4_vk_hybrid_host_to_compute(&command)
 		if layer_data.shared_gpu {
 			if dispatch_err := qwen4_vk_hybrid_dispatch_gemv(
@@ -3115,7 +3121,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	compute_logits: bool,
 	argmax_out: ^i32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
-	tracy.zone("qwen4.vk_token")
+	tracy.zone("qwen4.vk_token", u64(pos))
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -3216,6 +3222,7 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, command_err)
 	}
 	qwen4_vk_hybrid_host_to_compute(&command)
+	vk.cmd_trace_layer(&command, nil)
 	qwen4_vk_hybrid_dispatch_hc_fused(executor, &command, executor.expand_set, 2)
 	vk.cmd_barrier_compute(&command)
 	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &command, 0, pos, false); dense_err != .None {
@@ -3294,6 +3301,7 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 	compute_logits, argmax: bool,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	tracy.zone("qwen4.record_tail")
+	vk.cmd_trace_layer(command, nil)
 	cfg := &executor.weights.cfg
 	tb := &executor.trunk_buffers
 	qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -3438,7 +3446,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	pos: int,
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
-	tracy.zone("qwen4.vk_token")
+	tracy.zone("qwen4.vk_token", u64(pos))
 	if weights == nil || state == nil || scratch == nil || executor == nil ||
 		executor.weights != weights {
 		return nil, .Invalid_Argument
@@ -6891,6 +6899,7 @@ qwen4_vk_hybrid_record_pending_uploads :: proc(
 		if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
 			return .Invalid_Argument
 		}
+		vk.cmd_trace_layer(command, int(executor.residency.slabs[slab].layer))
 		qwen4_vk_hybrid_cmd_copy_raw(
 			command,
 			&executor.transfer_staging,
@@ -7786,7 +7795,7 @@ qwen4_vk_hybrid_cmd_copy_raw :: proc(
 		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
-	vk.gpu_zone(command.ctx, command.buffer, "copy")
+	vk.gpu_zone(command.ctx, command.buffer, "copy", size)
 	vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
 }
 
@@ -8095,6 +8104,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		vk.cmd_bind_pipeline(command, down_pipe)
 		qwen4_vk_hybrid_bind_set(command, down_pipe, sets.fused_down)
 		vk.cmd_push_constants(command, down_pipe, &down, u32(size_of(down)))
+		qwen4_trace_matrix(command, down_kernel, down_rows, hidden, 1)
 		vk.cmd_dispatch(command, down_plan.groups[0], down_plan.groups[1], down_plan.groups[2])
 		vk.cmd_barrier_compute(command)
 
@@ -8125,6 +8135,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		vk.cmd_bind_pipeline(command, up_pipe)
 		qwen4_vk_hybrid_bind_set(command, up_pipe, sets.fused_up)
 		vk.cmd_push_constants(command, up_pipe, &up, u32(size_of(up)))
+		qwen4_trace_matrix(command, up_kernel, hidden, low_rank, 1)
 		vk.cmd_dispatch(command, u32(groups), 1)
 		return .None
 	}
@@ -8333,7 +8344,7 @@ qwen4_vk_upload_rope :: proc(command: ^vk.Command, state: ^Qwen4_State, projecti
 		coords[index] = {u32(row[0]), u32(row[1]), u32(row[2]), u32(row[3])}
 	}
 	qwen4_vk_hybrid_cmd_copy_begin(command)
-	vk.gpu_zone(command.ctx, command.buffer, "update")
+	vk.gpu_zone(command.ctx, command.buffer, "update", u64(count+1)*16)
 	vulkan.CmdUpdateBuffer(command.buffer, projection.handle, vulkan.DeviceSize(projection.base)+vulkan.DeviceSize(base)*4, vulkan.DeviceSize(count+1)*16, &coords)
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
 }
@@ -8566,6 +8577,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	fused_route := false,
 ) -> Qwen4_Vk_Hybrid_Error {
 	tracy.zone("qwen4.record_dense", u64(layer))
+	vk.cmd_trace_layer(command, layer)
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
 	layer_data := &executor.layers[layer]
@@ -8725,6 +8737,14 @@ qwen4_vk_hybrid_gemv_supports_fused_silu :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, s
 	return false
 }
 
+// qwen4_trace_matrix gives the GPU zone of the next dispatch its shape and the
+// stored bytes of `matrices` weight matrices of `rows x cols`.
+@(private, disabled = !tracy.ENABLED)
+qwen4_trace_matrix :: proc(command: ^vk.Command, dtype: tensor.DType, rows, cols, batch: int, matrices := 1) {
+	bytes := u64(matrices)*u64(rows)*u64(tensor.dtype_byte_size(dtype, cols))
+	vk.cmd_describe_dispatch(command, u32(rows), u32(cols), u32(batch), bytes)
+}
+
 // qwen4_vk_hybrid_dispatch_shared_gate_up issues the fused Q8_0 shared
 // gate+up GEMV+SwiGLU: one activation walk serves both matrices (binding 0
 // gate, 1 input, 2 SwiGLU output, 3 up). The GateUp kernel covers two rows
@@ -8756,6 +8776,7 @@ qwen4_vk_hybrid_dispatch_shared_gate_up :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_matrix(command, .Q8_0, n, k, 1, 2)
 	vk.cmd_dispatch(command, groups)
 	return .None
 }
@@ -8869,6 +8890,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 				vk.cmd_bind_pipeline(command, split_pipeline)
 				qwen4_vk_hybrid_bind_set(command, split_pipeline, set)
 				vk.cmd_push_constants(command, split_pipeline, &split_params, u32(size_of(split_params)))
+				qwen4_trace_matrix(command, kernel, n, k, 1)
 				vk.cmd_dispatch(command, groups, 1, 1)
 				return .None
 			}
@@ -8877,6 +8899,7 @@ qwen4_vk_hybrid_dispatch_gemv :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_matrix(command, kernel, n, k, 1)
 	vk.cmd_dispatch_gemv(command, plan)
 	return .None
 }

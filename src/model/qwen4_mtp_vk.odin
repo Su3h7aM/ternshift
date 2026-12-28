@@ -931,7 +931,7 @@ qwen4_mtp_vk_run_step :: proc(
 	skip_argmax := false,
 	reuse_shortlist := false,
 ) -> (result: Qwen4_Mtp_Vk_Result, err: Qwen4_Mtp_Vk_Error) {
-	tracy.zone("qwen4.mtp_step")
+	tracy.zone("qwen4.mtp_step", state != nil ? Maybe(u64)(u64(state.pos+len(catchup_tokens))) : nil)
 	if state == nil || !state.ready || (skip_argmax && logits_out == nil) {
 		return {}, .Invalid_Argument
 	}
@@ -1011,6 +1011,7 @@ qwen4_mtp_vk_run_step :: proc(
 			)
 		}
 	}
+	vk.cmd_trace_layer(&cmd, nil)
 	pos := state.pos + catchup_count
 	if gpu_moe {
 		qwen4_mtp_gpu_record_input(state, &cmd, h_trunk, next_embedding, reuse_hidden, packed_embedding, leading_barrier = false)
@@ -1039,6 +1040,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_gemv_m(state, &cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_eh_proj_lora(state, &cmd, b.x_in, b.res, streams)
 	mtp_barrier(&cmd)
+	vk.cmd_trace_layer(&cmd, state.dims.layer)
 	mtp_hc_premix(state, &cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(&cmd)
 
@@ -1121,6 +1123,7 @@ qwen4_mtp_vk_run_step :: proc(
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
 		}
+		vk.cmd_trace_layer(&cmd, state.dims.layer)
 	}
 	if gpu_count > 0 {
 		qwen4_mtp_gpu_record_experts(state, &cmd, gpu_count)
@@ -1148,6 +1151,7 @@ qwen4_mtp_vk_run_step :: proc(
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
 		}
+		vk.cmd_trace_layer(&cmd, state.dims.layer)
 	}
 	mtp_barrier(&cmd)
 	has_cpu_partial := !gpu_moe || split_hybrid
@@ -1173,6 +1177,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.ffn_layer), mtp_part(b.raw_ffn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
+	vk.cmd_trace_layer(&cmd, nil)
 	mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec, head = true)
 	mtp_barrier(&cmd)
 
@@ -1186,6 +1191,7 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 		params := Qwen4_Mtp_Vk_Shortlist_Params{shortlist_len = u32(shortlist_len), cols = u32(width)}
 		shortlist_binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), mtp_whole(b.shortlist_ids)}
+		qwen4_trace_matrix(&cmd, state.output_dtype, shortlist_len, width, 1)
 		mtp_dispatch(
 			state,
 			&cmd,
@@ -2417,7 +2423,7 @@ mtp_copy_for_host :: proc(cmd: ^vk.Command, src, dst: vk.Buffer, size: u64) {
 	}
 	vulkan.CmdPipelineBarrier(cmd.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &barrier, 0, nil, 0, nil)
 	region := vulkan.BufferCopy{size = vulkan.DeviceSize(size)}
-	vk.gpu_zone(cmd.ctx, cmd.buffer, "copy_to_host")
+	vk.gpu_zone(cmd.ctx, cmd.buffer, "copy_to_host", size)
 	vulkan.CmdCopyBuffer(cmd.buffer, src.handle, dst.handle, 1, &region)
 }
 
@@ -2556,6 +2562,7 @@ mtp_gemv :: proc(
 	}
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
+		qwen4_trace_matrix(cmd, kernel, n, k, 1)
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
 }
@@ -2595,6 +2602,7 @@ mtp_gemv_m :: proc(
 	binds := [3]Qwen4_Mtp_Vk_Bind{weight, activation, output}
 	pipe := &state.pipes.gemv_m_q4 if dtype == .Q4_K else &state.pipes.gemv_m_q5
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &params, size_of(params)) {
+		qwen4_trace_matrix(cmd, dtype, n, k, m)
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
 }
@@ -2634,6 +2642,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 		mtp_whole(gpu.embed_norm),
 		mtp_whole(b.x_in),
 	}
+	vk.cmd_trace_layer(cmd, nil)
 	if leading_barrier {
 		mtp_barrier(cmd)
 	}
@@ -2643,6 +2652,7 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_gemv_m(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_eh_proj_lora(state, cmd, b.x_in, b.res, streams)
 	mtp_barrier(cmd)
+	vk.cmd_trace_layer(cmd, state.dims.layer)
 	mtp_hc_premix(state, cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
 	mtp_barrier(cmd)
 	mtp_gemv(state, cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
@@ -3192,6 +3202,7 @@ mtp_gemm :: proc(
 		tokens        = u32(tokens),
 		output_offset = u32(output_offset),
 	}
+	qwen4_trace_matrix(cmd, dtype, rows, cols, tokens)
 	mtp_dispatch(state, cmd, pipe, binds[:], &params, size_of(params), groups_x, groups_y)
 }
 
@@ -3226,11 +3237,13 @@ qwen4_mtp_vk_record_kv_batch :: proc(
 		embed_stride     = u32(d.width),
 	}
 	in_binds := [5]Qwen4_Mtp_Vk_Bind{hidden_bind, embed_bind, mtp_whole(gpu.hidden_norm), mtp_whole(gpu.embed_norm), mtp_whole(kb.x_in)}
+	vk.cmd_trace_layer(cmd, nil)
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, u32(count))
 	mtp_barrier(cmd)
 	mtp_gemm(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(kb.x_in), mtp_whole(kb.res), d.width, 2*d.width, count*d.streams)
 	mtp_eh_proj_lora(state, cmd, kb.x_in, kb.res, count*d.streams)
 	mtp_barrier(cmd)
+	vk.cmd_trace_layer(cmd, state.dims.layer)
 	norm_params := Qwen4_Mtp_Vk_HC_Params{op = 8, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
 	norm_binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(kb.res), mtp_whole(b.norm_hc_attn), dummy, dummy, mtp_whole(kb.normed), mtp_whole(kb.normed_down), dummy, dummy, dummy}
 	mtp_dispatch(state, cmd, &kb.hc_norm, norm_binds[:], &norm_params, size_of(norm_params), u32(d.streams), u32(count))

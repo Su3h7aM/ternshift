@@ -472,6 +472,7 @@ qwen4_mtp_gpu_project :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, inpu
 	binds := [4]Qwen4_Mtp_Vk_Bind{mtp_whole(gpu.experts), mtp_whole(input), mtp_whole(output), mtp_whole(gpu.entries)}
 	pipe := &gpu.project[int(kernel)]
 	if mtp_bind_pipeline(state, cmd, pipe, binds[:], &project, size_of(project)) {
+		qwen4_trace_matrix(cmd, kernel, rows, cols, int(plan.batch), int(plan.batch))
 		vk.cmd_dispatch_gemv(cmd, plan)
 	}
 }
