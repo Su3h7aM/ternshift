@@ -342,7 +342,10 @@ copy_buffer_range :: proc(
 		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
-	vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
+	{
+		gpu_zone(ctx, command, "copy")
+		vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
+	}
 
 	if !ctx.has_dedicated_transfer {
 		after := vulkan.MemoryBarrier {

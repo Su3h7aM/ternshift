@@ -154,6 +154,7 @@ Compute_Context :: struct {
 	wait_error:                  Vk_Error,
 	last_submission_ns:          u64,
 	submission_log:              Submission_Log,
+	trace:                       Gpu_Trace,
 	last_submission_label:       string,
 	last_submission_layer:       Maybe(int),
 	last_submission_phase:       Maybe(Submission_Phase),
@@ -391,6 +392,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
 		}
 		submission_log_destroy(ctx)
+		gpu_trace_destroy(ctx)
 		if !submission_owner(ctx).device_lost {
 			save_pipeline_cache(ctx)
 		}

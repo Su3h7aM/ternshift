@@ -121,7 +121,10 @@ transfer_ring_submit :: proc(
 		dstOffset = vulkan.DeviceSize(dst.base+offset),
 		size = vulkan.DeviceSize(bytes),
 	}
-	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
+	{
+		gpu_zone(ctx, command^, "copy")
+		vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
+	}
 	submission_sample_end(ctx, command^)
 	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
@@ -411,7 +414,10 @@ transfer_stream_submit :: proc(
 		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
 		size = vulkan.DeviceSize(copy_bytes),
 	}
-	vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
+	{
+		gpu_zone(ctx, command^, "copy")
+		vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
+	}
 	submission_sample_end(ctx, command^)
 	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {

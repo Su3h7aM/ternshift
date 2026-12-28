@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:time"
+import "../tracy"
 import "vendor:vulkan"
 
 // MAX_LAYERS_PER_SUBMIT bounds how many transformer/encoder layers a batched,
@@ -210,7 +211,7 @@ cmd_dispatch :: proc(
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return
 	}
-	gpu_trace_zone_begin(command, read_bytes = read_bytes)
+	gpu_trace_zone_begin(command)
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
 	gpu_trace_zone_end(command)
 	if command.ctx != nil {
@@ -286,6 +287,7 @@ cmd_barrier_to_conditional :: proc(command: ^Command) {
 // so every begin needs its `cmd_end_conditional` before the next one.
 cmd_begin_conditional :: proc(command: ^Command, predicate: ^Buffer, offset: u64) {
 	ensure(command.conditional_depth == 0, "conditional rendering is already active")
+	gpu_trace_conditional_begin(command)
 	command.conditional_depth += 1
 	info := vulkan.ConditionalRenderingBeginInfoEXT {
 		sType  = .CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
@@ -299,6 +301,7 @@ cmd_end_conditional :: proc(command: ^Command) {
 	ensure(command.conditional_depth > 0, "no conditional rendering to end")
 	command.conditional_depth -= 1
 	vulkan.CmdEndConditionalRenderingEXT(command.buffer)
+	gpu_trace_conditional_end(command)
 }
 
 // Orders this dispatch's writes before the next dispatch's reads.
@@ -413,6 +416,7 @@ cmd_fill_buffer :: proc(
 	if size != 0 {
 		fill_size = vulkan.DeviceSize(size)
 	}
+	gpu_zone(command.ctx, command.buffer, "fill")
 	vulkan.CmdFillBuffer(command.buffer, buffer.handle, vulkan.DeviceSize(buffer.base+offset), fill_size, value)
 	return .None
 }
@@ -1051,6 +1055,7 @@ wait_timeline_semaphore :: proc(
 	if err := submission_status(ctx); err != .None {
 		return err
 	}
+	tracy.zone("gpu.wait", zone_layer(layer))
 	// A short poll first: for sub-millisecond waits the kernel wake-up of a
 	// blocking wait is a large share of the round trip. Past `spin_ns` the
 	// wait blocks as usual, so a long or hung submission costs no CPU.
@@ -1626,7 +1631,11 @@ wait_submission_fences :: proc(
 		return err
 	}
 	timeout := submit_policy(submission_owner(ctx).low_priority).watchdog_ns
-	result := wait_fences(ctx, count, fences, timeout)
+	result: vulkan.Result
+	{
+		tracy.zone("gpu.wait", zone_layer(layer))
+		result = wait_fences(ctx, count, fences, timeout)
+	}
 	return submission_wait_result(ctx, result, label, layer, phase)
 }
 
@@ -1865,12 +1874,15 @@ queue_submit_raw :: proc(
 	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && fence != 0
 	started := guard_active ? time.tick_now() : time.Tick{}
 	submission_log_prepare(ctx, infos)
+	gpu_trace_prepare(ctx, infos)
+	zone := tracy.zone("gpu.submit")
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if result == .ERROR_DEVICE_LOST {
 		submission_owner(ctx).device_lost = true
 	}
 	if result == .SUCCESS {
 		submission_log_submitted(ctx, infos)
+		gpu_trace_submitted(ctx, infos, zone)
 		if guard_active {
 			ctx.submit_guard.submit_start = started
 		}

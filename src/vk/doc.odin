@@ -12,7 +12,8 @@
 // target and a digest of the compiler, module bytes and link options.
 //
 // submission_log.odin times every submission in every build and keeps the longest.
-// gpu_trace.odin has the empty hooks for a GPU profiler.
+// gpu_trace.odin has the hooks for a GPU profiler and gpu_zone for raw transfer
+// commands. gpu_trace_tracy.odin gives the zones to Tracy in a build with it.
 // work_budget.odin defines profile deadlines and adapts prefill batch sizes
 // from completed submissions. A failed wait with work possibly still pending
 // stops further submissions and leaves those Vulkan objects for process exit.
