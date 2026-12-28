@@ -63,6 +63,7 @@ allocate_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer, info: ^vu
 	if result == .SUCCESS {
 		buffer.vram_bytes = bytes
 		ledger_add(&ledger, bytes)
+		ctx.vram_allocated_bytes += bytes
 		mem_trace_alloc(buffer, bytes, .Vram)
 	}
 	return result
@@ -75,6 +76,7 @@ free_buffer_memory :: proc(ctx: ^Compute_Context, buffer: ^Buffer) {
 	if buffer.vram_bytes > 0 {
 		sync.mutex_lock(&ledger_mutex)
 		ledger_release(&ledger, buffer.vram_bytes)
+		ctx.vram_allocated_bytes -= buffer.vram_bytes
 		sync.mutex_unlock(&ledger_mutex)
 	}
 }

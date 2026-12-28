@@ -142,6 +142,8 @@ Compute_Context :: struct {
 	transfer_ring_owner:         vulkan.Semaphore,
 	descriptor_pool:             vulkan.DescriptorPool,
 	memory_properties:           vulkan.PhysicalDeviceMemoryProperties,
+	// The part of the process-wide VRAM ledger that this context holds. ledger_mutex guards it.
+	vram_allocated_bytes:        u64,
 	timestamp_period_ns:         f32,
 	compute_timestamp_bits:      u32,
 	transfer_timestamp_bits:     u32,

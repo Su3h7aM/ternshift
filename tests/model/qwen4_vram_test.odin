@@ -42,13 +42,14 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 			if resize && (index == 6 || index == 12) {
 				testing.expect_value(t, qwen4_vk_hybrid_wait_pending(&executor), Qwen4_Vk_Hybrid_Error.None)
 				testing.expect_value(t, qwen4_vk_hybrid_drain_promotions(&executor), Qwen4_Vk_Hybrid_Error.None)
-				ledger := vk.vram_usage().vram_allocated_bytes
+				// Other tests allocate at the same time, so vk.vram_usage() is not stable here.
+				held := executor.ctx.vram_allocated_bytes
 				backed := qwen4_vram_backed_bytes(&executor)
 				budget := index == 6 ? qwen4_vram_reserved_bytes(manager)+3*executor.slab_stride : full
 				executor.plan_budget_bytes = budget
 				testing.expect_value(t, qwen4_vram_fit(&executor), Qwen4_Vk_Hybrid_Error.None)
 				now := qwen4_vram_backed_bytes(&executor)
-				testing.expect_value(t, vk.vram_usage().vram_allocated_bytes, ledger-backed+now)
+				testing.expect_value(t, executor.ctx.vram_allocated_bytes, held-backed+now)
 				online := len(manager.slabs)-manager.offline_slabs
 				if index == 6 {
 					testing.expect(t, now <= 3*executor.slab_stride && online >= 1 && online <= 3)
