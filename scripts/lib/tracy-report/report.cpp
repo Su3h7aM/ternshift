@@ -29,7 +29,8 @@ const char* const usage =
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
-    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
+    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n"
+    "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n";
 
 struct Options
 {
@@ -37,7 +38,8 @@ struct Options
     std::vector<std::string> within;
     int64_t from = INT64_MIN, to = INT64_MAX;
     size_t top = 0; // 0: not given
-    bool json = false;
+    bool json = false, headroom = false;
+    double peak = 0, peakGflops = 0; // 0: the best rate in the trace
 };
 
 // The half-open range [s, e) is in --from and --to. A point counts at s.
@@ -880,7 +882,9 @@ struct Stat
 {
     std::string name, group;
     std::vector<int64_t> durations;
-    double total = 0, self = 0, attr = 0, bytes = 0, raw = 0;
+    double total = 0, self = 0, attr = 0, bytes = 0, part = 0; // part: the dispatches with bytes, clipped ones in part
+    Intervals ran;               // of the dispatches with bytes
+    int64_t time = 0;            // in which at least one of them runs
     std::set<uint64_t> threads;
 
     void Add( int64_t duration )
@@ -1028,6 +1032,51 @@ struct Coverage
     }
 };
 
+// Copies, fills and updates are not kernels: the memory peak does not apply.
+bool Transfer( const std::string& name )
+{
+    return name.compare( 0, 5, "copy." ) == 0 || name == "copy" || name == "fill" || name == "update";
+}
+
+// Rates, shares and headroom use one time: time_ms of the row, in which at least
+// one of its dispatches runs. It counts an overlap in the row once and does not
+// divide it with other rows, so a rate cannot be above the real one. All rates are for each ns, thus bytes give
+// GB/s and FLOPs give GFLOP/s. 0: not known.
+double Rate( const Stat& s ) { return s.part > 0 && s.time > 0 && !Transfer( s.name ) ? s.bytes / s.time : 0; }
+
+// 2 * rows * cols * batch of all dispatches, matrix kernels only. A fused gate and
+// up kernel does two matrices. -1: not a matrix kernel or not known.
+double Flops( const Stat& s )
+{
+    if( s.name.find( "gemm" ) == std::string::npos && s.name.find( "gemv" ) == std::string::npos ) return -1;
+    const std::string shape = " " + s.group;
+    const double rows = atof( Field( shape, "rows" ).c_str() ), cols = atof( Field( shape, "cols" ).c_str() );
+    const double batch = atof( Field( shape, "batch" ).c_str() );
+    if( !rows || !cols || !batch || s.part <= 0 ) return -1;
+    return 2 * rows * cols * batch * ( s.name.find( "gate_up" ) != std::string::npos ? 2 : 1 ) * s.part;
+}
+
+struct Peaks
+{
+    double gbs = 0, gflops = 0;
+};
+
+// The time in ns above the longer of the memory time and the compute time at the
+// peaks. -1: not known.
+double Headroom( const Stat& s, const Peaks& p )
+{
+    if( Rate( s ) <= 0 || p.gbs <= 0 ) return -1;
+    const double flops = Flops( s );
+    return std::max( 0.0, s.time - std::max( s.bytes / p.gbs, flops > 0 && p.gflops > 0 ? flops / p.gflops : 0 ) );
+}
+
+const char* Limit( const Stat& s, const Peaks& p )
+{
+    const double flops = Flops( s );
+    if( Rate( s ) <= 0 || flops < 0 || p.gbs <= 0 || p.gflops <= 0 ) return "n/a";
+    return s.bytes / p.gbs >= flops / p.gflops ? "memory" : "compute";
+}
+
 // A zone in which the thread waits for the GPU or for other threads.
 bool Waits( const std::string& name )
 {
@@ -1044,7 +1093,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
     std::map<std::string, Stat> kernels, cpu;
     std::vector<Context> ctx( r.worker.GetGpuData().size() );
     std::vector<std::vector<Parent>> parents( ctx.size() );
-    size_t untimedZones = 0, skipped = 0;
+    size_t untimedZones = 0, skipped = 0, lostShapes = 0;
     double skippedTime = 0;
     r.Walk( [&]( const Zone& z ) {
         if( !z.gpu )
@@ -1085,9 +1134,12 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         const auto bytes = Field( z.file, "bytes" );
         if( !bytes.empty() )
         {
-            s.bytes += atof( bytes.c_str() );
-            s.raw += z.rawEnd - z.rawStart;
+            const double part = z.rawEnd > z.rawStart ? double( z.duration ) / ( z.rawEnd - z.rawStart ) : 1;
+            s.bytes += atof( bytes.c_str() ) * part;
+            s.part += part;
+            s.ran.insert( s.ran.end(), z.pieces.begin(), z.pieces.end() );
         }
+        if( Field( z.file, "shape" ) == "lost" ) lostShapes++;
         for( auto& [from, to] : z.pieces ) c.leaves.push_back( { from, to, &s } );
     } );
 
@@ -1236,6 +1288,18 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         return v;
     };
     auto k = sorted( kernels, &Stat::attr );
+    const bool shapes = o.by == "shape";
+    for( auto* s : k ) s->time = Total( Merge( std::move( s->ran ) ) );
+    Peaks peak { o.peak, o.peakGflops };
+    double withBytes = 0, kernelBytes = 0;
+    for( auto* s : k )
+    {
+        if( !o.peak ) peak.gbs = std::max( peak.gbs, Rate( *s ) );
+        if( !o.peakGflops && Rate( *s ) > 0 ) peak.gflops = std::max( peak.gflops, Flops( *s ) / s->time );
+        if( s->part > 0 ) withBytes += s->attr;
+        if( Rate( *s ) > 0 ) kernelBytes += s->attr;
+    }
+    if( o.headroom ) std::stable_sort( k.begin(), k.end(), [&peak]( Stat* a, Stat* b ) { return Headroom( *a, peak ) > Headroom( *b, peak ); } );
     auto c = sorted( cpu, &Stat::self );
     // Text output is short by default. JSON is complete unless --top is given.
     const size_t top = o.top ? o.top : o.json ? SIZE_MAX : 12;
@@ -1268,12 +1332,17 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
                 Ms( x.longestBuffer ), Ms( x.longestBatch ), Ms( Rank( x.delays, 50 ) ), Ms( Rank( x.delays, 95 ) ), Rank( x.outstanding, 50 ), Rank( x.outstanding, 100 ),
                 Json( clock( r.contexts[i] ) ).c_str() );
         }
-        printf( "],\"skipped\":{\"dispatches\":%zu,\"ms\":%.6f},\"kernels\":[", skipped, Ms( skippedTime ) );
+        printf( "]," );
+        if( shapes ) printf( "\"peak\":{\"gb_s\":%.3f,\"source\":\"%s\",\"gflops\":%.3f,\"gflops_source\":\"%s\",\"time\":\"time_ms\"},\"bytes_busy_share\":%.6f,\"kernel_bytes_busy_share\":%.6f,", peak.gbs, o.peak ? "given" : "best seen", peak.gflops, o.peakGflops ? "given" : "best seen", busy ? withBytes / busy : 0, busy ? kernelBytes / busy : 0 );
+        printf( "\"lost_shapes\":%zu,", lostShapes );
+        printf( "\"skipped\":{\"dispatches\":%zu,\"ms\":%.6f},\"kernels\":[", skipped, Ms( skippedTime ) );
         for( size_t i = 0; i < kn; i++ )
         {
             auto& s = *k[i];
             auto group = o.by == "kernel" ? std::string() : ",\"" + o.by + "\":" + Json( s.group );
-            if( o.by == "shape" && s.raw > 0 ) group += ",\"logical_gb_s\":" + std::to_string( s.bytes / s.raw );
+            if( shapes && s.part > 0 && s.time > 0 ) group += ",\"time_ms\":" + std::to_string( Ms( s.time ) ) + ",\"logical_gb_s\":" + std::to_string( s.bytes / s.time );
+            if( shapes && Headroom( s, peak ) >= 0 ) group += ",\"peak_share\":" + std::to_string( 100 * Rate( s ) / peak.gbs ) + ",\"headroom_ms\":" + std::to_string( Ms( Headroom( s, peak ) ) ) + ",\"limit\":" + Json( Limit( s, peak ) );
+            if( shapes && Flops( s ) >= 0 && s.time > 0 ) group += ",\"flops_per_byte\":" + std::to_string( Flops( s ) / s.bytes ) + ",\"gflops\":" + std::to_string( Flops( s ) / s.time );
             printf( "%s{\"name\":%s%s,\"count\":%zu,\"sum_ms\":%.6f,\"attr_ms\":%.6f,\"share\":%.6f,\"mean_ms\":%.6f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"max_ms\":%.6f}",
                 i ? "," : "", Json( s.name ).c_str(), group.c_str(), s.durations.size(), Ms( s.total ), Ms( s.attr ), busy ? s.attr / busy : 0,
                 Ms( s.total / s.durations.size() ), Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ) );
@@ -1327,18 +1396,31 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         for( auto& u : unknown ) printf( "Coverage UNKNOWN: %s\n", u.c_str() );
         for( auto& l : records.lost ) printf( "Lost: %s\n", l.c_str() );
     }
+    if( lostShapes ) printf( "Lost shapes: %zu dispatches have no shape and no bytes: the trace reached the limit of source locations.\n", lostShapes );
     if( skipped ) printf( "Skipped: %zu dispatches in conditional blocks that did not run, %.3f ms (in uncovered_ms)\n", skipped, Ms( skippedTime ) );
     if( !k.empty() )
     {
-        printf( "\nGPU kernels (%zu of %zu, by attr_ms)\nattr_ms\tshare%%\tsum_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tname%s\n",
-            kn, k.size(), o.by == "kernel" ? "" : ( "\t" + o.by + ( o.by == "shape" ? "\tlogical_GB/s" : "" ) ).c_str() );
+        if( shapes ) printf( "\nPeaks: %.1f GB/s (%s), %.1f GFLOP/s (%s). Rates and headroom_ms use time_ms. Bytes: %.1f%% of busy_ms, %.1f%% in kernels without copies.\n", peak.gbs, o.peak ? "given" : "best seen", peak.gflops, o.peakGflops ? "given" : "best seen", busy ? 100 * withBytes / busy : 0, busy ? 100 * kernelBytes / busy : 0 );
+        printf( "\nGPU kernels (%zu of %zu, by %s)\nattr_ms\tshare%%\tsum_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tname%s\n",
+            kn, k.size(), o.headroom ? "headroom_ms" : "attr_ms", o.by == "kernel" ? "" : ( "\t" + o.by + ( shapes ? "\ttime_ms\tlogical_GB/s\tpeak%\tflops/B\tGFLOP/s\theadroom_ms\tlimit" : "" ) ).c_str() );
         for( size_t i = 0; i < kn; i++ )
         {
             auto& s = *k[i];
             printf( "%.3f\t%.1f\t%.3f\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%s%s%s", Ms( s.attr ), busy ? 100 * s.attr / busy : 0, Ms( s.total ),
                 s.durations.size(), Ms( s.total / s.durations.size() ), Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ),
                 s.name.c_str(), o.by == "kernel" ? "" : "\t", s.group.c_str() );
-            if( o.by == "shape" && s.raw > 0 ) printf( "\t%.3f", s.bytes / s.raw );
+            if( shapes )
+            {
+                const double room = Headroom( s, peak ), flops = Flops( s );
+                if( s.part > 0 && s.time > 0 ) printf( "\t%.3f\t%.3f", Ms( s.time ), s.bytes / s.time );
+                else printf( "\t\t" );
+                if( room >= 0 ) printf( "\t%.1f", 100 * Rate( s ) / peak.gbs );
+                else putchar( '\t' );
+                if( flops >= 0 && s.time > 0 ) printf( "\t%.3f\t%.1f", flops / s.bytes, flops / s.time );
+                else printf( "\tn/a\tn/a" );
+                if( room >= 0 ) printf( "\t%.3f\t%s", Ms( room ), Limit( s, peak ) );
+                else printf( "\t\t" );
+            }
             putchar( '\n' );
         }
     }
@@ -2103,6 +2185,9 @@ int main( int argc, char** argv )
         else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
         else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
         else if( v && *v && spec && a == "--plain" ) o.plain = v;
+        else if( v && summary && a == "--peak" && atof( v ) > 0 ) o.peak = atof( v );
+        else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
+        else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
         else if( v && *v && a == "--within" && !memory && !requests && ( summary || o.within.empty() ) ) o.within.push_back( v );
         else if( v && ( summary || memory ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
@@ -2111,6 +2196,11 @@ int main( int argc, char** argv )
             fputs( usage, stderr );
             return 2;
         }
+    }
+    if( ( o.peak || o.peakGflops || o.headroom ) && o.by != "shape" )
+    {
+        fputs( usage, stderr );
+        return 2;
     }
     try
     {

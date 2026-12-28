@@ -52,7 +52,9 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`.
 - A GPU duration is not the isolated cost of a shader: it can include the end of earlier work.
 - A copy with a name that ends in `upload` is host to GPU, one with `readback` GPU to host. Name new copies with `vk.copy_scope`, and the purpose of new allocations with `vk.mem_use`.
-- `logical_GB/s` is the weight or copy bytes divided by the duration. It is not hardware traffic.
+- `--by shape`: `logical_GB/s` is bytes (matrix kernels: the weights; other kernels: the buffers read and written; copies: their size) divided by `time_ms`, the time in which at least one dispatch of the row runs. It is not hardware traffic. `peak%`, `GFLOP/s` (matrix kernels) and `headroom_ms` also use `time_ms`.
+- `headroom_ms` is `time_ms` less the longer of bytes at `--peak GB/s` and FLOPs at `--peak-gflops N`; `limit` names which. A peak that is not given is the best rate in the trace (`best seen`).
+- `ctx` of one token or one verify round (at most 16 tokens) is rounded up to a step (64 up to 1024, 256 above) and its bytes use that value; prefill chunks are exact. A dispatch with `ctx` records no workgroups. `Lost shapes` counts the dispatches that have no shape because of the limit of source locations.
 - An idle gap is `waiting` (work was submitted and did not run), `not-submitted` or `partly`.
 - A summary that starts with `INCOMPLETE` does not hold the whole run. `Coverage` counts the buffers, zones, untimed dispatches and missing results.
 - `tokens` uses the zone `qwen4.vk_token`. For LFM3, add `--name lfm3.chain`: one zone holds several tokens. The warm-up of `bench` also gives rows.

@@ -309,7 +309,9 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
 	}
 	shapes, _ := run(t, {report, "summary", trace, "--by", "shape"})
-	testing.expectf(t, strings.contains(shapes, "\ta\tgroups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t2.000\n"), "shapes:\n%s", shapes)
+	testing.expectf(t, strings.contains(shapes, "\ta\tgroups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t0.005\t2.000\t100.0\tn/a\tn/a\t"), "shapes:\n%s", shapes)
+	room, _ := run(t, {report, "summary", trace, "--by", "shape", "--peak", "4", "--sort", "headroom"})
+	testing.expectf(t, strings.contains(room, "bytes=10000\t0.005\t2.000\t50.0\tn/a\tn/a\t"), "headroom:\n%s", room)
 	testing.expect(t, strings.count(shapes, "\n") <= 60)
 	tokens, _ := run(t, {report, "tokens", trace, "--name", "test.window"})
 	testing.expectf(t, strings.contains(tokens, "\tsum(missed)") && strings.count(tokens, "\t3\t0\t0\t0\t0\n") == 2, "tokens:\n%s", tokens)

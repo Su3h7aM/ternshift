@@ -1110,6 +1110,48 @@ lfm3_vk_make_set :: proc(
 	return set, .None
 }
 
+// The trace bytes of the kernels below: each buffer region that the shader reads,
+// plus each region that it writes, once. The K and V of a KV head count once for
+// each workgroup that loads them.
+
+@(private, disabled = !tracy.ENABLED)
+lfm3_vk_describe_norm :: proc(command: ^vk.Command, n, rows: int, has_post, has_next: bool) {
+	// input, output, and the optional second input and residual write; one weight.
+	vectors := 2 + int(has_post) + int(has_next)
+	vk.cmd_describe_dispatch(command, u32(rows), u32(n), bytes = u64(4*n*(vectors*rows+1)))
+}
+
+// A dispatch of at most this many tokens (one token or one verify round) records
+// a rounded `ctx`.
+LFM3_VK_TRACE_ROUND_TOKENS :: 16
+
+// `ctx` rounded up to a step of 64 up to 1024 tokens, of 256 above, so that a long
+// decode makes few source locations. The bytes use the rounded value. A prefill
+// chunk (more than LFM3_VK_TRACE_ROUND_TOKENS tokens) is exact.
+@(private)
+trace_round_ctx :: proc(visible, tokens: int) -> int {
+	if tokens > LFM3_VK_TRACE_ROUND_TOKENS {
+		return visible
+	}
+	step := 64 if visible <= 1024 else 256
+	return (visible+step-1)/step*step
+}
+
+// The KV tokens that the query at `visible`-1 reads with a window, zero: no window.
+@(private)
+lfm3_vk_trace_keys :: proc(visible, window: int) -> int {
+	return window > 0 ? min(visible, window) : visible
+}
+
+// `gangs` is the number of workgroups that each load the K and V of one KV head
+// for `keys` tokens in total. `words` are the f32 values besides the KV cache.
+@(private, disabled = !tracy.ENABLED)
+lfm3_vk_describe_attn :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, tokens, gangs, keys, words, ctx: int) {
+	dim := ex.cfg.key_length
+	row := quant.kv_device_row_bytes(ex.cache_type_k, dim) + quant.kv_device_row_bytes(ex.cache_type_v, dim)
+	vk.cmd_describe_dispatch(command, u32(ex.cfg.head_count), u32(dim), u32(tokens), u64(gangs*keys*row + 4*words), u32(ctx))
+}
+
 // lfm3_vk_describe gives the shape of the next matrix dispatch to its GPU zone.
 @(private, disabled = !tracy.ENABLED)
 lfm3_vk_describe :: proc(command: ^vk.Command, weight: Gpu_Tensor, batch: int = 1, more_bytes: u64 = 0) {
@@ -2925,6 +2967,7 @@ lfm3_vk_dispatch_norm :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.rms_norm)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.rms_norm, &params, size_of(params))
+	lfm3_vk_describe_norm(command, ex.cfg.embedding_length, rows, false, false)
 	vk.cmd_dispatch(command, u32(rows))
 }
 
@@ -2939,6 +2982,8 @@ lfm3_vk_dispatch_swiglu :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.swiglu)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.swiglu, &params, size_of(params))
+	// a, b and out.
+	vk.cmd_describe_dispatch(command, cols = u32(count), bytes = u64(count)*12)
 	vk.cmd_dispatch(command, u32((count + 63) / 64))
 }
 
@@ -2957,6 +3002,8 @@ lfm3_vk_dispatch_conv :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.shortconv)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.shortconv, &params, size_of(params))
+	// State read and write, filter, three inputs and one output for each token.
+	vk.cmd_describe_dispatch(command, u32(tokens), u32(ex.cfg.embedding_length), bytes = u64(4*ex.cfg.embedding_length*(3*ex.cfg.shortconv_l_cache-2 + 4*tokens)))
 	vk.cmd_dispatch(command, u32((ex.cfg.embedding_length + 63) / 64))
 }
 
@@ -3410,6 +3457,16 @@ lfm3_vk_dispatch_attn :: proc(
 	if params.swa_window > 0 {
 		command.profile_name = "attn_gqa_decode.spv (SWA)"
 	}
+	when tracy.ENABLED {
+		ctx := lfm3_vk_trace_keys(trace_round_ctx(pos+tokens, tokens), int(params.swa_window))
+		keys := 0
+		for t in 0 ..< tokens {
+			keys += tokens > LFM3_VK_TRACE_ROUND_TOKENS ? lfm3_vk_trace_keys(pos+t+1, int(params.swa_window)) : ctx
+		}
+		// query, gate and output.
+		words := tokens*cfg.head_count*cfg.key_length*(2+int(params.has_gate))
+		lfm3_vk_describe_attn(ex, command, tokens, cfg.head_count, keys, words, ctx)
+	}
 	vk.cmd_dispatch(command, u32(tokens * cfg.head_count))
 }
 
@@ -3493,11 +3550,26 @@ lfm3_vk_dispatch_attn_split :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_split)
 	lfm3_vk_bind_set(command, layer.ds_attn_split)
 	vk.cmd_push_constants(command, &ex.pipes.attn_split, &params, size_of(params))
+	when tracy.ENABLED {
+		ctx := lfm3_vk_trace_keys(trace_round_ctx(pos+tokens, tokens), window)
+		keys := 0
+		for t in 0 ..< tokens {
+			keys += tokens > LFM3_VK_TRACE_ROUND_TOKENS ? lfm3_vk_trace_keys(pos+t+1, window) : ctx
+		}
+		// query and partials.
+		words := tokens*cfg.head_count*(cfg.key_length + int(splits)*(cfg.key_length+2))
+		lfm3_vk_describe_attn(ex, command, tokens, layer.n_head_kv, keys, words, ctx)
+	}
 	vk.cmd_dispatch(command, params.n_head_kv, splits, u32(tokens))
 	vk.cmd_barrier_compute(command)
 	vk.cmd_bind_pipeline(command, &ex.pipes.attn_merge)
 	lfm3_vk_bind_set(command, layer.ds_attn_merge)
 	vk.cmd_push_constants(command, &ex.pipes.attn_merge, &params, size_of(params))
+	when tracy.ENABLED {
+		// partials, gate and output.
+		merged := tokens*cfg.head_count*(int(splits)*(cfg.key_length+2) + cfg.key_length*(1+int(params.has_gate)))
+		lfm3_vk_describe_attn(ex, command, tokens, 0, 0, merged, lfm3_vk_trace_keys(trace_round_ctx(pos+tokens, tokens), window))
+	}
 	vk.cmd_dispatch(command, u32(ex.cfg.head_count), LFM3_VK_ATTN_MERGE_GROUPS, u32(tokens))
 }
 
@@ -3573,6 +3645,25 @@ lfm3_vk_dispatch_attn_prefill :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Comman
 	vk.cmd_bind_pipeline(command, pipeline)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
+	when tracy.ENABLED {
+		// The scope mask of a decision pass depends on the input.
+		if !scoped {
+			groups := int(lfm3_vk_attn_prefill_groups(params, dim128))
+			rows := int(LFM3_VK_ATTN_PREFILL_TILE)
+			if dim128 || (params.head_dim == 128 && ex.cache_type_k == .F16 && ex.cache_type_v == .F16) {
+				_, tile := vk.attn_dim128_tile(params.n_head, params.n_head_kv, params.n_tokens)
+				rows = int(tile)
+			}
+			ctx := lfm3_vk_trace_keys(trace_round_ctx(pos+tokens, tokens), int(params.swa_window))
+			keys := 0
+			for first := 0; first < tokens; first += rows {
+				start := int(params.swa_window) > 0 ? max(0, pos+first+1-int(params.swa_window)) : 0
+				keys += tokens > LFM3_VK_TRACE_ROUND_TOKENS ? pos+min(first+rows, tokens) - start : ctx
+			}
+			words := tokens*cfg.head_count*cfg.key_length*(2+int(params.has_gate))
+			lfm3_vk_describe_attn(ex, command, tokens, groups/((tokens+rows-1)/rows), keys, words, ctx)
+		}
+	}
 	vk.cmd_dispatch(command, lfm3_vk_attn_prefill_groups(params, dim128))
 }
 
@@ -3615,6 +3706,7 @@ lfm3_vk_dispatch_res_norm :: proc(
 	vk.cmd_bind_pipeline(command, &ex.pipes.res_norm)
 	lfm3_vk_bind_set(command, set)
 	vk.cmd_push_constants(command, &ex.pipes.res_norm, &params, size_of(params))
+	lfm3_vk_describe_norm(command, ex.cfg.embedding_length, rows, has_post, has_next)
 	vk.cmd_dispatch(command, u32(rows))
 }
 
@@ -3733,6 +3825,7 @@ lfm3_vk_dispatch_argmax :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	vk.cmd_bind_pipeline(command, &ex.pipes.argmax)
 	lfm3_vk_bind_set(command, ex.ds_argmax)
 	vk.cmd_push_constants(command, &ex.pipes.argmax, &params, size_of(params))
+	vk.cmd_describe_dispatch(command, cols = params.count, bytes = u64(params.count)*4 + u64(params.groups)*8)
 	vk.cmd_dispatch(command, u32(ex.argmax_groups))
 }
 

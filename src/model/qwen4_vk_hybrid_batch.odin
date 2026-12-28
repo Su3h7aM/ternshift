@@ -3056,6 +3056,7 @@ qwen4_vk_hybrid_batch_dispatch_hc_op :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_hc(command, cfg, int(operation), low_rank, int(groups_y))
 	vk.cmd_dispatch(command, groups_x, groups_y)
 }
 
@@ -3079,6 +3080,7 @@ qwen4_vk_hybrid_batch_dispatch_hc_fused :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_hc_fused(command, cfg, int(mode), tokens)
 	vk.cmd_dispatch(command, u32(tokens))
 }
 
@@ -3094,6 +3096,7 @@ qwen4_vk_hybrid_batch_dispatch_swiglu :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_describe_dispatch(command, cols = u32(count), bytes = u64(count)*12)
 	vk.cmd_dispatch(command, u32(qwen4_vk_hybrid_batch_ceil(count, 64)))
 }
 
@@ -3377,6 +3380,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 					operation = 0, window_start = conv_snap_offset,
 				}
 				vk.cmd_push_constants(command, pipeline, &conv_params, u32(size_of(conv_params)))
+				qwen4_trace_gdn(command, cfg, 0, tokens)
 				vk.cmd_dispatch(command, n_qk+n_v, 1)
 				vk.cmd_barrier_compute(command)
 			} else {
@@ -3389,6 +3393,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 					operation = 0, window_start = 0,
 				}
 				vk.cmd_push_constants(command, pipeline, &conv0, u32(size_of(conv0)))
+				qwen4_trace_gdn(command, cfg, 0, 1)
 				vk.cmd_dispatch(command, n_qk+n_v, 1)
 				qwen4_vk_hybrid_cmd_copy_begin(command)
 				vk.copy_scope("copy.state_snapshot")
@@ -3400,6 +3405,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				conv1.base.n_tokens = u32(tokens-1)
 				conv1.window_start = 1
 				vk.cmd_push_constants(command, pipeline, &conv1, u32(size_of(conv1)))
+				qwen4_trace_gdn(command, cfg, 0, tokens-1)
 				vk.cmd_dispatch(command, n_qk+n_v, 1)
 				vk.cmd_barrier_compute(command)
 			}
@@ -3412,12 +3418,14 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				operation = 1, window_start = 0,
 			}
 			vk.cmd_push_constants(command, pipeline, &state_params, u32(size_of(state_params)))
+			qwen4_trace_gdn(command, cfg, 1, tokens)
 			vk.cmd_dispatch(command, 4, n_v)
 			vk.cmd_barrier_compute(command)
 			norm_params := state_params
 			norm_params.base.snapshot_enabled = 0
 			norm_params.operation = 2
 			vk.cmd_push_constants(command, pipeline, &norm_params, u32(size_of(norm_params)))
+			qwen4_trace_gdn(command, cfg, 2, tokens)
 			vk.cmd_dispatch(command, n_v, (u32(tokens)+1)/2)
 			vk.cmd_barrier_compute(command)
 		} else {
@@ -3439,6 +3447,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 					operation = u32(op), window_start = 0,
 				}
 				vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+				qwen4_trace_gdn(command, cfg, op, tokens)
 				vk.cmd_dispatch(command, groups[op][0], groups[op][1])
 				vk.cmd_barrier_compute(command)
 			}
@@ -3480,6 +3489,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			vk.cmd_bind_pipeline(command, pipeline)
 			qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			qwen4_trace_gdn(command, cfg, -1, count)
 			vk.cmd_dispatch(command, u32(cfg.head_count))
 			if segment == 0 {
 				qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -3527,6 +3537,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		qwen4_trace_gdn(command, cfg, -1, tokens)
 		vk.cmd_dispatch(command, u32(cfg.head_count))
 		vk.cmd_barrier_compute(command)
 	} else {
@@ -3558,6 +3569,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 				operation = u32(op),
 			}
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			qwen4_trace_gdn(command, cfg, op, tokens)
 			vk.cmd_dispatch(command, groups[op][0], groups[op][1])
 			vk.cmd_barrier_compute(command)
 		}
@@ -3719,6 +3731,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		if sparse_needed && pool_total > 0 {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(2, idx_dim)
 			groups_x, groups_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, rows, idx_heads, idx_dim)
+			vk.cmd_describe_dispatch(command, batch = u32(rows), ctx = u32(trace_round_ctx(pos+tokens, tokens)))
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 			vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
 			if split_qsa_stages {
@@ -3762,13 +3775,16 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		}
 		if use_split_attn {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_split_op, idx_dim)
+			qwen4_trace_qsa(executor, command, attn_split_op, attn_groups_x, pos, tokens, base, rows, max_splits)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows), u32(max_splits))
 			vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(14, idx_dim)
+			qwen4_trace_qsa(executor, command, 14, 0, pos, tokens, base, rows, max_splits)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(rows), 4)
 			vk.cmd_barrier_compute_buffers(command, {&batch.attn_out_b})
 		} else {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_full_op, idx_dim)
+			qwen4_trace_qsa(executor, command, attn_full_op, attn_groups_x, pos, tokens, base, rows, 0)
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows))
 			vk.cmd_barrier_compute_buffers(command, {&batch.attn_out_b})
 		}

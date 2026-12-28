@@ -10,6 +10,7 @@ usage() {
 usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
        mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer|shape] [--json]]
        mise run trace --report FILE.tracy requests [--json]
+       mise run trace --report FILE.tracy summary --by shape [--peak GB/s] [--peak-gflops N] [--sort headroom]
        mise run trace --report FILE.tracy zones|plots [--name TEXT] [--from NS] [--to NS]
        mise run trace --report FILE.tracy tokens [--name ZONE]
        mise run trace --report FILE.tracy experts|pool|transfers [--within ZONE] [--json]

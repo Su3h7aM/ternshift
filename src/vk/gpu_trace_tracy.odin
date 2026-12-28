@@ -28,6 +28,9 @@ when tracy.ENABLED {
 	TRACE_DRIFT :: 200e-6
 	// Tracy accepts 32767 source locations in a trace. New shapes stop here.
 	TRACE_LOCATIONS :: 20_000
+	// The expert dispatches of a prefill have shapes that depend on the data. They
+	// stop earlier, so that the decode after a long prompt keeps its shapes.
+	TRACE_EXPERT_LOCATIONS :: 12_000
 
 	Gpu_Trace :: struct {
 		slots:   map[vulkan.CommandBuffer]^Trace_Slot,
@@ -148,6 +151,9 @@ when tracy.ENABLED {
 		groups:            [3]u32,
 		rows, cols, batch: u32,
 		bytes:             u64,
+		ctx:  u32,
+		// The shape did not fit in TRACE_LOCATIONS.
+		lost: bool,
 	}
 
 	Trace_Location_Key :: struct {
@@ -201,8 +207,9 @@ when tracy.ENABLED {
 		if location, found := locations[key]; found {
 			return location
 		}
-		if len(locations) >= TRACE_LOCATIONS && key.shape != {} {
-			key.shape = {}
+		limit := key.function == "prefill-experts" ? TRACE_EXPERT_LOCATIONS : TRACE_LOCATIONS
+		if len(locations) >= limit && key.shape != {} {
+			key.shape = {lost = true}
 			if location, found := locations[key]; found {
 				return location
 			}
@@ -211,6 +218,9 @@ when tracy.ENABLED {
 		file := strings.builder_from_bytes(text[:])
 		fmt.sbprint(&file, key.skipped ? "gpu skipped" : "gpu")
 		shape := key.shape
+		if shape.lost {
+			fmt.sbprint(&file, " shape=lost")
+		}
 		if shape.groups != {} {
 			fmt.sbprintf(&file, " groups=%dx%dx%d", shape.groups.x, shape.groups.y, shape.groups.z)
 		}
@@ -225,6 +235,9 @@ when tracy.ENABLED {
 		}
 		if shape.bytes != 0 {
 			fmt.sbprintf(&file, " bytes=%d", shape.bytes)
+		}
+		if shape.ctx != 0 {
+			fmt.sbprintf(&file, " ctx=%d", shape.ctx)
 		}
 		context.allocator = runtime.heap_allocator()
 		name, function := strings.clone_to_cstring(key.name), strings.clone_to_cstring(key.function)
@@ -466,13 +479,14 @@ when tracy.ENABLED {
 	}
 
 	@(private)
-	trace_describe :: proc(command: ^Command, rows, cols, batch: u32, bytes: u64) {
+	trace_describe :: proc(command: ^Command, rows, cols, batch: u32, bytes: u64, ctx: u32) {
 		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
 			shape := &slot.shape
 			shape.rows = shape.rows != 0 ? shape.rows : rows
 			shape.cols = shape.cols != 0 ? shape.cols : cols
 			shape.batch = shape.batch != 0 ? shape.batch : batch
 			shape.bytes = shape.bytes != 0 ? shape.bytes : bytes
+			shape.ctx = shape.ctx != 0 ? shape.ctx : ctx
 		}
 	}
 
@@ -484,7 +498,9 @@ when tracy.ENABLED {
 		}
 		name := command.profile_name
 		shape := slot.shape
-		shape.groups = groups
+		// A dispatch with `ctx` runs at each position: its grid would make a source
+		// location for each step of the position.
+		shape.groups = shape.ctx != 0 ? {} : groups
 		slot.shape = {}
 		slot.dispatches += 1
 		slot.depth += 1

@@ -146,12 +146,13 @@ cmd_traced_dispatches :: #force_inline proc(command: ^Command) -> u32 {
 }
 
 // cmd_describe_dispatch gives the shape of the next dispatch to its GPU zone.
-// `bytes` is the size of the stored weights that the kernel reads. Zero: not
-// known. The first call before a dispatch sets a value, a later one only adds.
+// `bytes` is what the shader reads and writes in its buffers. For matrix kernels
+// it is the stored weights only. `ctx` is the number of tokens in the KV cache that
+// an attention dispatch reads. Zero: not known. The first call before a dispatch sets a value, a later one only adds.
 @(disabled = !tracy.ENABLED)
-cmd_describe_dispatch :: proc(command: ^Command, rows: u32 = 0, cols: u32 = 0, batch: u32 = 0, bytes: u64 = 0) {
+cmd_describe_dispatch :: proc(command: ^Command, rows: u32 = 0, cols: u32 = 0, batch: u32 = 0, bytes: u64 = 0, ctx: u32 = 0) {
 	when tracy.ENABLED {
-		trace_describe(command, rows, cols, batch, bytes)
+		trace_describe(command, rows, cols, batch, bytes, ctx)
 	}
 }
 

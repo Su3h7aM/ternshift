@@ -7885,6 +7885,7 @@ qwen4_vk_hybrid_dispatch_hc :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_hc(command, cfg, int(operation), int(low_rank), 1)
 	vk.cmd_dispatch(command, groups)
 }
 
@@ -7911,6 +7912,7 @@ qwen4_vk_hybrid_dispatch_hc_fused :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	qwen4_trace_hc_fused(command, cfg, int(mode), 1)
 	vk.cmd_dispatch(command, 1, (params.width+255)/256)
 }
 
@@ -8112,6 +8114,8 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		vk.cmd_bind_pipeline(command, prep_pipe)
 		qwen4_vk_hybrid_bind_set(command, prep_pipe, sets.fused_prep)
 		vk.cmd_push_constants(command, prep_pipe, &prep_params, u32(size_of(prep_params)))
+		// residual read, inv_rms. With inject: input, residual write, logits.
+		vk.cmd_describe_dispatch(command, u32(streams), u32(width), 1, u64(4*(streams*width + streams + (streams*width+width+streams if inject else 0))))
 		vk.cmd_dispatch(command, u32(streams), 1)
 		vk.cmd_barrier_compute(command)
 
@@ -8200,6 +8204,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, executor.hc_silu_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_describe_dispatch(command, cols = u32(low_rank), bytes = u64(low_rank)*12)
 		vk.cmd_dispatch(command, u32((low_rank+63)/64))
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.proj})
 	}
@@ -8277,16 +8282,19 @@ qwen4_vk_hybrid_record_gdn :: proc(
 		vk.cmd_bind_pipeline(command, pipeline)
 		qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.gdn_set)
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		qwen4_trace_gdn(command, cfg, 0, 1)
 		vk.cmd_dispatch(command, grid.conv_groups)
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.gdn_conv_input, &bind.conv})
 
 		params.operation = 1
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		qwen4_trace_gdn(command, cfg, 1, 1)
 		vk.cmd_dispatch(command, grid.state_x, grid.state_y)
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.gdn_out, &bind.recurrent})
 
 		params.operation = 2
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		qwen4_trace_gdn(command, cfg, 2, 1)
 		vk.cmd_dispatch(command, grid.norm_groups)
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.gdn_out})
@@ -8516,6 +8524,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		params.operation = grid.operation | flags
 		command.profile_name = profile_names[index]
 		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		qwen4_trace_qsa(executor, command, grid.operation, grid.x, pos, 1, 0, 1, splits)
 		vk.cmd_dispatch(command, grid.x, 1, grid.z)
 		// The QSA stages form one chain over the packed activations, the
 		// caches and the scratch/list buffers; later stages read earlier
@@ -8770,6 +8779,109 @@ qwen4_vk_hybrid_gemv_supports_fused_silu :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, s
 		return silu_rows <= 0xFFFFFF
 	}
 	return false
+}
+
+// The trace bytes of the kernels below: each buffer region that the shader reads,
+// plus each region that it writes, once for each dispatch. A KV region counts
+// once for each workgroup that loads it. Regions that depend on data are not
+// known. Route, expert combine, PLE, QK norm and the QSA selection have no bytes.
+
+@(private, disabled = !tracy.ENABLED)
+qwen4_trace_hc :: proc(command: ^vk.Command, cfg: ^Qwen4_Config, operation, low_rank, tokens: int) {
+	w, s, r := u64(cfg.embedding_length), u64(cfg.hc_count), u64(low_rank)
+	words, weights: u64 // for each token, and once
+	switch operation {
+	case 0, 6, 7, 8:
+		// residual, normed, and norm_weight once. 6 to 8 add projection, 6 and 7
+		// down_inject, 7 the expand input, the residual write and the inject logits.
+		words, weights = 2*w*s, w*s
+		if operation != 0 { words += w*s }
+		if operation == 6 || operation == 7 { weights += w*s }
+		if operation == 7 { words += w+w*s+s }
+	case 2, 5:
+		// normed, projection, mixed output, and up_weight once.
+		words, weights = w*s + r + w, w*s*r
+	case:
+		return
+	}
+	vk.cmd_describe_dispatch(command, u32(cfg.hc_count), u32(cfg.embedding_length), u32(tokens), 4*(words*u64(tokens) + weights))
+}
+
+@(private, disabled = !tracy.ENABLED)
+qwen4_trace_hc_fused :: proc(command: ^vk.Command, cfg: ^Qwen4_Config, mode, tokens: int) {
+	w, s := u64(cfg.embedding_length), u64(cfg.hc_count)
+	words: u64
+	switch mode {
+	case 1: words = 2*w*s + w + s // residual read and write, input, state
+	case 2: words = w*s + w // residual write, input
+	case: return
+	}
+	vk.cmd_describe_dispatch(command, u32(cfg.hc_count), u32(cfg.embedding_length), u32(tokens), 4*words*u64(tokens))
+}
+
+// `op` is the operation of the Gated DeltaNet kernels, -1 for the fused trunk
+// kernel that does all three.
+@(private, disabled = !tracy.ENABLED)
+qwen4_trace_gdn :: proc(command: ^vk.Command, cfg: ^Qwen4_Config, op, tokens: int) {
+	dim := u64(cfg.ssm_state_size)
+	n_v := u64(cfg.ssm_time_step_rank)
+	qk, v := u64(cfg.head_count)*dim, n_v*dim
+	cc := 2*qk+v
+	t := u64(tokens)
+	// conv_state read and write, conv_weight, conv_input read and write.
+	conv := 6*cc + 4*cc + 2*cc*t
+	// recurrent state read and write, q, k, v, beta, alpha, output, ssm_a, dt_bias.
+	state := 2*n_v*dim*dim + t*(2*qk+2*v+2*n_v) + 2*n_v
+	// output read and write, z gate, norm weight.
+	norm := 3*v*t + dim
+	words := conv+state+norm if op < 0 else ([3]u64{conv, state, norm})[op]
+	vk.cmd_describe_dispatch(command, u32(cfg.ssm_time_step_rank), u32(cfg.ssm_state_size), u32(tokens), 4*words)
+}
+
+// The tokens that the attention of one query reads when `visible` tokens are in
+// the KV cache. Above the top-k limit, the selection takes whole pools.
+@(private)
+qwen4_trace_qsa_count :: proc(cfg: ^Qwen4_Config, visible: int) -> int {
+	kpool := qwen4_state_compress_ratio(cfg)
+	if visible <= cpu.QWEN4_QSA_TOP_K {
+		return visible
+	}
+	pools := min(visible/kpool, cpu.QWEN4_QSA_POOL_TOP_K, cpu.QWEN4_QSA_TOP_K/kpool)
+	return pools*kpool + visible%kpool
+}
+
+// The attention, split and merge dispatches of QSA for the query tokens
+// `pos+first` to `pos+first+rows-1` of `tokens` at `pos`. `op` is the shader
+// operation. See `trace_round_ctx` for one token or one verify round.
+@(private, disabled = !tracy.ENABLED)
+qwen4_trace_qsa :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, op, groups_x: u32, pos, tokens, first, rows, splits: int) {
+	cfg := &executor.weights.cfg
+	dim := cfg.key_length
+	heads, t := u64(cfg.head_count), u64(rows)
+	q := heads*u64(dim)
+	rounded := tokens <= LFM3_VK_TRACE_ROUND_TOKENS
+	keys, last: u64
+	for i in first ..< first+rows {
+		last = u64(qwen4_trace_qsa_count(cfg, trace_round_ctx(rounded ? pos+tokens : pos+i+1, tokens)))
+		keys += last
+	}
+	used := rounded && splits > 0 ? qwen4_vk_hybrid_qsa_decode_splits(int(last)) : splits
+	partials := heads*u64(used)*u64(dim+2)*4*t
+	// Each of the `groups_x` workgroups loads the K and V of one KV head.
+	kv := u64(groups_x)*keys*u64(quant.kv_device_row_bytes(executor.cache_type_k, dim)+quant.kv_device_row_bytes(executor.cache_type_v, dim))
+	bytes: u64
+	switch op {
+	case 4, 10, 12: bytes = kv + 4*4*q*t // query and gate, output
+	case 5, 11, 13: bytes = kv + 4*q*t + partials
+	case 14: bytes = partials + 4*2*q*t // partials, gate, output
+	case 2:
+		// The index score reads the keys of all tokens, so its grid grows with
+		// them. A `ctx` keeps the grid out of the source location.
+		vk.cmd_describe_dispatch(command, ctx = u32(trace_round_ctx(pos+1, tokens)))
+		return
+	case: return
+	}
+	vk.cmd_describe_dispatch(command, u32(cfg.head_count), u32(dim), u32(rows), bytes, u32(last))
 }
 
 // qwen4_trace_matrix gives the GPU zone of the next dispatch its shape and the
@@ -9052,6 +9164,7 @@ qwen4_vk_hybrid_dispatch_swiglu :: proc(
 	vk.cmd_bind_pipeline(command, pipeline)
 	qwen4_vk_hybrid_bind_set(command, pipeline, executor.swiglu_set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+	vk.cmd_describe_dispatch(command, cols = u32(count), bytes = u64(count)*12)
 	vk.cmd_dispatch(command, u32((count+63)/64))
 }
 
