@@ -32,19 +32,23 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 
 ```sh
 mise run trace -- run MODEL.gguf --prompt "Hello"          # capture, save and summarize
-mise run trace --report FILE.tracy summary --by layer      # or --by phase, --top N, --json
-mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for each zone
-mise run trace --report FILE.tracy summary --within bench.decode   # only the timed decode of bench, without load and warm-up
+mise run trace --report FILE.tracy summary --by shape      # or --by phase|layer, --top N, --json
+mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for each piece of a zone
+mise run trace --report FILE.tracy summary --within bench.decode   # only the timed decode of bench
+mise run trace --report FILE.tracy tokens                  # GPU time and plot sums for each token zone
+mise run trace --report FILE.tracy plots --name qwen4      # one row for each plot sample
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
 
-- `--within NAME` (`summary` and `zones`) uses only the time inside the CPU zones with that name. It clips a zone that crosses a border, and counts it once.
-- `busy_ms` is the time in which one or more dispatches run. `idle_ms` is the rest of `wall_ms`, which includes the time in a submission with no timed dispatch.
-- Dispatches can run at the same time, thus `sum_ms` can be larger than `busy_ms`. `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`. It is not the time that a kernel takes alone.
-- The idle gap table shows what the submitting thread did during each gap.
-- Tracing has a cost: timestamps and events make a run slower. Do not take benchmark numbers from a traced run.
-- Work that the engine cannot time (for example dispatches in a conditional block) is not in the kernel table. The summary counts the `untimed:` messages and the zones without times.
+- `--within NAME` uses only the time inside the CPU zones with that name, and counts a zone once.
+- `busy_ms`: one or more dispatches run. `uncovered_ms`: inside a command buffer, but in no timed dispatch. `idle_ms`: between command buffers.
+- `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`.
+- A GPU duration is not the isolated cost of a shader: it can include the end of earlier work.
+- `logical_GB/s` is the weight or copy bytes divided by the duration. It is not hardware traffic.
+- An idle gap is `waiting` (work was submitted and did not run), `not-submitted` or `partly`.
+- A summary that starts with `INCOMPLETE` does not hold the whole run. `Coverage` counts the buffers, zones, untimed dispatches and missing results.
+- Do not take benchmark numbers from a traced run: tracing makes a run slower.
 
 ## Adding a test model
 

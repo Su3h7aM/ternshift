@@ -399,7 +399,7 @@ ab_run_once() {
 	envs+=("MESA_SHADER_CACHE_DIR=$cache_home")
 	envs+=("XDG_CACHE_HOME=$cache_home")
 	if [ "$profile" = true ]; then
-		envs+=("TERNSHIFT_TRACE_BIN=${ARM_TRACY_BINS[$arm_i]}")
+		envs+=("TERNSHIFT_TRACE_BIN=${ARM_TRACY_BINS[$arm_i]}" TRACE_SUMMARY=0)
 		# bench has the zones bench.prefill and bench.decode, which leave out the load and the warm-up.
 		cmd=("$bin" bench "$model_path" --device vk --profile performance --threads "$AB_THREADS"
 			--file "$prompt_file" --pp "$nominal" --tg "$decode" --reps "$profile_reps")
@@ -440,18 +440,18 @@ ab_run_once() {
 	fi
 	local rates acceptance residency_json
 	rates=$(ab_parse_rate "$AB_OUT/runs/$stem.err")
-	local kernels_json=null
-	if [ "$profile" = true ] && [ -f "$AB_OUT/runs/$stem.tracy" ]; then
-		local phase tokens summary map
-		local -A maps=()
-		for phase in prefill decode; do
-			tokens=$((nominal * profile_reps)); [ "$phase" = decode ] && tokens=$((decode * profile_reps))
-			summary=$("$AB_ROOT/scripts/trace" --report "$AB_OUT/runs/$stem.tracy" summary --json --within "bench.$phase") &&
-				map=$(jq -c -L "$AB_LIB" --argjson tokens "$tokens" 'include "ab"; ab_kernel_map($tokens)' <<<"$summary") || break
-			maps[$phase]=$map
-		done
-		if [ ${#maps[@]} = 2 ]; then
-			kernels_json=$(jq -cn --argjson prefill "${maps[prefill]}" --argjson decode "${maps[decode]}" '{$prefill, $decode}')
+	local kernels_json=null trace_error=
+	if [ "$profile" = true ]; then
+		local summaries
+		if summaries=$("$AB_ROOT/scripts/trace" --report "$AB_OUT/runs/$stem.tracy" summary --json \
+			--within bench.prefill --within bench.decode) &&
+			trace_error=$(jq -rs -L "$AB_LIB" 'include "ab"; ab_trace_error' <<<"$summaries"); then
+			[ -n "$trace_error" ] || kernels_json=$(jq -cs -L "$AB_LIB" --argjson prefill "$((nominal * profile_reps))" \
+				--argjson decode "$((decode * profile_reps))" 'include "ab";
+				{prefill: (.[0] | ab_kernel_map($prefill)), decode: (.[1] | ab_kernel_map($decode))}' <<<"$summaries") ||
+				trace_error="cannot make the kernel table"
+		else
+			trace_error="cannot read the trace"
 		fi
 	fi
 	acceptance=$(ab_parse_acceptance "$AB_OUT/runs/$stem.err" "$mode")
@@ -474,6 +474,7 @@ ab_run_once() {
 		 residency_map: $residency_map, gpu: $gpu, kernels: $kernels,
 		 wall_s: ($wall | tonumber)}' >>"${8:-$AB_OUT/runs/records.jsonl}" || { AB_FAULT="cannot write $stem record"; return 1; }
 	if [ "$rc" != 0 ]; then AB_FAULT="$stem exited $rc (see runs/$stem.err)"; return 1; fi
+	if [ -n "$trace_error" ]; then AB_FAULT="$stem: $trace_error"; return 1; fi
 	if grep -qiE "$AB_FAULT_RE" "$AB_OUT/runs/$stem.err"; then
 		AB_FAULT="$stem: GPU fault in engine output"; return 1
 	fi

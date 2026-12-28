@@ -8,11 +8,14 @@ set -u
 usage() {
 	cat <<'USAGE'
 usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
-       mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer] [--json]]
-       mise run trace --report FILE.tracy zones [--name TEXT] [--from NS] [--to NS]
+       mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer|shape] [--json]]
+       mise run trace --report FILE.tracy zones|plots [--name TEXT] [--from NS] [--to NS]
+       mise run trace --report FILE.tracy tokens [--name ZONE]
 The first form builds build/ternshift-tracy when its sources changed, runs it under tracy-capture,
 saves the trace and prints the summary on stderr. It exits with the code of ternshift.
 TRACE_MEMORY_PERCENT (default 25) limits the memory of the capture, in percent of the RAM.
+TRACE_CONNECT_SECONDS (default 15) limits the wait for the engine to connect to the capture.
+TRACE_SUMMARY=0 prints no summary.
 TERNSHIFT_TRACE_BIN runs another Tracy build and builds nothing.
 USAGE
 }
@@ -31,7 +34,7 @@ while (($#)); do
 		if [ "$1" = --report ]; then file=${2:?--report needs a file}; shift 2; else file=${1#*=}; shift; fi
 		if [ "${1:-}" = -- ]; then shift; fi
 		command=summary
-		case "${1:-}" in summary | zones) command=$1; shift ;; esac
+		case "${1:-}" in summary | zones | plots | tokens) command=$1; shift ;; esac
 		"$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
 		exec "$root/build/tracy/bin/tracy-report" "$command" "$file" "$@"
 		;;
@@ -103,6 +106,14 @@ capture=$!
 TRACY_PORT=$port TRACY_NO_EXIT=1 "$binary" "$@" <&0 &
 engine=$!
 
+deadline=$((SECONDS + ${TRACE_CONNECT_SECONDS:-15}))
+while alive "$engine" && alive "$capture" && ! $interrupted && ! grep -q 'Timer resolution' "$log"; do
+	if ((SECONDS >= deadline)); then
+		tail -n 5 "$log" >&2
+		die "ternshift did not connect to the capture; both are stopped"
+	fi
+	sleep 0.1
+done
 while alive "$engine" && alive "$capture" && ! $interrupted; do sleep 0.1; done
 if $interrupted; then
 	kill -INT "$engine" 2>/dev/null
@@ -126,7 +137,14 @@ saved=$?
 
 if [ "$saved" = 0 ] && grep -q 'done!' "$log"; then
 	echo "trace: $out" >&2
-	"$root/build/tracy/bin/tracy-report" summary "$out" >&2 || { [ "$code" != 0 ] || code=1; }
+	if [ "${TRACE_SUMMARY:-1}" != 0 ]; then
+		summary=$("$root/build/tracy/bin/tracy-report" summary "$out") || { [ "$code" != 0 ] || code=1; }
+		printf '%s\n' "$summary" >&2
+		if [[ $summary == INCOMPLETE* ]] && [ "$code" = 0 ]; then
+			echo "trace: ternshift ended with 0 but the trace is incomplete" >&2
+			code=1
+		fi
+	fi
 else
 	echo "trace: no trace was saved; the output of tracy-capture:" >&2
 	tail -n 5 "$log" >&2

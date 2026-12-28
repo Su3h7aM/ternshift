@@ -8,6 +8,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Added
 
+- `mise run trace --report` has the commands `plots` and `tokens` and `--by shape`. The summary shows GPU coverage, idle gaps of each queue with their submit state, and marks an incomplete trace. The `zones` table has an `id` column and one row for each piece of a clipped zone; the JSON keys `submissions` and `longest_submission_ms` are now `buffers`, `batches`, `longest_buffer_ms` and `longest_batch_ms`.
 - `scripts/build --tracy` makes `build/ternshift-tracy`, a release build with the Tracy 0.15.1 profiler.
 - `bench` on a GPU prints the longest GPU submission since the model load, with its phase and layer.
 - A Tracy trace has a zone for each GPU submission, dispatch, copy and fill, and the CPU zones `gpu.submit` and `gpu.wait`.

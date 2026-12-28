@@ -9,6 +9,8 @@ import "core:testing"
 // The program that the test captures.
 FIXTURE :: `package main
 
+import "core:c/libc"
+import "core:os"
 import "core:thread"
 import "core:time"
 import "repo:tracy"
@@ -20,9 +22,20 @@ work :: proc() {
 	}
 }
 
+submit_location := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
+cut := tracy.Source_Location{"cut", "main", "main.odin", 1, 0}
+
 main :: proc() {
 	when tracy.ENABLED {
+		if len(os.args) > 1 {
+			// A run that stops early: an open zone and no end mark.
+			z := tracy.___tracy_emit_zone_begin(&cut, 1)
+			_ = z
+			time.sleep(500 * time.Millisecond)
+			libc._Exit(0)
+		}
 		{
+			tracy.zone("fix.step", 7)
 			tracy.zone("first")
 			tracy.zone_dynamic("runtime name")
 			tracy.message("hello")
@@ -32,11 +45,17 @@ main :: proc() {
 		work()
 		thread.destroy(t)
 
+		tracy.message("gpu.batch lane=compute batch=1 buffers=2 first=0")
+		tracy.message("gpu.batch lane=transfer batch=1 buffers=1 first=0")
+		tracy.message("gpu.clock lane=compute mode=calibrated deviation_ns=40")
+		tracy.message("gpu.buffer lane=compute seq=0 batch=1 parent=1 zones=2 untimed=0 missing=0")
+		tracy.message("gpu.buffer lane=compute seq=1 batch=1 parent=1 zones=1 untimed=1 missing=1")
+		tracy.message("gpu.buffer lane=transfer seq=0 batch=1 parent=1 zones=1 untimed=0 missing=0")
 		// Two dispatches of one submission that overlap on the GPU.
 		@(static) submit := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
-		@(static) a := tracy.Source_Location{"a", "prefill", "gpu", 4, 0}
+		@(static) a := tracy.Source_Location{"a", "prefill", "gpu groups=4x1x1 rows=2 cols=3 batch=1 bytes=10000", 4, 0}
 		@(static) b := tracy.Source_Location{"b", "prefill", "gpu", 0, 0}
-		name :: "queue"
+		name :: "compute"
 		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 1000, period = 1, ctx = 0, type = 2})
 		tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
 		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
@@ -48,9 +67,27 @@ main :: proc() {
 		for time, id in ([]i64{2000, 9000, 2000, 7000, 5000, 9000}) {
 			tracy.___tracy_emit_gpu_time_serial({gpu_time = time, query_id = u16(id), ctx = 0})
 		}
+		// A second buffer of the batch, with time that no dispatch covers, and after a
+		// later submit a third one 1 s after the start.
+		buffer :: proc(child: ^tracy.Source_Location, first: u16, times: [4]i64) {
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit_location)), query_id = first, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(child)), query_id = first + 1, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = first + 2, ctx = 0})
+			tracy.___tracy_emit_gpu_zone_end_serial({query_id = first + 3, ctx = 0})
+			for time, i in times {
+				tracy.___tracy_emit_gpu_time_serial({gpu_time = time, query_id = first + u16(i), ctx = 0})
+			}
+		}
+		buffer(&b, 10, {20000, 21000, 25000, 30000})
+		time.sleep(20 * time.Millisecond)
+		tracy.message("gpu.batch lane=compute batch=2 buffers=1 first=2")
+		tracy.message("gpu.buffer lane=compute seq=2 batch=2 parent=1 zones=1 untimed=0 missing=0")
+		buffer(&b, 20, {1_000_000_000, 1_000_000_000, 1_000_004_000, 1_000_004_000})
 		// A second queue with one dispatch of 10 s, so that it crosses both windows.
 		@(static) long := tracy.Source_Location{"long", "decode", "gpu", 0, 0}
 		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 1, type = 2})
+		other :: "transfer"
+		tracy.___tracy_emit_gpu_context_name_serial({ctx = 1, name = other, len = len(other)})
 		for location, i in ([]^tracy.Source_Location{&submit, &long}) {
 			tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(location)), query_id = u16(2 * i), ctx = 1})
 		}
@@ -66,6 +103,8 @@ main :: proc() {
 			for _ in 0 ..< 2 {
 				time.sleep(time.Millisecond)
 				tracy.zone("test.window")
+				tracy.plot("missed", 1)
+				tracy.plot("missed", 2)
 				time.sleep(time.Millisecond)
 			}
 		}
@@ -74,6 +113,35 @@ main :: proc() {
 	}
 }
 `
+
+record :: proc(t: ^testing.T, capture, program, trace: string, argument: ..string) -> bool {
+	// A free port, so that parallel runs do not meet.
+	socket, listen_err := net.listen_tcp({net.IP4_Loopback, 0})
+	if !testing.expect(t, listen_err == nil) {
+		return false
+	}
+	endpoint, _ := net.bound_endpoint(socket)
+	net.close(socket)
+	port := fmt.tprint(endpoint.port)
+
+	// The capture starts first. timeout stops it if the program never connects.
+	// A kill of timeout would leave the capture to run, so always wait for it.
+	recorder, start_err := os.process_start({command = {"timeout", "-k", "5", "60", capture, "-o", trace, "-p", port}})
+	if !testing.expect(t, start_err == nil) {
+		return false
+	}
+	env, _ := os.environ(context.temp_allocator)
+	with_port := make([dynamic]string, context.temp_allocator)
+	append(&with_port, ..env)
+	append(&with_port, fmt.tprintf("TRACY_PORT=%s", port), "TRACY_NO_EXIT=1")
+	command := make([dynamic]string, context.temp_allocator)
+	append(&command, "timeout", "30", program)
+	append(&command, ..argument)
+	ran, stdout, stderr, err := os.process_exec({command = command[:], env = with_port[:]}, context.temp_allocator)
+	testing.expectf(t, err == nil && ran.success, "%v: %v %s %s", command, err, stdout, stderr)
+	state, wait_err := os.process_wait(recorder)
+	return testing.expect(t, err == nil && ran.success && wait_err == nil && state.success)
+}
 
 // It needs the output of scripts/tracy-lib and passes without it. It also tests
 // the trace reader of scripts/lib/tracy-report.
@@ -109,28 +177,8 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		return
 	}
 
-	// A free port, so that parallel runs do not meet.
-	socket, listen_err := net.listen_tcp({net.IP4_Loopback, 0})
-	if !testing.expect(t, listen_err == nil) {
-		return
-	}
-	endpoint, _ := net.bound_endpoint(socket)
-	net.close(socket)
-	port := fmt.tprint(endpoint.port)
-
-	// The capture starts first. timeout stops it if the program never connects.
-	// A kill of timeout would leave the capture to run, so always wait for it.
-	recorder, start_err := os.process_start({command = {"timeout", "-k", "5", "60", capture, "-o", trace, "-p", port}})
-	if !testing.expect(t, start_err == nil) {
-		return
-	}
-	env, _ := os.environ(context.temp_allocator)
-	with_port := make([dynamic]string, context.temp_allocator)
-	append(&with_port, ..env)
-	append(&with_port, fmt.tprintf("TRACY_PORT=%s", port), "TRACY_NO_EXIT=1")
-	_, ran := run(t, {"timeout", "30", program}, with_port[:])
-	state, wait_err := os.process_wait(recorder)
-	if !testing.expect(t, ran && wait_err == nil && state.success) {
+	cut := fmt.tprintf("%s/cut.tracy", dir)
+	if !record(t, capture, program, trace) || !record(t, capture, program, cut, "cut") {
 		return
 	}
 
@@ -141,18 +189,47 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	events, _ := run(t, {export, "-u", trace})
 	testing.expect_value(t, strings.count(events, "\nwork,"), 10)
 	rows, _ := run(t, {report, "zones", trace})
-	for want in ([]string{"gpu\tqueue\t1\tsubmit\ta\tprefill\tgpu\t4\t3\t", "gpu\tqueue\t1\tsubmit\tb\tprefill\tgpu\t0\t\t", "\t5000\t5000\t"}) {
+	// The value of fix.step is a position, thus it has no layer.
+	for want in ([]string{"gpu\tcompute\t1\tsubmit\ta\tprefill\tgpu groups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t4\t3\t", "gpu\tcompute\t1\tsubmit\tb\tprefill\tgpu\t0\t\t", "\t5000\t5000\t"}) {
 		testing.expectf(t, strings.contains(rows, want), "no %q in:\n%s", want, rows)
 	}
+	text := rows
+	for line in strings.split_lines_iterator(&text) {
+		field := strings.split(line, "\t", context.temp_allocator)
+		if len(field) == 14 && field[4] == "fix.step" {
+			testing.expect_value(t, field[8], "")
+		}
+	}
 	summary, _ := run(t, {report, "summary", trace, "--json"})
-	// The 2000 ns of overlap go in equal parts to a and b: 4000 + 3000 = busy.
+	// The 2000 ns of overlap go in equal parts to a and b. The second buffer has
+	// 6000 ns with no dispatch. The last gap starts before its submit.
 	for want in ([]string {
-		`"busy_ms":0.007000,"idle_ms":0.000000,"submissions":1`,
+		`"incomplete":[]`,
+		`"coverage":{"buffers":4,"zones":5,"untimed":1,"missing":1,`,
+		`"unknown":[],"lost":[]`,
+		`"name":"compute","wall_ms":1000.002000,"busy_ms":0.015000,"uncovered_ms":0.006000,"idle_ms":999.981000,"buffers":3,"batches":2,"longest_buffer_ms":0.010000,"longest_batch_ms":0.028000,`,
+		`"clock":"calibrated 40ns"`,
 		`"name":"a","count":1,"sum_ms":0.005000,"attr_ms":0.004000`,
-		`"name":"b","count":1,"sum_ms":0.004000,"attr_ms":0.003000`,
+		`"ms":999.970000,"state":"partly"`,
+		`"ms":0.011000,"state":"waiting"`,
 		`{"text":"untimed: copy","count":1}`,
 	}) {
 		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
+	}
+	shapes, _ := run(t, {report, "summary", trace, "--by", "shape"})
+	testing.expectf(t, strings.contains(shapes, "\ta\tgroups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t2.000\n"), "shapes:\n%s", shapes)
+	testing.expect(t, strings.count(shapes, "\n") <= 60)
+	tokens, _ := run(t, {report, "tokens", trace, "--name", "test.window"})
+	testing.expectf(t, strings.contains(tokens, "\tsum(missed)") && strings.count(tokens, "\t3\t0\n") == 2, "tokens:\n%s", tokens)
+	plots, _ := run(t, {report, "plots", trace, "--name", "missed"})
+	testing.expect_value(t, strings.count(plots, "missed\t"), 4)
+	short, _ := run(t, {report, "summary", cut})
+	testing.expectf(t, strings.has_prefix(short, "INCOMPLETE: no trace.end") && strings.contains(short, "1 open zones"), "cut run:\n%s", short)
+	// The outer zone gives one row for each window, with one id.
+	pieces, _ := run(t, {report, "zones", trace, "--name", "test.outer", "--within", "test.window"})
+	lines := strings.split_lines(strings.trim_space(pieces), context.temp_allocator)
+	if testing.expect_value(t, len(lines), 3) {
+		testing.expect_value(t, lines[1][strings.last_index_byte(lines[1], '\t'):], lines[2][strings.last_index_byte(lines[2], '\t'):])
 	}
 	// The long dispatch and the outer zone are clipped to the two windows.
 	within, _ := run(t, {report, "summary", trace, "--json", "--within", "test.window"})
@@ -163,7 +240,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		for want in ([]string {
 			fmt.tprintf(`"name":"long","count":1,"sum_ms":%s`, ms),
 			fmt.tprintf(`"name":"test.outer","count":1,"total_ms":%s`, ms),
-			fmt.tprintf(`"wall_ms":%s,"busy_ms":%s,"idle_ms":0.000000,"submissions":1`, ms, ms),
+			fmt.tprintf(`"wall_ms":%s,"busy_ms":%s,"uncovered_ms":0.000000,"idle_ms":0.000000,"buffers":1`, ms, ms),
 		}) {
 			testing.expectf(t, strings.contains(within, want), "no %q in:\n%s", want, within)
 		}

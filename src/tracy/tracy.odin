@@ -3,6 +3,7 @@
 package tracy
 
 import "base:runtime"
+@(require) import "core:fmt"
 @(require) import "core:c/libc"
 @(require) import "core:sync"
 @(require) import "core:time"
@@ -242,9 +243,22 @@ connection_id :: #force_inline proc "contextless" () -> u64 {
 	}
 }
 
-// Like os.exit, but the client can send its last events first.
+// Marks the end of a run that ended normally. The trace reader calls a trace
+// without this mark incomplete.
+@(disabled = !ENABLED)
+end :: proc "contextless" (code: int) {
+	when ENABLED {
+		context = runtime.default_context()
+		text: [32]u8
+		message(fmt.bprintf(text[:], "trace.end code=%d", code))
+	}
+}
+
+// Like os.exit, but the client can send its last events first. No thread can
+// have an open zone: the capture waits for its end, and the process for the capture.
 exit :: proc "contextless" (code: int) -> ! {
 	when ENABLED {
+		end(code)
 		libc.exit(i32(code))
 	} else {
 		runtime.exit(code)

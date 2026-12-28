@@ -1,5 +1,6 @@
-// Reads a .tracy file: "zones" prints one TSV row for each zone, "summary" prints
-// the totals. All times are on the one clock of the trace.
+// Reads a .tracy file: "zones", "plots" and "tokens" print TSV rows, "summary"
+// prints the totals. All times are on the one clock of the trace. The engine
+// sends the gpu.* and trace.end messages that this file reads.
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
@@ -22,15 +23,24 @@ using tracy::ZoneEvent;
 
 const char* const usage =
     "usage: tracy-report zones FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
-    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer] [--json] [--within NAME]\n";
+    "       tracy-report plots FILE [--name TEXT] [--from NS] [--to NS] [--within NAME]\n"
+    "       tracy-report tokens FILE [--name ZONE] [--within NAME]    (ZONE: qwen4.vk_token)\n"
+    "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
 
 struct Options
 {
-    std::string name, by = "kernel", within;
+    std::string name, by = "kernel";
+    std::vector<std::string> within;
     int64_t from = INT64_MIN, to = INT64_MAX;
     size_t top = 0; // 0: not given
     bool json = false;
 };
+
+// The half-open range [s, e) is in --from and --to. A point counts at s.
+bool InRange( const Options& o, int64_t s, int64_t e )
+{
+    return s < o.to && ( e > o.from || ( s == e && s >= o.from ) );
+}
 
 // A loaded trace can hold the events in the vector itself or pointers to them.
 template<class T, class F>
@@ -82,6 +92,47 @@ int64_t Total( const Intervals& v )
     return total;
 }
 
+// The time of [s, e) that the sorted, disjoint intervals cover.
+int64_t Covered( const Intervals& v, int64_t s, int64_t e )
+{
+    int64_t total = 0;
+    auto it = std::partition_point( v.begin(), v.end(), [s]( auto& w ) { return w.second <= s; } );
+    for( ; it != v.end() && it->first < e; ++it ) total += std::min( e, it->second ) - std::max( s, it->first );
+    return total;
+}
+
+// Nearest rank of a sorted vector.
+int64_t Rank( const std::vector<int64_t>& v, int p )
+{
+    if( v.empty() ) return 0;
+    const size_t rank = ( v.size() * p + 99 ) / 100;
+    return v[rank ? rank - 1 : 0];
+}
+
+// The value of " key=value" in a message of the engine.
+std::string Field( const std::string& text, const std::string& key )
+{
+    const auto at = text.find( " " + key + "=" );
+    if( at == std::string::npos ) return "";
+    const auto from = at + key.size() + 2;
+    return text.substr( from, text.find( ' ', from ) - from );
+}
+
+bool EndsWith( const std::string& name, const std::string& end )
+{
+    return name.size() >= end.size() && name.compare( name.size() - end.size(), end.size(), end ) == 0;
+}
+
+// The value of such a zone is a position, not a layer.
+bool ValueIsPosition( const std::string& name )
+{
+    for( const char* word : { "step", "token", "chunk" } )
+    {
+        if( EndsWith( name, std::string( "." ) + word ) || EndsWith( name, std::string( "_" ) + word ) ) return true;
+    }
+    return false;
+}
+
 // The parts of [s, e) that are inside the sorted, disjoint windows. No window: all of it.
 Intervals Clip( const Intervals& windows, int64_t s, int64_t e )
 {
@@ -104,7 +155,11 @@ struct Zone
     size_t context;                       // GPU: index of the context
     uint64_t tid;                         // CPU thread, or the thread that submits
     bool leaf;
-    Intervals pieces; // the timed parts inside the windows
+    Intervals pieces;   // the timed parts inside the windows
+    Intervals children; // merged times of the direct children
+    size_t id = 0;      // stable for one trace file
+    size_t kids = 0;
+    int64_t rawStart = -1, rawEnd = -1, emitted = 0;
 };
 
 struct Reader
@@ -113,7 +168,21 @@ struct Reader
     std::vector<std::string> contexts;
     Intervals windows;
 
-    int64_t Inside( int64_t s, int64_t e ) const { return Total( Clip( windows, s, e ) ); }
+    size_t nextId = 0, openZones = 0;
+
+    // Sets the clipped time of a zone. False: it is outside the windows.
+    bool Place( Zone& z, int64_t s, int64_t e ) const
+    {
+        z.rawStart = s;
+        z.rawEnd = e;
+        z.pieces = Clip( windows, s, e );
+        if( z.pieces.empty() ) return false;
+        z.start = z.pieces.front().first;
+        z.duration = z.self = Total( z.pieces );
+        z.children = Merge( std::move( z.children ) );
+        for( auto& [from, to] : z.pieces ) z.self -= Covered( z.children, from, to );
+        return true;
+    }
 
     template<class F>
     void Cpu( const tracy::Vector<tracy::short_ptr<ZoneEvent>>& v, const std::string& thread, uint64_t tid, int depth, const std::string& parent, F& f )
@@ -121,26 +190,22 @@ struct Reader
         Each( v, [&]( const ZoneEvent& ev ) {
             auto& loc = worker.GetSourceLocation( ev.SrcLoc() );
             Zone z { false, &thread, depth, &parent, Clean( worker.GetZoneName( ev ) ), Clean( worker.GetString( loc.function ) ),
-                Clean( worker.GetString( loc.file ) ), "", loc.line, -1, ev.Start(), 0, 0, 0, tid, true };
-            const auto end = ev.IsEndValid() ? ev.End() : worker.GetLastTime();
-            z.pieces = Clip( windows, z.start, end );
-            if( z.pieces.empty() ) return;
-            z.start = z.pieces.front().first;
-            z.duration = Total( z.pieces );
+                Clean( worker.GetString( loc.file ) ), "", loc.line, -1, -1, -1, -1, 0, tid, true };
+            z.id = nextId++;
+            if( !ev.IsEndValid() ) openZones++;
             if( worker.HasZoneExtra( ev ) && worker.GetZoneExtra( ev ).text.Active() )
             {
                 z.text = Clean( worker.GetString( worker.GetZoneExtra( ev ).text ) );
                 // Tracy stores the zone value 6 as the text "6 [0x6]".
                 const auto digits = z.text.find_first_not_of( "0123456789" );
-                if( digits > 0 && digits < 10 && z.text.compare( digits, 4, " [0x" ) == 0 ) z.layer = std::stoll( z.text );
+                if( digits > 0 && digits < 10 && z.text.compare( digits, 4, " [0x" ) == 0 && !ValueIsPosition( z.name ) ) z.layer = std::stoll( z.text );
             }
-            z.self = z.duration;
             if( ev.HasChildren() )
             {
                 z.leaf = false;
-                Each( worker.GetZoneChildren( ev.Child() ), [&]( const ZoneEvent& c ) { z.self -= Inside( c.Start(), c.IsEndValid() ? c.End() : worker.GetLastTime() ); } );
+                Each( worker.GetZoneChildren( ev.Child() ), [&]( const ZoneEvent& c ) { z.children.emplace_back( c.Start(), c.IsEndValid() ? c.End() : worker.GetLastTime() ); } );
             }
-            f( z );
+            if( Place( z, ev.Start(), ev.IsEndValid() ? ev.End() : worker.GetLastTime() ) ) f( z );
             if( ev.HasChildren() ) Cpu( worker.GetZoneChildren( ev.Child() ), thread, tid, depth + 1, z.name, f );
         } );
     }
@@ -153,24 +218,16 @@ struct Reader
             Zone z { true, &contexts[ctx], depth, &parent, Clean( worker.GetZoneName( ev ) ), Clean( worker.GetString( loc.function ) ),
                 Clean( worker.GetString( loc.file ) ), "", loc.line, int64_t( loc.line ) - 1, -1, -1, -1, ctx,
                 ctxThread ? ctxThread : worker.DecompressThread( ev.Thread() ), ev.Child() < 0 };
+            z.id = nextId++;
+            z.emitted = ev.CpuStart();
             const bool timed = ev.GpuStart() >= 0 && ev.GpuEnd() >= ev.GpuStart();
-            if( timed )
-            {
-                z.pieces = Clip( windows, ev.GpuStart(), ev.GpuEnd() );
-                if( z.pieces.empty() ) return;
-                z.start = z.pieces.front().first;
-                z.duration = z.self = Total( z.pieces );
-            }
-            if( timed && !z.leaf )
-            {
-                Intervals children;
-                Each( worker.GetGpuChildren( ev.Child() ), [&]( const GpuEvent& c ) {
-                    const auto s = std::max( c.GpuStart(), ev.GpuStart() ), e = std::min( c.GpuEnd(), ev.GpuEnd() );
-                    if( c.GpuStart() >= 0 && e > s ) children.emplace_back( s, e );
-                } );
-                for( auto& [s, e] : Merge( std::move( children ) ) ) z.self -= Inside( s, e );
-            }
-            f( z );
+            if( !timed ) openZones++;
+            if( !z.leaf ) Each( worker.GetGpuChildren( ev.Child() ), [&]( const GpuEvent& c ) {
+                z.kids++;
+                const auto s = std::max( c.GpuStart(), ev.GpuStart() ), e = std::min( c.GpuEnd(), ev.GpuEnd() );
+                if( c.GpuStart() >= 0 && e > s ) z.children.emplace_back( s, e );
+            } );
+            if( !timed || Place( z, ev.GpuStart(), ev.GpuEnd() ) ) f( z );
             if( !z.leaf ) Gpu( worker.GetGpuChildren( ev.Child() ), ctx, ctxThread, depth + 1, z.name, f );
         } );
     }
@@ -180,6 +237,7 @@ struct Reader
     void Walk( F&& f )
     {
         const std::string none;
+        nextId = openZones = 0;
         auto& gpu = worker.GetGpuData();
         contexts.clear();
         for( size_t i = 0; i < gpu.size(); i++ )
@@ -197,6 +255,18 @@ struct Reader
         }
     }
 
+    // Reads only the names and the ends of the CPU zones.
+    void Scan( const tracy::Vector<tracy::short_ptr<ZoneEvent>>& v, int depth, const std::string& name, const std::string& end, Intervals& all, std::set<std::string>& suffix, std::set<std::string>& outer )
+    {
+        Each( v, [&]( const ZoneEvent& ev ) {
+            const std::string zone = Clean( worker.GetZoneName( ev ) );
+            if( zone == name ) all.emplace_back( ev.Start(), ev.IsEndValid() ? ev.End() : worker.GetLastTime() );
+            if( EndsWith( zone, end ) ) suffix.insert( zone );
+            if( depth <= 1 ) outer.insert( zone );
+            if( ev.HasChildren() ) Scan( worker.GetZoneChildren( ev.Child() ), depth + 1, name, end, all, suffix, outer );
+        } );
+    }
+
     // Makes the windows from all CPU zones with this name. False: there is none.
     bool Within( const std::string& name )
     {
@@ -204,12 +274,7 @@ struct Reader
         std::set<std::string> suffix, outer;
         const auto dot = name.rfind( '.' );
         const std::string end = dot == std::string::npos ? "." + name : name.substr( dot );
-        Walk( [&]( const Zone& z ) {
-            if( z.gpu ) return;
-            if( z.name == name ) all.emplace_back( z.start, z.start + z.duration );
-            if( z.name.size() >= end.size() && z.name.compare( z.name.size() - end.size(), end.size(), end ) == 0 ) suffix.insert( z.name );
-            if( z.depth <= 1 ) outer.insert( z.name );
-        } );
+        for( auto& td : worker.GetThreadData() ) Scan( td->timeline, 0, name, end, all, suffix, outer );
         windows = Merge( std::move( all ) );
         if( Total( windows ) > 0 ) return true;
         std::vector<std::string> names( suffix.begin(), suffix.end() );
@@ -241,24 +306,159 @@ struct Reader
     }
 };
 
+// The messages of the engine.
+struct Record
+{
+    bool parent;
+    std::string batch;
+    int64_t zones, untimed, missing, time;
+};
+
+struct Batch
+{
+    int64_t time;
+    uint64_t tid;
+};
+
+struct Records
+{
+    std::map<std::string, std::vector<Record>> buffers;       // lane
+    std::map<std::string, std::map<std::string, Batch>> batches; // lane, batch id
+    std::map<std::string, std::string> clocks;
+    std::set<std::string> lost;
+    std::vector<std::pair<int64_t, std::string>> untimed;
+    bool ended = false;
+};
+
+Records ReadRecords( tracy::Worker& worker )
+{
+    Records r;
+    for( auto& m : worker.GetMessages() )
+    {
+        const std::string text = Clean( worker.GetString( m->ref ) );
+        const auto kind = text.substr( 0, text.find( ' ' ) );
+        const auto lane = Field( text, "lane" );
+        auto number = [&]( const char* key ) { return int64_t( atoll( Field( text, key ).c_str() ) ); };
+        if( kind == "gpu.buffer" ) r.buffers[lane].push_back( { number( "parent" ) == 1, Field( text, "batch" ), number( "zones" ), number( "untimed" ), number( "missing" ), m->time } );
+        else if( kind == "gpu.batch" ) r.batches[lane][Field( text, "batch" )] = { m->time, worker.DecompressThread( m->thread ) };
+        else if( kind == "gpu.clock" ) r.clocks[lane] = Field( text, "mode" ) + " " + Field( text, "deviation_ns" ) + "ns";
+        else if( kind == "gpu.lost" ) r.lost.insert( text.substr( 9 ) );
+        else if( kind == "untimed:" ) r.untimed.emplace_back( m->time, text );
+        else if( kind == "trace.end" ) r.ended = true;
+    }
+    return r;
+}
+
+// Why the trace does not hold the whole run. openZones comes from the last Walk.
+std::vector<std::string> Incomplete( const Records& records, size_t openZones )
+{
+    std::vector<std::string> why;
+    if( !records.ended ) why.push_back( "no trace.end (the run or the capture stopped early, or an older build made the trace)" );
+    if( openZones ) why.push_back( std::to_string( openZones ) + " open zones" );
+    return why;
+}
+
+void Warn( tracy::Worker& worker, size_t openZones )
+{
+    for( auto& why : Incomplete( ReadRecords( worker ), openZones ) ) fprintf( stderr, "INCOMPLETE: %s\n", why.c_str() );
+}
+
 void Zones( Reader& r, const Options& o )
 {
-    puts( "kind\tthread\tdepth\tparent\tname\tfunction\tfile\tline\tlayer\tstart_ns\tduration_ns\tself_ns\ttext" );
+    puts( "kind\tthread\tdepth\tparent\tname\tfunction\tfile\tline\tlayer\tstart_ns\tduration_ns\tself_ns\ttext\tid" );
     r.Walk( [&]( const Zone& z ) {
         if( !o.name.empty() && z.name.find( o.name ) == std::string::npos ) return;
-        if( ( o.from != INT64_MIN && ( z.start < 0 || z.start + z.duration < o.from ) ) || z.start > o.to ) return;
         const auto layer = z.layer < 0 ? std::string() : std::to_string( z.layer );
-        printf( "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%u\t%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%s\n", z.gpu ? "gpu" : "cpu",
-            z.thread->c_str(), z.depth, z.parent->c_str(), z.name.c_str(), z.function.c_str(), z.file.c_str(), z.line, layer.c_str(),
-            z.start, z.duration, z.self, z.text.c_str() );
+        auto row = [&]( int64_t start, int64_t duration, int64_t self ) {
+            printf( "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%u\t%s\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%s\t%zu\n", z.gpu ? "gpu" : "cpu",
+                z.thread->c_str(), z.depth, z.parent->c_str(), z.name.c_str(), z.function.c_str(), z.file.c_str(), z.line, layer.c_str(),
+                start, duration, self, z.text.c_str(), z.id );
+        };
+        if( z.pieces.empty() )
+        {
+            if( o.from == INT64_MIN && o.to == INT64_MAX ) row( -1, -1, -1 );
+            return;
+        }
+        for( auto& [s, e] : z.pieces )
+        {
+            if( InRange( o, s, e ) ) row( s, e - s, e - s - Covered( z.children, s, e ) );
+        }
     } );
+    Warn( r.worker, r.openZones );
+}
+
+// Calls f(name, time, value) for each plot sample that the engine sent.
+template<class F>
+void Plots( tracy::Worker& worker, F&& f )
+{
+    for( auto& plot : worker.GetPlots() )
+    {
+        if( plot->type != tracy::PlotType::User ) continue;
+        const std::string name = Clean( worker.GetString( plot->name ) );
+        for( auto& item : plot->data ) f( name, item.time.Val(), item.val );
+    }
+}
+
+void PrintPlots( Reader& r, const Options& o )
+{
+    puts( "name\ttime_ns\tvalue" );
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( !o.name.empty() && name.find( o.name ) == std::string::npos ) return;
+        if( !InRange( o, time, time ) || Clip( r.windows, time, time ).empty() ) return;
+        printf( "%s\t%" PRId64 "\t%.17g\n", name.c_str(), time, value );
+    } );
+    r.Walk( []( const Zone& ) {} );
+    Warn( r.worker, r.openZones );
+}
+
+// One row for each zone with the name, with the GPU time and the plot sums in it.
+void Tokens( Reader& r, const Options& o )
+{
+    const std::string name = o.name.empty() ? "qwen4.vk_token" : o.name;
+    Intervals busy, occupied;
+    std::vector<Zone> tokens;
+    r.Walk( [&]( const Zone& z ) {
+        if( z.gpu )
+        {
+            if( z.pieces.empty() ) return;
+            occupied.emplace_back( z.rawStart, z.rawEnd );
+            if( z.depth > 0 ) busy.emplace_back( z.rawStart, z.rawEnd );
+        }
+        else if( z.name == name && InRange( o, z.rawStart, z.rawEnd ) ) tokens.push_back( z );
+    } );
+    busy = Merge( std::move( busy ) );
+    occupied = Merge( std::move( occupied ) );
+    std::stable_sort( tokens.begin(), tokens.end(), []( const Zone& a, const Zone& b ) { return a.start < b.start; } );
+    std::map<std::string, std::vector<double>> sums;
+    Plots( r.worker, [&]( const std::string& plot, int64_t time, double value ) {
+        auto& column = sums.try_emplace( plot, tokens.size() ).first->second;
+        // Tokens of one name can overlap on different threads.
+        for( size_t i = 0; i < tokens.size(); i++ ) if( time >= tokens[i].rawStart && time < tokens[i].rawEnd ) column[i] += value;
+    } );
+    printf( "index\tstart_ns\tduration_ns\tgpu_busy_ns\tgpu_uncovered_ns\tgpu_idle_ns" );
+    for( auto& [plot, _] : sums ) printf( "\tsum(%s)", plot.c_str() );
+    putchar( '\n' );
+    for( size_t i = 0; i < tokens.size(); i++ )
+    {
+        int64_t run = 0, all = 0;
+        for( auto& [s, e] : tokens[i].pieces )
+        {
+            run += Covered( busy, s, e );
+            all += Covered( occupied, s, e );
+        }
+        printf( "%zu\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%" PRId64, i, tokens[i].start, tokens[i].duration, run, all - run, tokens[i].duration - all );
+        for( auto& [_, column] : sums ) printf( "\t%.17g", column[i] );
+        putchar( '\n' );
+    }
+    if( tokens.empty() ) fprintf( stderr, "tracy-report: no CPU zone %s\n", name.c_str() );
+    Warn( r.worker, r.openZones );
 }
 
 struct Stat
 {
     std::string name, group;
     std::vector<int64_t> durations;
-    double total = 0, self = 0, attr = 0;
+    double total = 0, self = 0, attr = 0, bytes = 0, raw = 0;
     std::set<uint64_t> threads;
 
     void Add( int64_t duration )
@@ -266,38 +466,48 @@ struct Stat
         durations.push_back( duration );
         total += duration;
     }
-    double Percentile( int p ) const
-    {
-        const size_t rank = ( durations.size() * p + 99 ) / 100;
-        return durations[rank ? rank - 1 : 0];
-    }
+    double Percentile( int p ) const { return Rank( durations, p ); }
 };
 
 struct Leaf
 {
     int64_t start, end;
-    uint64_t tid;
     Stat* stat;
+};
+
+// A depth-0 GPU zone: one submitted command buffer.
+struct Parent
+{
+    int64_t start, end, emitted, duration; // start and end are not clipped
+    uint64_t tid;
+    size_t kids;
+    const Record* record = nullptr;
+    const Batch* batch = nullptr;
 };
 
 struct Context
 {
     std::vector<Leaf> leaves;
-    Intervals submissions;
-    int64_t first = INT64_MAX, last = INT64_MIN, busy = 0, longest = 0;
+    std::vector<Parent> parents;
+    Intervals occupied; // buffers and dispatches inside the windows
+    int64_t first = INT64_MAX, last = INT64_MIN, busy = 0, occupiedTime = 0;
+    int64_t longestBuffer = 0, longestBatch = 0;
+    size_t buffers = 0, batches = 0;
+    std::vector<int64_t> delays, outstanding;
 };
 
 struct Gap
 {
-    int64_t start, duration;
+    int64_t start, duration, queued; // queued: -1 unknown
     size_t context;
     uint64_t tid;
     std::vector<std::pair<std::string, int64_t>> cpu;
+    const char* State() const { return queued < 0 ? "unknown" : queued == 0 ? "not-submitted" : queued == duration ? "waiting" : "partly"; }
 };
 
 // Gives each moment in equal parts to the leaf zones that run at that moment, so
-// the attributed times add up to the busy time. Records the idle gaps.
-void Sweep( Context& c, size_t index, const Intervals& windows, std::vector<Gap>& gaps )
+// the attributed times add up to the busy time.
+void Sweep( Context& c )
 {
     struct Edge { int64_t time; int delta; size_t leaf; };
     std::vector<Edge> edges;
@@ -311,10 +521,8 @@ void Sweep( Context& c, size_t index, const Intervals& windows, std::vector<Gap>
         return a.time != b.time ? a.time < b.time : a.delta > b.delta;
     } );
     std::vector<double> begin( c.leaves.size() );
-    std::vector<bool> open( c.leaves.size() );
     double share = 0;
-    // With windows, the time before the first zone and after the last one is idle too.
-    int64_t now = 0, idleFrom = windows.empty() ? -1 : windows.front().first;
+    int64_t now = 0;
     int active = 0;
     for( auto& e : edges )
     {
@@ -329,36 +537,91 @@ void Sweep( Context& c, size_t index, const Intervals& windows, std::vector<Gap>
         if( leaf.start == leaf.end ) continue;
         if( e.delta > 0 )
         {
-            if( active == 0 && idleFrom >= 0 && e.time > idleFrom ) gaps.push_back( { idleFrom, e.time - idleFrom, index, leaf.tid, {} } );
             begin[e.leaf] = share;
             active++;
         }
         else
         {
             leaf.stat->attr += share - begin[e.leaf];
-            if( --active == 0 ) idleFrom = e.time;
+            active--;
         }
     }
-    if( !windows.empty() && !edges.empty() && windows.back().second > idleFrom )
+}
+
+// The times with no buffer on the lane, and for each if work was submitted.
+void Gaps( const Context& c, size_t index, const Intervals& windows, std::vector<Gap>& gaps )
+{
+    if( c.occupied.empty() ) return;
+    // next[i]: the buffer with the first submit among those from i on, by start.
+    std::vector<const Parent*> sorted, next;
+    for( auto& p : c.parents ) sorted.push_back( &p );
+    std::sort( sorted.begin(), sorted.end(), []( auto* a, auto* b ) { return a->start < b->start; } );
+    next.resize( sorted.size() + 1 );
+    for( size_t i = sorted.size(); i-- > 0; )
     {
-        gaps.push_back( { idleFrom, windows.back().second - idleFrom, index, c.leaves[edges.back().leaf].tid, {} } );
+        next[i] = next[i + 1];
+        if( sorted[i]->batch && ( !next[i] || sorted[i]->batch->time < next[i]->batch->time ) ) next[i] = sorted[i];
+    }
+    auto add = [&]( int64_t s, int64_t e ) {
+        if( e <= s ) return;
+        const auto at = std::lower_bound( sorted.begin(), sorted.end(), e, []( auto* p, int64_t t ) { return p->start < t; } ) - sorted.begin();
+        const Parent* p = next[at];
+        const int64_t queued = p ? std::max<int64_t>( 0, e - std::max( s, p->batch->time ) ) : -1;
+        const uint64_t tid = p ? p->batch->tid : sorted.empty() ? 0 : sorted[std::min<size_t>( at, sorted.size() - 1 )]->tid;
+        gaps.push_back( { s, e - s, queued, index, tid, {} } );
+    };
+    const Intervals whole = windows.empty() ? Intervals { { c.first, c.last } } : windows;
+    auto it = c.occupied.begin();
+    for( auto& [from, to] : whole )
+    {
+        int64_t now = from;
+        for( ; it != c.occupied.end() && it->first < to; ++it )
+        {
+            add( now, it->first );
+            now = std::max( now, it->second );
+        }
+        add( now, to );
     }
 }
+
+struct Coverage
+{
+    int64_t buffers = 0, zones = 0, untimed = 0, missing = 0;
+    void Add( const Record& r )
+    {
+        buffers++;
+        zones += r.zones;
+        untimed += r.untimed;
+        missing += r.missing;
+    }
+    std::string Json() const
+    {
+        char b[160];
+        snprintf( b, sizeof( b ), "\"buffers\":%" PRId64 ",\"zones\":%" PRId64 ",\"untimed\":%" PRId64 ",\"missing\":%" PRId64, buffers, zones, untimed, missing );
+        return b;
+    }
+    void Print( const char* label ) const
+    {
+        printf( "%s buffers=%" PRId64 " zones=%" PRId64 " untimed=%" PRId64 " missing=%" PRId64, label, buffers, zones, untimed, missing );
+    }
+};
 
 // A zone in which the thread waits for the GPU or for other threads.
 bool Waits( const std::string& name )
 {
     for( const std::string end : { ".wait", "_wait", ".join" } )
     {
-        if( name.size() >= end.size() && name.compare( name.size() - end.size(), end.size(), end ) == 0 ) return true;
+        if( EndsWith( name, end ) ) return true;
     }
     return false;
 }
 
-void Summary( Reader& r, const std::string& path, const Options& o )
+void Summary( Reader& r, const std::string& path, const std::string& within, const Options& o )
 {
+    const Records records = ReadRecords( r.worker );
     std::map<std::string, Stat> kernels, cpu;
-    std::vector<Context> ctx;
+    std::vector<Context> ctx( r.worker.GetGpuData().size() );
+    std::vector<std::vector<Parent>> parents( ctx.size() );
     size_t untimedZones = 0;
     r.Walk( [&]( const Zone& z ) {
         if( !z.gpu )
@@ -370,52 +633,149 @@ void Summary( Reader& r, const std::string& path, const Options& o )
             s.threads.insert( z.tid );
             return;
         }
-        if( ctx.size() < r.contexts.size() ) ctx.resize( r.contexts.size() );
-        if( z.start < 0 )
+        // All buffers, also those outside the windows: the records match by order.
+        if( z.depth == 0 ) parents[z.context].push_back( { z.rawStart, z.rawEnd, z.emitted, z.duration, z.tid, z.kids } );
+        if( z.rawStart < 0 || z.rawEnd < z.rawStart )
         {
             untimedZones++;
             return;
         }
+        if( z.pieces.empty() ) return;
         auto& c = ctx[z.context];
-        const auto end = z.pieces.back().second;
         c.first = std::min( c.first, z.start );
-        c.last = std::max( c.last, end );
-        if( z.depth == 0 )
-        {
-            c.submissions.emplace_back( z.start, end );
-            c.longest = std::max( c.longest, z.duration );
-        }
-        if( !z.leaf ) return;
-        const std::string group = o.by == "phase" ? z.function : o.by == "layer" && z.layer >= 0 ? std::to_string( z.layer ) : "";
+        c.last = std::max( c.last, z.pieces.back().second );
+        c.occupied.insert( c.occupied.end(), z.pieces.begin(), z.pieces.end() );
+        // A buffer with no dispatch zone is not a kernel.
+        if( z.depth == 0 || !z.leaf ) return;
+        const std::string group = o.by == "phase" ? z.function : o.by == "shape" ? ( z.file.size() > 4 ? z.file.substr( 4 ) : "" )
+            : o.by == "layer" && z.layer >= 0 ? std::to_string( z.layer ) : "";
         auto& s = kernels[z.name + '\t' + group];
         s.name = z.name;
         s.group = group;
         s.Add( z.duration );
-        for( auto& [from, to] : z.pieces ) c.leaves.push_back( { from, to, z.tid, &s } );
+        const auto bytes = Field( z.file, "bytes" );
+        if( !bytes.empty() )
+        {
+            s.bytes += atof( bytes.c_str() );
+            s.raw += z.rawEnd - z.rawStart;
+        }
+        for( auto& [from, to] : z.pieces ) c.leaves.push_back( { from, to, &s } );
     } );
-    ctx.resize( r.contexts.size() );
+
+    Coverage total, window;
+    std::vector<std::string> unknown;
+    std::set<std::string> lanes;
+    for( size_t i = 0; i < ctx.size(); i++ )
+    {
+        auto& c = ctx[i];
+        const auto& lane = r.contexts[i];
+        lanes.insert( lane );
+        std::stable_sort( parents[i].begin(), parents[i].end(), []( auto& a, auto& b ) { return a.emitted < b.emitted; } );
+        const auto buffers = records.buffers.find( lane );
+        const auto batches = records.batches.find( lane );
+        size_t k = 0, mismatch = 0;
+        if( buffers != records.buffers.end() ) for( auto& rec : buffers->second )
+        {
+            if( !rec.parent ) continue;
+            if( k < parents[i].size() )
+            {
+                parents[i][k].record = &rec;
+                if( int64_t( parents[i][k].kids ) != rec.zones ) mismatch++;
+            }
+            k++;
+        }
+        if( k != parents[i].size() || mismatch ) unknown.push_back( lane + ": " + std::to_string( k ) + " buffer records for " + std::to_string( parents[i].size() ) + " buffers, " + std::to_string( mismatch ) + " with other zone counts" );
+        std::map<std::string, std::pair<int64_t, int64_t>> spans;
+        for( auto& p : parents[i] )
+        {
+            if( p.record && batches != records.batches.end() )
+            {
+                const auto at = batches->second.find( p.record->batch );
+                if( at != batches->second.end() ) p.batch = &at->second;
+            }
+            if( p.start < 0 || p.end < p.start ) continue;
+            if( p.record )
+            {
+                auto [it, added] = spans.try_emplace( p.record->batch, p.start, p.end );
+                it->second = { std::min( it->second.first, p.start ), std::max( it->second.second, p.end ) };
+            }
+            if( Clip( r.windows, p.start, p.end ).empty() ) continue;
+            if( p.record ) window.Add( *p.record );
+            c.buffers++;
+            c.longestBuffer = std::max( c.longestBuffer, p.end - p.start );
+        }
+        // The submit and end times of the batches, to count those in flight.
+        std::vector<int64_t> submits, ends;
+        for( auto& [id, span] : spans )
+        {
+            const Batch* batch = nullptr;
+            if( batches != records.batches.end() )
+            {
+                const auto at = batches->second.find( id );
+                if( at != batches->second.end() ) batch = &at->second;
+            }
+            if( batch )
+            {
+                submits.push_back( batch->time );
+                ends.push_back( span.second );
+            }
+            if( Clip( r.windows, span.first, span.second ).empty() ) continue;
+            c.batches++;
+            c.longestBatch = std::max( c.longestBatch, span.second - span.first );
+            if( batch ) c.delays.push_back( span.first - batch->time );
+        }
+        std::sort( submits.begin(), submits.end() );
+        std::sort( ends.begin(), ends.end() );
+        for( size_t j = 0; j < submits.size(); j++ )
+        {
+            if( Clip( r.windows, submits[j], submits[j] ).empty() ) continue;
+            c.outstanding.push_back( int64_t( j + 1 ) - ( std::upper_bound( ends.begin(), ends.end(), submits[j] ) - ends.begin() ) );
+        }
+        std::sort( c.delays.begin(), c.delays.end() );
+        std::sort( c.outstanding.begin(), c.outstanding.end() );
+        c.parents = std::move( parents[i] );
+    }
+    for( auto& [lane, list] : records.buffers )
+    {
+        for( auto& rec : list )
+        {
+            total.Add( rec );
+            if( rec.parent )
+            {
+                if( !lanes.count( lane ) ) unknown.push_back( lane + ": buffer records with no context" );
+                continue;
+            }
+            // A buffer with no zone is in a window if its submit is.
+            int64_t at = rec.time;
+            const auto batches = records.batches.find( lane );
+            if( batches != records.batches.end() )
+            {
+                const auto b = batches->second.find( rec.batch );
+                if( b != batches->second.end() ) at = b->second.time;
+            }
+            if( !Clip( r.windows, at, at ).empty() ) window.Add( rec );
+        }
+    }
+    if( records.buffers.empty() && !ctx.empty() ) unknown.push_back( "no gpu.buffer records (older build)" );
+    const auto incomplete = Incomplete( records, r.openZones );
 
     std::vector<Gap> gaps;
     double busy = 0;
+    const size_t gapLimit = o.top ? std::min<size_t>( o.top, 5 ) : 5;
     for( size_t i = 0; i < ctx.size(); i++ )
     {
-        Sweep( ctx[i], i, r.windows, gaps );
+        ctx[i].occupied = Merge( std::move( ctx[i].occupied ) );
+        ctx[i].occupiedTime = Total( ctx[i].occupied );
+        Sweep( ctx[i] );
         busy += ctx[i].busy;
-    }
-    if( !r.windows.empty() )
-    {
-        std::vector<Gap> inside;
-        for( auto& g : gaps )
-        {
-            for( auto& [s, e] : Clip( r.windows, g.start, g.start + g.duration ) ) inside.push_back( { s, e - s, g.context, g.tid, {} } );
-        }
-        gaps = std::move( inside );
+        std::vector<Gap> lane;
+        Gaps( ctx[i], i, r.windows, lane );
+        std::stable_sort( lane.begin(), lane.end(), []( const Gap& a, const Gap& b ) { return a.duration > b.duration; } );
+        if( lane.size() > gapLimit ) lane.resize( gapLimit );
+        gaps.insert( gaps.end(), lane.begin(), lane.end() );
     }
     const int64_t windowTime = Total( r.windows );
     auto Wall = [&]( const Context& x ) { return !r.windows.empty() ? windowTime : x.last > x.first ? x.last - x.first : 0; };
-    std::stable_sort( gaps.begin(), gaps.end(), []( const Gap& a, const Gap& b ) { return a.duration > b.duration; } );
-    const size_t gapLimit = o.top ? std::min<size_t>( o.top, 10 ) : 10;
-    if( gaps.size() > gapLimit ) gaps.resize( gapLimit );
     for( auto& g : gaps )
     {
         std::map<std::string, int64_t> names;
@@ -429,10 +789,9 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     }
 
     std::map<std::string, size_t> untimedCounts;
-    for( auto& m : r.worker.GetMessages() )
+    for( auto& [time, text] : records.untimed )
     {
-        const char* text = r.worker.GetString( m->ref );
-        if( strncmp( text, "untimed:", 8 ) == 0 && !Clip( r.windows, m->time, m->time ).empty() ) untimedCounts[Clean( text )]++;
+        if( !Clip( r.windows, time, time ).empty() ) untimedCounts[text]++;
     }
     std::vector<std::pair<std::string, size_t>> untimed( untimedCounts.begin(), untimedCounts.end() );
     std::stable_sort( untimed.begin(), untimed.end(), []( auto& a, auto& b ) { return a.second > b.second; } );
@@ -450,27 +809,42 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     auto k = sorted( kernels, &Stat::attr );
     auto c = sorted( cpu, &Stat::self );
     // Text output is short by default. JSON is complete unless --top is given.
-    const size_t top = o.top ? o.top : o.json ? SIZE_MAX : 15;
+    const size_t top = o.top ? o.top : o.json ? SIZE_MAX : 12;
     const size_t kn = std::min( top, k.size() ), cn = std::min( top, c.size() );
     const size_t un = std::min( o.top ? o.top : o.json ? SIZE_MAX : 5, untimed.size() );
 
+    auto clock = [&]( const std::string& lane ) {
+        const auto at = records.clocks.find( lane );
+        return at == records.clocks.end() ? std::string( "-" ) : at->second;
+    };
     if( o.json )
     {
-        printf( "{\"trace\":%s,", Json( path ).c_str() );
-        if( !r.windows.empty() ) printf( "\"within\":{\"name\":%s,\"windows\":%zu,\"ms\":%.6f},", Json( o.within ).c_str(), r.windows.size(), Ms( windowTime ) );
-        printf( "\"contexts\":[" );
+        printf( "{\"trace\":%s,\"incomplete\":[", Json( path ).c_str() );
+        for( size_t i = 0; i < incomplete.size(); i++ ) printf( "%s%s", i ? "," : "", Json( incomplete[i] ).c_str() );
+        printf( "]," );
+        if( !r.windows.empty() ) printf( "\"within\":{\"name\":%s,\"windows\":%zu,\"ms\":%.6f},", Json( within ).c_str(), r.windows.size(), Ms( windowTime ) );
+        printf( "\"coverage\":{%s,\"window\":{%s},\"unknown\":[", total.Json().c_str(), window.Json().c_str() );
+        for( size_t i = 0; i < unknown.size(); i++ ) printf( "%s%s", i ? "," : "", Json( unknown[i] ).c_str() );
+        printf( "],\"lost\":[" );
+        size_t n = 0;
+        for( auto& l : records.lost ) printf( "%s%s", n++ ? "," : "", Json( l ).c_str() );
+        printf( "]},\"contexts\":[" );
         for( size_t i = 0; i < ctx.size(); i++ )
         {
             auto& x = ctx[i];
             const auto wall = Wall( x );
-            printf( "%s{\"name\":%s,\"wall_ms\":%.6f,\"busy_ms\":%.6f,\"idle_ms\":%.6f,\"submissions\":%zu,\"longest_submission_ms\":%.6f}",
-                i ? "," : "", Json( r.contexts[i] ).c_str(), Ms( wall ), Ms( x.busy ), Ms( wall - x.busy ), x.submissions.size(), Ms( x.longest ) );
+            printf( "%s{\"name\":%s,\"wall_ms\":%.6f,\"busy_ms\":%.6f,\"uncovered_ms\":%.6f,\"idle_ms\":%.6f,\"buffers\":%zu,\"batches\":%zu,\"longest_buffer_ms\":%.6f,\"longest_batch_ms\":%.6f,"
+                    "\"submit_to_start_p50_ms\":%.6f,\"submit_to_start_p95_ms\":%.6f,\"outstanding_batches_p50\":%" PRId64 ",\"outstanding_batches_max\":%" PRId64 ",\"clock\":%s}",
+                i ? "," : "", Json( r.contexts[i] ).c_str(), Ms( wall ), Ms( x.busy ), Ms( x.occupiedTime - x.busy ), Ms( wall - x.occupiedTime ), x.buffers, x.batches,
+                Ms( x.longestBuffer ), Ms( x.longestBatch ), Ms( Rank( x.delays, 50 ) ), Ms( Rank( x.delays, 95 ) ), Rank( x.outstanding, 50 ), Rank( x.outstanding, 100 ),
+                Json( clock( r.contexts[i] ) ).c_str() );
         }
         printf( "],\"kernels\":[" );
         for( size_t i = 0; i < kn; i++ )
         {
             auto& s = *k[i];
-            const auto group = o.by == "kernel" ? std::string() : ",\"" + o.by + "\":" + Json( s.group );
+            auto group = o.by == "kernel" ? std::string() : ",\"" + o.by + "\":" + Json( s.group );
+            if( o.by == "shape" && s.raw > 0 ) group += ",\"logical_gb_s\":" + std::to_string( s.bytes / s.raw );
             printf( "%s{\"name\":%s%s,\"count\":%zu,\"sum_ms\":%.6f,\"attr_ms\":%.6f,\"share\":%.6f,\"mean_ms\":%.6f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"max_ms\":%.6f}",
                 i ? "," : "", Json( s.name ).c_str(), group.c_str(), s.durations.size(), Ms( s.total ), Ms( s.attr ), busy ? s.attr / busy : 0,
                 Ms( s.total / s.durations.size() ), Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ) );
@@ -487,8 +861,8 @@ void Summary( Reader& r, const std::string& path, const Options& o )
         for( size_t i = 0; i < gaps.size(); i++ )
         {
             auto& g = gaps[i];
-            printf( "%s{\"context\":%s,\"start_ms\":%.6f,\"ms\":%.6f,\"thread\":%s,\"cpu\":[", i ? "," : "",
-                Json( r.contexts[g.context] ).c_str(), Ms( g.start ), Ms( g.duration ), Json( r.worker.GetThreadName( g.tid ) ).c_str() );
+            printf( "%s{\"context\":%s,\"start_ms\":%.6f,\"ms\":%.6f,\"state\":\"%s\",\"queued_ms\":%.6f,\"thread\":%s,\"cpu\":[", i ? "," : "",
+                Json( r.contexts[g.context] ).c_str(), Ms( g.start ), Ms( g.duration ), g.State(), Ms( std::max<int64_t>( 0, g.queued ) ), Json( r.worker.GetThreadName( g.tid ) ).c_str() );
             for( size_t j = 0; j < g.cpu.size(); j++ ) printf( "%s{\"name\":%s,\"ms\":%.6f}", j ? "," : "", Json( g.cpu[j].first ).c_str(), Ms( g.cpu[j].second ) );
             printf( "]}" );
         }
@@ -498,26 +872,44 @@ void Summary( Reader& r, const std::string& path, const Options& o )
         return;
     }
 
-    if( !r.windows.empty() ) printf( "Within %s: %zu windows, %.3f ms. All times are clipped to them.\n", o.within.c_str(), r.windows.size(), Ms( windowTime ) );
+    if( !incomplete.empty() )
+    {
+        printf( "INCOMPLETE:" );
+        for( size_t i = 0; i < incomplete.size(); i++ ) printf( "%s %s", i ? ";" : "", incomplete[i].c_str() );
+        putchar( '\n' );
+    }
+    if( !r.windows.empty() ) printf( "Within %s: %zu windows, %.3f ms. All times are clipped to them, but not the longest buffer and batch.\n", within.c_str(), r.windows.size(), Ms( windowTime ) );
     else if( cpu.count( "bench.prefill" ) && cpu.count( "bench.decode" ) ) puts( "Add --within bench.prefill or --within bench.decode to see one timed part of bench." );
     if( ctx.empty() ) puts( "GPU: the trace has no GPU context" );
-    else puts( "GPU context\twall_ms\tbusy_ms\tidle_ms\tsubmissions\tlongest_ms" );
+    else puts( "GPU context\twall_ms\tbusy_ms\tuncovered_ms\tidle_ms\tbuffers\tbatches\tlongest_buffer_ms\tlongest_batch_ms\tstart_delay_p50_ms\tp95_ms\tin_flight_p50\tmax\tclock" );
     for( size_t i = 0; i < ctx.size(); i++ )
     {
         auto& x = ctx[i];
         const auto wall = Wall( x );
-        printf( "%s\t%.3f\t%.3f\t%.3f\t%zu\t%.3f\n", r.contexts[i].c_str(), Ms( wall ), Ms( x.busy ), Ms( wall - x.busy ), x.submissions.size(), Ms( x.longest ) );
+        printf( "%s\t%.3f\t%.3f\t%.3f\t%.3f\t%zu\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%" PRId64 "\t%s\n", r.contexts[i].c_str(), Ms( wall ), Ms( x.busy ),
+            Ms( x.occupiedTime - x.busy ), Ms( wall - x.occupiedTime ), x.buffers, x.batches, Ms( x.longestBuffer ), Ms( x.longestBatch ),
+            Ms( Rank( x.delays, 50 ) ), Ms( Rank( x.delays, 95 ) ), Rank( x.outstanding, 50 ), Rank( x.outstanding, 100 ), clock( r.contexts[i] ).c_str() );
+    }
+    if( !ctx.empty() )
+    {
+        total.Print( "Coverage:" );
+        if( !r.windows.empty() ) window.Print( " | within:" );
+        printf( " lost=%zu\n", records.lost.size() );
+        for( auto& u : unknown ) printf( "Coverage UNKNOWN: %s\n", u.c_str() );
+        for( auto& l : records.lost ) printf( "Lost: %s\n", l.c_str() );
     }
     if( !k.empty() )
     {
         printf( "\nGPU kernels (%zu of %zu, by attr_ms)\nattr_ms\tshare%%\tsum_ms\tcount\tmean_ms\tp50_ms\tp95_ms\tmax_ms\tname%s\n",
-            kn, k.size(), o.by == "kernel" ? "" : ( "\t" + o.by ).c_str() );
+            kn, k.size(), o.by == "kernel" ? "" : ( "\t" + o.by + ( o.by == "shape" ? "\tlogical_GB/s" : "" ) ).c_str() );
         for( size_t i = 0; i < kn; i++ )
         {
             auto& s = *k[i];
-            printf( "%.3f\t%.1f\t%.3f\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%s%s%s\n", Ms( s.attr ), busy ? 100 * s.attr / busy : 0, Ms( s.total ),
+            printf( "%.3f\t%.1f\t%.3f\t%zu\t%.4f\t%.4f\t%.4f\t%.4f\t%s%s%s", Ms( s.attr ), busy ? 100 * s.attr / busy : 0, Ms( s.total ),
                 s.durations.size(), Ms( s.total / s.durations.size() ), Ms( s.Percentile( 50 ) ), Ms( s.Percentile( 95 ) ), Ms( s.durations.back() ),
                 s.name.c_str(), o.by == "kernel" ? "" : "\t", s.group.c_str() );
+            if( o.by == "shape" && s.raw > 0 ) printf( "\t%.3f", s.bytes / s.raw );
+            putchar( '\n' );
         }
     }
     if( !c.empty() )
@@ -533,10 +925,10 @@ void Summary( Reader& r, const std::string& path, const Options& o )
     else puts( "\nCPU: the trace has no CPU zone" );
     if( !gaps.empty() )
     {
-        puts( "\nLargest GPU idle gaps (CPU self time of the submitting thread in the gap)\nms\tat_ms\tcontext\tthread\tcpu" );
+        puts( "\nLargest idle gaps of each lane (queued_ms: work was submitted and did not run; cpu: self time of the submitting thread)\nms\tat_ms\tcontext\tstate\tqueued_ms\tthread\tcpu" );
         for( auto& g : gaps )
         {
-            printf( "%.3f\t%.3f\t%s\t%s\t", Ms( g.duration ), Ms( g.start ), r.contexts[g.context].c_str(), r.worker.GetThreadName( g.tid ) );
+            printf( "%.3f\t%.3f\t%s\t%s\t%.3f\t%s\t", Ms( g.duration ), Ms( g.start ), r.contexts[g.context].c_str(), g.State(), Ms( std::max<int64_t>( 0, g.queued ) ), r.worker.GetThreadName( g.tid ) );
             if( g.cpu.empty() ) printf( "(no CPU zone)" );
             for( size_t j = 0; j < g.cpu.size(); j++ ) printf( "%s%s %.3f", j ? ", " : "", g.cpu[j].first.c_str(), Ms( g.cpu[j].second ) );
             putchar( '\n' );
@@ -550,24 +942,25 @@ void Summary( Reader& r, const std::string& path, const Options& o )
 
 int main( int argc, char** argv )
 {
-    if( argc < 3 || ( strcmp( argv[1], "zones" ) && strcmp( argv[1], "summary" ) ) )
+    const std::string command = argc < 3 ? "" : argv[1];
+    const bool summary = command == "summary";
+    if( !summary && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
         return 2;
     }
-    const bool zones = strcmp( argv[1], "zones" ) == 0;
     Options o;
     for( int i = 3; i < argc; i++ )
     {
         const std::string a = argv[i];
-        if( !zones && a == "--json" ) { o.json = true; continue; }
+        if( summary && a == "--json" ) { o.json = true; continue; }
         const char* v = i + 1 < argc ? argv[++i] : nullptr;
-        if( v && zones && a == "--name" ) o.name = v;
-        else if( v && zones && a == "--from" ) o.from = atoll( v );
-        else if( v && zones && a == "--to" ) o.to = atoll( v );
-        else if( v && *v && a == "--within" ) o.within = v;
-        else if( v && !zones && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
-        else if( v && !zones && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) ) ) o.by = v;
+        if( v && !summary && a == "--name" ) o.name = v;
+        else if( v && !summary && a == "--from" ) o.from = atoll( v );
+        else if( v && !summary && a == "--to" ) o.to = atoll( v );
+        else if( v && *v && a == "--within" && ( summary || o.within.empty() ) ) o.within.push_back( v );
+        else if( v && summary && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
             fputs( usage, stderr );
@@ -582,15 +975,24 @@ int main( int argc, char** argv )
             fprintf( stderr, "tracy-report: cannot open %s\n", argv[2] );
             return 1;
         }
-        auto worker = std::make_unique<tracy::Worker>( *file, tracy::EventType::Messages, false );
+        const bool plots = command == "plots" || command == "tokens";
+        const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) );
+        auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };
-        if( !o.within.empty() )
+        // One summary for each --within, so that the file is read only once.
+        for( size_t i = 0; i < std::max<size_t>( 1, o.within.size() ); i++ )
         {
-            if( !reader.Within( o.within ) ) return 1;
-            if( zones ) fprintf( stderr, "within %s: %zu windows, %.3f ms\n", o.within.c_str(), reader.windows.size(), Ms( Total( reader.windows ) ) );
+            const std::string within = o.within.empty() ? "" : o.within[i];
+            if( !within.empty() )
+            {
+                if( !reader.Within( within ) ) return 1;
+                if( !summary ) fprintf( stderr, "within %s: %zu windows, %.3f ms\n", within.c_str(), reader.windows.size(), Ms( Total( reader.windows ) ) );
+            }
+            if( summary ) Summary( reader, argv[2], within, o );
+            else if( command == "zones" ) Zones( reader, o );
+            else if( command == "plots" ) PrintPlots( reader, o );
+            else Tokens( reader, o );
         }
-        if( zones ) Zones( reader, o );
-        else Summary( reader, argv[2], o );
     }
     catch( ... )
     {

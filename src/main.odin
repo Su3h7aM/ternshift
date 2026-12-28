@@ -87,6 +87,7 @@ main :: proc() {
 		usage(os.stderr)
 		os.exit(1)
 	}
+	tracy.end(0)
 }
 
 // usage writes the command summary to `stream`.

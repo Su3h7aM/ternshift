@@ -160,7 +160,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 		text := rows
 		for line in strings.split_lines_iterator(&text) {
 			field := strings.split(line, "\t", context.temp_allocator)
-			if len(field) != 13 || field[0] == "kind" {
+			if len(field) != 14 || field[0] == "kind" {
 				continue
 			}
 			start, _ := strconv.parse_i64(field[9])

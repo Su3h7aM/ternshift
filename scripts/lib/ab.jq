@@ -121,6 +121,15 @@ def ab_kernel_map($tokens):
     | map({key: .name, value: (.attr_ms / $tokens)}) | from_entries
   end;
 
+# Why the summaries of a trace cannot give a kernel table, else "".
+def ab_trace_error:
+  if length != 2 then "cannot read both phases of the trace"
+  elif any(.incomplete != []) then "incomplete trace: \(.[0].incomplete | join("; "))"
+  elif any(.coverage.unknown != []) then "unknown GPU coverage: \(.[0].coverage.unknown | join("; "))"
+  elif any(.coverage.lost != []) then "lost GPU lanes: \(.[0].coverage.lost | join("; "))"
+  elif any(.coverage.window.missing > 0) then "missing GPU zones: \(map(.coverage.window.missing) | add)"
+  else "" end;
+
 # Arm GPU aggregate over accepted timed records.
 def ab_gpu_summary($arm):
   ([.[] | select(.arm == $arm and .gpu != null and .accepted != false and .timed == true) | .gpu]) as $rows
