@@ -1205,7 +1205,7 @@ qwen4_vk_hybrid_init :: proc(
 	}
 	if built.residency.total_slabs > 0 {
 		limit := 1
-		if built.ctx.has_dedicated_transfer && !built.ctx.low_priority && !built.stream_decode_misses &&
+		if built.ctx.has_dedicated_transfer && !built.stream_decode_misses &&
 		   built.residency.total_slabs >= len(built.layers)*weights.cfg.expert_used_count {
 			limit = QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN
 		}
