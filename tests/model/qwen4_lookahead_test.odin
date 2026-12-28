@@ -1,6 +1,7 @@
 package model
 
 import vk "../vk"
+import "core:mem"
 import "core:testing"
 
 // Layers 0, 1 and 4 have two experts in VRAM, and VRAM is full. The last token
@@ -62,4 +63,30 @@ test_qwen4_lookahead_loads_before_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, placement[3*EXPERTS+2], -1)
 	testing.expect_value(t, budget.late, 1)
 	testing.expect_value(t, residency_slab_for(manager, 3, 2), 5)
+}
+
+// `serve` runs each request with an allocator that it releases after the
+// request. The worker and the history must stay valid for the next request.
+@(test)
+test_qwen4_lookahead_outlives_the_request_allocator :: proc(t: ^testing.T) {
+	weights := Qwen4_Weights{cfg = {expert_used_count = 2}}
+	executor := Qwen4_Vk_Hybrid_Executor{
+		weights = &weights, allocator = context.allocator, residency = {layer_count = 2},
+		promotion_ring = {slots = vk.TRANSFER_RING_MAX_SLOTS}, decode_max_promotions_per_token = 1,
+	}
+	defer qwen4_lookahead_destroy(&executor)
+	budget: Qwen4_Move_Budget
+	request: [4096]u8
+	{
+		arena: mem.Arena
+		mem.arena_init(&arena, request[:])
+		context.allocator = mem.arena_allocator(&arena)
+		if !testing.expect(t, qwen4_lookahead_begin(&executor, &budget, 0) != nil) {
+			return
+		}
+		qwen4_lookahead_record(&executor, 1, {3, 4})
+	}
+	mem.set(&request, 0xff, len(request))
+	testing.expect(t, qwen4_lookahead_begin(&executor, &budget, 0) != nil)
+	testing.expect_value(t, [2]u32{executor.lookahead.history[2], executor.lookahead.history[3]}, [2]u32{3, 4})
 }

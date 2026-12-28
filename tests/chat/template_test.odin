@@ -81,3 +81,20 @@ rendered_prompts_mark_request_text_as_data :: proc(t: ^testing.T) {
 	testing.expect(t, prompt.thinking, "the Qwen4 prompt ends inside <think>")
 	testing.expect(t, strings.has_suffix(prompt.text, "<|im_start|>assistant\n<think>"))
 }
+
+// A client offers these levels to the user and sends the choice with
+// `enable_thinking`, so each must render, and differently from the others.
+@(test)
+reasoning_effort_levels_render_different_prompts :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	messages := []Message{{role = "user", text = "hi"}}
+	for template in Template {
+		seen: map[string]string
+		for level in reasoning_effort_levels(template) {
+			prompt, failure := render(template, messages, nil, {enable_thinking = level != "none", reasoning_effort = level})
+			testing.expectf(t, failure == "", "%v %s: %s", template, level, failure)
+			testing.expectf(t, prompt.text not_in seen, "%v: %s renders the same as %s", template, level, seen[prompt.text])
+			seen[prompt.text] = level
+		}
+	}
+}

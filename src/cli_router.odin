@@ -8,12 +8,14 @@ import "core:nbio"
 import "core:net"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/linux"
 import "core:thread"
 import "core:time"
 import chat "./chat"
+import gguf "./gguf"
 import http "./http"
 import client "./http/client"
 
@@ -60,6 +62,8 @@ Router_Model :: struct {
 	id:              string,
 	path:            string,
 	source:          string,
+	// context_length is the context of the model file, or 0 when unknown.
+	context_length:  int,
 	// options are the serve options of this model's preset, `[*]` merged in.
 	options:         map[string]string,
 	load_on_startup: bool,
@@ -445,6 +449,7 @@ router_add_model :: proc(router: ^Router, id, path, source: string) -> ^Router_M
 	model := new(Router_Model)
 	model.id = strings.clone(id)
 	model.path = strings.clone(path)
+	model.context_length = router_context_length(path)
 	model.source = source
 	model.options = make(map[string]string)
 	model.stop_timeout = ROUTER_STOP_TIMEOUT
@@ -452,6 +457,42 @@ router_add_model :: proc(router: ^Router, id, path, source: string) -> ^Router_M
 	append(&router.models, model)
 	sync.mutex_unlock(&router.mutex)
 	return model
+}
+
+// router_context_length reads the context length from the header of a model
+// file. It returns 0 for a file that it cannot read: the instance reports the
+// error when it loads the model.
+@(private)
+router_context_length :: proc(path: string) -> int {
+	file, err := gguf.open(path, .Cold_Fd)
+	if err != .None {
+		return 0
+	}
+	defer gguf.close(file)
+	architecture, has_architecture := gguf.get_string(file, "general.architecture")
+	if !has_architecture {
+		return 0
+	}
+	length, _ := gguf.get_u32(file, fmt.tprintf("%s.context_length", architecture))
+	return int(length)
+}
+
+// router_model_ctx is the context that the instance of a model has, or 0 when
+// the router does not know it. It is the same before and after the load.
+@(private)
+router_model_ctx :: proc(router: ^Router, model: ^Router_Model) -> int {
+	if model.context_length == 0 {
+		return 0
+	}
+	ctx := SERVE_CTX_DEFAULT
+	if value, found := router_merged_options(router, model, context.temp_allocator)["ctx"]; found {
+		parsed, ok := strconv.parse_int(value)
+		if !ok || parsed <= 0 {
+			return 0
+		}
+		ctx = parsed
+	}
+	return clamp_positions(ctx, model.context_length)
 }
 
 // router_find_model looks a model up by id. Models are only ever added, so
@@ -526,7 +567,9 @@ router_apply_preset :: proc(router: ^Router, text: string) {
 			}
 			model = router_add_model(router, section.name, path, "preset")
 		} else if path, has_path := section.options["model"]; has_path {
+			delete(model.path)
 			model.path = strings.clone(path)
+			model.context_length = router_context_length(path)
 		}
 		for name, value in global {
 			router_set_preset_option(model, name, value)
@@ -1379,7 +1422,13 @@ router_models_json :: proc(router: ^Router, allocator := context.allocator) -> s
 		}
 		strings.write_string(&builder, `},"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"source":"`)
 		strings.write_string(&builder, model.source)
-		strings.write_string(&builder, `","can_remove":false}`)
+		strings.write_string(&builder, `","can_remove":false`)
+		if ctx := router_model_ctx(router, model); ctx > 0 {
+			// llama.cpp reports `context_length` for each model and `meta` for a
+			// loaded one. Clients prefer `meta.n_ctx` to a value that they saved.
+			fmt.sbprintf(&builder, `,"context_length":%d,"meta":{{"n_ctx":%d,"n_ctx_train":%d}}`, ctx, ctx, model.context_length)
+		}
+		strings.write_byte(&builder, '}')
 	}
 	strings.write_string(&builder, "]}")
 	return strings.to_string(builder)

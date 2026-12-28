@@ -10,6 +10,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import chat "./chat"
 import http "./http"
 import client "./http/client"
 
@@ -200,6 +201,44 @@ router_model_list_reports_status_and_failures :: proc(t: ^testing.T) {
 	props := router_props_json(&router, context.temp_allocator)
 	testing.expect(t, strings.contains(props, `"role":"router"`))
 	testing.expect(t, strings.contains(props, `"max_instances":1`))
+}
+
+// Clients size their history with `meta.n_ctx`. It is the `ctx` option inside
+// the context of the model file, for a model that is loaded or not.
+@(test)
+router_model_list_reports_context :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	root, make_err := os.make_directory_temp("", "ternshift-router-test-*", context.temp_allocator)
+	if make_err != nil {
+		testing.fail_now(t, "cannot create a temporary directory")
+	}
+	defer os.remove_all(root)
+	path := strings.concatenate({root, "/m.gguf"}, context.temp_allocator)
+	// GGUF version 3, no tensors, two metadata entries, padded to 32 bytes.
+	header := "GGUF\x03\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00" + "\x02\x00\x00\x00\x00\x00\x00\x00" +
+		"\x14\x00\x00\x00\x00\x00\x00\x00general.architecture" + "\x08\x00\x00\x00" + "\x01\x00\x00\x00\x00\x00\x00\x00x" +
+		"\x10\x00\x00\x00\x00\x00\x00\x00x.context_length" + "\x04\x00\x00\x00" + "\x00\x00\x04\x00"
+	image: [128]u8
+	copy(image[:], header)
+	testing.expect_value(t, os.write_entire_file(path, image[:]), nil)
+
+	router := Router {
+		cli = make(map[string]string),
+	}
+	defer router_test_destroy(&router)
+	router_add_model(&router, "m", path, "models_dir")
+	Case :: struct {
+		ctx, want: string,
+	}
+	for test_case in ([]Case{{"", `"n_ctx":8192`}, {"256000", `"n_ctx":256000`}, {"999999", `"n_ctx":262144`}}) {
+		if test_case.ctx != "" {
+			router.cli["ctx"] = test_case.ctx
+		}
+		listing := router_models_json(&router, context.temp_allocator)
+		_, parsed := chat.json_parse(listing, context.temp_allocator)
+		testing.expect(t, parsed, listing)
+		testing.expect(t, strings.contains(listing, test_case.want), listing)
+	}
 }
 
 @(private = "file")

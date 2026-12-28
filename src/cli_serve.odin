@@ -17,6 +17,7 @@ import "core:thread"
 import "core:time"
 import chat "./chat"
 import decision "./decision"
+import gguf "./gguf"
 import http "./http"
 import mmproj "./mmproj"
 import model "./model"
@@ -143,6 +144,9 @@ Serve_Config :: struct {
 	eos:        string,
 	api_key:    string,
 	template:   chat.Template,
+	// chat_template is the Jinja source in the model file. Clients read from it
+	// if the model has a switch for its reasoning.
+	chat_template: string,
 	// audio is set for an LFM3 model with an LFM3-Audio projector.
 	audio:      bool,
 	// speech is set for an LFM3 model whose projector carries the speech
@@ -184,6 +188,9 @@ Serve_State :: struct {
 	lora_scale: f32,
 	trace: Serve_Trace_State,
 }
+
+// SERVE_CTX_DEFAULT is the context size, in tokens, without --ctx.
+SERVE_CTX_DEFAULT :: 8192
 
 // SERVE_OUTPUT_TAGS are the template tags the output parser reads.
 SERVE_OUTPUT_TAGS :: [?]string{chat.THINK_OPEN, chat.THINK_CLOSE, chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE}
@@ -315,7 +322,7 @@ command_serve :: proc(args: []string) {
 	if port <= 0 || port > 65535 {
 		fail("--port needs a number from 1 to 65535")
 	}
-	ctx := option_int(&options, "ctx", 8192)
+	ctx := option_int(&options, "ctx", SERVE_CTX_DEFAULT)
 	if ctx <= 0 {
 		fail("--ctx must be positive")
 	}
@@ -511,6 +518,7 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 		return false
 	}
 	state.config.template = template
+	state.config.chat_template, _ = gguf.get_string(session.file, "tokenizer.chat_template")
 	state.config.audio = session_has_audio(session)
 	state.config.speech = session_has_speech(session)
 	if session.arch == .Lfm3 && !session.weights.cfg.causal {
@@ -1219,7 +1227,16 @@ serve_props_json :: proc(state: ^Serve_State, allocator := context.allocator) ->
 		strings.write_string(&builder, `}`)
 	}
 	strings.write_string(&builder, `,"endpoint_slots":false`)
-	strings.write_string(&builder, `,"endpoint_props":false,"endpoint_metrics":false,"chat_template":"","bos_token":`)
+	strings.write_string(&builder, `,"endpoint_props":false,"endpoint_metrics":false,"chat_template":`)
+	chat.json_write_string(&builder, state.config.chat_template)
+	strings.write_string(&builder, `,"chat_template_caps":{"reasoning_effort_levels":[`)
+	for level, index in chat.reasoning_effort_levels(state.config.template) {
+		if index > 0 {
+			strings.write_byte(&builder, ',')
+		}
+		chat.json_write_string(&builder, level)
+	}
+	strings.write_string(&builder, `]},"bos_token":`)
 	chat.json_write_string(&builder, state.config.bos)
 	strings.write_string(&builder, `,"eos_token":`)
 	chat.json_write_string(&builder, state.config.eos)

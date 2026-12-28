@@ -30,6 +30,7 @@ serve_props_reports_decision_type :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(props, `"decision":{"type":"lfm3-d1"}`), props)
 	_, parsed := chat.json_parse(props, context.temp_allocator)
 	testing.expect(t, parsed, props)
+	testing.expect(t, strings.contains(props, `"chat_template_caps":{"reasoning_effort_levels":["low","high","xhigh"]}`), props)
 }
 
 @(private = "file")

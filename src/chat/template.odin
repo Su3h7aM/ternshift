@@ -49,6 +49,26 @@ Template_Options :: struct {
 }
 
 @(private)
+QWEN4_EFFORT_LEVELS := [?]string{"low", "high", "xhigh"}
+
+@(private)
+INKLING2_EFFORT_LEVELS := [?]string{"none", "minimal", "low", "medium", "high", "max"}
+
+// reasoning_effort_levels lists the `reasoning_effort` values that give
+// different prompts with `template`, as llama.cpp reports them: of two names for
+// one level, only the highest. It is empty for a template without levels.
+reasoning_effort_levels :: proc(template: Template) -> []string {
+	switch template {
+	case .Qwen4:
+		return QWEN4_EFFORT_LEVELS[:]
+	case .Inkling2:
+		return INKLING2_EFFORT_LEVELS[:]
+	case .Lfm3:
+	}
+	return nil
+}
+
+@(private)
 Renderer :: struct {
 	builder: strings.Builder,
 	data:    [dynamic]Span,

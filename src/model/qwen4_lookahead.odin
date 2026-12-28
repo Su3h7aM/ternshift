@@ -1,7 +1,6 @@
 package model
 
 import "../tracy"
-import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:sync"
@@ -39,7 +38,6 @@ Qwen4_Lookahead :: struct {
 	stage_ns:  i64, // worker time since the last budget update (atomic)
 	first:     u64, // ring value before the first upload of this token
 	bytes:     u64,
-	allocator: mem.Allocator,
 }
 
 // qwen4_lookahead_begin prepares a pass over the layers. It returns nil when
@@ -55,9 +53,11 @@ qwen4_lookahead_begin :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, budget: ^Qwen
 		if state.stop || os.get_processor_core_count() <= threads {
 			return nil
 		}
-		state.allocator = context.allocator
+		// The worker and the history live as long as the executor. The caller can
+		// have an allocator that lives only for one request.
+		context.allocator = executor.allocator
 		if state.history == nil {
-			history, alloc_err := make([]u32, executor.residency.layer_count*executor.weights.cfg.expert_used_count, state.allocator)
+			history, alloc_err := make([]u32, executor.residency.layer_count*executor.weights.cfg.expert_used_count)
 			if alloc_err != nil {
 				return nil
 			}
@@ -101,7 +101,7 @@ qwen4_lookahead_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 		thread.destroy(state.worker)
 	}
 	if state.history != nil {
-		delete(state.history, state.allocator)
+		delete(state.history, executor.allocator)
 	}
 	state^ = {}
 }
