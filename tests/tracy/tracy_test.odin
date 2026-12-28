@@ -333,9 +333,38 @@ main :: proc() {
 			tracy.plot("moe.hits", 4 - misses)
 			tracy.plot("moe.misses", misses)
 		}
+		tracy.plot("drafter.hits", 6)
+		tracy.plot("drafter.misses", 2)
 		tracy.message("untimed: copy")
-		tracy.message("serve.request id=1 queue_ns=1000000 prefill_ns=2000000 ttft_ns=3500000 decode_ns=4000000 prompt=10 cached=2 output=8 reason=stop")
-		tracy.message("serve.request id=2 queue_ns=3000000 prefill_ns=4000000 ttft_ns=7500000 decode_ns=8000000 prompt=20 cached=0 output=4 reason=length")
+		{
+			z := tracy.zone("sample")
+			tracy.zone_text(z, "path=greedy n=16 kept=1 nonfinite=3")
+		}
+		{
+			tracy.zone("serve.run")
+			tracy.message("serve.request id=1 queue_ns=1000000 prefill_ns=2000000 ttft_ns=3500000 decode_ns=4000000 prompt=10 cached=2 output=8 reason=stop")
+		}
+		{
+			tracy.zone("serve.run")
+			{
+				tracy.zone("media.decode")
+				{
+					tracy.zone("media.resample")
+					time.sleep(time.Millisecond)
+				}
+				time.sleep(time.Millisecond)
+			}
+			{
+				encode := tracy.zone("media.encode")
+				tracy.zone_text(encode, "tokens=6")
+				{
+					tracy.zone("encoder.mel")
+					time.sleep(time.Millisecond)
+				}
+				time.sleep(time.Millisecond)
+			}
+			tracy.message("serve.request id=2 queue_ns=3000000 prefill_ns=4000000 ttft_ns=7500000 decode_ns=8000000 prompt=20 cached=0 output=4 reason=length")
+		}
 		tracy.exit(0)
 	}
 }
@@ -461,6 +490,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	// 6000 ns with no dispatch. The last gap starts before its submit.
 	for want in ([]string {
 		`"incomplete":[]`,
+		`"nonfinite":{"count":3,"first_ms":`,
 		`"coverage":{"buffers":4,"zones":5,"untimed":1,"missing":1,`,
 		`"unknown":[],"lost":[]`,
 		`"name":"compute","wall_ms":1000.002000,"busy_ms":0.015000,"uncovered_ms":0.006000,"idle_ms":999.981000,"buffers":3,"batches":2,"longest_buffer_ms":0.010000,"longest_batch_ms":0.028000,`,
@@ -476,6 +506,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}
 	summary_text, _ := run(t, {report, "summary", trace})
 	for want in ([]string {
+		"WARNING: 3 non-finite logits ignored by the sampler; first at ",
 		"Run: arch=lfm3 name=LFM3-1.7B-QAD-Q4_0.gguf quant=Q4_0 model_bytes=1049615680 device=AMD_Radeon_RX_580_Series threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test",
 		"GPU state: gpu.clock_mhz min=300.000 mean=600.000 max=900.000; gpu.mem_clock_mhz min=500.000 mean=500.000 max=500.000; gpu.temp_c min=42.000 mean=42.000 max=42.000; gpu.power_w min=48.500 mean=48.500 max=48.500",
 	}) {
@@ -502,20 +533,30 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	plots, _ := run(t, {report, "plots", trace, "--name", "missed"})
 	testing.expect_value(t, strings.count(plots, "missed\t"), 4)
 	experts, _ := run(t, {report, "experts", trace, "--json"})
-	for want in ([]string{`"phase":"decode","samples":2,"tokens":2,"hit_rate":0.500000`, `"moe.misses":{"total":4,"mean_per_token":2.000000,"p95_per_token":3.000000}`, `"low_misses":1.000000`, `"high_misses":3.000000`}) {
+	for want in ([]string{`"phase":"decode","samples":2,"tokens":2,"hit_rate":0.500000`, `"moe.misses":{"total":4,"mean_per_token":2.000000,"p95_per_token":3.000000}`, `"low_misses":1.000000`, `"high_misses":3.000000`, `"drafter":{"steps":1,"hits":6,"misses":2,"hit_rate":0.750000}`}) {
 		testing.expectf(t, strings.contains(experts, want), "no %q in:\n%s", want, experts)
 	}
+	experts_text, _ := run(t, {report, "experts", trace})
+	testing.expectf(t, strings.contains(experts_text, "drafter: 1 steps, hit rate 75.0% (6 hits, 2 misses)"), "experts:\n%s", experts_text)
 	pool, _ := run(t, {report, "pool", trace, "--json"})
 	testing.expectf(t, strings.contains(pool, `"jobs_with_no_dispatch":0`) && strings.contains(pool, `"phase":"other","dispatches":1,"single_job":0`), "pool:\n%s", pool)
 	requests, _ := run(t, {report, "requests", trace})
 	for want in ([]string {
-		"id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\ttokens_s\tprompt\tcached\toutput\treason\n",
-		"1\t1.000\t2.000\t3.500\t4.000\t2000.000\t10\t2\t8\tstop\n",
-		"2\t3.000\t4.000\t7.500\t8.000\t500.000\t20\t0\t4\tlength\n",
-		"p50\t1.000\t2.000\t3.500\t4.000\t\t\t\t\t\n",
-		"p95\t3.000\t4.000\t7.500\t8.000\t\t\t\t\t\n",
+		"id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\tmedia_ms\tmedia_tokens\ttokens_s\tprompt\tcached\toutput\treason\n",
+		"1\t1.000\t2.000\t3.500\t4.000\t0.000\t0\t2000.000\t10\t2\t8\tstop\n",
+		"\n2\t3.000\t4.000\t7.500\t8.000\t",
+		"\t6\t500.000\t20\t0\t4\tlength\n",
+		"p50\t1.000\t2.000\t3.500\t4.000\t0.000\t\t\t\t\t\t\n",
+		"p95\t3.000\t4.000\t7.500\t8.000\t",
 	}) {
 		testing.expectf(t, strings.contains(requests, want), "no %q in:\n%s", want, requests)
+	}
+	requests_json, _ := run(t, {report, "requests", trace, "--json"})
+	for want in ([]string {
+		`"media_ms":0.000000,"media_tokens":0,"media_decode_ms":0.000000,"media_resample_ms":0.000000,"media_mel_ms":0.000000,"media_encoder_ms":0.000000`,
+		`"media_tokens":6,"media_decode_ms":`,
+	}) {
+		testing.expectf(t, strings.contains(requests_json, want), "no %q in:\n%s", want, requests_json)
 	}
 	nopool, _ := run(t, {report, "pool", cut})
 	testing.expectf(t, strings.contains(nopool, "The thread pool had no work"), "pool:\n%s", nopool)

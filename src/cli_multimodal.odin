@@ -8,6 +8,7 @@ import "core:time"
 import chat "./chat"
 import mmproj "./mmproj"
 import model "./model"
+import tracy "./tracy"
 
 Image_Source :: enum {
 	File,
@@ -21,23 +22,40 @@ encode_prompt_image :: proc(
 ) -> (encoded: mmproj.Encoded_Image, decode_seconds: f64, encode_seconds: f64, err: mmproj.Error) {
 	context.allocator = runtime.heap_allocator()
 	image: mmproj.Image_RGB
-	decode_started := time.tick_now()
-	switch source {
-	case .File:
-		image, err = mmproj.decode_image_file(value)
-	case .Data_URI:
-		image, err = mmproj.decode_data_uri(value)
-	case .Raw:
-		return {}, 0, 0, .Bad_Data_URI
+	{
+		dz := tracy.zone("media.decode")
+		when !tracy.ENABLED {
+			_ = dz
+		}
+		decode_started := time.tick_now()
+		switch source {
+		case .File:
+			image, err = mmproj.decode_image_file(value)
+		case .Data_URI:
+			image, err = mmproj.decode_data_uri(value)
+		case .Raw:
+			return {}, 0, 0, .Bad_Data_URI
+		}
+		decode_seconds = seconds_since(decode_started)
 	}
-	decode_seconds = seconds_since(decode_started)
 	if err != .None {
 		return {}, decode_seconds, 0, err
 	}
 	defer mmproj.image_destroy(&image)
-	encode_started := time.tick_now()
-	encoded, err = mmproj.encode_image(projector, image)
-	encode_seconds = seconds_since(encode_started)
+	{
+		ez := tracy.zone("media.encode")
+		when !tracy.ENABLED {
+			_ = ez
+		}
+		encode_started := time.tick_now()
+		encoded, err = mmproj.encode_image(projector, image)
+		when tracy.ENABLED {
+			if err == .None {
+				tracy.zone_text(ez, fmt.tprintf("tokens=%d", encoded.n_tokens))
+			}
+		}
+		encode_seconds = seconds_since(encode_started)
+	}
 	return encoded, decode_seconds, encode_seconds, err
 }
 
@@ -174,54 +192,79 @@ encode_prompt_audio :: proc(
 	projector: ^mmproj.Projector, value: string, source := Image_Source.File,
 ) -> (encoded: mmproj.Encoded_Image, decode_seconds: f64, encode_seconds: f64, duration_seconds: f64, failure: string) {
 	context.allocator = runtime.heap_allocator()
-	decode_started := time.tick_now()
-	data := transmute([]u8)value
-	if source == .File {
-		read, read_err := os.read_entire_file_from_path(value, context.allocator)
-		if read_err != nil {
-			return {}, 0, 0, 0, "cannot read the file"
-		}
-		data = read
-	}
+	data: []u8
 	defer if source == .File {
 		delete(data)
 	}
-	pcm, wav_err := mmproj.decode_wav(data)
-	if wav_err != .None {
-		return {}, seconds_since(decode_started), 0, 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
-	}
+	pcm: mmproj.Pcm
 	defer mmproj.pcm_destroy(&pcm)
-	duration_seconds = f64(len(pcm.samples)) / f64(max(pcm.sample_rate, 1))
-	if duration_seconds > MAX_PROMPT_AUDIO_SECONDS {
-		return {}, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("the audio is longer than %d seconds", MAX_PROMPT_AUDIO_SECONDS)
-	}
-	samples := pcm.samples
+	samples: []f32
 	resampled: []f32
 	defer delete(resampled)
-	if pcm.sample_rate != LFM3A_SAMPLE_RATE {
-		out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
-		if rs_err != .None {
-			return {}, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("cannot resample the audio: %v", rs_err)
+	{
+		dz := tracy.zone("media.decode")
+		when !tracy.ENABLED {
+			_ = dz
 		}
-		resampled = out
-		samples = out
+		decode_started := time.tick_now()
+		data = transmute([]u8)value
+		if source == .File {
+			read, read_err := os.read_entire_file_from_path(value, context.allocator)
+			if read_err != nil {
+				return {}, 0, 0, 0, "cannot read the file"
+			}
+			data = read
+		}
+		wav_err: mmproj.Audio_Error
+		pcm, wav_err = mmproj.decode_wav(data)
+		if wav_err != .None {
+			return {}, seconds_since(decode_started), 0, 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
+		}
+		duration_seconds = f64(len(pcm.samples)) / f64(max(pcm.sample_rate, 1))
+		if duration_seconds > MAX_PROMPT_AUDIO_SECONDS {
+			return {}, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("the audio is longer than %d seconds", MAX_PROMPT_AUDIO_SECONDS)
+		}
+		samples = pcm.samples
+		if pcm.sample_rate != LFM3A_SAMPLE_RATE {
+			rz := tracy.zone("media.resample")
+			when !tracy.ENABLED {
+				_ = rz
+			}
+			out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
+			if rs_err != .None {
+				return {}, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("cannot resample the audio: %v", rs_err)
+			}
+			resampled = out
+			samples = out
+		}
+		decode_seconds = seconds_since(decode_started)
 	}
-	decode_seconds = seconds_since(decode_started)
-	encode_started := time.tick_now()
-	audio, err := mmproj.encode_audio(projector, samples)
-	encode_seconds = seconds_since(encode_started)
-	if err != .None {
-		return {}, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio: %v", err)
+	{
+		ez := tracy.zone("media.encode")
+		when !tracy.ENABLED {
+			_ = ez
+		}
+		encode_started := time.tick_now()
+		audio, err := mmproj.encode_audio(projector, samples)
+		when tracy.ENABLED {
+			if err == .None {
+				tracy.zone_text(ez, fmt.tprintf("tokens=%d", audio.n_tokens))
+			}
+		}
+		encode_seconds = seconds_since(encode_started)
+		if err != .None {
+			return {}, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio: %v", err)
+		}
+		return mmproj.Encoded_Image{
+			embeddings = audio.embeddings,
+			n_tokens = audio.n_tokens,
+			n_embd = audio.n_embd,
+			grid_h = 1,
+			grid_w = audio.n_tokens,
+			n_pos = audio.n_tokens,
+			allocator = audio.allocator,
+		}, decode_seconds, encode_seconds, duration_seconds, ""
 	}
-	return mmproj.Encoded_Image{
-		embeddings = audio.embeddings,
-		n_tokens = audio.n_tokens,
-		n_embd = audio.n_embd,
-		grid_h = 1,
-		grid_w = audio.n_tokens,
-		n_pos = audio.n_tokens,
-		allocator = audio.allocator,
-	}, decode_seconds, encode_seconds, duration_seconds, ""
 }
 
 // encode_prompt_audio_device runs the Vulkan audio encoder on a clip and
@@ -236,46 +279,72 @@ encode_prompt_audio_device :: proc(
 	if !is_vk || !model.lfm3a_vk_ready(&engine.exec) {
 		return 0, 0, 0, 0, "audio device encoder is not initialized"
 	}
-	decode_started := time.tick_now()
-	data := transmute([]u8)value
-	if source == .File {
-		read, read_err := os.read_entire_file_from_path(value, context.allocator)
-		if read_err != nil {
-			return 0, 0, 0, 0, "cannot read the file"
-		}
-		data = read
-	}
+	data: []u8
 	defer if source == .File {
 		delete(data)
 	}
-	pcm, wav_err := mmproj.decode_wav(data)
-	if wav_err != .None {
-		return 0, seconds_since(decode_started), 0, 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
-	}
+	pcm: mmproj.Pcm
 	defer mmproj.pcm_destroy(&pcm)
-	duration_seconds = f64(len(pcm.samples)) / f64(max(pcm.sample_rate, 1))
-	if duration_seconds > MAX_PROMPT_AUDIO_SECONDS {
-		return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("the audio is longer than %d seconds", MAX_PROMPT_AUDIO_SECONDS)
-	}
-	samples := pcm.samples
+	samples: []f32
 	resampled: []f32
 	defer delete(resampled)
-	if pcm.sample_rate != LFM3A_SAMPLE_RATE {
-		out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
-		if rs_err != .None {
-			return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("cannot resample the audio: %v", rs_err)
+	{
+		dz := tracy.zone("media.decode")
+		when !tracy.ENABLED {
+			_ = dz
 		}
-		resampled = out
-		samples = out
+		decode_started := time.tick_now()
+		data = transmute([]u8)value
+		if source == .File {
+			read, read_err := os.read_entire_file_from_path(value, context.allocator)
+			if read_err != nil {
+				return 0, 0, 0, 0, "cannot read the file"
+			}
+			data = read
+		}
+		wav_err: mmproj.Audio_Error
+		pcm, wav_err = mmproj.decode_wav(data)
+		if wav_err != .None {
+			return 0, seconds_since(decode_started), 0, 0, fmt.tprintf("cannot decode the WAV: %v", wav_err)
+		}
+		duration_seconds = f64(len(pcm.samples)) / f64(max(pcm.sample_rate, 1))
+		if duration_seconds > MAX_PROMPT_AUDIO_SECONDS {
+			return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("the audio is longer than %d seconds", MAX_PROMPT_AUDIO_SECONDS)
+		}
+		samples = pcm.samples
+		if pcm.sample_rate != LFM3A_SAMPLE_RATE {
+			rz := tracy.zone("media.resample")
+			when !tracy.ENABLED {
+				_ = rz
+			}
+			out, rs_err := mmproj.resample_sinc(pcm.samples, pcm.sample_rate, LFM3A_SAMPLE_RATE)
+			if rs_err != .None {
+				return 0, seconds_since(decode_started), 0, duration_seconds, fmt.tprintf("cannot resample the audio: %v", rs_err)
+			}
+			resampled = out
+			samples = out
+		}
+		decode_seconds = seconds_since(decode_started)
 	}
-	decode_seconds = seconds_since(decode_started)
-	encode_started := time.tick_now()
-	rows, err := model.lfm3a_vk_encode_audio_device(&engine.exec, &session.projector, samples, row_offset)
-	encode_seconds = seconds_since(encode_started)
-	if err != .None {
-		return 0, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio on Vulkan: %s", model.lfm3_vk_error_string(err))
+	{
+		ez := tracy.zone("media.encode")
+		when !tracy.ENABLED {
+			_ = ez
+		}
+		encode_started := time.tick_now()
+		rows, err := model.lfm3a_vk_encode_audio_device(&engine.exec, &session.projector, samples, row_offset)
+		when tracy.ENABLED {
+			if err == .None {
+				tracy.zone_text(ez, fmt.tprintf("tokens=%d", rows))
+			}
+		}
+		encode_seconds = seconds_since(encode_started)
+		if err != .None {
+			return 0, decode_seconds, encode_seconds, duration_seconds, fmt.tprintf("cannot encode the audio on Vulkan: %s", model.lfm3_vk_error_string(err))
+		}
+		n_tokens = rows
 	}
-	return rows, decode_seconds, encode_seconds, duration_seconds, ""
+	return n_tokens, decode_seconds, encode_seconds, duration_seconds, ""
 }
 
 // session_has_audio reports whether the session runs an LFM3 model with an

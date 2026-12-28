@@ -854,6 +854,20 @@ struct Spread
 void Experts( Reader& r, const Options& o )
 {
     auto samples = Samples( r, []( const Zone& ) {} );
+    double drafter_hits = 0, drafter_misses = 0;
+    size_t drafter_steps = 0;
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        if( name != "drafter.hits" && name != "drafter.misses" ) return;
+        if( !Selected( r, o, time ) ) return;
+        if( name == "drafter.hits" )
+        {
+            drafter_hits += value;
+            drafter_steps++;
+        }
+        else drafter_misses += value;
+    } );
+    const double drafter_total = drafter_hits + drafter_misses;
+    const double drafter_rate = drafter_total > 0 ? drafter_hits / drafter_total : 0;
     if( o.json ) printf( "{\"phases\":[" );
     size_t phases = 0;
     for( const bool prefill : { true, false } )
@@ -922,8 +936,17 @@ void Experts( Reader& r, const Options& o )
         }
         phases++;
     }
-    if( o.json ) printf( "]}\n" );
-    else if( !phases ) puts( "No expert plots in the trace (or none in the windows)." );
+    if( o.json )
+    {
+        printf( "]" );
+        if( drafter_steps ) printf( ",\"drafter\":{\"steps\":%zu,\"hits\":%.0f,\"misses\":%.0f,\"hit_rate\":%.6f}", drafter_steps, drafter_hits, drafter_misses, drafter_rate );
+        printf( "}\n" );
+    }
+    else
+    {
+        if( drafter_steps ) printf( "%sdrafter: %zu steps, hit rate %.1f%% (%.0f hits, %.0f misses)\n", phases ? "\n" : "", drafter_steps, 100 * drafter_rate, drafter_hits, drafter_misses );
+        if( !phases && !drafter_steps ) puts( "No expert plots in the trace (or none in the windows)." );
+    }
     Warn( r.worker, r.openZones );
 }
 
@@ -1063,7 +1086,11 @@ struct Serve_Request
 {
     uint64_t id = 0;
     int64_t queue_ns = 0, prefill_ns = 0, ttft_ns = 0, decode_ns = 0;
+    int64_t media_ns = 0, media_tokens = 0;
+    int64_t media_decode_ns = 0, media_resample_ns = 0, media_mel_ns = 0, media_encoder_ns = 0;
     int64_t prompt = 0, cached = 0, output = 0;
+    int64_t time = 0;
+    uint64_t tid = 0;
     std::string reason;
 };
 
@@ -1084,11 +1111,80 @@ std::vector<Serve_Request> ReadServeRequests( tracy::Worker& worker )
         q.prompt = number( "prompt" );
         q.cached = number( "cached" );
         q.output = number( "output" );
+        q.time = m->time;
+        q.tid = worker.DecompressThread( m->thread );
         q.reason = Field( text, "reason" );
         rows.push_back( std::move( q ) );
     }
     std::stable_sort( rows.begin(), rows.end(), []( const auto& a, const auto& b ) { return a.id < b.id; } );
     return rows;
+}
+
+void AddServeMedia( Reader& r, std::vector<Serve_Request>& rows )
+{
+    struct Run
+    {
+        int64_t start, end;
+        uint64_t tid;
+    };
+    struct Media
+    {
+        std::string name;
+        int64_t start, end, tokens;
+        uint64_t tid;
+    };
+    std::vector<Run> runs;
+    std::vector<Media> media;
+    r.Walk( [&]( const Zone& z ) {
+        if( z.gpu ) return;
+        if( z.name == "serve.run" )
+        {
+            runs.push_back( { z.rawStart, z.rawEnd, z.tid } );
+            return;
+        }
+        const bool decode = z.name == "media.decode", resample = z.name == "media.resample";
+        const bool encode = z.name == "media.encode", mel = z.name == "encoder.mel";
+        if( !decode && !resample && !encode && !mel ) return;
+        int64_t tokens = 0;
+        if( encode )
+        {
+            const std::string value = Field( " " + z.text, "tokens" );
+            if( !value.empty() ) tokens = atoll( value.c_str() );
+        }
+        media.push_back( { z.name, z.rawStart, z.rawEnd, tokens, z.tid } );
+    } );
+    for( auto& q : rows )
+    {
+        const Run* run = nullptr;
+        for( auto& candidate : runs )
+        {
+            if( candidate.start < 0 || candidate.end < candidate.start ) continue;
+            if( q.tid && candidate.tid != q.tid ) continue;
+            if( q.time >= candidate.start && q.time <= candidate.end ) run = &candidate;
+        }
+        if( !run ) continue;
+        int64_t decode = 0, resample = 0, encode = 0, mel = 0, tokens = 0;
+        for( auto& m : media )
+        {
+            if( run->tid && m.tid != run->tid ) continue;
+            if( m.start < run->start || m.end > run->end ) continue;
+            const int64_t duration = std::max<int64_t>( 0, m.end - m.start );
+            if( m.name == "media.decode" ) decode += duration;
+            else if( m.name == "media.resample" ) resample += duration;
+            else if( m.name == "media.encode" )
+            {
+                encode += duration;
+                tokens += m.tokens;
+            }
+            else mel += duration;
+        }
+        q.media_resample_ns = resample;
+        q.media_decode_ns = std::max<int64_t>( 0, decode - resample );
+        q.media_mel_ns = mel;
+        q.media_encoder_ns = std::max<int64_t>( 0, encode - mel );
+        q.media_tokens = tokens;
+        q.media_ns = q.media_decode_ns + q.media_resample_ns + q.media_mel_ns + q.media_encoder_ns;
+    }
 }
 
 double ServeTokensPerSecond( const Serve_Request& q )
@@ -1098,25 +1194,27 @@ double ServeTokensPerSecond( const Serve_Request& q )
 
 void PrintServeRequest( const Serve_Request& q )
 {
-    printf( "%" PRIu64 "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%s", q.id,
-        Ms( q.queue_ns ), Ms( q.prefill_ns ), Ms( q.ttft_ns ), Ms( q.decode_ns ), ServeTokensPerSecond( q ),
-        q.prompt, q.cached, q.output, q.reason.c_str() );
+    printf( "%" PRIu64 "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%.3f\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%s", q.id,
+        Ms( q.queue_ns ), Ms( q.prefill_ns ), Ms( q.ttft_ns ), Ms( q.decode_ns ), Ms( q.media_ns ), q.media_tokens,
+        ServeTokensPerSecond( q ), q.prompt, q.cached, q.output, q.reason.c_str() );
 }
 
 void Requests( Reader& r, const Options& o )
 {
-    const std::vector<Serve_Request> rows = ReadServeRequests( r.worker );
-    std::vector<int64_t> queue, prefill, ttft, decode;
+    std::vector<Serve_Request> rows = ReadServeRequests( r.worker );
+    AddServeMedia( r, rows );
+    std::vector<int64_t> queue, prefill, ttft, decode, media;
     for( auto& q : rows )
     {
         queue.push_back( q.queue_ns );
         prefill.push_back( q.prefill_ns );
         ttft.push_back( q.ttft_ns );
         decode.push_back( q.decode_ns );
+        media.push_back( q.media_ns );
     }
     auto percentile = []( std::vector<int64_t> v, int p ) { std::sort( v.begin(), v.end() ); return Rank( v, p ); };
-    const int64_t p50[] = { percentile( queue, 50 ), percentile( prefill, 50 ), percentile( ttft, 50 ), percentile( decode, 50 ) };
-    const int64_t p95[] = { percentile( queue, 95 ), percentile( prefill, 95 ), percentile( ttft, 95 ), percentile( decode, 95 ) };
+    const int64_t p50[] = { percentile( queue, 50 ), percentile( prefill, 50 ), percentile( ttft, 50 ), percentile( decode, 50 ), percentile( media, 50 ) };
+    const int64_t p95[] = { percentile( queue, 95 ), percentile( prefill, 95 ), percentile( ttft, 95 ), percentile( decode, 95 ), percentile( media, 95 ) };
     if( o.json )
     {
         printf( "{\"requests\":[" );
@@ -1124,25 +1222,28 @@ void Requests( Reader& r, const Options& o )
         {
             auto& q = rows[i];
             printf( "%s{\"id\":%" PRIu64 ",\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f,"
+                    "\"media_ms\":%.6f,\"media_tokens\":%" PRId64 ",\"media_decode_ms\":%.6f,\"media_resample_ms\":%.6f,"
+                    "\"media_mel_ms\":%.6f,\"media_encoder_ms\":%.6f,"
                     "\"tokens_s\":%.6f,\"prompt\":%" PRId64 ",\"cached\":%" PRId64 ",\"output\":%" PRId64 ",\"reason\":%s}",
                 i ? "," : "", q.id, Ms( q.queue_ns ), Ms( q.prefill_ns ), Ms( q.ttft_ns ), Ms( q.decode_ns ),
+                Ms( q.media_ns ), q.media_tokens, Ms( q.media_decode_ns ), Ms( q.media_resample_ns ), Ms( q.media_mel_ns ), Ms( q.media_encoder_ns ),
                 ServeTokensPerSecond( q ), q.prompt, q.cached, q.output, Json( q.reason ).c_str() );
         }
-        printf( "],\"p50\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f},"
-                "\"p95\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f}}\n",
-            Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ),
-            Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ) );
+        printf( "],\"p50\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f,\"media_ms\":%.6f},"
+                "\"p95\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f,\"media_ms\":%.6f}}\n",
+            Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ), Ms( p50[4] ),
+            Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ), Ms( p95[4] ) );
     }
     else
     {
-        puts( "id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\ttokens_s\tprompt\tcached\toutput\treason" );
+        puts( "id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\tmedia_ms\tmedia_tokens\ttokens_s\tprompt\tcached\toutput\treason" );
         for( auto& q : rows )
         {
             PrintServeRequest( q );
             putchar( '\n' );
         }
-        printf( "p50\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\n", Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ) );
-        printf( "p95\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\n", Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ) );
+        printf( "p50\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\t\n", Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ), Ms( p50[4] ) );
+        printf( "p95\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\t\n", Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ), Ms( p95[4] ) );
     }
     Warn( r.worker, r.openZones );
 }
@@ -1372,9 +1473,23 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
     std::vector<std::vector<Parent>> parents( ctx.size() );
     size_t untimedZones = 0, skipped = 0, lostShapes = 0;
     double skippedTime = 0;
+    int64_t nonfinite = 0, nonfiniteFirst = -1;
     r.Walk( [&]( const Zone& z ) {
         if( !z.gpu )
         {
+            if( z.name == "sample" )
+            {
+                const std::string value = Field( " " + z.text, "nonfinite" );
+                if( !value.empty() )
+                {
+                    const int64_t count = atoll( value.c_str() );
+                    if( count > 0 )
+                    {
+                        nonfinite += count;
+                        if( nonfiniteFirst < 0 || z.rawStart < nonfiniteFirst ) nonfiniteFirst = z.rawStart;
+                    }
+                }
+            }
             auto& s = cpu[z.name];
             s.name = z.name;
             s.Add( z.duration );
@@ -1592,6 +1707,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         printf( "{\"trace\":%s,\"incomplete\":[", Json( path ).c_str() );
         for( size_t i = 0; i < incomplete.size(); i++ ) printf( "%s%s", i ? "," : "", Json( incomplete[i] ).c_str() );
         printf( "]," );
+        printf( "\"nonfinite\":{\"count\":%" PRId64 ",\"first_ms\":%.6f},", nonfinite, Ms( nonfiniteFirst < 0 ? 0 : nonfiniteFirst ) );
         if( !r.windows.empty() ) printf( "\"within\":{\"name\":%s,\"windows\":%zu,\"ms\":%.6f},", Json( within ).c_str(), r.windows.size(), Ms( windowTime ) );
         printf( "\"coverage\":{%s,\"window\":{%s},\"unknown\":[", total.Json().c_str(), window.Json().c_str() );
         for( size_t i = 0; i < unknown.size(); i++ ) printf( "%s%s", i ? "," : "", Json( unknown[i] ).c_str() );
@@ -1657,6 +1773,7 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         for( size_t i = 0; i < incomplete.size(); i++ ) printf( "%s %s", i ? ";" : "", incomplete[i].c_str() );
         putchar( '\n' );
     }
+    if( nonfinite > 0 ) printf( "WARNING: %" PRId64 " non-finite logits ignored by the sampler; first at %.3f ms\n", nonfinite, Ms( nonfiniteFirst ) );
     if( !r.windows.empty() ) printf( "Within %s: %zu windows, %.3f ms. All times are clipped to them, but not the longest buffer and batch.\n", within.c_str(), r.windows.size(), Ms( windowTime ) );
     else if( cpu.count( "bench.prefill" ) && cpu.count( "bench.decode" ) ) puts( "Add --within bench.prefill or --within bench.decode to see one timed part of bench." );
     if( records.run.present )

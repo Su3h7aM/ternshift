@@ -65,8 +65,8 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `summary` shows the run record and the minimum, mean and maximum of each GPU state plot. `spec --plain` warns when the model, prompt hash or device differ between the two traces.
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
 - `latency` gives each moment of a decode step to one part; `--help` gives the priority rule. `diff` takes its `tokens` and `ms_per_token` from the same steps.
-- `requests` reads the `serve.request` messages of `serve`; the times agree with the response `timings` fields.
-- `experts` has no counts for the experts of the Qwen4 drafter.
+- `requests` reads the `serve.request` messages and the media zones inside `serve.run`; the times agree with the response `timings` fields.
+- `experts` reads `moe.*`, `prefetch.*` and, when the Qwen4 MTP drafter has a resident expert bank, `drafter.hits` and `drafter.misses` in a separate `drafter` row.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - `diff` compares two traces and marks `noise` when the mean time for each call changes by less than 3%, or by less than 3 standard errors.
 - `shaders` gives one row for each compute pipeline: GPU time from the GPU zones of the same name, call count, the driver statistics, sorted by GPU time, and a `spill` mark when a spill statistic is not zero. A capture records one `gpu.pipeline` message for each pipeline when the device has `VK_KHR_pipeline_executable_properties`; the keys come from the driver statistic names.

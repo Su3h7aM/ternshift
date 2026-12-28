@@ -152,6 +152,8 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	z := tracy.zone("sample")
 	when !tracy.ENABLED {
 		_ = z
+	} else {
+		sample_nonfinite = 0
 	}
 	ensure(sampler != nil, "sampler must not be nil")
 	if len(logits) == 0 {
@@ -164,10 +166,15 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	workspace := sampler.candidates[:len(logits)]
 	apply_repeat_penalty(sampler.params, logits, recent_tokens, workspace)
 	if sampler.params.temp <= 0 || math.is_nan(sampler.params.temp) || math.is_inf(sampler.params.temp) {
+		token := argmax(logits)
 		when tracy.ENABLED {
-			tracy.zone_text(z, fmt.tprintf("path=greedy n=%d kept=1", len(logits)))
+			text := fmt.tprintf("path=greedy n=%d kept=1", len(logits))
+			if sample_nonfinite != 0 {
+				text = fmt.tprintf("path=greedy n=%d kept=1 nonfinite=%d", len(logits), sample_nonfinite)
+			}
+			tracy.zone_text(z, text)
 		}
-		return argmax(logits)
+		return token
 	}
 
 	kept := 0
@@ -177,6 +184,9 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	} else {
 		for logit, index in logits {
 			if math.is_nan(logit) || math.is_inf(logit) {
+				when tracy.ENABLED {
+					sample_nonfinite += 1
+				}
 				continue
 			}
 			workspace[kept] = {logit = logit, index = i32(index)}
@@ -184,13 +194,25 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 		}
 	}
 	if kept == 0 {
+		when tracy.ENABLED {
+			path := sampler.params.top_k > 0 ? "topk" : "full"
+			text := fmt.tprintf("path=%s n=%d kept=0", path, len(logits))
+			if sample_nonfinite != 0 {
+				text = fmt.tprintf("path=%s n=%d kept=0 nonfinite=%d", path, len(logits), sample_nonfinite)
+			}
+			tracy.zone_text(z, text)
+		}
 		return -1
 	}
 	candidates := workspace[:kept]
 	cut, kept_total := score_and_truncate_candidates(sampler.params, candidates)
 	when tracy.ENABLED {
 		path := sampler.params.top_k > 0 ? "topk" : "full"
-		tracy.zone_text(z, fmt.tprintf("path=%s n=%d kept=%d", path, len(logits), cut))
+		text := fmt.tprintf("path=%s n=%d kept=%d", path, len(logits), cut)
+		if sample_nonfinite != 0 {
+			text = fmt.tprintf("path=%s n=%d kept=%d nonfinite=%d", path, len(logits), cut, sample_nonfinite)
+		}
+		tracy.zone_text(z, text)
 	}
 
 	// `kept_total` is positive because the peak candidate always weighs 1.
@@ -203,6 +225,11 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 		}
 	}
 	return candidates[cut - 1].index
+}
+
+when tracy.ENABLED {
+	@(private, thread_local)
+	sample_nonfinite: int
 }
 
 // sampler_build_dist computes the exact probability distribution that `sample`
@@ -546,6 +573,9 @@ argmax :: proc(logits: []f32) -> i32 {
 	best := -1
 	for logit, index in logits {
 		if math.is_nan(logit) || math.is_inf(logit) {
+			when tracy.ENABLED {
+				sample_nonfinite += 1
+			}
 			continue
 		}
 		if best < 0 || logit > logits[best] {
@@ -584,8 +614,19 @@ TOP_K_LANES :: 32
 top_k_skip :: #force_inline proc "contextless" (logits: []f32, index: int, floor: f32) -> int {
 	at := index
 	bound := #simd[TOP_K_LANES]f32{} + floor
+	when tracy.ENABLED {
+		inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(1)
+		neg_inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(-1)
+	}
 	for at + TOP_K_LANES <= len(logits) {
 		block := intrinsics.unaligned_load((^#simd[TOP_K_LANES]f32)(raw_data(logits[at:])))
+		when tracy.ENABLED {
+			if simd.reduce_or(simd.lanes_ne(block, block)) != 0 ||
+			   simd.reduce_or(simd.lanes_ge(block, inf)) != 0 ||
+			   simd.reduce_or(simd.lanes_le(block, neg_inf)) != 0 {
+				break
+			}
+		}
 		if simd.reduce_or(simd.lanes_ge(block, bound)) != 0 {
 			break
 		}
@@ -616,6 +657,9 @@ collect_top_k :: proc(logits: []f32, heap: []Candidate) -> int {
 		}
 		logit := logits[index]
 		if math.is_nan(logit) || math.is_inf(logit) {
+			when tracy.ENABLED {
+				sample_nonfinite += 1
+			}
 			continue
 		}
 		candidate := Candidate{logit = logit, index = i32(index)}

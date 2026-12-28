@@ -1086,8 +1086,16 @@ qwen4_mtp_vk_run_step :: proc(
 	hybrid := qwen4_mtp_hybrid(state)
 	gpu_count := gpu.active
 	cpu_experts := 0
+	drafter_hits, drafter_misses: int
+	when !tracy.ENABLED {
+		_ = drafter_hits
+		_ = drafter_misses
+	}
 	if gpu_moe && !hybrid {
 		qwen4_mtp_gpu_record_route(state, &cmd)
+		when tracy.ENABLED {
+			drafter_hits = gpu.active
+		}
 	} else {
 		if hybrid {
 			mtp_copy_for_host(&cmd, b.mixed_ffn, b.mixed_ffn_readback, u64(width*size_of(f32)))
@@ -1120,6 +1128,12 @@ qwen4_mtp_vk_run_step :: proc(
 			}
 		}
 		gpu_count = gpu.hits
+		when tracy.ENABLED {
+			if gpu_moe {
+				drafter_hits = gpu.hits
+				drafter_misses = cpu_experts
+			}
+		}
 		cmd, cmd_err = vk.cmd_begin_reuse(&state.ctx, &state.submit)
 		if cmd_err != .None {
 			return {}, qwen4_mtp_vk_fail(state, cmd_err)
@@ -1278,6 +1292,12 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 	state.pos = pos + 1
 	state.drafts += 1
+	when tracy.ENABLED {
+		if gpu_moe {
+			tracy.plot("drafter.hits", f64(drafter_hits))
+			tracy.plot("drafter.misses", f64(drafter_misses))
+		}
+	}
 	return result, .None
 }
 
