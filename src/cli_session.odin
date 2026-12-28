@@ -414,6 +414,16 @@ open_session :: proc(
 ) {
 	tracy.zone("session.open")
 	load_started := time.tick_now()
+	read_started, upload_started, part_started: time.Tick
+	read_ns, upload_ns, part_ns: i64
+	when !tracy.ENABLED {
+		_ = read_started
+		_ = upload_started
+		_ = part_started
+		_ = read_ns
+		_ = upload_ns
+		_ = part_ns
+	}
 	created, allocation_err := new(Session)
 	if allocation_err != nil {
 		fmt.eprintfln("ternshift: cannot allocate the session: %v", allocation_err)
@@ -498,10 +508,16 @@ open_session :: proc(
 
 	switch arch {
 	case .Inkling2:
+		when tracy.ENABLED {
+			read_started = time.tick_now()
+		}
 		weights, failure := model.inkling2_weights_load(file)
 		if failure != "" {
 			fmt.eprintfln("ternshift: %s: %s", path, failure)
 			return nil, false
+		}
+		when tracy.ENABLED {
+			read_ns = i64(time.tick_since(read_started))
 		}
 		session.inkling2 = weights
 		if !open_session_projector(session, options.mmproj_path, weights.cfg.width) {
@@ -530,11 +546,17 @@ open_session :: proc(
 		state: ^model.Inkling2_State
 		if decision.backend == .Vulkan {
 			engine := new(Inkling2_Vk_Engine)
+			when tracy.ENABLED {
+				upload_started = time.tick_now()
+			}
 			err := model.inkling2_vk_init(engine, &session.inkling2, session.ctx, qwen4_vk_vram_budget_for(resources),
 				resources.gpu.low_priority, resources.threads, session_watchdog(options), options.cache_type_k, options.cache_type_v, draft_weights)
 			if err == .None {
 				session.engine = engine
 				state = &engine.host
+				when tracy.ENABLED {
+					upload_ns = i64(time.tick_since(upload_started))
+				}
 			} else {
 				free(engine)
 				fmt.eprintfln("ternshift: Inkling2 Vulkan unavailable (%s)", vk.vk_error_string(err))
@@ -575,11 +597,18 @@ open_session :: proc(
 				}
 			}
 		}
+		session_trace_load_part("weights", file, read_ns, upload_ns)
 	case .Lfm3:
+		when tracy.ENABLED {
+			read_started = time.tick_now()
+		}
 		weights, weights_err := model.lfm3_weights_load(file)
 		if weights_err != .None {
 			fmt.eprintfln("ternshift: %s is not a usable LFM3 file: %s", path, model.lfm3_error_string(weights_err))
 			return nil, false
+		}
+		when tracy.ENABLED {
+			read_ns = i64(time.tick_since(read_started))
 		}
 		session.weights = weights
 		if gate_error := lfm3_generative_gate_error(&weights.cfg, path); gate_error != "" && !options.allow_decision {
@@ -606,6 +635,9 @@ open_session :: proc(
 		if decision.fallback {
 			fmt.eprintfln("ternshift: Vulkan skipped: %s", note)
 		}
+		when tracy.ENABLED {
+			upload_started = time.tick_now()
+		}
 		if decision.backend == .Cpu {
 			if !open_cpu_engine(session, positions, resources.threads, options) {
 				return nil, false
@@ -622,10 +654,22 @@ open_session :: proc(
 		} else if vk_engine, on_vk := session.engine.(^Lfm3_Vk_Engine);
 		   on_vk && session.has_projector && session.projector.vision.projector_type == .LFM3VL &&
 		   session.projector.lfm3vl.blocks != nil {
+			when tracy.ENABLED {
+				part_started = time.tick_now()
+			}
 			if vision_err := model.vision_vk_init(&vk_engine.vision, &vk_engine.exec.ctx, &session.projector); vision_err != .None {
 				fmt.eprintfln("ternshift: Vulkan vision encoder unavailable (%s), using the CPU", model.vision_vk_error_string(vision_err))
+			} else {
+				when tracy.ENABLED {
+					part_ns = i64(time.tick_since(part_started))
+					session_trace_load_part("encoder", session.projector.file, i64(session.mmproj_load_seconds * 1e9 + 0.5), part_ns)
+				}
 			}
 		}
+		when tracy.ENABLED {
+			upload_ns = i64(time.tick_since(upload_started))
+		}
+		session_trace_load_part("weights", file, read_ns, upload_ns)
 		if draft_path != "" {
 			draft_file, draft_open_failure := open_cli_model(draft_path, "")
 			if draft_open_failure != "" {
@@ -659,10 +703,16 @@ open_session :: proc(
 			}
 		}
 	case .Qwen4:
+		when tracy.ENABLED {
+			read_started = time.tick_now()
+		}
 		weights, weights_err := model.qwen4_weights_load(file, {mtp = .Skip})
 		if weights_err != .None {
 			fmt.eprintfln("ternshift: %s is not a usable Qwen4 file: %s", path, model.qwen4_error_string(weights_err))
 			return nil, false
+		}
+		when tracy.ENABLED {
+			read_ns = i64(time.tick_since(read_started))
 		}
 		session.qwen4 = weights
 		if !open_session_projector(session, options.mmproj_path, weights.cfg.embedding_length) {
@@ -686,6 +736,9 @@ open_session :: proc(
 			mtp_reserve = reserve
 		}
 
+		when tracy.ENABLED {
+			upload_started = time.tick_now()
+		}
 		if selected_device == .Cpu {
 			if failure := open_qwen4_cpu_engine(session, positions, resources.threads, resources.ram_budget_bytes); failure != "" {
 				fmt.eprintfln("ternshift: %s", failure)
@@ -713,6 +766,10 @@ open_session :: proc(
 				return nil, false
 			}
 		}
+		when tracy.ENABLED {
+			upload_ns = i64(time.tick_since(upload_started))
+		}
+		session_trace_load_part("weights", file, read_ns, upload_ns)
 	}
 	if options.lora_path != "" {
 		if failure := session_set_lora(session, options.lora_path, startup = true); failure != "" {
@@ -954,10 +1011,18 @@ open_vk_engine :: proc(
 	}
 	if session.has_projector && .Audio in session.projector.modalities &&
 	   session.projector.audio.projector_type == .LFM3A {
+		when tracy.ENABLED {
+			audio_started := time.tick_now()
+		}
 		if audio_err := model.lfm3a_vk_init_audio(&engine.exec, &session.projector); audio_err != .None {
 			model.lfm3_vk_destroy(&engine.exec)
 			free(engine)
 			return audio_err
+		} else {
+			when tracy.ENABLED {
+				audio_ns := time.duration_nanoseconds(time.tick_diff(audio_started, time.tick_now()))
+				session_trace_load_part("encoder", session.projector.file, i64(session.mmproj_load_seconds * 1e9 + 0.5), audio_ns)
+			}
 		}
 	}
 	session.engine = engine
@@ -1476,6 +1541,7 @@ session_forward_tokens :: proc(
 	start_pos: int,
 	compute_last_logits: bool,
 ) -> []f32 {
+	defer session_trace_kv(start_pos + len(tokens))
 	switch engine in session.engine {
 	case ^Inkling2_Vk_Engine:
 		logits, err := model.inkling2_vk_forward(engine, tokens, start_pos, compute_last_logits)
@@ -1551,13 +1617,35 @@ session_lfm3_batch :: proc(engine: ^Lfm3_Vk_Engine, tokens: []i32, position: int
 	return model.lfm3_vk_forward_batch(&engine.exec, ids, position, compute_logits)
 }
 
+// session_trace_kv records the KV cache size after a forward. No work without Tracy.
+session_trace_kv :: #force_inline proc(position: int) {
+	when tracy.ENABLED {
+		tracy.plot("kv.tokens_used", f64(position))
+	}
+}
+
+// session_trace_load_part records the size and times of a load part that the
+// loader already separates into host read and device upload. No work without Tracy.
+@(private, disabled = !tracy.ENABLED)
+session_trace_load_part :: proc(what: string, file: ^gguf.File, read_ns, upload_ns: i64) {
+	when tracy.ENABLED {
+		bytes: u64
+		if file != nil {
+			for tensor in file.tensors {
+				bytes += tensor.nbytes
+			}
+		}
+		tracy.message(fmt.tprintf("load.part what=%s bytes=%d read_ns=%d upload_ns=%d", what, bytes, read_ns, upload_ns))
+	}
+}
+
 // session_forward_token runs one token at `position` and returns its full logits.
 session_forward_token :: proc(session: ^Session, token: i32, position: int) -> []f32 {
 	switch engine in session.engine {
 	case ^model.Inkling2_State, ^Inkling2_Vk_Engine:
 		return session_forward_tokens(session, []i32{token}, position, true)
 	case ^Lfm3_Cpu_Engine:
-		return model.lfm3_forward_token(
+		logits := model.lfm3_forward_token(
 			&session.weights,
 			&engine.state,
 			&engine.scratch,
@@ -1566,10 +1654,13 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 			position,
 			true,
 		)
+		session_trace_kv(position + 1)
+		return logits
 	case ^Lfm3_Vk_Engine:
 		ids := [1]u32{u32(token)}
 		logits, err := model.lfm3_vk_forward_batch(&engine.exec, ids[:], position, true)
 		vk_check(err, "decode")
+		session_trace_kv(position + 1)
 		return logits
 	case ^Qwen4_Cpu_Engine:
 		logits, ok := model.qwen4_forward_token(
@@ -1584,6 +1675,7 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 		if !ok {
 			fail("A Qwen4 router logit is not finite during decode.")
 		}
+		session_trace_kv(position + 1)
 		return logits
 	case ^Qwen4_Vk_Engine:
 		logits, err := model.qwen4_vk_hybrid_forward_token(
@@ -1597,6 +1689,7 @@ session_forward_token :: proc(session: ^Session, token: i32, position: int) -> [
 			true,
 		)
 		qwen4_vk_check(err, "decode", &engine.exec)
+		session_trace_kv(position + 1)
 		return logits
 	}
 	return nil
@@ -1610,11 +1703,13 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 	if engine, on_gpu := session.engine.(^Inkling2_Vk_Engine); on_gpu {
 		next, err := model.inkling2_vk_greedy(engine, token, position)
 		inkling2_vk_check(err)
+		session_trace_kv(position + 1)
 		return next
 	}
 	if engine, on_gpu := session.engine.(^Lfm3_Vk_Engine); on_gpu {
 		index, err := model.lfm3_vk_forward_token_argmax(&engine.exec, u32(token), position)
 		vk_check(err, "decode")
+		session_trace_kv(position + 1)
 		return i32(index)
 	}
 	if engine, on_gpu := session.engine.(^Qwen4_Vk_Engine); on_gpu {
@@ -1628,6 +1723,7 @@ session_greedy_token :: proc(session: ^Session, token: i32, position: int) -> i3
 			position,
 		)
 		qwen4_vk_check(err, "decode", &engine.exec)
+		session_trace_kv(position + 1)
 		return next
 	}
 	return argmax_token(session_forward_token(session, token, position))
@@ -1713,6 +1809,7 @@ session_forward_all_logits :: proc(session: ^Session, tokens: []i32, start_pos: 
 		)
 		qwen4_vk_check(err, "perplexity scoring", &engine.exec)
 	}
+	session_trace_kv(start_pos + len(tokens))
 }
 
 // session_vocab_size is the vocabulary width the sampler and the scoring

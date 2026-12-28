@@ -28,6 +28,7 @@ const char* const usage =
     "       tracy-report experts|pool|transfers FILE [--within NAME] [--json]\n"
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
+    "       tracy-report requests FILE [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n";
 
 struct Options
@@ -784,6 +785,94 @@ void Pool( Reader& r, const Options& o )
     if( o.json ) printf( "]}\n" );
     else if( dispatches.empty() ) puts( "No pool.dispatch zones in the trace." );
     else if( lost ) printf( "%zu worker jobs are in no dispatch\n", lost );
+    Warn( r.worker, r.openZones );
+}
+
+struct Serve_Request
+{
+    uint64_t id = 0;
+    int64_t queue_ns = 0, prefill_ns = 0, ttft_ns = 0, decode_ns = 0;
+    int64_t prompt = 0, cached = 0, output = 0;
+    std::string reason;
+};
+
+std::vector<Serve_Request> ReadServeRequests( tracy::Worker& worker )
+{
+    std::vector<Serve_Request> rows;
+    for( auto& m : worker.GetMessages() )
+    {
+        const std::string text = Clean( worker.GetString( m->ref ) );
+        if( text.compare( 0, 14, "serve.request " ) != 0 ) continue;
+        auto number = [&]( const char* key ) { return int64_t( atoll( Field( text, key ).c_str() ) ); };
+        Serve_Request q;
+        q.id = uint64_t( number( "id" ) );
+        q.queue_ns = number( "queue_ns" );
+        q.prefill_ns = number( "prefill_ns" );
+        q.ttft_ns = number( "ttft_ns" );
+        q.decode_ns = number( "decode_ns" );
+        q.prompt = number( "prompt" );
+        q.cached = number( "cached" );
+        q.output = number( "output" );
+        q.reason = Field( text, "reason" );
+        rows.push_back( std::move( q ) );
+    }
+    std::stable_sort( rows.begin(), rows.end(), []( const auto& a, const auto& b ) { return a.id < b.id; } );
+    return rows;
+}
+
+double ServeTokensPerSecond( const Serve_Request& q )
+{
+    return q.decode_ns > 0 ? double( q.output ) * 1e9 / double( q.decode_ns ) : 0.0;
+}
+
+void PrintServeRequest( const Serve_Request& q )
+{
+    printf( "%" PRIu64 "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%" PRId64 "\t%" PRId64 "\t%s", q.id,
+        Ms( q.queue_ns ), Ms( q.prefill_ns ), Ms( q.ttft_ns ), Ms( q.decode_ns ), ServeTokensPerSecond( q ),
+        q.prompt, q.cached, q.output, q.reason.c_str() );
+}
+
+void Requests( Reader& r, const Options& o )
+{
+    const std::vector<Serve_Request> rows = ReadServeRequests( r.worker );
+    std::vector<int64_t> queue, prefill, ttft, decode;
+    for( auto& q : rows )
+    {
+        queue.push_back( q.queue_ns );
+        prefill.push_back( q.prefill_ns );
+        ttft.push_back( q.ttft_ns );
+        decode.push_back( q.decode_ns );
+    }
+    auto percentile = []( std::vector<int64_t> v, int p ) { std::sort( v.begin(), v.end() ); return Rank( v, p ); };
+    const int64_t p50[] = { percentile( queue, 50 ), percentile( prefill, 50 ), percentile( ttft, 50 ), percentile( decode, 50 ) };
+    const int64_t p95[] = { percentile( queue, 95 ), percentile( prefill, 95 ), percentile( ttft, 95 ), percentile( decode, 95 ) };
+    if( o.json )
+    {
+        printf( "{\"requests\":[" );
+        for( size_t i = 0; i < rows.size(); i++ )
+        {
+            auto& q = rows[i];
+            printf( "%s{\"id\":%" PRIu64 ",\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f,"
+                    "\"tokens_s\":%.6f,\"prompt\":%" PRId64 ",\"cached\":%" PRId64 ",\"output\":%" PRId64 ",\"reason\":%s}",
+                i ? "," : "", q.id, Ms( q.queue_ns ), Ms( q.prefill_ns ), Ms( q.ttft_ns ), Ms( q.decode_ns ),
+                ServeTokensPerSecond( q ), q.prompt, q.cached, q.output, Json( q.reason ).c_str() );
+        }
+        printf( "],\"p50\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f},"
+                "\"p95\":{\"queue_ms\":%.6f,\"prefill_ms\":%.6f,\"ttft_ms\":%.6f,\"decode_ms\":%.6f}}\n",
+            Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ),
+            Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ) );
+    }
+    else
+    {
+        puts( "id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\ttokens_s\tprompt\tcached\toutput\treason" );
+        for( auto& q : rows )
+        {
+            PrintServeRequest( q );
+            putchar( '\n' );
+        }
+        printf( "p50\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\n", Ms( p50[0] ), Ms( p50[1] ), Ms( p50[2] ), Ms( p50[3] ) );
+        printf( "p95\t%.3f\t%.3f\t%.3f\t%.3f\t\t\t\t\t\n", Ms( p95[0] ), Ms( p95[1] ), Ms( p95[2] ), Ms( p95[3] ) );
+    }
     Warn( r.worker, r.openZones );
 }
 
@@ -1997,8 +2086,8 @@ int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
-    const bool memory = command == "memory", spec = command == "spec";
-    const bool report = memory || spec || command == "experts" || command == "pool" || command == "transfers";
+    const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
+    const bool report = memory || spec || requests || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -2014,7 +2103,7 @@ int main( int argc, char** argv )
         else if( v && !summary && !report && a == "--from" ) o.from = atoll( v );
         else if( v && !summary && !report && a == "--to" ) o.to = atoll( v );
         else if( v && *v && spec && a == "--plain" ) o.plain = v;
-        else if( v && *v && a == "--within" && !memory && ( summary || o.within.empty() ) ) o.within.push_back( v );
+        else if( v && *v && a == "--within" && !memory && !requests && ( summary || o.within.empty() ) ) o.within.push_back( v );
         else if( v && ( summary || memory ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
@@ -2046,6 +2135,7 @@ int main( int argc, char** argv )
             }
             if( summary ) Summary( reader, argv[2], within, o );
             else if( spec ) Spec( reader, argv[2], within, o );
+            else if( requests ) Requests( reader, o );
             else if( command == "zones" ) Zones( reader, o );
             else if( command == "plots" ) PrintPlots( reader, o );
             else if( command == "experts" ) Experts( reader, o );

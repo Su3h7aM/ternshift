@@ -176,6 +176,8 @@ main :: proc() {
 			tracy.plot("moe.misses", misses)
 		}
 		tracy.message("untimed: copy")
+		tracy.message("serve.request id=1 queue_ns=1000000 prefill_ns=2000000 ttft_ns=3500000 decode_ns=4000000 prompt=10 cached=2 output=8 reason=stop")
+		tracy.message("serve.request id=2 queue_ns=3000000 prefill_ns=4000000 ttft_ns=7500000 decode_ns=8000000 prompt=20 cached=0 output=4 reason=length")
 		tracy.exit(0)
 	}
 }
@@ -319,6 +321,16 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}
 	pool, _ := run(t, {report, "pool", trace, "--json"})
 	testing.expectf(t, strings.contains(pool, `"jobs_with_no_dispatch":0`) && strings.contains(pool, `"phase":"other","dispatches":1,"single_job":0`), "pool:\n%s", pool)
+	requests, _ := run(t, {report, "requests", trace})
+	for want in ([]string {
+		"id\tqueue_ms\tprefill_ms\tttft_ms\tdecode_ms\ttokens_s\tprompt\tcached\toutput\treason\n",
+		"1\t1.000\t2.000\t3.500\t4.000\t2000.000\t10\t2\t8\tstop\n",
+		"2\t3.000\t4.000\t7.500\t8.000\t500.000\t20\t0\t4\tlength\n",
+		"p50\t1.000\t2.000\t3.500\t4.000\t\t\t\t\t\n",
+		"p95\t3.000\t4.000\t7.500\t8.000\t\t\t\t\t\n",
+	}) {
+		testing.expectf(t, strings.contains(requests, want), "no %q in:\n%s", want, requests)
+	}
 	short, _ := run(t, {report, "summary", cut})
 	testing.expectf(t, strings.has_prefix(short, "INCOMPLETE: no trace.end") && strings.contains(short, "1 open zones"), "cut run:\n%s", short)
 	// The outer zone gives one row for each window, with one id.

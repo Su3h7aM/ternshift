@@ -2,13 +2,14 @@
 #MISE description="Capture a run of the engine with Tracy and print a summary, or read a saved trace"
 #USAGE flag "-o --out <file>" help="trace file (default: build/traces/<time>.tracy)"
 #USAGE flag "--no-build" help="use build/ternshift-tracy as it is"
-#USAGE flag "--report <file>" help="read a saved trace: [summary|zones|plots|tokens|spec] [options], with no new run"
+#USAGE flag "--report <file>" help="read a saved trace: [summary|requests|zones|plots|tokens|spec] [options], with no new run"
 #USAGE arg "[args]..." help="after --: the arguments of ternshift"
 set -u
 usage() {
 	cat <<'USAGE'
 usage: mise run trace [-o FILE.tracy] [--no-build] -- <ternshift arguments>
        mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer|shape] [--json]]
+       mise run trace --report FILE.tracy requests [--json]
        mise run trace --report FILE.tracy zones|plots [--name TEXT] [--from NS] [--to NS]
        mise run trace --report FILE.tracy tokens [--name ZONE]
        mise run trace --report FILE.tracy experts|pool|transfers [--within ZONE] [--json]
@@ -37,7 +38,7 @@ while (($#)); do
 		if [ "$1" = --report ]; then file=${2:?--report needs a file}; shift 2; else file=${1#*=}; shift; fi
 		if [ "${1:-}" = -- ]; then shift; fi
 		command=summary
-		case "${1:-}" in summary | zones | plots | tokens | experts | pool | memory | transfers | spec) command=$1; shift ;; esac
+		case "${1:-}" in summary | zones | plots | tokens | requests | experts | pool | memory | transfers | spec) command=$1; shift ;; esac
 		"$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
 		exec "$root/build/tracy/bin/tracy-report" "$command" "$file" "$@"
 		;;

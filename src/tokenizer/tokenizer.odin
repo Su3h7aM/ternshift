@@ -2,6 +2,7 @@ package tokenizer
 
 import "core:unicode"
 import "core:unicode/utf8"
+@(require) import "core:fmt"
 import tracy "../tracy"
 
 // Pre_Type selects the pre-tokenizer: Lfm2 and Qwen4 are Llama-3 style
@@ -432,8 +433,14 @@ encode :: proc(t: ^Tokenizer, text: string, parse_special: bool, allocator := co
 // parse_special off. Plain text between matches is encoded as one segment
 // across range borders, so the ranges change no merge.
 encode_protected :: proc(t: ^Tokenizer, text: string, protected: [][2]int, allocator := context.allocator) -> ([]i32, Tokenize_Error) {
-	tracy.zone("tok.encode")
+	z := tracy.zone("tok.encode")
+	when !tracy.ENABLED {
+		_ = z
+	}
 	ids := make([dynamic]i32, allocator)
+	when tracy.ENABLED {
+		defer tracy.zone_text(z, fmt.tprintf("bytes=%d tokens=%d", len(text), len(ids)))
+	}
 	if t.config.add_bos { append(&ids, t.config.bos_id) }
 	position, plain_start := 0, 0
 	range_index := 0
@@ -494,8 +501,14 @@ decode_token :: proc(t: ^Tokenizer, id: i32, allocator := context.allocator) -> 
 // The returned string owns its bytes: the caller must `delete` it with the same
 // allocator. On error nothing is returned and nothing needs deleting.
 decode :: proc(t: ^Tokenizer, ids: []i32, allocator := context.allocator) -> (string, Tokenize_Error) {
-	tracy.zone("tok.decode")
+	z := tracy.zone("tok.decode")
+	when !tracy.ENABLED {
+		_ = z
+	}
 	out := make([dynamic]u8, allocator)
+	when tracy.ENABLED {
+		defer tracy.zone_text(z, fmt.tprintf("bytes=%d tokens=%d", len(out), len(ids)))
+	}
 	// One buffer for every token, so a long decode does not allocate per token.
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)

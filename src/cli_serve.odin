@@ -60,6 +60,28 @@ Serve_Finish :: enum u8 {
 	Cancelled,
 }
 
+when tracy.ENABLED {
+	Serve_Trace :: struct {
+		id:         u64,
+		queued:     time.Tick,
+		started:    time.Tick,
+		first:      time.Tick,
+		prefill_ns: i64,
+		decode_ns:  i64,
+		prompt:     int,
+		cached:     int,
+		output:     int,
+		reason:     string,
+	}
+	Serve_Trace_State :: struct {
+		next_id:     u64,
+		queue_depth: int,
+	}
+} else {
+	Serve_Trace :: struct {}
+	Serve_Trace_State :: struct {}
+}
+
 // Serve_Job is one accepted request. The server thread that handled it fills
 // it in its own arena, the generation worker runs it, and then either the
 // server thread (a whole response) or the worker (a stream) frees it.
@@ -103,6 +125,7 @@ Serve_Job :: struct {
 	body:        string,
 	// content_type overrides application/json for a whole response.
 	content_type: string,
+	trace: Serve_Trace,
 }
 
 // Serve_Transcription is the response shape of a transcription job and, once
@@ -159,10 +182,90 @@ Serve_State :: struct {
 	// lora_path is heap owned and protected by state.mutex.
 	lora_path:  string,
 	lora_scale: f32,
+	trace: Serve_Trace_State,
 }
 
 // SERVE_OUTPUT_TAGS are the template tags the output parser reads.
 SERVE_OUTPUT_TAGS :: [?]string{chat.THINK_OPEN, chat.THINK_CLOSE, chat.TOOL_CALL_OPEN, chat.TOOL_CALL_CLOSE}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_enqueued :: proc(state: ^Serve_State, job: ^Serve_Job) {
+	when tracy.ENABLED {
+		state.trace.next_id += 1
+		job.trace.id = state.trace.next_id
+		job.trace.queued = time.tick_now()
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_queue_depth :: proc(state: ^Serve_State) {
+	when tracy.ENABLED {
+		depth := len(state.queue)
+		if depth != state.trace.queue_depth {
+			state.trace.queue_depth = depth
+			tracy.plot("serve.queue_depth", f64(depth))
+		}
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_begin :: proc(job: ^Serve_Job) {
+	when tracy.ENABLED {
+		job.trace.started = time.tick_now()
+		if job.trace.queued == {} {
+			job.trace.queued = job.trace.started
+		}
+		job.trace.reason = "error"
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_prefill :: proc(job: ^Serve_Job, seconds: f64, prompt, cached: int) {
+	when tracy.ENABLED {
+		job.trace.prefill_ns = i64(seconds * 1e9 + 0.5)
+		job.trace.prompt = prompt
+		job.trace.cached = cached
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_first_token :: proc(job: ^Serve_Job) {
+	when tracy.ENABLED {
+		if job.trace.first == {} {
+			job.trace.first = time.tick_now()
+		}
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_usage :: proc(job: ^Serve_Job, usage: Serve_Usage, finish: Serve_Finish) {
+	when tracy.ENABLED {
+		job.trace.decode_ns = i64(usage.decode_seconds * 1e9 + 0.5)
+		job.trace.output = usage.completion_tokens
+		job.trace.reason = finish == .Stop ? "stop" : finish == .Length ? "length" : finish == .Tool_Calls ? "tool_calls" : "cancelled"
+	}
+}
+
+@(disabled = !tracy.ENABLED)
+serve_trace_end :: proc(job: ^Serve_Job) {
+	when tracy.ENABLED {
+		queue_ns := max(time.duration_nanoseconds(time.tick_diff(job.trace.queued, job.trace.started)), i64(0))
+		ttft_ns := i64(0)
+		if job.trace.first != {} {
+			ttft_ns = max(time.duration_nanoseconds(time.tick_diff(job.trace.queued, job.trace.first)), i64(0))
+		}
+		reason := job.trace.reason
+		if reason == "" {
+			reason = "error"
+		}
+		text := fmt.tprintf(
+			"serve.request id=%d queue_ns=%d prefill_ns=%d ttft_ns=%d decode_ns=%d prompt=%d cached=%d output=%d reason=%s",
+			job.trace.id, queue_ns, job.trace.prefill_ns, ttft_ns, job.trace.decode_ns,
+			job.trace.prompt, job.trace.cached, job.trace.output, reason,
+		)
+		tracy.message(text)
+	}
+}
 
 serve_options :: proc(args: []string) -> Options {
 	return options_parse(
@@ -673,6 +776,10 @@ serve_on_body :: proc(user_data: rawptr, body: http.Body, err: http.Body_Error) 
 		if !state.stopping && len(state.queue) < SERVE_QUEUE_LIMIT {
 			_, queue_err := append(&state.queue, job)
 			queued = queue_err == nil
+			if queued {
+				serve_trace_enqueued(state, job)
+				serve_trace_queue_depth(state)
+			}
 		}
 	}
 	if !queued {
@@ -1155,6 +1262,7 @@ serve_worker :: proc(state: ^Serve_State) {
 				return
 			}
 			job = pop_front(&state.queue)
+			serve_trace_queue_depth(state)
 		}
 		if job.kind == .Realtime {
 			saved_allocator := context.allocator
@@ -1374,6 +1482,8 @@ serve_release_decision :: proc(state: ^Serve_State, job: ^Serve_Job) {
 @(private)
 serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	tracy.zone("serve.run")
+	serve_trace_begin(job)
+	defer serve_trace_end(job)
 	context.allocator = job.allocator
 	session := state.session
 	if http.server_closing(&state.server) {
@@ -1425,6 +1535,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 		prompt_seconds = time.duration_seconds(time.tick_since(started))
 	}
+	serve_trace_prefill(job, prompt_seconds, len(job.prompt), reused)
 
 	sampler, sampler_err := model.sampler_init(job.params, session_vocab_size(session))
 	if sampler_err != .None {
@@ -1504,6 +1615,9 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			return
 		}
 		generated += 1
+		if generated == 1 {
+			serve_trace_first_token(job)
+		}
 		if serve_is_stop_id(state, next) {
 			finish = .Stop
 			break
@@ -1572,6 +1686,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 						// engine; the one now pending will be consumed by
 						// the next iteration, the rest stay ahead.
 						spec_fed = serve_spec_head_commit(spec_fed, written)
+						session_trace_kv(position + written)
 					}
 				}
 			}
@@ -1592,6 +1707,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					serve_forward_failure(state, job, "decode", position, fmt.tprintf("%v", err))
 					return
 				}
+				session_trace_kv(position + 1)
 			} else if cpu_engine, cpu := session.engine.(^Qwen4_Cpu_Engine); cpu {
 				ok: bool
 				logits, ok = model.qwen4_forward_token(
@@ -1601,6 +1717,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 					serve_forward_failure(state, job, "decode", position, "Non_Finite_Logits")
 					return
 				}
+				session_trace_kv(position + 1)
 			} else {
 				failure: string
 				logits, pending, failure = serve_decode_token(session, next, position, device_greedy)
@@ -1644,6 +1761,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		image_decode_seconds = image_decode_seconds,
 		image_encode_seconds = image_encode_seconds,
 	}
+	serve_trace_usage(job, usage, finish)
 	serve_log_usage(state, job, finish, usage)
 	serve_complete(&output, finish, usage)
 }
@@ -2017,6 +2135,7 @@ serve_qwen4_prefill :: proc(
 		if err != .None {
 			return nil, err
 		}
+		session_trace_kv(start + offset + len(part))
 	}
 	return
 }
@@ -2056,12 +2175,14 @@ serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy:
 			if err != .None {
 				return nil, -1, model.lfm3_vk_error_string(err)
 			}
+			session_trace_kv(position + 1)
 			return nil, i32(index), ""
 		}
 		logits, err := model.lfm3_vk_forward_batch(&engine.exec, []u32{u32(token)}, position, true)
 		if err != .None {
 			return nil, -1, model.lfm3_vk_error_string(err)
 		}
+		session_trace_kv(position + 1)
 		return logits, -1, ""
 	case ^Inkling2_Vk_Engine:
 		if greedy {
@@ -2069,12 +2190,14 @@ serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy:
 			if err != .None {
 				return nil, -1, fmt.tprintf("%v", err)
 			}
+			session_trace_kv(position + 1)
 			return nil, index, ""
 		}
 		logits, err := model.inkling2_vk_forward(engine, []i32{token}, position, true)
 		if err != .None {
 			return nil, -1, fmt.tprintf("%v", err)
 		}
+		session_trace_kv(position + 1)
 		return logits, -1, ""
 	}
 	if greedy {
@@ -2104,12 +2227,14 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 				return nil, model.lfm3_vk_error_string(err)
 			}
 			logits = result
+			session_trace_kv(start + offset + len(part))
 		case ^Inkling2_Vk_Engine:
 			result, err := model.inkling2_vk_forward(engine, part, start+offset, last)
 			if err != .None {
 				return nil, fmt.tprintf("%v", err)
 			}
 			logits = result
+			session_trace_kv(start + offset + len(part))
 		case:
 			logits = session_forward_tokens(session, part, start+offset, last)
 		}
@@ -2550,6 +2675,11 @@ serve_finish :: proc(job: ^Serve_Job, status: http.Status, body_or_message: stri
 		return
 	}
 	job.status = status
+	when tracy.ENABLED {
+		if status == .OK && job.trace.reason == "error" {
+			job.trace.reason = "ok"
+		}
+	}
 	if status == .OK {
 		job.body = body_or_message
 	} else {

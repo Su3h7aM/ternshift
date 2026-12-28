@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:simd"
 import "core:slice"
+@(require) import "core:fmt"
 import tracy "../tracy"
 
 // DEFAULT_SAMPLER_PARAMS mirrors llama.cpp's usual text generation defaults and
@@ -148,7 +149,10 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 // by `sampler_init` covers the whole vocabulary, so no call here allocates.
 // With `top_k` set only the k selected candidates are written to it.
 sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
-	tracy.zone("sample")
+	z := tracy.zone("sample")
+	when !tracy.ENABLED {
+		_ = z
+	}
 	ensure(sampler != nil, "sampler must not be nil")
 	if len(logits) == 0 {
 		return -1
@@ -160,6 +164,9 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	workspace := sampler.candidates[:len(logits)]
 	apply_repeat_penalty(sampler.params, logits, recent_tokens, workspace)
 	if sampler.params.temp <= 0 || math.is_nan(sampler.params.temp) || math.is_inf(sampler.params.temp) {
+		when tracy.ENABLED {
+			tracy.zone_text(z, fmt.tprintf("path=greedy n=%d kept=1", len(logits)))
+		}
 		return argmax(logits)
 	}
 
@@ -181,6 +188,10 @@ sample :: proc(sampler: ^Sampler, logits: []f32, recent_tokens: []i32) -> i32 {
 	}
 	candidates := workspace[:kept]
 	cut, kept_total := score_and_truncate_candidates(sampler.params, candidates)
+	when tracy.ENABLED {
+		path := sampler.params.top_k > 0 ? "topk" : "full"
+		tracy.zone_text(z, fmt.tprintf("path=%s n=%d kept=%d", path, len(logits), cut))
+	}
 
 	// `kept_total` is positive because the peak candidate always weighs 1.
 	draw := next_uniform(sampler) * kept_total

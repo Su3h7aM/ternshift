@@ -42,6 +42,7 @@ mise run trace --report FILE.tracy pool                    # pool imbalance, wak
 mise run trace --report FILE.tracy memory                  # pools, use by purpose, largest allocations, faults
 mise run trace --report FILE.tracy transfers               # bytes, rate and time with no compute of each copy
 mise run trace --report FILE.tracy spec --within bench.decode      # is speculative decoding a gain, and why
+mise run trace --report FILE.tracy requests                # one row for each serve request, with p50 and p95
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
@@ -59,6 +60,7 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
 - `experts` has no hits and misses for Inkling2 prefill and no counts for the experts of the Qwen4 drafter.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) is the cost of the timestamps and is in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
+- `requests` reads the `serve.request` messages of `serve`; the times agree with the response `timings` fields.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
 
 ## Adding a test model
