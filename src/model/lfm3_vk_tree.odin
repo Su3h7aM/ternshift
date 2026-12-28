@@ -242,6 +242,7 @@ lfm3_vk_tree_init :: proc(
 	err: LFM3_Vk_Error,
 ) {
 	vk.mem_use(.Compute)
+	tracy.zone("load.tree_vk")
 	if ex == nil || !ex.kernels_ready {
 		return {}, .Invalid_Argument
 	}
@@ -715,6 +716,7 @@ lfm3_vk_tree_record_slice :: proc(
 	readback_logits: bool,
 ) {
 	tracy.zone("lfm3.record", u64(first_layer))
+	vk.cmd_trace_phase(command, "verify")
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length
@@ -925,6 +927,7 @@ lfm3_vk_tree_commit :: proc(
 	if cmd_err != .None {
 		return cmd_err
 	}
+	vk.cmd_trace_phase(&command, "verify")
 
 	// 1. Advance every ShortConv layer's state along the accepted path.
 	if cfg.shortconv_l_cache > 1 {

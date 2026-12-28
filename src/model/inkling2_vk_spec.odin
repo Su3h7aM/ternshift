@@ -1,6 +1,7 @@
 package model
 
 import "core:slice"
+import "../tracy"
 import "../vk"
 
 // inkling2_vk_dflash_round drafts up to len(output)-1 tokens after `anchor`
@@ -23,7 +24,15 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 			return 0, .Invalid_Buffer_Size
 		}
 	}
-	ink_vk_chunk(engine, tokens[:count], true, true) or_return
+
+	{
+		tracy.zone("inkling2.verify")
+		when tracy.ENABLED {
+			engine.trace_phase = "verify"
+			defer engine.trace_phase = ""
+		}
+		ink_vk_chunk(engine, tokens[:count], true, true) or_return
+	}
 	state.drafted += count-1
 	for index in 0..<count {
 		next := ink_vk_winner(engine, index)

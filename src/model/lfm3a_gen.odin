@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:mem"
 import cpu "../cpu"
 import mmproj "../mmproj"
@@ -530,6 +531,7 @@ lfm3a_codec_sink_decode :: proc(s: ^LFM3A_Codec_Sink) -> bool {
 			s.failed = true
 			return false
 		}
+		tracy.zone("lfm3a.istft")
 		decoded, ok := mmproj.lfm3a_istft(polar, s.allocator)
 		if !ok {
 			delete(polar, s.allocator)

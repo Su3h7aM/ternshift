@@ -13,6 +13,9 @@ ink_vk_begin :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	ink_vk_wait(engine) or_return
 	vk.descriptor_arena_reset(&engine.ctx, &engine.arena) or_return
 	engine.command = vk.cmd_begin_reuse(&engine.ctx, &engine.resources) or_return
+	when tracy.ENABLED {
+		vk.cmd_trace_phase(&engine.command, engine.trace_phase)
+	}
 	engine.bucket_pending = false
 	engine.batch_first, engine.batch_end = 0, 0
 	return .None
@@ -245,6 +248,7 @@ ink_vk_conv :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, slot: ^
 	channels := weight.rows
 	dim := branch < 2 && !layer.swa ? layer.dim : 0
 	width := u32(channels)
+	vk.cmd_describe_dispatch(&engine.command, u32(channels), u32(length), u32(engine.tokens), u64(len(weight.data)))
 	return ink_vk_dispatch(engine, "conv_causal.spv",
 		{values, ink_vk_weight(engine, weight), engine.taps, history, engine.cur},
 		{width, u32(engine.tokens), u32(length), u32(dim), u32(mode), 0, width, 0, u32(length*layer.kv_heads), 0, width,
@@ -537,11 +541,14 @@ ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, s
 	engine.tokens = len(tokens)
 	count := len(tokens)*cfg.width
 	embedding := slice.from_ptr((^f32)(engine.embedding.mapped), count)
-	if images != nil {
-		copy(embedding, images)
-	} else {
-		for token, index in tokens {
-			cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), cfg.width, embedding[index*cfg.width:][:cfg.width])
+	{
+		tracy.zone("inkling2.embed")
+		if images != nil {
+			copy(embedding, images)
+		} else {
+			for token, index in tokens {
+				cpu.embed_row(weights.embedding.data, weights.embedding.dtype, int(token), cfg.width, embedding[index*cfg.width:][:cfg.width])
+			}
 		}
 	}
 	ink_vk_begin(engine) or_return

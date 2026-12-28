@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:math"
 import "core:slice"
 import "../cpu"
@@ -253,6 +254,7 @@ dflash_vk_init :: proc(engine: ^DFlash_Vk_Engine, ctx: ^vk.Compute_Context, weig
 	output: ^vk.Buffer, capacity: int, trunk_logits: ^vk.Buffer = nil) -> (vram_bytes: u64, err: vk.Vk_Error) {
 	vk.copy_scope("copy.weights_upload")
 	vk.mem_use(.Drafter)
+	tracy.zone("load.dflash_vk")
 	width, dim := weights.width, weights.dim
 	if ctx == nil || capacity < 1 || capacity > weights.context_length || len(weights.layers) == 0 ||
 	   len(weights.target_layers) == 0 || width%4 != 0 || dim%4 != 0 || dim > 128 || weights.output.cols != width ||
@@ -289,6 +291,7 @@ dfv_begin :: proc(engine: ^DFlash_Vk_Engine) -> vk.Vk_Error {
 	}
 	vk.descriptor_arena_reset(engine.ctx, &engine.arena) or_return
 	engine.command = vk.cmd_begin_reuse(engine.ctx, &engine.resources) or_return
+	vk.cmd_trace_phase(&engine.command, "draft")
 	return .None
 }
 
@@ -389,6 +392,7 @@ dflash_vk_inject_cmd :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, ta
 	if command != &engine.command {
 		vk.descriptor_arena_reset(engine.ctx, &engine.arena) or_return
 	}
+	vk.cmd_trace_phase(command, "draft")
 	vk.cmd_trace_layer(command, nil)
 	dfv_dispatch(engine, command, "dflash_tap_mix.spv", {taps, engine.mixes, engine.mix_norms, engine.mixed},
 		{u32(width), u32(tokens), u32(count), 0, transmute(u32)weights.epsilon}, tokens) or_return
@@ -406,6 +410,7 @@ dflash_vk_inject_cmd :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, ta
 		dfv_store(engine, command, index, position, tokens, 0, {}, layer.ctx_key_norm) or_return
 	}
 	vk.cmd_trace_layer(command, nil)
+	vk.cmd_trace_phase(command, "")
 	return .None
 }
 
@@ -517,6 +522,7 @@ dfv_markov :: proc(engine: ^DFlash_Vk_Engine, position, steps: int) -> vk.Vk_Err
 // draft is the prefix of a longer one (see dflash_draft). The trunk positions
 // before `position` must be injected. It reads back only the drafted token ids.
 dflash_vk_draft :: proc(engine: ^DFlash_Vk_Engine, anchor: i32, position: int, out_tokens: []i32) -> vk.Vk_Error {
+	tracy.zone("dflash.draft")
 	weights := engine.weights
 	steps := len(out_tokens)
 	if steps < 1 || steps >= DFLASH_BLOCK || position < 1 || position > engine.capacity || anchor < 0 || int(anchor) >= weights.vocab {

@@ -129,6 +129,7 @@ dflash2_vk_init :: proc(
 	eng: DFlash2_Vk_Engine,
 	ok: bool,
 ) {
+	tracy.zone("load.dflash2_vk")
 	if ctx == nil || ctx.device == nil || weights == nil || target_output_buf.handle == 0 || max_seq < 1 {
 		return {}, false
 	}
@@ -1152,6 +1153,7 @@ dflash2_vk_begin :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 	vk.descriptor_arena_reset(eng.ctx, &eng.arena) or_return
 	eng.gemm_merge_count = 0 // a recording that failed may have left some
 	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources[eng.active_slot]) or_return
+	vk.cmd_trace_phase(&eng.command, "draft")
 	return .None
 }
 
@@ -1165,6 +1167,7 @@ dflash2_vk_advance_slice :: proc(eng: ^DFlash2_Vk_Engine) -> vk.Vk_Error {
 		ink_vk_wait_labeled(eng.ctx, &eng.resources[next_slot], "dflash2") or_return
 	}
 	eng.command = vk.cmd_begin_reuse(eng.ctx, &eng.resources[next_slot]) or_return
+	vk.cmd_trace_phase(&eng.command, "draft")
 	return .None
 }
 

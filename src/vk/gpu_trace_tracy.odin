@@ -122,6 +122,8 @@ when tracy.ENABLED {
 		no_pool:     bool,
 		dispatches:  u64,
 		phase:       string,
+		// Phase of the submission.
+		submission_phase: string,
 		// Layer + 1 of the buffer, and of the next zone.
 		line:        u32,
 		zone_line:   u32,
@@ -382,6 +384,7 @@ when tracy.ENABLED {
 		slot.stride = lane == 0 ? 1 : SUBMISSION_LAST_QUERY
 		slot.dispatches = 0
 		slot.phase = submission_phase_label(phase)
+		slot.submission_phase = slot.phase
 		index, known := layer.?
 		slot.line = known ? u32(index + 1) : 0
 		slot.zone_line = slot.line
@@ -438,6 +441,13 @@ when tracy.ENABLED {
 		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
 			index, known := layer.?
 			slot.zone_line = known ? u32(index + 1) : 0
+		}
+	}
+
+	@(private)
+	trace_phase :: proc(command: ^Command, name: string) {
+		if slot := trace_recording(command.ctx, command.buffer); slot != nil {
+			slot.phase = name != "" ? name : slot.submission_phase
 		}
 	}
 

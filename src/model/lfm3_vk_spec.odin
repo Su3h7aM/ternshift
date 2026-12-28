@@ -772,6 +772,7 @@ lfm3_vk_spec_record_verify :: proc(
 	first_layer, end_layer: int,
 ) -> LFM3_Vk_Error {
 	tracy.zone("lfm3.record", u64(first_layer))
+	vk.cmd_trace_phase(command, "verify")
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 

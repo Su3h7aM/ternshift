@@ -54,9 +54,13 @@ main :: proc() {
 			vk.cmd_trace_layer(&command, 2)
 			vk.cmd_describe_dispatch(&command, rows = 2, cols = 128, bytes = 1024)
 		}
+		if index == 69 {
+			vk.cmd_trace_phase(&command, "named")
+		}
 		vk.cmd_dispatch(&command, 1)
 		vk.cmd_barrier_compute(&command)
 	}
+	vk.cmd_trace_phase(&command, "")
 	vk.cmd_trace_layer(&command, 6)
 	if conditional {
 		vk.cmd_begin_conditional(&command, &predicate, 0)
@@ -158,7 +162,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 	Round :: struct {
 		start, end:                      i64,
 		submissions, dispatches, blocks: int,
-		other_layer, shapes:             int,
+		other_layer, shapes, named:      int,
 	}
 	submits, waits: [dynamic][2]i64
 	defer delete(submits)
@@ -186,7 +190,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 				copies += int(field[0] == "gpu" && field[3] == "one-shot-copy" && strings.has_prefix(field[4], "copy.") && duration > 0)
 				continue
 			}
-			if field[0] != "gpu" || field[5] != "experts" {
+			if field[0] != "gpu" || field[5] != "experts" && field[5] != "named" {
 				continue
 			}
 			inside := false
@@ -198,6 +202,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 				switch {
 				case field[2] == "0" && field[4] == "experts": round.submissions += 1
 				case field[3] == "experts" && field[4] == "vec_add.spv":
+					round.named += int(field[5] == "named")
 					round.dispatches += 1
 					round.other_layer += int(field[8] == "2")
 					round.shapes += int(field[6] == "gpu groups=1x1x1 rows=2 cols=128 bytes=1024")
@@ -232,6 +237,7 @@ a_cached_buffer_gives_gpu_zones_for_each_submission :: proc(t: ^testing.T) {
 		testing.expect_value(t, round.blocks, int(conditional))
 		testing.expect_value(t, round.other_layer, 10)
 		testing.expect_value(t, round.shapes, 1)
+		testing.expect_value(t, round.named, 1)
 	}
 	// Each submitted buffer has its record.
 	buffers := 0

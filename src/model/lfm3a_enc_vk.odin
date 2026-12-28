@@ -762,6 +762,7 @@ lfm3a_vk_alloc_activations :: proc(ex: ^LFM3_Vk_Executor, a: ^LFM3A_Vk_State) ->
 // Vulkan executor. Re-initializing releases the previous encoder first.
 lfm3a_vk_init_audio :: proc(ex: ^LFM3_Vk_Executor, projector: ^mmproj.Projector) -> LFM3_Vk_Error {
 	vk.mem_use(.Encoder)
+	tracy.zone("load.audio_vk")
 	if ex == nil || !ex.kernels_ready || projector == nil || .Audio not_in projector.modalities ||
 	   projector.audio.projector_type != .LFM3A || projector.lfm3a.blocks == nil {
 		return .Invalid_Argument
@@ -1062,6 +1063,7 @@ lfm3a_vk_encode_mel_device :: proc(
 		if down_err != .None {
 			return 0, down_err
 		}
+		vk.cmd_trace_phase(&down_cmd, "encoder")
 		// Host writes to the mel/left buffers must be visible before the first
 		// dispatch reads them.
 		host_barrier := vulkan.MemoryBarrier{
@@ -1148,6 +1150,7 @@ lfm3a_vk_encode_mel_device :: proc(
 				record_failed = layer_cmd_err
 				break
 			}
+			vk.cmd_trace_phase(&layer_cmd, "encoder")
 			for layer in first_layer ..< end_layer {
 				if lerr := lfm3a_vk_layer_dispatch(ex, &layer_cmd, layer, n_rows, rows_done); lerr != .None {
 					abort_cmd(ex, &layer_cmd)
@@ -1172,6 +1175,7 @@ lfm3a_vk_encode_mel_device :: proc(
 			if proj_cmd_err != .None {
 				record_failed = proj_cmd_err
 			} else {
+				vk.cmd_trace_phase(&proj_cmd, "encoder")
 				post_rms := Lfm3_Vk_Rms_Params{n = u32(a.n_embd), eps = a.eps}
 				vk.cmd_bind_pipeline(&proj_cmd, &ex.pipes.rms_norm)
 				lfm3_vk_bind_set(&proj_cmd, a.ds_post_ln)

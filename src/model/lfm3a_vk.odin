@@ -445,6 +445,7 @@ lfm3a_vk_gemm_dispatch :: proc(
 	name := lfm3a_vk_gemm_shader(name_buf[:], rows, cols, tokens, dtype)
 	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	groups_x, groups_y := lfm3_vk_gemm_groups(rows, tokens)
+	vk.cmd_describe_dispatch(&ex.command, u32(rows), u32(cols), u32(tokens))
 	return lfm3a_vk_dispatch_set(ex, &ex.command, name, set,
 		&params, size_of(params), int(groups_x), int(groups_y), barrier = barrier)
 }
@@ -900,6 +901,7 @@ lfm3a_vk_init :: proc(
 	depth: ^mmproj.LFM3A_Depth,
 	allocator := context.allocator,
 ) -> (err: vk.Vk_Error) {
+	tracy.zone("load.speech_vk")
 	if ex == nil || ctx == nil || projector == nil || depth == nil ||
 	   projector.lfm3a_codec.blocks == nil || depth.blocks == nil || depth.n_llm <= 0 {
 		return .Device_Unsupported
@@ -1173,6 +1175,7 @@ lfm3a_vk_depth_pass_submit :: proc(
 	kv_dim := n_head_kv*head_dim
 	ds := &ex.depth_sets
 	lfm3a_vk_begin(ex) or_return
+	vk.cmd_trace_phase(&ex.command, "depth")
 	defer if err != .None {
 		vk.cmd_abandon_reuse(&ex.command)
 	}
@@ -1274,7 +1277,7 @@ lfm3a_vk_depth_pass_submit :: proc(
 		name := lfm3_vk_shader_name(name_buf[:], "gemv", d.embd.dtype)
 		params, groups := lfm3_vk_dense_plan(Gpu_Tensor{dtype = d.embd.dtype, rows = d.n_vocab, cols = n})
 		params.output_offset = u32(i*d.n_vocab)
-		vk.cmd_describe_dispatch(&ex.command, u32(d.n_vocab), u32(n), 1)
+		vk.cmd_describe_dispatch(&ex.command, u32(d.n_vocab), u32(n), 1, u64(len(d.embd.data)))
 		if lerr := lfm3a_vk_dispatch_set(ex, &ex.command, name, ds.logits[i],
 			&params, size_of(params), int(groups), barrier = false); lerr != .None { return lerr }
 	}
@@ -1329,6 +1332,7 @@ lfm3a_vk_depth_sample_frame :: proc(
 	feedback: []f32,
 	feedback_on_eos := false,
 ) -> (is_eos: bool, err: vk.Vk_Error) {
+	tracy.zone("lfm3a.depth_frame")
 	if ex == nil || !ex.ready || rng == nil || ex.depth == nil ||
 	   len(codes) != ex.depth.n_cb || len(hist)%ex.depth.n_cb != 0 {
 		return false, .Invalid_Buffer_Size
@@ -1478,6 +1482,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 		vk.submission_sample_begin(ex.ctx, buffer, .Split, first_layer, "codec")
 		vk.gpu_trace_begin(ex.ctx, buffer, ex.ctx.queue, .Split, first_layer)
 		ex.command = vk.Command{ctx = ex.ctx, buffer = buffer, active = true}
+		vk.cmd_trace_phase(&ex.command, "codec")
 		vk.cmd_trace_layer(&ex.command, nil)
 
 		if first_layer == 0 {

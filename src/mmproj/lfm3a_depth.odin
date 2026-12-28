@@ -1,5 +1,6 @@
 package mmproj
 
+import "../tracy"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -80,6 +81,7 @@ LFM3A_Depth :: struct {
 // lfm3a_depth_load builds the depthformer of a projector that carries
 // `clip.has_gen_audio_encoder` with the `lfm3a_gen` type.
 lfm3a_depth_load :: proc(p: ^Projector, allocator := context.allocator) -> (d: LFM3A_Depth, err: Error) {
+	tracy.zone("load.lfm3a_depth")
 	if p == nil || p.file == nil || .Gen_Audio not_in p.modalities {
 		return {}, .Unsupported_Encoder
 	}

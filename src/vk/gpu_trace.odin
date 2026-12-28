@@ -125,6 +125,16 @@ cmd_trace_layer :: proc(command: ^Command, layer: Maybe(int)) {
 	}
 }
 
+// cmd_trace_phase sets the phase of the GPU zones that `command` records after
+// it, for work that the submission phase does not tell. `name` must be static.
+// An empty name gives the phase of the submission again, as does a new recording.
+@(disabled = !tracy.ENABLED)
+cmd_trace_phase :: proc(command: ^Command, name: string) {
+	when tracy.ENABLED {
+		trace_phase(command, name)
+	}
+}
+
 // cmd_traced_dispatches is the number of dispatches in the recording of
 // `command` until now. Zero: the buffer is not traced.
 cmd_traced_dispatches :: #force_inline proc(command: ^Command) -> u32 {

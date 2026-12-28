@@ -1171,7 +1171,9 @@ vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int, layer: Maybe(int) = nil
 	}
 	vk.submission_sample_begin(v.ctx, buffer, .Split, layer, "vision")
 	vk.gpu_trace_begin(v.ctx, buffer, v.ctx.queue, .Split, layer)
-	return vk.Command{ctx = v.ctx, buffer = buffer, active = true}, .None
+	command = {ctx = v.ctx, buffer = buffer, active = true}
+	vk.cmd_trace_phase(&command, "encoder")
+	return command, .None
 }
 
 @(private)

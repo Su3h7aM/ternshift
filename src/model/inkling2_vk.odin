@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import "core:fmt"
 import "core:math"
 import "core:slice"
@@ -47,6 +48,8 @@ Inkling2_Vk_Engine :: struct {
 	resources: vk.Command_Resources,
 	bucket_pending: bool,
 	batch_first, batch_end: int,
+	// Phase of the GPU zones in a Tracy build. Empty: the submission phase.
+	trace_phase: string,
 	prefill_budget, verify_budget: vk.Submit_Budget,
 	arena: vk.Descriptor_Arena,
 	ring: vk.Transfer_Ring,
@@ -220,6 +223,7 @@ ink_vk_pack :: proc(dst: []u8, view: Tensor_View, parts, index: int) -> vk.Vk_Er
 @(private)
 ink_vk_upload_view :: proc(ctx: ^vk.Compute_Context, buffers: ^[dynamic]^vk.Buffer, allocated: ^u64, budget: u64,
 	uploaded: ^map[rawptr]^vk.Buffer, view: Tensor_View, dense, relative: bool) -> vk.Vk_Error {
+	tracy.zone("load.upload_tensor")
 	key := rawptr(raw_data(view.data))
 	if key in uploaded^ {
 		return .None
@@ -300,6 +304,7 @@ ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := f
 ink_vk_weights :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	vk.copy_scope("copy.weights_upload")
 	vk.mem_use(.Weights)
+	tracy.zone("load.vk_weights")
 	weights := engine.weights
 	for view in ([3]Tensor_View{weights.embedding_norm, weights.output_norm, weights.output_query}) {
 		ink_vk_upload(engine, view) or_return
@@ -356,6 +361,7 @@ ink_vk_swa_capacity :: proc(capacity, window: int) -> int {
 @(private)
 ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error {
 	vk.mem_use(.Kv)
+	tracy.zone("load.vk_state")
 	weights := engine.weights
 	cfg := &weights.cfg
 	width := cfg.width
@@ -487,6 +493,7 @@ ink_vk_layer_full_resident :: proc(cache: ^Inkling2_Vk_Cache) -> bool {
 @(private)
 ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	vk.mem_use(.Expert_Slabs)
+	tracy.zone("load.vk_experts")
 	weights := engine.weights
 	experts := weights.cfg.experts
 	engine.cache = make([]Inkling2_Vk_Cache, len(weights.layers))

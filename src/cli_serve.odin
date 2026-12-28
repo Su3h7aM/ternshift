@@ -798,6 +798,7 @@ serve_prepare :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (fa
 // not (audio and multiple choice).
 @(private)
 serve_prepare_decision :: proc(state: ^Serve_State, job: ^Serve_Job, body: string) -> (status: http.Status, failure: string) {
+	tracy.zone("serve.prepare")
 	context.allocator = job.allocator
 	session := state.session
 	request, parse_err := decision.parse_request(body)

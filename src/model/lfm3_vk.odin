@@ -1687,6 +1687,7 @@ lfm3_vk_upload_slot_to :: proc(
 	release_mapped := false,
 ) -> LFM3_Vk_Error {
 	vk.copy_scope("copy.weights_upload")
+	tracy.zone("load.upload_tensor")
 	if len(slot.data) == 0 {
 		return .None
 	}
@@ -1809,6 +1810,7 @@ lfm3_vk_upload_weights :: proc(
 ) -> LFM3_Vk_Error {
 	vk.copy_scope("copy.weights_upload")
 	vk.mem_use(.Weights)
+	tracy.zone("load.vk_weights")
 	// Only the scalar geometry is copied: the per-layer slices stay owned by the
 	// caller's `LFM3_Weights`, and every per-layer fact the executor needs (kind
 	// and KV head count) is copied into `ex.layers` below.
@@ -2036,6 +2038,7 @@ lfm3_vk_layout_state :: proc(ex: ^LFM3_Vk_Executor) {
 @(private)
 lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	vk.mem_use(.Compute)
+	tracy.zone("load.vk_graph")
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length

@@ -1,5 +1,6 @@
 package model
 
+import "../tracy"
 import gguf "../gguf"
 import tokenizer "../tokenizer"
 
@@ -34,6 +35,7 @@ load_tokenizer :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (tok: tokenizer.Tokenizer, err: Tokenizer_Load_Error) {
+	tracy.zone("load.tokenizer")
 	if file == nil {
 		return {}, .Missing_Metadata
 	}
