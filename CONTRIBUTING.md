@@ -71,7 +71,7 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `diff` compares two traces and marks `noise` when the mean time for each call changes by less than 3%, or by less than 3 standard errors.
 - `shaders` gives one row for each compute pipeline: GPU time from the GPU zones of the same name, call count, the driver statistics, sorted by GPU time, and a `spill` mark when a spill statistic is not zero. A capture records one `gpu.pipeline` message for each pipeline when the device has `VK_KHR_pipeline_executable_properties`; the keys come from the driver statistic names.
 - `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR` must not change the compiled machine code, but the Vulkan specification permits it to disable pipeline caching or change pipeline creation time. RADV adds `keep_statistic_info` to the shader cache key, so a Tracy build does not share pipeline cache entries with a normal build. Only Tracy builds set this flag; a normal build is unchanged.
-- Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 19% slower with Qwen4 and 4% slower with LFM3; prefill did not change.
+- Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 22% slower with Qwen4 and 3% slower with LFM3.
 
 ## Adding a test model
 

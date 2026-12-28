@@ -2,7 +2,7 @@
 #MISE description="Capture a run of the engine with Tracy and print a summary, or read a saved trace"
 #USAGE flag "-o --out <file>" help="trace file (default: build/traces/<time>.tracy)"
 #USAGE flag "--no-build" help="use build/ternshift-tracy as it is"
-#USAGE flag "--report <file>" help="read a saved trace: [summary|requests|zones|plots|tokens|spec|latency|shaders] [options], with no new run"
+#USAGE flag "--report <file>" help="read a saved trace: [summary|zones|plots|tokens|experts|pool|memory|transfers|spec|requests|shaders|latency|diff] [options], with no new run"
 #USAGE arg "[args]..." help="after --: the arguments of ternshift"
 set -u
 usage() {
@@ -26,9 +26,9 @@ latency divides the time of each decode step (plain token, speculative round or 
 first part that fits: gpu_busy (a dispatch runs), expert_load (io.expert_read, io.cold_expert or an
 upload copy), gpu_wait (the thread of the step is in gpu.wait), cpu:NAME (the innermost zone of
 that thread), no_name.
-diff marks a row that is in both traces as noise when 0 < |mean_after - mean_before| <
-max(p95_before - p50_before, p95_after - p50_after), with mean = total time / calls and nearest-rank
-p50 and p95 of the calls. One pair of traces is not a statistical proof.
+diff marks a row that is in both traces as noise when its mean time for each call changes by less
+than 3% of the mean before, or by less than 3 standard errors of the difference of the two means.
+One pair of traces is not a statistical proof.
 TRACE_MEMORY_PERCENT (default 25) limits the memory of the capture, in percent of the RAM.
 TRACE_CONNECT_SECONDS (default 15) limits the wait for the engine to connect to the capture.
 TRACE_SUMMARY=0 prints no summary.
