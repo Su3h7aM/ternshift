@@ -77,13 +77,13 @@ export fn shuffle_sum_vec4(val: f32x4, lanes: u32, const STEPS: u32) -> f32x4 wi
 }
 
 // Reduce a f32x4 across each contiguous power-of-two sub-group of `lanes_per_row`
-// lanes (1, 2, 4, 8, 16, 32, or 64) inside a 64-lane workgroup.
+// lanes (1, 2, 4, 8, 16, 32, or 64). `lane` is the thread in the workgroup.
 // Result is guaranteed valid in lane_unit == 0 (lane % lanes_per_row == 0).
 export fn reduce_vec4_subrow(
 	val: f32x4,
 	lane: u32,
 	lanes_per_row: u32,
-	scratch: &workgroup [array; 64]f32x4,
+	scratch: &workgroup [array; const N]f32x4,
 ) -> f32x4 with (simd: std::SimdGroup) {
 	const if SubgroupSpec.Mode != .Portable {
 		let t = val;

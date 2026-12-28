@@ -2,74 +2,74 @@ import std;
 import quant_decode;
 import matvec_core;
 import subgroups;
+import norm_core;
+import reduce;
 
-// Fused HC pre-mix down projection: reconstructs the scaled normalized row
-// (residual * inv_rms * norm_scaled) while decoding the stored weight rows,
-// applies SiLU to the low-rank rows, and writes the merged low-rank plus
-// inject projections exactly like the standalone GEMV. The lane layout and dot
-// accumulation match `gemv.bento`'s single-column dense path.
+// First pass of the fused HC pre-mix: the down projection of the injected and
+// normalized residual row. Each workgroup reads one stream of that row into
+// workgroup memory, then its four waves of 64 lanes project it with 16 weight
+// rows. The projection is linear, so the sums need no inverse RMS: the up pass
+// computes it from the sum of squares, then scales and merges the four streams.
+// This needs no pass before it. The residual stays as it is, because other
+// workgroups read it: the up pass stores the new values.
+
+// The host keeps a wider stream on the separate kernels.
+const WIDTH4: u32 = 512;
 
 [[layout(.Std430)]]
 struct Params {
-	streams:     u32,
-	width:       u32,
-	silu_rows:   u32,
-	rows:        u32,
-	lanes_log2:  u32,
-	single_row:  u32,
+	inject:     u32,
+	width:      u32,
+	low_rank:   u32,
+	rows:       u32,
+	lanes_log2: u32,
 }
 
 struct Bindings {
-	[[immediate(0)]] pc:         Params,
-	[[storage(0)]]   residual:   [array; _]f32x4,
-	[[storage(1)]]   norm_scaled: [array; _]f32x4,
-	[[storage(2)]]   inv_rms:    [array; _]f32,
-	[[storage(3)]]   weights:    [array; _]u32,
-	[[storage(4)]]   output_data: [array; _]f32,
+	[[immediate(0)]] pc:           Params,
+	[[storage(0)]]   residual:     [array; _]f32x4,
+	[[storage(1)]]   norm_scaled:  [array; _]f32x4,
+	// f32x4 each: sums of squares, injection scales, then the four partial sums
+	// (one for each stream) of each group of four rows.
+	[[storage(2)]]   partials:     [array; _]f32x4,
+	[[storage(3)]]   weights:      [array; _]u32,
+	// The inject logits of the previous pre-mix follow the low-rank rows.
+	[[storage(4)]]   projection:   [array; _]f32,
+	[[storage(5)]]   inject_input: [array; _]f32x4,
 }
 
-fn reduce(values: [array; 4]f32, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
-	let total = subgroups::reduce_vec4_subrow(f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch);
-	const if subgroups::SubgroupSpec.Mode != .Native {
-		subgroups::wg_barrier();
-	}
-	return total;
-}
-
-[[stage(.Compute), workgroup_size(64)]]
+[[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let scratch: workgroup [array; 64]f32x4;
-	let lane = wg.thread.id.x;
-	let streams = cs.pc.streams;
-	let width = cs.pc.width;
-	let hidden = streams * width;
+	let input: workgroup [array; WIDTH4]f32x4;
+	let square_scratch: workgroup [array; 256]f32;
+	let scratch: workgroup [array; 256]f32x4;
+	let tid = wg.thread.id.x;
+	let stream = wg.id.x;
+	let width4 = cs.pc.width >> 2;
 	let rows = cs.pc.rows;
-	workgroup if rows == 0 {
+	workgroup if rows == 0 || stream >= 4 {
 		return;
 	}
-	let width4 = width >> 2;
-
-	const if FORMAT == .F32 {
-		workgroup if cs.pc.single_row != 0 {
-			let row = wg.id.x + wg.id.y * wg.count.x;
-			workgroup if row >= rows {
-				return;
-			}
-			let limit = matvec_core::units(hidden, FORMAT);
-			let sum = matvec_core::strip_f32_row_normalized(
-				&cs.weights, &cs.residual, &cs.norm_scaled, &cs.inv_rms,
-				row * hidden, 0, 0, 0, width4, lane, limit, 64,
-			);
-			let scalar_scratch: workgroup [array; 64]f32;
-			let total = subgroups::reduce_sum_64(sum, lane, &scalar_scratch);
-			thread if lane == 0 {
-				let value = total;
-				thread if row < cs.pc.silu_rows {
-					value = matvec_core::silu(value);
-				}
-				cs.output_data[row] = value;
-			}
-			return;
+	let inject = cs.pc.inject != 0;
+	let injection: f32 = 0.0;
+	if inject {
+		injection = 2.0 * norm_core::sigmoid(cs.projection[cs.pc.low_rank + stream]);
+	}
+	let squares: f32 = 0.0;
+	for let i: u32 = tid; i < width4; i += 256 {
+		let value = cs.residual[stream * width4 + i];
+		if inject {
+			value = value + cs.inject_input[i] * injection;
+		}
+		squares += std::dot(value, value);
+		input[i] = value * cs.norm_scaled[stream * width4 + i];
+	}
+	subgroups::wg_barrier();
+	workgroup if wg.id.y == 0 {
+		let total = reduce::sum_256(squares, tid, &square_scratch);
+		thread if tid == 0 {
+			cs.partials[0][stream] = total;
+			cs.partials[1][stream] = injection;
 		}
 	}
 
@@ -78,34 +78,26 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		log2 = cs.pc.lanes_log2 & 31;
 	}
 	let lanes: u32 = 1 << log2;
-	let group_row = wg.id.x * (64 >> log2) + (lane >> log2);
-	let lane_unit = lane & (lanes - 1);
-	let stride = matvec_core::row_bytes(hidden, FORMAT, FORMAT_BYTES);
-	let limit = matvec_core::units(hidden, FORMAT);
-	let row_base = group_row * 4;
+	let group_row = wg.id.y * (256 >> log2) + (tid >> log2);
+	let lane_unit = tid & (lanes - 1);
+	let stride = matvec_core::row_bytes(4 * cs.pc.width, FORMAT, FORMAT_BYTES);
+	let stream_base = stream * matvec_core::row_bytes(cs.pc.width, FORMAT, FORMAT_BYTES);
 	let bases: [array; 4]u32;
 	const for let offset: u32 = 0; offset < 4; offset += 1 {
-		let row = std::min(row_base + offset, rows - 1);
-		bases[offset] = row * stride;
+		bases[offset] = std::min(group_row * 4 + offset, rows - 1) * stride + stream_base;
 	}
 	let grid: workgroup [array; FORMAT_GRID]u32;
-	matvec_core::init_grid(&grid, lane, 64, FORMAT);
-	let sum = matvec_core::strip_normalized(
-		&cs.weights, &cs.residual, &cs.norm_scaled, &cs.inv_rms,
-		0, 0, 0, width4, bases, lane_unit, limit, lanes, &grid,
-		FORMAT, FORMAT_BYTES, false,
+	matvec_core::init_grid(&grid, tid, 256, FORMAT);
+	let limit = matvec_core::units(cs.pc.width, FORMAT);
+	thread if group_row * 4 >= rows {
+		limit = 0;
+	}
+	let part = matvec_core::strip_shared(
+		&cs.weights, &input, bases, lane_unit, limit, lanes, &grid,
+		FORMAT, FORMAT_BYTES,
 	);
-	let total = reduce(sum, lane, lanes, &scratch);
-	thread if lane_unit == 0 {
-		const for let offset: u32 = 0; offset < 4; offset += 1 {
-			let row = row_base + offset;
-			thread if row < rows {
-				let value = total[offset];
-				thread if row < cs.pc.silu_rows {
-					value = matvec_core::silu(value);
-				}
-				cs.output_data[row] = value;
-			}
-		}
+	let sums = subgroups::reduce_vec4_subrow(part, tid, lanes, &scratch);
+	thread if lane_unit == 0 && group_row * 4 < rows {
+		cs.partials[2 + group_row * 4 + stream] = sums;
 	}
 }

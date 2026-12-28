@@ -383,9 +383,8 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	// row; it binds the same descriptor sets.
 	hc_norm:   vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
-	// Fused HC pre-mix passes: inv-RMS prologue, normalized down projection
-	// and up projection plus stream mix, instantiated per stored weight format.
-	hc_premix_prep: vk.Compute_Pipeline,
+	// Fused HC pre-mix passes: normalized down projection, then up projection
+	// plus stream mix, instantiated per stored weight format.
 	hc_premix_down: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	hc_premix_up:   [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	// argmax is shared with the batch verifier and produces one
@@ -452,7 +451,6 @@ Qwen4_Vk_Hybrid_Hc_Sets :: struct {
 	mix:      vulkan.DescriptorSet,
 	post:     vulkan.DescriptorSet,
 	// Fused pre-mix sets; zero when the mixer keeps the separate kernels.
-	fused_prep: vulkan.DescriptorSet,
 	fused_down: vulkan.DescriptorSet,
 	fused_up:   vulkan.DescriptorSet,
 }
@@ -672,25 +670,26 @@ Qwen4_Vk_Hybrid_Hc_Fused_Params :: struct #packed {
 
 @(private)
 Qwen4_Vk_Hybrid_Hc_Premix_Down_Params :: struct #packed {
-	streams:    u32,
+	inject:     u32,
 	width:      u32,
-	silu_rows:  u32,
+	low_rank:   u32,
 	rows:       u32,
 	lanes_log2: u32,
-	single_row: u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params) == 24)
+#assert(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params) == 20)
 
 @(private)
 Qwen4_Vk_Hybrid_Hc_Premix_Up_Params :: struct #packed {
-	streams:    u32,
+	inject:     u32,
 	width:      u32,
 	low_rank:   u32,
 	lanes_log2: u32,
+	logits:     u32,
+	eps:        f32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params) == 16)
+#assert(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params) == 24)
 
 // Qwen4_Vk_Hybrid_Buffers is the MoE scratch graph. `input` is the
 // block's mixed activation, the expert buffers are the routed and shared SwiGLU
@@ -1461,7 +1460,6 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_norm)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_fused)
-		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_premix_prep)
 		for &pipeline in executor.pipelines.hc_premix_down {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -4790,7 +4788,6 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.hc, "hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_norm, "hc_rows.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_fused, "hc_fused.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Fused_Params))},
-		{&executor.pipelines.hc_premix_prep, "hc_premix_prep.spv", 4, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.argmax, "argmax_partial.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
 	for entry in trunk_pipelines {
@@ -4817,13 +4814,13 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	for entry in premix {
 		if err := qwen4_vk_hybrid_create_pipeline(
 			executor, &executor.pipelines.hc_premix_down[entry.kernel], entry.down,
-			5, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params)),
+			6, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params)),
 		); err != .None {
 			return err
 		}
 		if err := qwen4_vk_hybrid_create_pipeline(
 			executor, &executor.pipelines.hc_premix_up[entry.kernel], entry.up,
-			6, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params)),
+			7, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params)),
 		); err != .None {
 			return err
 		}
@@ -6079,8 +6076,7 @@ qwen4_vk_hybrid_hc_premix_available :: proc(
 	if cfg.hc_count != 4 || cfg.embedding_length <= 0 || cfg.hc_low_rank <= 0 {
 		return false
 	}
-	if executor.pipelines.hc_premix_prep.pipeline == 0 ||
-	   executor.pipelines.hc_premix_down[down_kernel].pipeline == 0 ||
+	if executor.pipelines.hc_premix_down[down_kernel].pipeline == 0 ||
 	   executor.pipelines.hc_premix_up[up_kernel].pipeline == 0 {
 		return false
 	}
@@ -6097,6 +6093,12 @@ qwen4_vk_hybrid_hc_premix_available :: proc(
 		return false
 	}
 	if down_kernel == .Q8_0 && width%32 != 0 {
+		return false
+	}
+	// `hc_premix_down` holds one stream of 2048 values and `hc_premix_up` 1024
+	// low-rank values. `normed_down` (4*width values) holds 8 values and four
+	// partial sums for each down row.
+	if width > 2048 || low_rank > 1024 || low_rank%4 != 0 || 8+4*(low_rank+cfg.hc_count) > 4*width {
 		return false
 	}
 	// Keep the old path when the up GEMV would take its F32 single-row variant
@@ -6161,34 +6163,29 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 		return
 	}
 	if qwen4_vk_hybrid_hc_premix_available(executor, down_kernel, up_kernel) {
-		prep_ranges := [4]vk.Buffer_Range{
-			{buffer = &tb.res_hc},
-			{buffer = &tb.normed_down},
-			inject_view,
-			{buffer = pre_inject if pre_inject != nil else &tb.head_buf},
-		}
-		if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc_premix_prep, &sets.fused_prep, prep_ranges[:]); err != .None {
-			return
-		}
-		down_ranges := [5]vk.Buffer_Range{
+		inject_input := pre_inject if pre_inject != nil else &tb.head_buf
+		// The down pass writes its partial sums into `normed_down`.
+		down_ranges := [6]vk.Buffer_Range{
 			{buffer = &tb.res_hc},
 			{buffer = norm_scaled},
 			{buffer = &tb.normed_down},
 			{buffer = down},
 			{buffer = &tb.proj},
+			{buffer = inject_input},
 		}
 		if err = qwen4_vk_hybrid_make_static_set(
 			executor, &executor.pipelines.hc_premix_down[down_kernel], &sets.fused_down, down_ranges[:],
 		); err != .None {
 			return
 		}
-		up_ranges := [6]vk.Buffer_Range{
+		up_ranges := [7]vk.Buffer_Range{
 			{buffer = &tb.res_hc},
 			{buffer = norm},
 			{buffer = &tb.normed_down},
 			{buffer = up},
 			{buffer = &tb.proj},
 			{buffer = mixed_out},
+			{buffer = inject_input},
 		}
 		if err = qwen4_vk_hybrid_make_static_set(
 			executor, &executor.pipelines.hc_premix_up[up_kernel], &sets.fused_up, up_ranges[:],
@@ -8085,11 +8082,11 @@ qwen4_vk_hybrid_apply_hc_up_lora_decode :: proc(
 }
 
 // qwen4_vk_hybrid_record_hc_premix records one HC pre-mix into `mixed_out`
-// (bound into the sets). The fused path runs three dispatches: an inv-RMS
-// prologue (with optional residual injection), a normalized down projection
-// with the SiLU/inject epilogue, and an up projection fused with the gated
-// stream mix. When the stored weight format has no fused kernel or an HC
-// linear LoRA target is active for this mixer, it falls back to the dual
+// (bound into the sets). The fused path runs two dispatches: a down projection
+// that injects and normalizes the residual while it reads it, and an up
+// projection fused with the gated stream mix that stores the injected residual
+// and the inject logits. The caller makes `res_hc` and `proj` visible. When the
+// stored weight format has no fused kernel or an HC linear LoRA target is active for this mixer, it falls back to the dual
 // RMSNorm, down GEMV, low-rank SiLU, up GEMV and mix so the delta can be added
 // before the stream-mixing activations.
 @(private)
@@ -8113,23 +8110,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	hidden := streams*width
 	low_rank := cfg.hc_low_rank
 	lora_state := qwen4_vk_hybrid_hc_lora_state(executor, kind, layer)
-	if !lora_state.active && sets.fused_prep != 0 && sets.fused_down != 0 && sets.fused_up != 0 {
-		prep_params := Qwen4_Vk_Hybrid_Hc_Params{
-			operation = 1 if inject else 0,
-			streams   = u32(streams),
-			width     = u32(width),
-			low_rank  = u32(low_rank),
-			eps       = cfg.rms_epsilon,
-		}
-		prep_pipe := &executor.pipelines.hc_premix_prep
-		vk.cmd_bind_pipeline(command, prep_pipe)
-		qwen4_vk_hybrid_bind_set(command, prep_pipe, sets.fused_prep)
-		vk.cmd_push_constants(command, prep_pipe, &prep_params, u32(size_of(prep_params)))
-		// residual read, inv_rms. With inject: input, residual write, logits.
-		vk.cmd_describe_dispatch(command, u32(streams), u32(width), 1, u64(4*(streams*width + streams + (streams*width+width+streams if inject else 0))))
-		vk.cmd_dispatch(command, u32(streams), 1)
-		vk.cmd_barrier_compute(command)
-
+	if !lora_state.active && sets.fused_down != 0 && sets.fused_up != 0 {
 		down_params, down_plan, down_ok := qwen4_vk_hybrid_gemv_plan(
 			down_kernel, down_rows, hidden, 0,
 			executor.ctx.caps.max_compute_workgroup_count,
@@ -8141,18 +8122,19 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		}
 		down_pipe := &executor.pipelines.hc_premix_down[down_kernel]
 		down := Qwen4_Vk_Hybrid_Hc_Premix_Down_Params{
-			streams    = u32(streams),
+			inject     = u32(inject),
 			width      = u32(width),
-			silu_rows  = u32(low_rank),
+			low_rank   = u32(low_rank),
 			rows       = u32(down_rows),
 			lanes_log2 = down_params.lanes_per_row_log2,
-			single_row = down_params.single_row,
 		}
 		vk.cmd_bind_pipeline(command, down_pipe)
 		qwen4_vk_hybrid_bind_set(command, down_pipe, sets.fused_down)
 		vk.cmd_push_constants(command, down_pipe, &down, u32(size_of(down)))
 		qwen4_trace_matrix(command, down_kernel, down_rows, hidden, 1)
-		vk.cmd_dispatch(command, down_plan.groups[0], down_plan.groups[1], down_plan.groups[2])
+		// The kernel has no single-row variant, so F32 uses four rows as well.
+		down_groups := u32((down_rows+15)/16) if down_kernel == .F32 else (down_plan.groups[0]+3)/4
+		vk.cmd_dispatch(command, u32(streams), down_groups)
 		vk.cmd_barrier_compute(command)
 
 		up_params, up_plan, up_ok := qwen4_vk_hybrid_gemv_plan(
@@ -8174,10 +8156,12 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		}
 		up_pipe := &executor.pipelines.hc_premix_up[up_kernel]
 		up := Qwen4_Vk_Hybrid_Hc_Premix_Up_Params{
-			streams    = u32(streams),
+			inject     = u32(inject),
 			width      = u32(width),
 			low_rank   = u32(low_rank),
 			lanes_log2 = up_params.lanes_per_row_log2,
+			logits     = u32(down_rows > low_rank),
+			eps        = cfg.rms_epsilon,
 		}
 		vk.cmd_bind_pipeline(command, up_pipe)
 		qwen4_vk_hybrid_bind_set(command, up_pipe, sets.fused_up)
@@ -8651,7 +8635,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 	); err != .None {
 		return err
 	}
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.attn_mixed})
+	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.attn_mixed, &tb.res_hc, &tb.proj})
 	switch block.kind {
 	case .Recurrent:
 		if err := qwen4_vk_hybrid_record_gdn(executor, command, layer); err != .None {
@@ -8673,7 +8657,7 @@ qwen4_vk_hybrid_record_dense_block :: proc(
 		return err
 	}
 	vk.cmd_barrier_buffers(
-		command, {&tb.ffn_mixed},
+		command, {&tb.ffn_mixed, &tb.res_hc, &tb.proj},
 		{.SHADER_WRITE}, {.TRANSFER_READ, .SHADER_READ},
 		{.COMPUTE_SHADER}, {.TRANSFER, .COMPUTE_SHADER},
 	)

@@ -38,6 +38,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Plain decode of Qwen4 on Vulkan is about 3% faster: the hyper-connection pre-mix uses two GPU passes, not three.
 - Inkling 2 plain decode on Vulkan writes each descriptor set one time, not at each dispatch. This removes host time between GPU submissions.
 - With a separate transfer queue, Qwen4 Performance decode adjusts expert uploads to the time available.
 - The README is shorter and starts with a download and a first run.

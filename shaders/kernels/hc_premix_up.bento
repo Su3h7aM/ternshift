@@ -4,37 +4,43 @@ import matvec_core;
 import subgroups;
 import norm_core;
 
-// Fused HC pre-mix up projection and stream mix: one lane group computes the
-// four stream rows of one output channel from the low-rank projection, then
-// applies the stream gates to the normalized residual and writes the averaged
-// mix. The row grouping is transposed relative to the standalone up GEMV (four
-// stream rows of one channel instead of four consecutive channels), keeping
-// the same per-row lane mapping and accumulation order.
+// Second pass of the fused HC pre-mix. Each workgroup first merges the four
+// partial sums of the down pass into the low-rank projection, in workgroup
+// memory: this costs less than one more dispatch with its barrier. One lane
+// group then computes the four stream rows of one output channel, applies the
+// stream gates to the normalized residual and writes the averaged mix. The pass
+// also stores what the down pass could not write while its workgroups read it:
+// the injected residual and the inject logits of this pre-mix.
+
+// The host keeps a larger low rank on the separate kernels.
+const LOW_RANK4: u32 = 256;
 
 [[layout(.Std430)]]
 struct Params {
-	streams:    u32,
+	inject:     u32,
 	width:      u32,
 	low_rank:   u32,
 	lanes_log2: u32,
+	// 1 when the down pass computed inject logits.
+	logits:     u32,
+	eps:        f32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc:         Params,
 	[[storage(0)]]   residual:   [array; _]f32,
 	[[storage(1)]]   norm:       [array; _]f32,
-	[[storage(2)]]   inv_rms:    [array; _]f32,
+	// Written by the down pass, see `hc_premix_down.bento`.
+	[[storage(2)]]   partials:   [array; _]f32x4,
 	[[storage(3)]]   weights:    [array; _]u32,
 	[[storage(4)]]   projection: [array; _]f32x4,
 	[[storage(5)]]   mixed_out:  [array; _]f32,
+	[[storage(6)]]   inject_input: [array; _]f32,
 }
 
-fn reduce(values: [array; 4]f32, lane: u32, lanes: u32, scratch: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
-	let total = subgroups::reduce_vec4_subrow(f32x4 { values[0], values[1], values[2], values[3] }, lane, lanes, scratch);
-	const if subgroups::SubgroupSpec.Mode != .Native {
-		subgroups::wg_barrier();
-	}
-	return total;
+fn merge(partials: &storage [array; _]f32x4, group_row: u32, inv: f32x4) -> f32x4 {
+	let base = 2 + group_row * 4;
+	return partials[base] * inv.x + partials[base + 1] * inv.y + partials[base + 2] * inv.z + partials[base + 3] * inv.w;
 }
 
 [[stage(.Compute), workgroup_size(64)]]
@@ -66,30 +72,45 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	};
 	let grid: workgroup [array; FORMAT_GRID]u32;
 	matvec_core::init_grid(&grid, lane, 64, FORMAT);
-	let sum = matvec_core::strip(
-		&cs.weights, &cs.weights, &cs.projection, 0,
-		bases, lane_unit, limit, lanes, &grid,
-		FORMAT, FORMAT_BYTES, false, 4,
+	let squares = cs.partials[0];
+	let inv: f32x4;
+	const for let stream: u32 = 0; stream < 4; stream += 1 {
+		inv[stream] = norm_core::rms_scale(squares[stream], width, cs.pc.eps);
+	}
+	let projected: workgroup [array; LOW_RANK4]f32x4;
+	for let i: u32 = lane; i < low_rank >> 2; i += 64 {
+		let value = merge(&cs.partials, i, inv);
+		const for let j: u32 = 0; j < 4; j += 1 {
+			value[j] = norm_core::silu(value[j]);
+		}
+		projected[i] = value;
+	}
+	subgroups::wg_barrier();
+	let sum = matvec_core::strip_shared(
+		&cs.weights, &projected, bases, lane_unit, limit, lanes, &grid,
+		FORMAT, FORMAT_BYTES,
 	);
-	let total = reduce(sum, lane, lanes, &scratch);
+	let total = subgroups::reduce_vec4_subrow(sum, lane, lanes, &scratch);
 	thread if lane_unit == 0 && row_group < width {
-		let r0 = channel;
-		let r1 = width + channel;
-		let r2 = 2 * width + channel;
-		let r3 = 3 * width + channel;
-		let s0 = cs.inv_rms[0];
-		let s1 = cs.inv_rms[1];
-		let s2 = cs.inv_rms[2];
-		let s3 = cs.inv_rms[3];
-		let n0 = s0 > 0.0 ? (cs.residual[r0] * s0) * cs.norm[r0] : 0.0;
-		let n1 = s1 > 0.0 ? (cs.residual[r1] * s1) * cs.norm[r1] : 0.0;
-		let n2 = s2 > 0.0 ? (cs.residual[r2] * s2) * cs.norm[r2] : 0.0;
-		let n3 = s3 > 0.0 ? (cs.residual[r3] * s3) * cs.norm[r3] : 0.0;
+		let injection = cs.partials[1];
+		let added: f32 = 0.0;
+		if cs.pc.inject != 0 {
+			added = cs.inject_input[channel];
+		}
 		let acc: f32 = 0.0;
-		acc = std::fma(n0, norm_core::sigmoid(total.x), acc);
-		acc = std::fma(n1, norm_core::sigmoid(total.y), acc);
-		acc = std::fma(n2, norm_core::sigmoid(total.z), acc);
-		acc = std::fma(n3, norm_core::sigmoid(total.w), acc);
+		const for let stream: u32 = 0; stream < 4; stream += 1 {
+			let index = stream * width + channel;
+			let value = cs.residual[index];
+			if cs.pc.inject != 0 {
+				value = value + added * injection[stream];
+				cs.residual[index] = value;
+			}
+			let normed = inv[stream] > 0.0 ? (value * inv[stream]) * cs.norm[index] : 0.0;
+			acc = std::fma(normed, norm_core::sigmoid(total[stream]), acc);
+		}
 		cs.mixed_out[channel] = acc / 4.0;
+	}
+	thread if cs.pc.logits != 0 && wg.id.x == 0 && lane == 0 {
+		cs.projection[low_rank >> 2] = merge(&cs.partials, low_rank >> 2, inv);
 	}
 }
