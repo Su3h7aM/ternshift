@@ -14,7 +14,6 @@ when tracy.ENABLED {
 	@(private)
 	Expert_Trace :: struct {
 		hits, misses, promotions, evictions, cpu_experts: u64,
-		ready_hits, late, wrong, bytes:                   u64,
 	}
 } else {
 	@(private)
@@ -46,18 +45,6 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 		tracy.plot("moe.promotions", expert_delta(&last.promotions, manager.promotions))
 		tracy.plot("moe.evictions", expert_delta(&last.evictions, manager.evictions))
 		tracy.plot("moe.cpu_experts", expert_delta(&last.cpu_experts, executor.counters.cpu_experts))
-		prefetch := &executor.router_prefetch
-		if prefetch.enabled {
-			wrong := expert_delta(&last.wrong, prefetch.stats.wrong)
-			// A token scores one prefetch at most, thus the slab of the target
-			// is the slab of the wrong prediction.
-			wasted := wrong > 0 ? wrong * f64(qwen4_layer_slab(executor, prefetch.target).slab_stride) : 0
-			tracy.plot("prefetch.ready_hits", expert_delta(&last.ready_hits, prefetch.stats.ready_hits))
-			tracy.plot("prefetch.late", expert_delta(&last.late, prefetch.stats.late))
-			tracy.plot("prefetch.wrong", wrong)
-			tracy.plot("prefetch.bytes", expert_delta(&last.bytes, prefetch.stats.bytes))
-			tracy.plot("prefetch.wrong_bytes", wasted)
-		}
 		tensor.pool_trace_sample()
 	}
 }

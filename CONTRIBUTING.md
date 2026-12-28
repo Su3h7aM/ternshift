@@ -37,7 +37,7 @@ mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for
 mise run trace --report FILE.tracy summary --within bench.decode   # only the timed decode of bench
 mise run trace --report FILE.tracy tokens                  # GPU time and plot sums for each token zone
 mise run trace --report FILE.tracy plots --name qwen4      # one row for each plot sample
-mise run trace --report FILE.tracy experts                 # hit rate, misses, promotions and prefetch for each token
+mise run trace --report FILE.tracy experts                 # hit rate, misses and promotions for each token
 mise run trace --report FILE.tracy pool                    # pool imbalance, wake delay and join time
 mise run trace --report FILE.tracy memory                  # pools, use by purpose, largest allocations, faults
 mise run trace --report FILE.tracy transfers               # bytes, rate and time with no compute of each copy
@@ -66,7 +66,7 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `tokens --name qwen4.spec_round` (or `lfm3.spec_round`) shows the drafts and the times of each round.
 - `latency` gives each moment of a decode step to one part; `--help` gives the priority rule. `diff` takes its `tokens` and `ms_per_token` from the same steps.
 - `requests` reads the `serve.request` messages and the media zones inside `serve.run`; the times agree with the response `timings` fields.
-- `experts` reads `moe.*`, `prefetch.*` and, when the Qwen4 MTP drafter has a resident expert bank, `drafter.hits` and `drafter.misses` in a separate `drafter` row.
+- `experts` reads `moe.*` and, when the Qwen4 MTP drafter has a resident expert bank, `drafter.hits` and `drafter.misses` in a separate `drafter` row.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - `diff` compares two traces and marks `noise` when the mean time for each call changes by less than 3%, or by less than 3 standard errors.
 - `shaders` gives one row for each compute pipeline: GPU time from the GPU zones of the same name, call count, the driver statistics, sorted by GPU time, and a `spill` mark when a spill statistic is not zero. A capture records one `gpu.pipeline` message for each pipeline when the device has `VK_KHR_pipeline_executable_properties`; the keys come from the driver statistic names.

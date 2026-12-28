@@ -98,16 +98,6 @@
 //     owns whole buffer chunks. Host slab indices are contiguous. The device
 //     table adds a class bias to skip unused indices in partial chunks.
 //     Uniform layouts share one pool and copy the host table directly.
-//   - `qwen4_router_prefetch.odin` uses a CPU Q8 copy of the next gate to
-//     stage at most one expert per token during decode. Start at a different
-//     layer each token. Try up to three layers with CPU work to cover the
-//     transfer. Count each missing top-k choice as a proposal. Admit the
-//     first choice that the CPU has used and only if the ring is empty.
-//     The exact next router can use the spare slab once the upload retires.
-//     After the graph finishes, a ready hit that passes decode admission
-//     keeps its physical slab. The free or evicted slot becomes the spare.
-//     Mixed layouts restrict prefetch to the largest pool by slot count.
-//     Late hits use the CPU. Wrong guesses never change residency.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
 //     residency shared with the verify graph. The unpredicated schedule streams
 //     missing routed experts to the GPU; with promotions enabled the transfer

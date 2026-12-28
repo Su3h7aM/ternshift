@@ -309,7 +309,6 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	// of computing them on the CPU tier. Off by default; CPU misses overlap
 	// with GPU experts in the common low-miss-rate regime.
 	stream_decode_misses: bool,
-	prefetch_router_q8:  bool,
 	quantized_router:    bool,
 	// Stores the F32 GPU router as BF16 (see `router_bf16` on the executor).
 	router_bf16:         bool,
@@ -911,7 +910,6 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	transfer_staging:  vk.Buffer,
 	transfer_capacity: int,
 	promotion_ring: vk.Transfer_Ring,
-	router_prefetch: Qwen4_Router_Prefetch,
 	lookahead: Qwen4_Lookahead,
 	pending_upload_slabs: [QWEN4_VK_HYBRID_UPLOAD_RING_SLOTS]int,
 	pending_upload_count: int,
@@ -1207,7 +1205,7 @@ qwen4_vk_hybrid_init :: proc(
 	}
 	if built.residency.total_slabs > 0 {
 		limit := 1
-		if built.ctx.has_dedicated_transfer && !built.ctx.low_priority && !options.prefetch_router_q8 && !built.stream_decode_misses &&
+		if built.ctx.has_dedicated_transfer && !built.ctx.low_priority && !built.stream_decode_misses &&
 		   built.residency.total_slabs >= len(built.layers)*weights.cfg.expert_used_count {
 			limit = QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN
 		}
@@ -1216,23 +1214,6 @@ qwen4_vk_hybrid_init :: proc(
 		} else if ring_err == .None {
 			built.decode_max_promotions_per_token = limit
 		}
-	}
-	if options.prefetch_router_q8 && qwen4_prefetch_supported(&built) {
-		if router_err := qwen4_vk_hybrid_init_quantized_router(&built, loc); router_err != .None {
-			return router_err
-		}
-		built.residency.spare_plus_one = 1
-		largest := 0
-		for pool in built.residency.pools {
-			if pool.count > largest {
-				largest = pool.count
-				built.residency.spare_plus_one = pool.first+1
-			}
-		}
-		for residency_slab_offline(&built.residency, built.residency.spare_plus_one-1) {
-			built.residency.spare_plus_one += 1
-		}
-		built.router_prefetch.enabled = true
 	}
 	if built.residency_profile != nil &&
 	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
@@ -2881,8 +2862,6 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	hysteresis_margin: u32 = 0,
 	phase: Qwen4_Residency_Phase = .Decode,
 	max_fills := -1,
-	prefetched_expert := -1,
-	late_prefetched_expert := -1,
 	moves: ^Qwen4_Moves = nil,
 ) -> (gpu_count: int, ok: bool) {
 	if manager == nil || len(accesses) < len(experts) || len(slab_indices) < len(experts) {
@@ -2894,18 +2873,6 @@ qwen4_vk_hybrid_plan_routes :: proc(
 	}
 	if phase == .Decode {
 		for expert, index in experts {
-			if int(expert) == prefetched_expert {
-				residency_touch_decode(manager, layer, prefetched_expert, step)
-				manager.expert_hits += 1
-				accesses[index] = .Hit
-				continue
-			}
-			if int(expert) == late_prefetched_expert {
-				residency_touch_decode(manager, layer, late_prefetched_expert, step)
-				manager.expert_misses += 1
-				accesses[index] = .Miss
-				continue
-			}
 			if moves != nil && moves.budget != nil && int(expert) < manager.expert_count &&
 			   residency_slab_for(manager, layer, int(expert)) < 0 {
 				residency_touch_decode(manager, layer, int(expert), step)
@@ -4091,9 +4058,6 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	}
 	if surviving_slabs < len(executor.slabs) {
 		executor.slabs = executor.slabs[:surviving_slabs]
-	}
-	if freed_chunks > 0 || surviving_slabs < keep_slabs {
-		qwen4_prefetch_reset(executor)
 	}
 	return freed_chunks, .None
 }
@@ -6859,9 +6823,6 @@ qwen4_vk_hybrid_submit_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sl
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	submitted = true
-	if executor.router_prefetch.enabled {
-		executor.router_prefetch.stats.normal_bytes += bytes
-	}
 	return .None
 }
 
@@ -6871,11 +6832,6 @@ qwen4_vk_hybrid_retire_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, c
 		slab, ready := vk.transfer_ring_retire(&executor.ctx, &executor.promotion_ring, completed)
 		if !ready {
 			break
-		}
-		if slab == QWEN4_PREFETCH_TAG {
-			executor.counters.uploads += 1
-			executor.counters.upload_bytes += qwen4_layer_slab(executor, executor.router_prefetch.target).slab_stride
-			continue
 		}
 		qwen4_vk_hybrid_finish_upload(executor, slab, true)
 	}

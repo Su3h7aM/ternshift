@@ -801,7 +801,7 @@ std::vector<Sample> Samples( Reader& r, F&& f )
     // The other plots of a sample follow its first one.
     Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
         if( name == "moe.tokens" || name == "moe.prefill_tokens" ) return;
-        if( name.rfind( "moe.", 0 ) && name.rfind( "prefetch.", 0 ) && name != "pool.inline_fallbacks" ) return;
+        if( name.rfind( "moe.", 0 ) && name != "pool.inline_fallbacks" ) return;
         auto at = std::upper_bound( samples.begin(), samples.end(), time, []( int64_t t, const Sample& s ) { return t < s.time; } );
         if( at != samples.begin() ) ( at - 1 )->values[name] += value;
     } );
@@ -894,8 +894,6 @@ void Experts( Reader& r, const Options& o )
         if( !count ) continue;
         const char* phase = prefill ? "prefill" : "decode";
         const double hits = totals["moe.hits"], misses = totals["moe.misses"];
-        const double ready = totals["prefetch.ready_hits"], late = totals["prefetch.late"], wrong = totals["prefetch.wrong"];
-        const double scored = ready + late + wrong;
         std::stable_sort( timed.begin(), timed.end(), []( auto& a, auto& b ) { return a.first < b.first; } );
         const size_t quarter = timed.empty() ? 0 : std::max<size_t>( 1, timed.size() / 4 );
         double low[2] = {}, high[2] = {};
@@ -918,7 +916,6 @@ void Experts( Reader& r, const Options& o )
                 printf( "%s%s:{\"total\":%.0f,\"mean_per_token\":%.6f,\"p95_per_token\":%.6f}", n++ ? "," : "", Json( name ).c_str(), total, total / rows[name], perToken[name].P95() );
             }
             printf( "}" );
-            if( scored > 0 ) printf( ",\"prefetch\":{\"ready_share\":%.6f,\"late_share\":%.6f,\"wrong_share\":%.6f,\"wasted_bytes\":%.0f}", ready / scored, late / scored, wrong / scored, totals["prefetch.wrong_bytes"] );
             if( quarter ) printf( ",\"token_time\":{\"quarter_samples\":%zu,\"low_misses\":%.6f,\"low_ms\":%.6f,\"high_misses\":%.6f,\"high_ms\":%.6f}", quarter, low[0], low[1], high[0], high[1] );
             printf( "}" );
         }
@@ -931,7 +928,6 @@ void Experts( Reader& r, const Options& o )
             {
                 if( rows.count( name ) ) printf( "%s\t%.0f\t%.3f\t%.3f\n", name.c_str(), total, total / rows[name], perToken[name].P95() );
             }
-            if( scored > 0 ) printf( "prefetch: ready %.1f%%, late %.1f%%, wrong %.1f%% of %.0f; %.0f bytes wasted\n", 100 * ready / scored, 100 * late / scored, 100 * wrong / scored, scored, totals["prefetch.wrong_bytes"] );
             if( quarter ) printf( "token time (%zu samples in each quarter): fewest misses %.2f/token %.3f ms/token, most misses %.2f/token %.3f ms/token\n", quarter, low[0], low[1], high[0], high[1] );
         }
         phases++;

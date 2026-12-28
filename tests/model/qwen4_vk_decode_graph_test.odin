@@ -215,7 +215,9 @@ run_qwen4_vk_decode_graph_mixed_residency :: proc(t: ^testing.T, per_layer: bool
 		placements = {{0, 0}, {0, 1}, {1, 0}}
 	}
 	miss_layer := last_layer_miss ? 1 : 0
-	executor.residency.spare_plus_one = executor.residency.layer_pools[miss_layer].first+1
+	// One slab of the layer with a miss is out of service, so its experts compete.
+	executor.residency.offline = make([]bool, executor.residency.total_slabs, executor.residency.allocator)
+	residency_set_offline(&executor.residency, executor.residency.layer_pools[miss_layer].first, true)
 	for placement in placements {
 		layer, expert := placement[0], placement[1]
 		slab := residency_next_slab(&executor.residency, layer)

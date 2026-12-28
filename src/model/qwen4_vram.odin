@@ -118,20 +118,15 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 		leaving[chunk] = make([dynamic]int, context.temp_allocator)
 	}
 	for occupant, slab in manager.slabs {
-		pinned := slab+1 == manager.spare_plus_one
-		if !occupant.occupant && !pinned {
+		if !occupant.occupant {
 			continue
 		}
-		value := max(f64)
-		if !pinned {
-			layer := int(occupant.layer)
-			hits := residency_decode_hits(manager.access[layer*manager.expert_count+int(occupant.expert)], manager.step)
-			value = residency_decode_benefit(manager, layer, f64(hits)+1)
-		}
+		layer := int(occupant.layer)
+		hits := residency_decode_hits(manager.access[layer*manager.expert_count+int(occupant.expert)], manager.step)
+		value := residency_decode_benefit(manager, layer, f64(hits)+1)
 		first, last := qwen4_vram_slab_blocks(executor, slab)
 		for block in first ..= last {
-			block_heat := &heat[executor.slabs[slab].chunk][block]
-			block_heat^ = pinned || block_heat^ == max(f64) ? max(f64) : block_heat^+value
+			heat[executor.slabs[slab].chunk][block] += value
 		}
 	}
 	freed: u64

@@ -117,7 +117,7 @@ usage:
       [--threads N] [--ctx 2048] [--device auto] [--profile balanced]
       [--accuracy exact|fast] [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]] [--chat [--system <text>]]
       [--freeze-residency]
-      [--slab-limit N] [--prefetch-router-q8]
+      [--slab-limit N]
       [--token-ids <path>]  Write generated token IDs, including any stop token, as JSON
   ternshift serve <model.gguf> [--host 127.0.0.1] [--port 9931] [--ctx 8192]
       [--alias <name>] [--api-key <key>] [--lora <adapter.gguf>]
@@ -153,7 +153,7 @@ usage:
       non-finite rows. Same --ctx, --chunks and corpus as the reference.
   ternshift bench <model.gguf> [--pp 512] [--tg 128] [--threads N] [--reps 3]
       [--ngram <file.gguf>]
-      [--file <corpus.txt>] [--slab-limit N] [--prefetch-router-q8]
+      [--file <corpus.txt>] [--slab-limit N]
       [--device auto] [--profile performance] [--accuracy exact|fast]
       [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
@@ -248,12 +248,6 @@ options:
       only f32 on CPU. Block types require head sizes divisible by 32.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
-  --prefetch-router-q8 is experimental and off by default. For Qwen4 Vulkan
-      decode, a CPU Q8 copy of the next router predicts expert placement.
-      The main router stays exact. A correct prediction can replace a cold
-      expert after decode. This reserves one slab and needs a separate
-      transfer queue and the per-layer graph. Frozen residency, MTP,
-      fast accuracy and unsupported backends skip this feature.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N opts into experimental speculative decoding predicting N draft tokens
@@ -318,11 +312,9 @@ options:
 // worker, so a typo must fail before anything is allocated.
 MAX_THREADS :: 1024
 
-PREFETCH_ROUTER_Q8_OPTION :: "prefetch-router-q8"
-
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, PREFETCH_ROUTER_Q8_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
@@ -484,7 +476,6 @@ options_parse :: proc(args: []string, allowed: []string) -> Options {
 		accuracy = parsed
 	}
 	cli_accuracy = accuracy
-	cli_prefetch_router_q8 = option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && !freeze_residency_requested(&options)
 	queue_kind := vk.Queue_Kind.Compute
 	if value, found := options.named[VK_QUEUE_OPTION]; found {
 		parsed, known := vk.queue_kind_parse(value)

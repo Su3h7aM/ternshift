@@ -177,7 +177,7 @@ bench_options :: proc(args: []string) -> Options {
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			NGRAM_OPTION,
 			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
-			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
+			FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
 		},
@@ -251,7 +251,6 @@ command_bench :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
-	prefetch: ^model.Qwen4_Router_Prefetch_Stats
 	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
 		fmt.eprintfln("bench: Inkling2 budget %d MiB, dense %d MiB, state and staging %d MiB, stream %d MiB, experts %d MiB",
 			engine.budget>>20, engine.dense_bytes>>20, engine.state_bytes>>20, engine.stream_bytes>>20, engine.expert_bytes>>20)
@@ -263,12 +262,6 @@ command_bench :: proc(args: []string) {
 	}
 	if engine, hybrid := session.engine.(^Qwen4_Vk_Engine); hybrid {
 		fmt.eprintfln("bench: Qwen4 expert slabs %d, preloaded %d", len(engine.exec.slabs), model.residency_stats(&engine.exec.residency).used_slabs)
-		if engine.exec.router_prefetch.enabled {
-			prefetch = &engine.exec.router_prefetch.stats
-		}
-	}
-	if option_flag(&options, PREFETCH_ROUTER_Q8_OPTION) && prefetch == nil {
-		fmt.eprintln("bench: router Q8 prefetch is inactive for this configuration")
 	}
 
 	// Speculative drafting is opt-in. Qwen4 uses blk.40 MTP and/or its
@@ -424,9 +417,6 @@ command_bench :: proc(args: []string) {
 	)
 	for rep in 0 ..< reps {
 		drafted, accepted := session.dflash.drafted, session.dflash.accepted
-		if prefetch != nil {
-			prefetch^ = {}
-		}
 		run_prompt(prompt)
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
 			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
@@ -453,14 +443,6 @@ command_bench :: proc(args: []string) {
 			bench_format_rate(hit_rates[rep]),
 			bench_format_rate(assignment_rates[rep]),
 		)
-		if prefetch != nil {
-			fmt.eprintfln(
-				"bench rep %d router Q8 prefetch: tokens %d predictions %d proposed %d admitted %d published %d ready_hits %d late %d wrong %d busy %d bytes %d promotions %d late_promotions %d evictions %d reuse_hits %d normal_async_bytes %d",
-				rep+1, prefetch.tokens, prefetch.predictions, prefetch.proposed, prefetch.admitted, prefetch.published,
-				prefetch.ready_hits, prefetch.late, prefetch.wrong, prefetch.busy, prefetch.bytes,
-				prefetch.promotions, prefetch.late_promotions, prefetch.evictions, prefetch.reuse_hits, prefetch.normal_bytes,
-			)
-		}
 		if use_dflash2 {
 			st := session_dflash2_stats(session)
 			fmt.eprintfln("DFlash2: %d/%d drafts accepted (%.1f%%), %d rounds, %.2f tokens/round",
