@@ -16,6 +16,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - The README is shorter and starts with a download and a first run.
 - The notes of a release on GitHub come from this file.
 
+### Removed
+
+- The options `--metrics`, `--metrics-json` and `--metrics-window`.
+
 ## 26.12.27
 
 The first public release.

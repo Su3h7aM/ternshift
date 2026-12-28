@@ -1046,7 +1046,7 @@ lfm3a_vk_encode_mel_device :: proc(
 		record_failed: LFM3_Vk_Error = .None
 		abort_cmd :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 			if command.active {
-				vk.metrics_cmd_discard(&ex.ctx, command.buffer)
+				vk.gpu_trace_discard(&ex.ctx, command.buffer)
 				_ = vulkan.ResetCommandBuffer(command.buffer, {})
 				command.active = false
 			}
@@ -1211,7 +1211,7 @@ lfm3a_vk_encode_mel_device :: proc(
 
 		if record_failed != .None {
 			for buffer in submitted[:ended] {
-				vk.metrics_cmd_discard(&ex.ctx, buffer)
+				vk.gpu_trace_discard(&ex.ctx, buffer)
 			}
 			return 0, record_failed
 		}
@@ -1225,7 +1225,7 @@ lfm3a_vk_encode_mel_device :: proc(
 			return 0, .Submit_Failed
 		}
 		for buffer in submitted[:ended] {
-			vk.metrics_cmd_retire(&ex.ctx, buffer)
+			vk.gpu_trace_retire(&ex.ctx, buffer)
 		}
 		rows_done += n_rows
 		if off + cur < frames {

@@ -26,7 +26,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "metrics", "metrics-json", "metrics-window", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "profile", "profile-vk", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -72,10 +72,6 @@ command_perplexity :: proc(args: []string) {
 	if freeze_residency_requested(&options) {
 		freeze_residency(session)
 	}
-	// `--metrics` reports per-submission GPU times for the scoring prefill.
-	capture: Run_Metrics
-	defer metrics_cleanup(&capture)
-	metrics_attach(&capture, session, metrics_options(&options, profile))
 
 	// The window must fit the context the engine was actually sized for, which
 	// is `--ctx` clamped to the model's trained context.
@@ -101,7 +97,6 @@ command_perplexity :: proc(args: []string) {
 	started := time.tick_now()
 	acc, squared, wanted := perplexity_eval(session, ids, ctx, chunks, &quality)
 	wall := seconds_since(started)
-	metrics_finish(session, "perplexity", wanted*ctx, nil, nil)
 	if wanted == 0 {
 		fail(fmt.tprintf("the corpus tokenizes to %d tokens, fewer than one --ctx chunk", len(ids)))
 	}
@@ -160,10 +155,8 @@ perplexity_eval :: proc(
 	for chunk in 0 ..< wanted {
 		base := chunk*ctx
 		session_reset(session)
-		step := metrics_step_begin(session, .Prefill)
 		session_forward_tokens(session, ids[base:base + context_only], 0, false)
 		session_forward_all_logits(session, ids[base + context_only:base + ctx], context_only, out)
-		metrics_step_end(session, .Prefill, step, 0, ctx)
 		for index in 0 ..< evaluated {
 			target := ids[base + context_only + index + 1]
 			row := out[index*vocab:(index + 1)*vocab]
@@ -186,7 +179,7 @@ bench_options :: proc(args: []string) -> Options {
 		[]string{
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "profile",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
-			"profile-vk", "metrics", "metrics-json", "metrics-window", NGRAM_OPTION,
+			"profile-vk", NGRAM_OPTION,
 			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION,
 			PREFETCH_ROUTER_Q8_OPTION, FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
@@ -221,7 +214,6 @@ command_bench :: proc(args: []string) {
 	device := option_device(&options)
 	exec_profile := option_profile(&options, BENCH_DEFAULT_PROFILE)
 	profile := option_flag(&options, "profile-vk")
-	metrics := metrics_options(&options, profile)
 	mtp_drafts := option_mtp_drafts(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
@@ -250,12 +242,8 @@ command_bench :: proc(args: []string) {
 	}
 
 	vram_before, vram_known := vram_used_bytes()
-	cache_before, cache_at_capture: Maybe(u64)
-	capture: Run_Metrics
-	defer metrics_cleanup(&capture)
 	session, opened := open_session(
 		path, prompt_tokens + gen_tokens, threads, device, exec_profile, profile,
-		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_mtp = mtp_drafts > 0,
 		qwen4_mtp_reserve = reserve_mtp || drafts > 0,
 		qwen4_mtp_resident = mtp_resident,
@@ -440,8 +428,8 @@ command_bench :: proc(args: []string) {
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
 		ttfts[rep] = ttft_seconds*1000.0
-		hit_rates[rep] = metrics_expert_rate(experts.resident_hits, experts.resident_misses)
-		assignment_rates[rep] = metrics_expert_rate(experts.gpu_assignments, experts.cpu_assignments)
+		hit_rates[rep] = bench_expert_rate(experts.resident_hits, experts.resident_misses)
+		assignment_rates[rep] = bench_expert_rate(experts.gpu_assignments, experts.cpu_assignments)
 		hits += experts.resident_hits
 		misses += experts.resident_misses
 		gpu += experts.gpu_assignments
@@ -474,24 +462,14 @@ command_bench :: proc(args: []string) {
 			bench_report_spec(spec_ptr)
 		}
 	}
-	if metrics.enabled {
-		if metrics.json_path != "" {
-			cache_at_capture = metrics_page_cache(session.file)
-		}
-		metrics_attach(&capture, session, metrics)
-		if profile && session_on_gpu(session) {
-			session_profile_set(session, true)
-			if spec_active || use_dflash {
-				bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
-			} else {
-				bench_pass(session, prompt, gen_tokens, nil, nil)
-			}
-			session_print_profile(session)
-		} else {
+	if profile && session_on_gpu(session) {
+		session_profile_set(session, true)
+		if spec_active || use_dflash {
 			bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
+		} else {
+			bench_pass(session, prompt, gen_tokens, nil, nil)
 		}
-		metrics_finish(session, "bench", prompt_tokens, cache_before, cache_at_capture,
-			Benchmark_Rates{pp_rates, tg_rates, ttfts, hit_rates, assignment_rates})
+		session_print_profile(session)
 	}
 
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
@@ -523,8 +501,8 @@ command_bench :: proc(args: []string) {
 		session_profile_name(session),
 		peak_rss_mib(),
 		vram_label,
-		bench_format_rate(metrics_expert_rate(hits, misses)),
-		bench_format_rate(metrics_expert_rate(gpu, host)),
+		bench_format_rate(bench_expert_rate(hits, misses)),
+		bench_format_rate(bench_expert_rate(gpu, host)),
 	)
 }
 
@@ -626,6 +604,40 @@ bench_prompt :: proc(tok: ^tokenizer.Tokenizer, corpus: string, prompt_tokens: i
 	return prompt
 }
 
+// Expert_Counts has the expert placement counters of a mixture-of-experts engine.
+@(private)
+Expert_Counts :: struct {
+	gpu_assignments, cpu_assignments, resident_hits, resident_misses: u64,
+}
+
+@(private)
+bench_experts :: proc(session: ^Session) -> Expert_Counts {
+	#partial switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		return {
+			resident_hits = engine.resident_hits, resident_misses = engine.total_routes-engine.resident_hits,
+			gpu_assignments = engine.total_routes,
+		}
+	case ^Qwen4_Vk_Engine:
+		exec := &engine.exec
+		return {
+			gpu_assignments = exec.counters.gpu_experts,
+			cpu_assignments = exec.counters.cpu_experts,
+			resident_hits = exec.residency.expert_hits,
+			resident_misses = exec.residency.expert_misses,
+		}
+	}
+	return {}
+}
+
+@(private)
+bench_expert_rate :: proc(hits, misses: u64) -> Maybe(f64) {
+	if total := hits + misses; total > 0 {
+		return f64(hits)/f64(total)
+	}
+	return nil
+}
+
 @(private)
 bench_format_rate :: proc(rate: Maybe(f64)) -> string {
 	if value, known := rate.(f64); known {
@@ -652,7 +664,7 @@ bench_pass :: proc(
 	chain_out: []i32,
 	spec: ^Bench_Spec = nil,
 	freeze_after_prefill := false,
-) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Metrics) {
+) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Counts) {
 	session_reset(session)
 
 	started := time.tick_now()
@@ -666,14 +678,12 @@ bench_pass :: proc(
 	ttft_seconds = seconds_since(started)
 
 	decode_start := len(prompt)
-	experts_before := metrics_experts(session)
+	experts_before := bench_experts(session)
 	tg_started := time.tick_now()
 	if session.dflash.target != nil && gen_tokens > 0 {
 		generated := 0
 		for generated < gen_tokens {
-			step := metrics_step_begin(session, .Decode)
 			written := session_dflash_round(session, token, chain_out[generated:gen_tokens], nil)
-			metrics_step_end(session, .Decode, step, decode_start+generated, written)
 			if written <= 0 {
 				fail("DSpark decode produced no token")
 			}
@@ -687,12 +697,10 @@ bench_pass :: proc(
 		generated := 0
 		for generated < gen_tokens {
 			limit := gen_tokens-generated
-			step := metrics_step_begin(session, .Decode)
 			written, round_err := model.qwen4_vk_spec_round(
 				spec.qwen, &spec.qwen_engine.scratch, &spec.qwen_engine.pool,
 				token, chain_out[generated:][:limit], nil,
 			)
-			metrics_step_end(session, .Decode, step, decode_start+generated, written)
 			if round_err != .None {
 				qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
 				if spec.qwen.last_mtp_err != .None {
@@ -717,12 +725,10 @@ bench_pass :: proc(
 		generated := 0
 		for generated < gen_tokens {
 			limit := gen_tokens-generated
-			step := metrics_step_begin(session, .Decode)
 			written, _, round_err := model.lfm3_vk_spec_round(
 				&spec.lfm_engine.exec, spec.lfm, token, decode_start+generated,
 				chain_out[generated:][:limit], nil, spec.lfm_stats,
 			)
-			metrics_step_end(session, .Decode, step, decode_start+generated, written)
 			vk_check(round_err, "verify prompt lookup")
 			if written <= 0 {
 				fail("prompt-lookup decode produced no token")
@@ -731,24 +737,18 @@ bench_pass :: proc(
 			token = chain_out[generated-1]
 		}
 	} else if chain != nil && chain.ready && gen_tokens > 0 {
-		if session.metrics == nil {
-			greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
-		} else {
-			for offset := 0; offset < gen_tokens; offset += chain.steps {
-				steps := min(chain.steps, gen_tokens-offset)
-				greedy_chain_run(chain, session, token, decode_start+offset, chain_out[offset:][:steps])
-				token = chain_out[offset+steps-1]
-			}
-		}
+		greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
 	} else {
 		for position := decode_start; position < decode_start+gen_tokens; position += 1 {
-			step := metrics_step_begin(session, .Decode)
 			token = session_greedy_token(session, token, position)
-			metrics_step_end(session, .Decode, step, position, 1)
 		}
 	}
 	tg_seconds = seconds_since(tg_started)
-	experts = metrics_expert_delta(metrics_experts(session), experts_before)
+	experts = bench_experts(session)
+	experts.gpu_assignments -= experts_before.gpu_assignments
+	experts.cpu_assignments -= experts_before.cpu_assignments
+	experts.resident_hits -= experts_before.resident_hits
+	experts.resident_misses -= experts_before.resident_misses
 	return
 }
 

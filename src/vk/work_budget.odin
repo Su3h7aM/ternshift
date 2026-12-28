@@ -17,7 +17,7 @@ transfer_chunk_bytes :: proc(total: u64) -> u64 {
 
 Submit_Policy :: struct {
 	target_ns: u64,
-	ceiling_ns: u64, // Threshold for metrics and alerts.
+	ceiling_ns: u64, // Threshold for alerts.
 	watchdog_ns: u64,
 }
 

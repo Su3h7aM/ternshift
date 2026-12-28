@@ -376,7 +376,7 @@ ab_run_once() {
 	esac
 	if [ "$model" = qwen4 ] && [ -n "$AB_NGRAM" ]; then cmd+=(--ngram "$AB_NGRAM"); fi
 	if [ "$model" = qwen4 ] && [ "$residency" = frozen ]; then cmd+=(--freeze-residency); fi
-	if [ "$profile" = true ]; then cmd+=(--profile-vk --metrics-json "$AB_OUT/runs/$stem.metrics.json"); fi
+	if [ "$profile" = true ]; then cmd+=(--profile-vk); fi
 	local cache_home
 	local -a envs=("TERNSHIFT_SHADER_DIR=$shaders")
 	cache_home=$(ab_arm_cache "$arm" "$residency") || { AB_FAULT="cannot prepare cache for $arm"; return 1; }
@@ -413,11 +413,8 @@ ab_run_once() {
 		gpu_json=$(ab_parse_radeontop "$radeontop_log" "$AB_SET_SCLK" "$AB_SET_MCLK" "$max_temp" "$AB_COOL_TARGET_C")
 		throttled=$(jq -r '.throttled // false' <<<"$gpu_json")
 	fi
+	# The report leaves out the kernel tables while this is null.
 	local kernels_json=null
-	if [ "$profile" = true ] && [ -f "$AB_OUT/runs/$stem.metrics.json" ]; then
-		kernels_json=$(jq -cn -L "$AB_LIB" --slurpfile m "$AB_OUT/runs/$stem.metrics.json" '
-			include "ab"; {prefill: ($m[0] | ab_kernel_map("prefill")), decode: ($m[0] | ab_kernel_map("decode"))}')
-	fi
 	local rates acceptance residency_json
 	rates=$(ab_parse_rate "$AB_OUT/runs/$stem.err")
 	acceptance=$(ab_parse_acceptance "$AB_OUT/runs/$stem.err" "$mode")

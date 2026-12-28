@@ -1435,7 +1435,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	}
 	abort_slice :: proc(ex: ^LFM3A_Vk_Engine) {
 		if ex.command.active {
-			vk.metrics_cmd_discard(ex.ctx, ex.command.buffer)
+			vk.gpu_trace_discard(ex.ctx, ex.command.buffer)
 			_ = vulkan.ResetCommandBuffer(ex.command.buffer, {})
 			ex.command.active = false
 		}
@@ -1456,7 +1456,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 			break
 		}
 		vk.submission_sample_begin(ex.ctx, buffer, .Split, first_layer, "codec")
-		vk.metrics_cmd_begin(ex.ctx, buffer, phase = .Split)
+		vk.gpu_trace_begin(ex.ctx, buffer, ex.ctx.queue, .Split, first_layer)
 		ex.command = vk.Command{ctx = ex.ctx, buffer = buffer, active = true}
 
 		if first_layer == 0 {
@@ -1531,7 +1531,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 			vk.cmd_barrier_host_read(&ex.command)
 		}
 		vk.submission_sample_end(ex.ctx, ex.command.buffer)
-		vk.metrics_cmd_end(ex.ctx, ex.command.buffer)
+		vk.gpu_trace_end(ex.ctx, ex.command.buffer)
 		result := vulkan.EndCommandBuffer(ex.command.buffer)
 		ex.command.active = false
 		ex.ctx.last_result = result
@@ -1544,7 +1544,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	}
 	if record_failed != .None {
 		for buffer in submitted[:ended] {
-			vk.metrics_cmd_discard(ex.ctx, buffer)
+			vk.gpu_trace_discard(ex.ctx, buffer)
 		}
 		return record_failed
 	}
@@ -1552,7 +1552,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 		return serr
 	}
 	for buffer in submitted[:ended] {
-		vk.metrics_cmd_retire(ex.ctx, buffer)
+		vk.gpu_trace_retire(ex.ctx, buffer)
 	}
 	mem.copy(raw_data(polar_out), ex.c_polar_host.mapped, tokens*width*size_of(f32))
 	ex.c_pos += tokens

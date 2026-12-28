@@ -168,7 +168,7 @@ lfm3_vk_decision_run :: proc(
 	}
 	if record_failed != .None {
 		for buffer in submitted[:ended] {
-			vk.metrics_cmd_discard(&ex.ctx, buffer)
+			vk.gpu_trace_discard(&ex.ctx, buffer)
 		}
 		ex.submission_failed = true
 		return nil, record_failed
@@ -183,7 +183,7 @@ lfm3_vk_decision_run :: proc(
 		return nil, .Submit_Failed
 	}
 	for buffer in submitted[:ended] {
-		vk.metrics_cmd_retire(&ex.ctx, buffer)
+		vk.gpu_trace_retire(&ex.ctx, buffer)
 	}
 	if ex.profile.enabled {
 		lfm3_vk_profile_collect(ex)

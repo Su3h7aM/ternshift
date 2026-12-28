@@ -43,7 +43,7 @@ ink_vk_wait :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 ink_vk_wait_labeled :: proc(ctx: ^vk.Compute_Context, resources: ^vk.Command_Resources, label: string) -> vk.Vk_Error {
 	err := vk.wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing)
 	if err == .None {
-		vk.metrics_cmd_retire(ctx, resources.buffer)
+		vk.gpu_trace_retire(ctx, resources.buffer)
 	}
 	if err == .None || err == .Device_Lost {
 		resources.in_flight = false

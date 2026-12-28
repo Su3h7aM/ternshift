@@ -159,7 +159,7 @@ lfm3_dflash2_gov_record :: proc(g: ^LFM3_DFlash2_Governor, nodes: int, path: []i
 }
 
 // LFM3_Vk_DFlash2_Profile sums the host-side time of each stage of a round, for
-// `--metrics`. The stages of drafted rounds are draft, verify, sample and commit
+// `--profile-vk`. The stages of drafted rounds are draft, verify, sample and commit
 // (which injects the accepted taps into the drafter).
 LFM3_Vk_DFlash2_Profile :: struct {
 	draft_rounds, plain_rounds:             int,

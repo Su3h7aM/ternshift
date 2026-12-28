@@ -12,8 +12,7 @@
 // target and a digest of the compiler, module bytes and link options.
 //
 // submission_log.odin times every submission in every build and keeps the longest.
-// metrics.odin collects optional submission and dispatch timestamps, host
-// fence waits, and latency histograms through the existing command paths.
+// gpu_trace.odin has the empty hooks for a GPU profiler.
 // work_budget.odin defines profile deadlines and adapts prefill batch sizes
 // from completed submissions. A failed wait with work possibly still pending
 // stops further submissions and leaves those Vulkan objects for process exit.

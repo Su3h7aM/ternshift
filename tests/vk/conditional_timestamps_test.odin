@@ -68,43 +68,31 @@ restore_recording :: proc(saved: Saved_Procs) {
 	vulkan.CmdEndConditionalRenderingEXT = saved.end
 }
 
+// Measurements inside a conditional block hang RADV on GFX8.
 @(test)
-test_metrics_skip_timestamps_inside_conditional :: proc(t: ^testing.T) {
+test_no_timestamps_inside_conditional :: proc(t: ^testing.T) {
 	test_exclusive()
 	saved := stub_recording()
 	defer restore_recording(saved)
-	histogram: Latency_Histogram
-	metrics := Metrics{submissions = &histogram}
-	defer delete(metrics.slots)
-	ctx := Compute_Context{metrics = &metrics, compute_timestamp_bits = 64}
+	ctx := Compute_Context{compute_timestamp_bits = 64}
 	predicate, arguments: Buffer
 	command := Command{ctx = &ctx, buffer = vulkan.CommandBuffer(rawptr(&predicate)), active = true}
-	append(&metrics.slots, Submission_Timing{buffer = command.buffer, queries = {pool = 1, valid = true, count = METRICS_QUERY_COUNT}})
-	slot := &metrics.slots[0]
-	// Start at a query-reset boundary so the first dispatch also resets.
-	slot.dispatches = (METRICS_QUERY_RESET_BATCH-2)/2
+	sample := Submission_Sample{queries = {pool = 1, valid = true, count = 2}}
+	record :: proc(command: ^Command, sample: ^Submission_Sample, arguments: ^Buffer) {
+		cmd_begin_submission_sample(command, sample)
+		cmd_dispatch(command, 1)
+		cmd_dispatch_indirect(command, arguments, 0)
+		cmd_reset_timestamps(command, &sample.queries)
+		cmd_end_submission_sample(command, sample)
+	}
 
-	// Outside a block a dispatch is bracketed by timestamps and the
-	// serializing barrier, with a query reset at each batch boundary.
-	cmd_dispatch(&command, 1)
-	testing.expect_value(t, recorded, Recorded{timestamps = 2, resets = 1, barriers = 1, dispatches = 1})
-	testing.expect_value(t, slot.dispatches, METRICS_QUERY_RESET_BATCH/2)
-
-	recorded = {}
 	cmd_begin_conditional(&command, &predicate, 0)
-	cmd_dispatch(&command, 1)
-	cmd_dispatch_indirect(&command, &arguments, 0)
-	cmd_write_timestamp(&command, &slot.queries, 0)
-	cmd_reset_timestamps(&command, &slot.queries)
-	cmd_begin_submission_sample(&command, &Submission_Sample{queries = slot.queries})
+	record(&command, &sample, &arguments)
 	cmd_end_conditional(&command)
 	testing.expect_value(t, recorded, Recorded{dispatches = 2, begins = 1, ends = 1})
-	testing.expect_value(t, slot.dispatches, METRICS_QUERY_RESET_BATCH/2)
-	testing.expect_value(t, slot.unprofiled_dispatches, 2)
 
-	// Timing resumes after the block closes.
+	// Outside the block the same calls measure, with no barrier.
 	recorded = {}
-	cmd_dispatch_indirect(&command, &arguments, 0)
-	testing.expect_value(t, recorded, Recorded{timestamps = 2, barriers = 1, dispatches = 1})
-	testing.expect_value(t, slot.dispatches, METRICS_QUERY_RESET_BATCH/2+1)
+	record(&command, &sample, &arguments)
+	testing.expect_value(t, recorded, Recorded{timestamps = 2, resets = 2, dispatches = 2})
 }

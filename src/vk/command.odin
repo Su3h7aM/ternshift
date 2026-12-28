@@ -3,6 +3,7 @@ package vk
 import "base:intrinsics"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:time"
 import "vendor:vulkan"
 
@@ -19,10 +20,11 @@ Command :: struct {
 	active: bool,
 	layer_count: int,
 	profile_name: string,
+	// A profiler must record nothing around an indirect dispatch.
 	skip_indirect_timestamps: bool,
-	// Open `cmd_begin_conditional` blocks. Metrics record no timestamps, query
-	// resets or barriers while it is positive: RADV on GFX8 hangs when those
-	// sit inside conditional rendering.
+	// Open `cmd_begin_conditional` blocks. Record no timestamps, query resets
+	// or barriers for a measurement while it is positive: RADV on GFX8 hangs
+	// when those sit inside conditional rendering.
 	conditional_depth: int,
 	// Flight-recorder dispatch summary (populated when ctx.gpu_trace is true).
 	trace_dispatches:     u32,
@@ -143,7 +145,7 @@ cmd_begin :: proc(ctx: ^Compute_Context) -> (command: Command, err: Vk_Error) {
 	}
 	command.active = true
 	submission_sample_begin(ctx, command.buffer, label = "one-shot")
-	metrics_cmd_begin(ctx, command.buffer)
+	gpu_trace_begin(ctx, command.buffer, ctx.queue)
 	return command, .None
 }
 
@@ -208,11 +210,9 @@ cmd_dispatch :: proc(
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return
 	}
-	slot := metrics_dispatch_slot(command, false)
-	if slot != nil {
-		metrics_dispatch_start(command, slot, read_bytes)
-	}
+	gpu_trace_zone_begin(command, read_bytes = read_bytes)
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
+	gpu_trace_zone_end(command)
 	if command.ctx != nil {
 		owner := submission_owner(command.ctx)
 		if owner.gpu_trace {
@@ -227,20 +227,15 @@ cmd_dispatch :: proc(
 			cmd_barrier_compute(command)
 		}
 	}
-	if slot != nil {
-		metrics_dispatch_end(command, slot)
-	}
 }
 
 cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64) {
 	if command == nil || !command.active || (command.ctx != nil && submission_status(command.ctx) != .None) {
 		return
 	}
-	slot := metrics_dispatch_slot(command, true)
-	if slot != nil {
-		metrics_dispatch_start(command, slot, 0)
-	}
+	gpu_trace_zone_begin(command, indirect = true)
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
+	gpu_trace_zone_end(command, indirect = true)
 	if command.ctx != nil {
 		owner := submission_owner(command.ctx)
 		if owner.gpu_trace {
@@ -254,9 +249,6 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 		if owner.gpu_sync_dispatches && command.conditional_depth == 0 {
 			cmd_barrier_compute(command)
 		}
-	}
-	if slot != nil {
-		metrics_dispatch_end(command, slot)
 	}
 }
 
@@ -434,16 +426,16 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 	ctx := command.ctx
 	if err := submission_status(ctx); err != .None {
 		command.active = false
-		metrics_cmd_discard(ctx, command.buffer)
+		gpu_trace_discard(ctx, command.buffer)
 		return err
 	}
 	submission_sample_end(ctx, command.buffer)
-	metrics_cmd_end(ctx, command.buffer)
+	gpu_trace_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
 	command.active = false
 	defer submission_sample_release(ctx, command.buffer)
-	defer metrics_cmd_discard(ctx, command.buffer)
+	defer gpu_trace_discard(ctx, command.buffer)
 	if result != .SUCCESS {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &command.buffer)
 		return .Command_Record_Failed
@@ -468,7 +460,7 @@ cmd_cancel :: proc(command: ^Command) {
 	if command == nil || !command.active {
 		return
 	}
-	metrics_cmd_discard(command.ctx, command.buffer)
+	gpu_trace_discard(command.ctx, command.buffer)
 	submission_sample_release(command.ctx, command.buffer)
 	vulkan.FreeCommandBuffers(
 		command.ctx.device,
@@ -477,6 +469,35 @@ cmd_cancel :: proc(command: ^Command) {
 		&command.buffer,
 	)
 	command.active = false
+}
+
+Submission_Phase :: enum {
+	Dense,
+	Experts,
+	SDMA,
+	Split,
+	MTP,
+	Promotion,
+	Route,
+	Prefill_Dense,
+	Prefill_Experts,
+}
+
+@(private)
+submission_phase_labels := [Submission_Phase]string{
+	.Dense = "dense",
+	.Experts = "experts",
+	.SDMA = "SDMA",
+	.Split = "split",
+	.MTP = "MTP",
+	.Promotion = "promotion",
+	.Route = "route",
+	.Prefill_Dense = "prefill-dense",
+	.Prefill_Experts = "prefill-experts",
+}
+
+submission_phase_label :: proc(phase: Submission_Phase) -> string {
+	return submission_phase_labels[phase]
 }
 
 // Command_Resources is a command buffer and the fence that guards it, owned by
@@ -601,11 +622,8 @@ cmd_begin_reuse :: proc(
 	command.buffer = resources.buffer
 	command.active = true
 	command.conditional_depth = 0
-	if ctx.submission_owner != nil {
-		ctx.metrics = ctx.submission_owner.metrics
-	}
 	submission_sample_begin(ctx, command.buffer, resources.phase, resources.layer)
-	metrics_cmd_begin(ctx, command.buffer, phase = resources.phase)
+	gpu_trace_begin(ctx, command.buffer, ctx.queue, resources.phase, resources.layer)
 	if sample := resources.timing; sample != nil {
 		cmd_begin_submission_sample(&command, sample)
 	}
@@ -655,12 +673,12 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 		cmd_end_submission_sample(command, sample)
 	}
 	submission_sample_end(ctx, command.buffer)
-	metrics_cmd_end(ctx, command.buffer)
+	gpu_trace_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
 	command.active = false
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, command.buffer)
+		gpu_trace_discard(ctx, command.buffer)
 		return .Command_Record_Failed
 	}
 	resources.trace_dispatches = command.trace_dispatches
@@ -690,17 +708,17 @@ cmd_submit_reuse :: proc(
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		if lead != nil {
-			metrics_cmd_discard(ctx, lead.buffer)
+			gpu_trace_discard(ctx, lead.buffer)
 		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		if lead != nil {
-			metrics_cmd_discard(ctx, lead.buffer)
+			gpu_trace_discard(ctx, lead.buffer)
 		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
@@ -730,9 +748,9 @@ cmd_submit_reuse :: proc(
 	result = queue_submit_batch(ctx, ctx.queue, submissions[:count], resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		if lead != nil {
-			metrics_cmd_discard(ctx, lead.buffer)
+			gpu_trace_discard(ctx, lead.buffer)
 		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
@@ -782,14 +800,14 @@ cmd_submit_reuse_chain :: proc(
 	}
 	if err := submission_status(ctx); err != .None {
 		for buffer in buffers {
-			metrics_cmd_discard(ctx, buffer)
+			gpu_trace_discard(ctx, buffer)
 		}
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &last.fence)
 	if result != .SUCCESS {
 		for buffer in buffers {
-			metrics_cmd_discard(ctx, buffer)
+			gpu_trace_discard(ctx, buffer)
 		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
@@ -803,7 +821,7 @@ cmd_submit_reuse_chain :: proc(
 	ctx.last_result = result
 	if result != .SUCCESS {
 		for buffer in buffers {
-			metrics_cmd_discard(ctx, buffer)
+			gpu_trace_discard(ctx, buffer)
 		}
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(last.phase), last.layer, last.phase)
@@ -947,12 +965,12 @@ cmd_submit_reuse_sync :: proc(
 		return .Command_Record_Failed
 	}
 	if err := submission_status(ctx); err != .None {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		return err
 	}
 	result := vulkan.ResetFences(ctx.device, 1, &resources.fence)
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -985,7 +1003,7 @@ cmd_submit_reuse_sync :: proc(
 	result = queue_submit_batch(ctx, ctx.queue, infos[:], resources.fence)
 	ctx.last_result = result
 	if result != .SUCCESS {
-		metrics_cmd_discard(ctx, resources.buffer)
+		gpu_trace_discard(ctx, resources.buffer)
 		if result == .ERROR_DEVICE_LOST || result == .TIMEOUT {
 			log_submission_failure(ctx, result, submission_phase_label(resources.phase), resources.layer, resources.phase)
 		}
@@ -1076,7 +1094,7 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	if err == .None {
 		trace_retire_submit(ctx, resources.trace_seq)
 		submission_sample_retire(ctx, resources.buffer)
-		metrics_cmd_retire(ctx, resources.buffer)
+		gpu_trace_retire(ctx, resources.buffer)
 	}
 	if err == .None || err == .Device_Lost {
 		resources.in_flight = false
@@ -1086,17 +1104,15 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 
 // cmd_mark_retired marks a command slot whose submission was retired by a
 // later fence on the same queue as no longer in flight, retiring its flight
-// recorder entry and metrics slot.
-cmd_mark_retired :: proc(ctx: ^Compute_Context, resources: ^Command_Resources, retire_metrics := true) {
+// recorder entry.
+cmd_mark_retired :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) {
 	if ctx == nil || resources == nil {
 		return
 	}
 	resources.in_flight = false
 	trace_retire_submit(ctx, resources.trace_seq)
 	submission_sample_retire(ctx, resources.buffer)
-	if retire_metrics {
-		metrics_cmd_retire(ctx, resources.buffer)
-	}
+	gpu_trace_retire(ctx, resources.buffer)
 }
 
 // cmd_abandon_reuse ends a recording that will not be submitted so the buffer
@@ -1105,7 +1121,7 @@ cmd_abandon_reuse :: proc(command: ^Command) {
 	if command == nil || !command.active {
 		return
 	}
-	metrics_cmd_discard(command.ctx, command.buffer)
+	gpu_trace_discard(command.ctx, command.buffer)
 	cmd_close_conditional(command)
 	vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
@@ -1317,6 +1333,17 @@ timestamp_delta :: proc(begin_ticks, end_ticks: u64, valid_bits: u32) -> u64 {
 		return 0
 	}
 	return (end_ticks - begin_ticks) & (~u64(0) >> (64 - valid_bits))
+}
+
+@(private)
+tick_delta :: proc(start, end: u64, valid_bits: u32) -> i64 {
+	shift := 64 - valid_bits
+	return i64((end - start) << shift) >> shift
+}
+
+@(private)
+ticks_to_ns :: proc(ctx: ^Compute_Context, ticks: u64) -> u64 {
+	return u64(f64(ticks) * f64(ctx.timestamp_period_ns))
 }
 
 @(private)
@@ -1662,7 +1689,7 @@ submit_and_wait :: proc(
 	if queue != ctx.queue {
 		err := submit_transfer_and_wait(ctx, command_buffer, &fence)
 		if err == .None {
-			metrics_cmd_retire(ctx, command_buffer)
+			gpu_trace_retire(ctx, command_buffer)
 		}
 		return err
 	}
@@ -1680,7 +1707,7 @@ submit_and_wait :: proc(
 
 	err := wait_for_submission(ctx, &fence, "one-shot compute")
 	if err == .None {
-		metrics_cmd_retire(ctx, command_buffer)
+		gpu_trace_retire(ctx, command_buffer)
 	}
 	return err
 }
@@ -1760,4 +1787,104 @@ submit_transfer_and_wait :: proc(
 		return submission_error(ctx, result)
 	}
 	return wait_for_submission(ctx, fence, "one-shot transfer", phase = .SDMA)
+}
+
+queue_submit :: proc(ctx: ^Compute_Context, queue: vulkan.Queue, info: ^vulkan.SubmitInfo, fence: vulkan.Fence) -> vulkan.Result {
+	return queue_submit_batch(ctx, queue, slice.from_ptr(info, 1), fence)
+}
+
+@(private)
+queue_submit_batch :: proc(
+	ctx: ^Compute_Context,
+	queue: vulkan.Queue,
+	infos: []vulkan.SubmitInfo,
+	fence: vulkan.Fence,
+) -> vulkan.Result {
+	acquire := &ctx.transfer_acquire
+	if queue == ctx.queue && acquire.semaphore != 0 {
+		stage: vulkan.PipelineStageFlags = {.COMPUTE_SHADER, .TRANSFER, .DRAW_INDIRECT}
+		timeline := vulkan.TimelineSemaphoreSubmitInfo {
+			sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+			waitSemaphoreValueCount = 1,
+			pWaitSemaphoreValues = &acquire.value,
+		}
+		result: vulkan.Result
+		if len(infos) > 0 && infos[0].waitSemaphoreCount == 0 && infos[0].signalSemaphoreCount == 0 && infos[0].pNext == nil {
+			stack_submissions: [2]vulkan.SubmitInfo
+			submissions := stack_submissions[:len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, len(infos))
+			defer if len(infos) > 2 {
+				delete(submissions)
+			}
+			copy(submissions, infos)
+			submissions[0].pNext = &timeline
+			submissions[0].waitSemaphoreCount = 1
+			submissions[0].pWaitSemaphores = &acquire.semaphore
+			submissions[0].pWaitDstStageMask = &stage
+			result = queue_submit_raw(ctx, queue, submissions, fence)
+		} else {
+			stack_submissions: [3]vulkan.SubmitInfo
+			submissions := stack_submissions[:1+len(infos)] if len(infos) <= 2 else make([]vulkan.SubmitInfo, 1+len(infos))
+			defer if len(infos) > 2 {
+				delete(submissions)
+			}
+			submissions[0] = {
+				sType = .SUBMIT_INFO,
+				pNext = &timeline,
+				waitSemaphoreCount = 1,
+				pWaitSemaphores = &acquire.semaphore,
+				pWaitDstStageMask = &stage,
+			}
+			copy(submissions[1:], infos)
+			result = queue_submit_raw(ctx, queue, submissions, fence)
+		}
+		if result == .SUCCESS {
+			acquire^ = {}
+		}
+		return result
+	}
+	return queue_submit_raw(ctx, queue, infos, fence)
+}
+
+@(private)
+queue_submit_raw :: proc(
+	ctx: ^Compute_Context,
+	queue: vulkan.Queue,
+	infos: []vulkan.SubmitInfo,
+	fence: vulkan.Fence,
+) -> vulkan.Result {
+	status := submission_status(ctx)
+	if status == .Device_Lost {
+		return .ERROR_DEVICE_LOST
+	}
+	if status == .Submit_Timed_Out {
+		return .TIMEOUT
+	}
+	if status != .None {
+		return .ERROR_UNKNOWN
+	}
+	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && fence != 0
+	started := guard_active ? time.tick_now() : time.Tick{}
+	submission_log_prepare(ctx, infos)
+	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
+	if result == .ERROR_DEVICE_LOST {
+		submission_owner(ctx).device_lost = true
+	}
+	if result == .SUCCESS {
+		submission_log_submitted(ctx, infos)
+		if guard_active {
+			ctx.submit_guard.submit_start = started
+		}
+	}
+	return result
+}
+
+@(private)
+wait_fences :: proc(ctx: ^Compute_Context, count: u32, fences: [^]vulkan.Fence, timeout_ns: u64) -> vulkan.Result {
+	result := vulkan.WaitForFences(ctx.device, count, fences, true, timeout_ns)
+	if ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && ctx.submit_guard.submit_start != {} {
+		total_ns := u64(time.duration_nanoseconds(time.tick_since(ctx.submit_guard.submit_start)))
+		ctx.submit_guard.submit_start = {}
+		submit_guard_note(ctx, total_ns, "submit")
+	}
+	return result
 }

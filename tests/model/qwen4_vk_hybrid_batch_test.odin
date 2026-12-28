@@ -683,26 +683,25 @@ test_qwen4_vk_hybrid_batch_resident_experts_and_fences :: proc(t: ^testing.T) {
 	executor.batched_experts = true
 	got := make([]f32, len(want))
 	defer delete(got)
-	submissions, dispatches: vk.Latency_Histogram
-	metrics := vk.Metrics{submissions = &submissions, dispatches = &dispatches}
-	executor.ctx.metrics = &metrics
-	defer {
-		executor.ctx.metrics = nil
-		vk.metrics_destroy(&executor.ctx, &metrics)
+	if !testing.expect_value(t, vk.submit_guard_begin(&executor.ctx), vk.Vk_Error.None) {
+		return
 	}
+	defer vk.submit_guard_end(&executor.ctx)
+	submitted := vk.submission_report(&executor.ctx).samples
 	before := executor.counters.batched_blocks
 	_, got_err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, tokens[:], got, scratch = &fx.scratch, pool = &fx.pool)
 	if !testing.expect_value(t, got_err, Qwen4_Vk_Hybrid_Error.None) {
 		return
 	}
 	testing.expect(t, executor.counters.batched_blocks > before)
+	report := vk.submission_report(&executor.ctx)
 	if executor.ctx.caps.timeline_semaphore {
-		testing.expect_value(t, metrics.step.fence_waits, u64(1))
-		testing.expect_value(t, metrics.step.submits, u64(fx.cfg.trunk_block_count+1))
-		testing.expect(t, metrics.step.untimed_dispatches >= u64(2*len(executor.batch.batched_sets)*fx.cfg.trunk_block_count))
+		testing.expect_value(t, executor.ctx.submit_guard.submits, u64(1))
+		testing.expect_value(t, report.samples-submitted, u64(2*fx.cfg.trunk_block_count+1))
 	} else {
-		testing.expect_value(t, metrics.step.fence_waits, u64(fx.cfg.trunk_block_count+1))
+		testing.expect_value(t, executor.ctx.submit_guard.submits, u64(fx.cfg.trunk_block_count+1))
 	}
+	testing.expect_value(t, report.unsampled, u64(0))
 	for index in 0 ..< len(tokens) {
 		row := index*shape.vocab
 		check := qwen4_check_logits(got[row:][:shape.vocab], want[row:][:shape.vocab])

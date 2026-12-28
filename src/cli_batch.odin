@@ -5,11 +5,16 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 import gguf "./gguf"
 import model "./model"
 import tokenizer "./tokenizer"
+
+BUILD_COMMIT :: #config(TERNSHIFT_BUILD_COMMIT, "")
+BUILD_FLAGS :: #config(TERNSHIFT_BUILD_FLAGS, "")
+BUILD_GIT_DIRTY :: #config(TERNSHIFT_BUILD_GIT_DIRTY, false)
 
 @(private)
 Batch_Request :: struct {
@@ -267,4 +272,37 @@ write_batch_json :: proc(value: any) {
 		fail(fmt.tprintf("cannot encode infer-batch result: %v", err))
 	}
 	fmt.println(string(payload))
+}
+
+// page_cache_bytes is the part of the model file that is in the page cache.
+page_cache_bytes :: proc(file: ^gguf.File) -> Maybe(u64) {
+	when ODIN_OS == .Linux {
+		command := make([dynamic]string, 0, 6 + len(file.shards))
+		defer delete(command)
+		append(&command, "fincore", "--bytes", "--noheadings", "--output", "RES", "--")
+		for shard in file.shards {
+			append(&command, shard.path)
+		}
+		state, stdout, stderr, err := os.process_exec({command = command[:]}, context.allocator)
+		defer delete(stdout)
+		defer delete(stderr)
+		if err != nil || !state.success {
+			return nil
+		}
+		fields := strings.fields(string(stdout))
+		defer delete(fields)
+		if len(fields) != len(file.shards) {
+			return nil
+		}
+		total: u64
+		for field, index in fields {
+			resident, ok := strconv.parse_u64(field)
+			if !ok {
+				return nil
+			}
+			total += min(resident, file.shards[index].size)
+		}
+		return total
+	}
+	return nil
 }

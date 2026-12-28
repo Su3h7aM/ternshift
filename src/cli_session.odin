@@ -372,7 +372,6 @@ Session :: struct {
 	lfm_cpu_dflash2:     ^model.LFM3_Cpu_DFlash2_State,
 	load_seconds:        f64,
 	mmproj_load_seconds: f64,
-	metrics:             ^Run_Metrics,
 }
 
 // open_session loads `path` and sizes the decode budget to `max_seq` positions
@@ -457,7 +456,7 @@ open_session :: proc(
 	}
 	session.file = file
 	if cache_before_load != nil {
-		cache_before_load^ = metrics_page_cache(file)
+		cache_before_load^ = page_cache_bytes(file)
 	}
 
 	architecture, architecture_found := gguf.get_string(file, "general.architecture")

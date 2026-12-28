@@ -4394,7 +4394,6 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	staging: rawptr,
 	base: u64,
 	clear_padding := true,
-	count_metrics := true,
 ) -> Qwen4_Vk_Hybrid_Error {
 	payload, ok := qwen4_vk_hybrid_batch_expert_payload(executor, layer, expert)
 	if !ok {
@@ -4421,9 +4420,6 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 		if clear_padding {
 			mem.set(rawptr(start+uintptr(used)), 0, int(capacities[index])-used)
 		}
-	}
-	if count_metrics && executor.ctx.metrics != nil {
-		executor.ctx.metrics.step.expert_stream_bytes += executor.slab_stride
 	}
 	return .None
 }
@@ -4455,7 +4451,7 @@ qwen4_vk_hybrid_stage_job_body :: proc(start, end, _: int, user_data: rawptr) {
 			err = qwen4_vk_hybrid_stage_expert(job.executor, task.layer, task.expert, task.mapped)
 		} else {
 			err = qwen4_vk_hybrid_batch_stage_expert(
-				job.executor, task.layer, task.expert, task.mapped, task.base, task.clear_padding, count_metrics = false,
+				job.executor, task.layer, task.expert, task.mapped, task.base, task.clear_padding,
 			)
 		}
 		if err != .None {
@@ -4491,15 +4487,6 @@ qwen4_vk_hybrid_batch_run_stage_tasks :: proc(
 	}
 	if job.err != 0 {
 		return Qwen4_Vk_Hybrid_Error(job.err)
-	}
-	if executor.ctx.metrics != nil {
-		for task in tasks {
-			if task.promoted {
-				executor.ctx.metrics.step.expert_stream_bytes += qwen4_layer_slab(executor, task.layer).slab_stride
-			} else {
-				executor.ctx.metrics.step.expert_stream_bytes += executor.slab_stride
-			}
-		}
 	}
 	return .None
 }
@@ -4889,9 +4876,6 @@ qwen4_vk_hybrid_batch_record_promoted :: proc(
 	if !prestaged {
 		staging := mem.ptr_offset((^u8)(staging_buf.mapped), int(base))
 		qwen4_vk_hybrid_stage_expert(executor, layer, int(bucket.expert_id), staging) or_return
-		if executor.ctx.metrics != nil {
-			executor.ctx.metrics.step.expert_stream_bytes += bytes
-		}
 	}
 	slab := &executor.slabs[int(bucket.slab_index)]
 	qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -4980,9 +4964,6 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 		bytes = qwen4_layer_slab(executor, layer).slab_stride
 		qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped) or_return
 		seed.padding_ready[slot] = false
-		if executor.ctx.metrics != nil {
-			executor.ctx.metrics.step.expert_stream_bytes += bytes
-		}
 	} else {
 		clear_padding := executor.ctx.low_priority || !seed.padding_ready[slot]
 		qwen4_vk_hybrid_batch_stage_expert(executor, layer, expert, mapped, 0, clear_padding) or_return
@@ -7052,7 +7033,6 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		if batch.qsa_slice_work == 0 {
 			batch.qsa_slice_work = qsa_seed
 		}
-		chunk_submits := vk.metrics_prefill_chunk_start(&executor.ctx)
 		count := qwen4_vk_hybrid_prefill_rows(
 			&executor.ctx, &weights.cfg, min(chunk_tokens, len(tokens)-offset), start_pos+offset,
 			score_rows, &batch.prefill_budgets,
@@ -7112,11 +7092,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		// destroys and frees `executor.batch`. Avoid touching the freed
 		// `batch` / `budget` pointers.
 		if executor.batch != batch {
-			vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count)
 			offset += count
 			continue
 		}
-		vk.metrics_transfer_stream_retire(&executor.ctx, &batch.offload_stream)
 		offset += count
 		timing := vk.Submission_Duration{
 			gpu_ns      = batch.prefill_timing.duration.gpu_ns,
@@ -7137,9 +7115,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 			&weights.cfg, start_pos + offset, score_rows, index_cost = score_rows ? 1 : 4,
 			qsa_sliced = qwen4_vk_hybrid_qsa_sliced(executor.ctx.low_priority, score_rows),
 		)
-		work_before := budget.work
 		vk.submit_budget_observe(budget, work_per_row, count, timing)
-		vk.metrics_prefill_chunk_end(&executor.ctx, chunk_submits, count, timing.max_gpu_ns, budget.work < work_before)
 		if executor.ctx.gpu_trace {
 			vk.trace_logf(
 				&executor.ctx,

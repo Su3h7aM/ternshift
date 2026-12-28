@@ -673,7 +673,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	slots := &executor.decode_graph.layers[layer]
 	block := &executor.weights.blocks[layer]
-	cacheable := executor.ctx.metrics == nil && block.kind == .Recurrent
+	cacheable := block.kind == .Recurrent
 	if cacheable && slots.route_cached {
 		return .None
 	}
@@ -728,8 +728,7 @@ qwen4_vk_decode_graph_record_route :: proc(
 @(private)
 qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> Qwen4_Vk_Hybrid_Error {
 	slots := &executor.decode_graph.layers[layer]
-	cacheable := executor.ctx.metrics == nil
-	if cacheable && slots.experts_cached {
+	if slots.experts_cached {
 		return .None
 	}
 	slots.experts_cached = false
@@ -751,7 +750,7 @@ qwen4_vk_decode_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	qwen4_vk_hybrid_record_gpu_experts_batched(executor, &command, layer, indirect = true) or_return
 	qwen4_vk_decode_graph_end_predicate(executor, &command)
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
-	slots.experts_cached = cacheable
+	slots.experts_cached = true
 	return .None
 }
 
@@ -761,8 +760,7 @@ qwen4_vk_decode_graph_record_tail :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
 	key := Qwen4_Vk_Decode_Tail_Key{hidden, compute_logits, argmax, graph.predicated}
-	cacheable := executor.ctx.metrics == nil
-	if cacheable && graph.tail_cached && graph.tail_key == key {
+	if graph.tail_cached && graph.tail_key == key {
 		return .None
 	}
 	graph.tail_cached = false
@@ -788,7 +786,7 @@ qwen4_vk_decode_graph_record_tail :: proc(
 	vk.cmd_barrier_host_read(&command)
 	qwen4_vk_decode_graph_end(executor, &command, slot) or_return
 	graph.tail_key = key
-	graph.tail_cached = cacheable
+	graph.tail_cached = true
 	return .None
 }
 
@@ -836,8 +834,7 @@ qwen4_vk_decode_graph_record_stream_experts :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.decode_graph
 	slots := &graph.layers[layer]
-	cacheable := executor.ctx.metrics == nil
-	if cacheable && slots.stream_cached {
+	if slots.stream_cached {
 		return .None
 	}
 	slots.stream_cached = false
@@ -937,7 +934,7 @@ qwen4_vk_decode_graph_record_stream_experts :: proc(
 		u64(graph.stream_chunk)*QWEN4_VK_DECODE_INDIRECT_STRIDE+size_of(vulkan.DispatchIndirectCommand),
 	) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.stream_experts) or_return
-	slots.stream_cached = cacheable
+	slots.stream_cached = true
 	return .None
 }
 
@@ -1408,9 +1405,6 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			}
 			if stage_err := qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped); stage_err != .None {
 				return stage_err
-			}
-			if executor.ctx.metrics != nil {
-				executor.ctx.metrics.step.expert_stream_bytes += layout.slab_stride
 			}
 			value, submit_err := vk.transfer_stream_submit(
 				&executor.ctx, stream, staging_slot, dst_buffer, dst_offset, layout.slab_stride,
@@ -1884,6 +1878,6 @@ qwen4_vk_decode_graph_retire_layer :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, 
 	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &slots.experts); wait_err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
 	}
-	vk.metrics_cmd_retire(&executor.ctx, slots.route.buffer)
+	vk.gpu_trace_retire(&executor.ctx, slots.route.buffer)
 	return .None
 }

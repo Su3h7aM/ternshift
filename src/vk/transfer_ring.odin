@@ -115,7 +115,7 @@ transfer_ring_submit :: proc(
 		return submission_error(ctx, result)
 	}
 	submission_sample_begin(ctx, command^, .Promotion, layer, transfer = ring.queue != ctx.queue)
-	metrics_cmd_begin(ctx, command^, ring.queue != ctx.queue, .Promotion)
+	gpu_trace_begin(ctx, command^, ring.queue, .Promotion, layer)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(slot*ring.slot_bytes),
 		dstOffset = vulkan.DeviceSize(dst.base+offset),
@@ -123,9 +123,9 @@ transfer_ring_submit :: proc(
 	}
 	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
 	submission_sample_end(ctx, command^)
-	metrics_cmd_end(ctx, command^)
+	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
-		metrics_cmd_discard(ctx, command^)
+		gpu_trace_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	value := ring.submitted+1
@@ -143,7 +143,7 @@ transfer_ring_submit :: proc(
 		pSignalSemaphores = &ring.timeline,
 	}
 	if result := queue_submit_raw(ctx, ring.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
-		metrics_cmd_discard(ctx, command^)
+		gpu_trace_discard(ctx, command^)
 		return submission_error(ctx, result)
 	}
 	ring.tags[slot] = tag
@@ -173,7 +173,7 @@ transfer_ring_retire :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, comple
 	slot := ring.retired%TRANSFER_RING_SLOTS
 	tag = ring.tags[slot]
 	submission_sample_retire(ctx, ring.commands[slot])
-	metrics_cmd_retire(ctx, ring.commands[slot])
+	gpu_trace_retire(ctx, ring.commands[slot])
 	ring.retired += 1
 	ctx.transfer_acquire = {ring.timeline, ring.retired}
 	ring.acquired = true
@@ -206,9 +206,9 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 	for value in ring.retired ..< ring.submitted {
 		command := ring.commands[value%TRANSFER_RING_SLOTS]
 		if ctx.device_lost {
-			metrics_cmd_discard(ctx, command)
+			gpu_trace_discard(ctx, command)
 		} else {
-			metrics_cmd_retire(ctx, command)
+			gpu_trace_retire(ctx, command)
 		}
 	}
 	if ctx.transfer_acquire.semaphore == ring.timeline {
@@ -344,7 +344,7 @@ transfer_stream_acquire_slot_at :: proc(
 				return nil, wait_err
 			}
 		}
-		metrics_cmd_retire(ctx, stream.commands[slot])
+		gpu_trace_retire(ctx, stream.commands[slot])
 		stream.slot_values[slot] = 0
 	}
 	mapped = mem.ptr_offset((^u8)(stream.staging.mapped), int(u64(slot)*stream.slot_bytes))
@@ -405,7 +405,7 @@ transfer_stream_submit :: proc(
 		return 0, submission_error(ctx, result)
 	}
 	submission_sample_begin(ctx, command^, phase, layer, transfer = stream.queue != ctx.queue)
-	metrics_cmd_begin(ctx, command^, stream.queue != ctx.queue, phase)
+	gpu_trace_begin(ctx, command^, stream.queue, phase, layer)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(u64(slot)*stream.slot_bytes),
 		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
@@ -413,9 +413,9 @@ transfer_stream_submit :: proc(
 	}
 	vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
 	submission_sample_end(ctx, command^)
-	metrics_cmd_end(ctx, command^)
+	gpu_trace_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
-		metrics_cmd_discard(ctx, command^)
+		gpu_trace_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	signal_val := stream.submitted + 1
@@ -440,7 +440,7 @@ transfer_stream_submit :: proc(
 		pSignalSemaphores = &stream.transfer_timeline,
 	}
 	if result := queue_submit_raw(ctx, stream.queue, slice.from_ptr(&info, 1), 0); result != .SUCCESS {
-		metrics_cmd_discard(ctx, command^)
+		gpu_trace_discard(ctx, command^)
 		return 0, submission_error(ctx, result)
 	}
 	stream.submitted = signal_val
@@ -469,19 +469,9 @@ transfer_stream_retire :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream, 
 	for &value, slot in stream.slot_values[:stream.slot_count] {
 		if value != 0 && value <= completed {
 			submission_sample_retire(ctx, stream.commands[slot])
-			metrics_cmd_retire(ctx, stream.commands[slot])
+			gpu_trace_retire(ctx, stream.commands[slot])
 			value = 0
 		}
-	}
-}
-
-metrics_transfer_stream_retire :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream) {
-	if ctx.metrics == nil || !transfer_stream_active(stream) || stream.submitted == 0 {
-		return
-	}
-	completed: u64
-	if vulkan.GetSemaphoreCounterValue(ctx.device, stream.transfer_timeline, &completed) == .SUCCESS {
-		transfer_stream_retire(ctx, stream, completed)
 	}
 }
 
@@ -506,7 +496,7 @@ transfer_stream_destroy :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream)
 		transfer_stream_retire(ctx, stream, stream.submitted)
 	} else {
 		for command in stream.commands[:stream.slot_count] {
-			metrics_cmd_discard(ctx, command)
+			gpu_trace_discard(ctx, command)
 		}
 	}
 	for command in stream.commands[:stream.slot_count] {

@@ -1161,14 +1161,14 @@ vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int, layer: Maybe(int) = nil
 		return {}, .Submit_Failed
 	}
 	vk.submission_sample_begin(v.ctx, buffer, .Split, layer, "vision")
-	vk.metrics_cmd_begin(v.ctx, buffer, phase = .Split)
+	vk.gpu_trace_begin(v.ctx, buffer, v.ctx.queue, .Split, layer)
 	return vk.Command{ctx = v.ctx, buffer = buffer, active = true}, .None
 }
 
 @(private)
 vision_vk_chain_end :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Error {
 	vk.submission_sample_end(v.ctx, command.buffer)
-	vk.metrics_cmd_end(v.ctx, command.buffer)
+	vk.gpu_trace_end(v.ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
 	v.ctx.last_result = result
@@ -1181,7 +1181,7 @@ vision_vk_chain_end :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Erro
 @(private)
 vision_vk_chain_abort :: proc(v: ^Vision_Vk, command: ^vk.Command) {
 	if command.active {
-		vk.metrics_cmd_discard(v.ctx, command.buffer)
+		vk.gpu_trace_discard(v.ctx, command.buffer)
 		_ = vulkan.ResetCommandBuffer(command.buffer, {})
 		command.active = false
 	}
@@ -1321,7 +1321,7 @@ vision_vk_encode :: proc(
 
 	if rec_err != .None {
 		for buffer in submitted[:ended] {
-			vk.metrics_cmd_discard(v.ctx, buffer)
+			vk.gpu_trace_discard(v.ctx, buffer)
 		}
 		err = rec_err
 		return
@@ -1331,7 +1331,7 @@ vision_vk_encode :: proc(
 		return
 	}
 	for buffer in submitted[:ended] {
-		vk.metrics_cmd_retire(v.ctx, buffer)
+		vk.gpu_trace_retire(v.ctx, buffer)
 	}
 	return
 }

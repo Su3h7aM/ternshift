@@ -386,7 +386,7 @@ Host_Reset_Counters :: struct {
 host_reset_counters: Host_Reset_Counters
 
 @(test)
-test_host_query_reset_and_dispatch_counter_cap :: proc(t: ^testing.T) {
+test_submission_sample_uses_host_query_reset :: proc(t: ^testing.T) {
 	test_exclusive()
 	saved_host_reset := vulkan.ResetQueryPool
 	saved_cmd_reset := vulkan.CmdResetQueryPool
@@ -435,58 +435,12 @@ test_host_query_reset_and_dispatch_counter_cap :: proc(t: ^testing.T) {
 		return .SUCCESS
 	}
 
-	// Host query reset enabled: create resets once, record emits no CmdResetQueryPool,
-	// retire resets the dirty prefix, next begin needs zero resets.
-	histogram: Latency_Histogram
-	dispatches_hist: Latency_Histogram
-	metrics := Metrics{submissions = &histogram, dispatches = &dispatches_hist}
-	defer delete(metrics.slots)
-	defer delete(metrics.scratch)
 	ctx := Compute_Context{
-		metrics = &metrics,
 		compute_timestamp_bits = 64,
 		timestamp_period_ns = 1,
 		caps = {timestamp_supported = true, host_query_reset = true},
 	}
-	fake_buf := cast(vulkan.CommandBuffer)&host_reset_counters
-	host_reset_counters = {}
-	metrics_cmd_begin(&ctx, fake_buf)
-	testing.expect_value(t, host_reset_counters.host_resets, 1)
-	testing.expect_value(t, host_reset_counters.last_host_count, u32(METRICS_QUERY_COUNT))
-	testing.expect_value(t, host_reset_counters.cmd_resets, 0)
-	cmd := Command{ctx = &ctx, buffer = fake_buf, active = true}
-	cmd_dispatch(&cmd, 1)
-	testing.expect_value(t, host_reset_counters.cmd_resets, 0)
-	testing.expect_value(t, host_reset_counters.timestamps, 3)
-	metrics_cmd_end(&ctx, fake_buf)
-	metrics_cmd_retire(&ctx, fake_buf)
-	testing.expect_value(t, host_reset_counters.host_resets, 2)
-	testing.expect_value(t, host_reset_counters.last_host_first, u32(0))
-	testing.expect_value(t, host_reset_counters.last_host_count, u32(4))
-
-	// Re-beginning the retired slot requires neither host nor command-buffer reset.
-	host_reset_counters = {}
-	metrics_cmd_begin(&ctx, fake_buf)
-	testing.expect_value(t, host_reset_counters.host_resets, 0)
-	testing.expect_value(t, host_reset_counters.cmd_resets, 0)
-	// Discard preserves queries_dirty, so the next begin resets on the host.
-	metrics_cmd_discard(&ctx, fake_buf)
-	metrics_cmd_begin(&ctx, fake_buf)
-	testing.expect_value(t, host_reset_counters.host_resets, 1)
-	testing.expect_value(t, host_reset_counters.last_host_count, u32(2))
-	metrics_cmd_discard(&ctx, fake_buf)
-
-	// P1 dispatch counter drift: at slot.dispatches == 8191 (index 16384 >= 16384),
-	// neither timestamp nor dispatch counter may advance.
-	slot := &metrics.slots[0]
-	slot.buffer = fake_buf
-	slot.dispatches = (METRICS_QUERY_COUNT - 2) / 2
-	host_reset_counters = {}
-	cmd_dispatch(&cmd, 1)
-	testing.expect_value(t, host_reset_counters.timestamps, 0)
-	testing.expect_value(t, host_reset_counters.barriers, 0)
-	testing.expect_value(t, host_reset_counters.dispatches, 1)
-	testing.expect_value(t, slot.dispatches, u32((METRICS_QUERY_COUNT - 2) / 2))
+	cmd := Command{ctx = &ctx, buffer = cast(vulkan.CommandBuffer)&host_reset_counters, active = true}
 
 	// Submission_Sample with host_query_reset skips CmdResetQueryPool when already reset.
 	host_reset_counters = {}

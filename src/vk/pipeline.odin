@@ -289,7 +289,7 @@ interned_names: map[string]struct{}
 interned_names_mutex: sync.Mutex
 
 // intern_name returns a copy of `name` that lives until the process ends.
-// Pipeline names outlive the buffers they are built in: metrics and the flight
+// Pipeline names outlive the buffers they are built in: the trace and the flight
 // recorder read them at submit time. The set is bounded by the shader names.
 intern_name :: proc(name: string) -> string {
 	sync.guard(&interned_names_mutex)

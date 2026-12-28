@@ -1305,13 +1305,13 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		}
 		for &buffer in ex.command_buffers {
 			if buffer != nil {
-				vk.metrics_cmd_discard(&ex.ctx, buffer)
+				vk.gpu_trace_discard(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
 		for &buffer in ex.pass_buffers {
 			if buffer != nil {
-				vk.metrics_cmd_discard(&ex.ctx, buffer)
+				vk.gpu_trace_discard(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
@@ -2942,7 +2942,7 @@ lfm3_vk_cmd_begin :: proc(
 	}
 	ex.recording_slot = use_slot
 	vk.submission_sample_begin(&ex.ctx, ex.command_buffers[use_slot], phase, layer)
-	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot], phase = phase)
+	vk.gpu_trace_begin(&ex.ctx, ex.command_buffers[use_slot], ex.ctx.queue, phase, layer)
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
 
@@ -2968,7 +2968,7 @@ lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int, layer: Maybe(i
 		return {}, .Submit_Failed
 	}
 	vk.submission_sample_begin(&ex.ctx, buffer, .Split, layer)
-	vk.metrics_cmd_begin(&ex.ctx, buffer, phase = .Split)
+	vk.gpu_trace_begin(&ex.ctx, buffer, ex.ctx.queue, .Split, layer)
 	return vk.Command{ctx = &ex.ctx, buffer = buffer, active = true}, .None
 }
 
@@ -2976,7 +2976,7 @@ lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int, layer: Maybe(i
 @(private)
 lfm3_vk_pass_cmd_end :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3_Vk_Error {
 	vk.submission_sample_end(&ex.ctx, command.buffer)
-	vk.metrics_cmd_end(&ex.ctx, command.buffer)
+	vk.gpu_trace_end(&ex.ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
 	ex.ctx.last_result = result
@@ -3000,7 +3000,7 @@ lfm3_vk_discard_recording :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 	if result != .SUCCESS {
 		return .Submit_Failed
 	}
-	vk.metrics_cmd_discard(&ex.ctx, abandoned)
+	vk.gpu_trace_discard(&ex.ctx, abandoned)
 	ex.recording_slot = -1
 	return .None
 }
@@ -3009,7 +3009,7 @@ lfm3_vk_discard_recording :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 @(private)
 lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
 	vk.submission_sample_end(&ex.ctx, ex.command_buffers[slot])
-	vk.metrics_cmd_end(&ex.ctx, ex.command_buffers[slot])
+	vk.gpu_trace_end(&ex.ctx, ex.command_buffers[slot])
 	result := vulkan.EndCommandBuffer(ex.command_buffers[slot])
 	if ex.recording_slot == slot {
 		ex.recording_slot = -1
@@ -3048,7 +3048,7 @@ lfm3_vk_wait :: proc(
 		ex.submission_failed = true
 		return .Submit_Failed
 	}
-	vk.metrics_cmd_retire(&ex.ctx, ex.command_buffers[slot])
+	vk.gpu_trace_retire(&ex.ctx, ex.command_buffers[slot])
 	result := vulkan.ResetFences(ex.ctx.device, 1, &ex.fences[slot])
 	ex.ctx.last_result = result
 	if result != .SUCCESS {
@@ -6170,7 +6170,6 @@ lfm3_vk_forward_batch :: proc(
 	prefill := len(tokens) > 1
 	for offset := 0; offset < len(tokens); {
 		count := prefill ? lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, false) : 1
-		chunk_submits := vk.metrics_prefill_chunk_start(&ex.ctx)
 		if err = lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset); err != .None {
 			return nil, err
 		}
@@ -6186,7 +6185,6 @@ lfm3_vk_forward_batch :: proc(
 			ex.tap_token_offset += count
 		}
 		if prefill {
-			vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 			work := lfm3_vk_prefill_work(&ex.cfg, pos + offset, false)
 			vk.submit_budget_observe(&ex.prefill_budgets[0], work, count, ex.prefill_timing[0].duration)
 		}
@@ -6235,10 +6233,8 @@ lfm3_vk_forward_batch_logits :: proc(
 	vocab := ex.cfg.vocab_size
 	for offset := 0; offset < len(tokens); {
 		count := lfm3_vk_prefill_rows(ex, len(tokens) - offset, pos + offset, true)
-		chunk_submits := vk.metrics_prefill_chunk_start(&ex.ctx)
 		lfm3_vk_prepare(ex, tokens[offset:offset + count], pos + offset) or_return
 		lfm3_vk_run_step(ex, count, pos + offset, false, false, count, prefill = true) or_return
-		vk.metrics_prefill_chunk_end(&ex.ctx, chunk_submits, count)
 		work := lfm3_vk_prefill_work(&ex.cfg, pos + offset + count, true)
 		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing[0].duration)
 		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))

@@ -267,9 +267,6 @@ run_options :: proc(args: []string) -> Options {
 			DRAFT_TREE_OPTION,
 			SPEC_GATE_OPTION,
 			ADAPTIVE_DEPTH_OPTION,
-			"metrics",
-			"metrics-json",
-			"metrics-window",
 			"token-ids",
 			"chat",
 			"system",
@@ -302,7 +299,6 @@ command_run :: proc(args: []string) {
 	device := option_device(&options)
 	exec_profile := option_profile(&options)
 	profile := option_flag(&options, "profile-vk")
-	metrics := metrics_options(&options, profile)
 	if max_tokens < 0 {
 		fail("--max-tokens must not be negative")
 	}
@@ -334,12 +330,8 @@ command_run :: proc(args: []string) {
 		fail("--mtp requires the Qwen4 Vulkan backend")
 	}
 
-	cache_before, cache_at_capture: Maybe(u64)
-	capture: Run_Metrics
-	defer metrics_cleanup(&capture)
 	session, opened := open_session(
 		path, ctx, threads, device, exec_profile, profile,
-		cache_before_load = metrics.json_path != "" ? &cache_before : nil,
 		qwen4_mtp = mtp_drafts > 0,
 		draft_path = draft_path,
 		qwen4_slab_limit = slab_limit,
@@ -440,10 +432,6 @@ command_run :: proc(args: []string) {
 	}
 	defer model.sampler_destroy(&sampler)
 
-	if metrics.json_path != "" {
-		cache_at_capture = metrics_page_cache(session.file)
-	}
-	metrics_attach(&capture, session, metrics)
 	prompt_lookup: model.LFM3_Vk_Spec_State
 	defer model.lfm3_vk_spec_destroy(&prompt_lookup)
 	draft_stats: model.Spec_Stats
@@ -489,7 +477,6 @@ command_run :: proc(args: []string) {
 	dflash2_logits: []f32
 	defer delete(dflash2_logits)
 	if len(options.images) > 0 || len(options.audios) > 0 {
-		step := metrics_step_begin(session, .Prefill)
 		prefilled: bool
 		logits, prefilled = session_forward_multimodal(session, vision.input)
 		if !prefilled {
@@ -498,14 +485,11 @@ command_run :: proc(args: []string) {
 			}
 			fail("cannot prefill the image prompt")
 		}
-		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
 	} else if session.lfm_cpu_dflash2 != nil {
-		step := metrics_step_begin(session, .Prefill)
 		logits = model.lfm3_cpu_dflash2_prefill(session.lfm_cpu_dflash2, prompt_ids)
 		if len(logits) == 0 {
 			fail("CPU DFlash2 prefill failed")
 		}
-		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
 	} else if session.lfm_dflash2 != nil {
 		engine := session.engine.(^Lfm3_Vk_Engine)
 		prompt_u32 := make([]u32, len(prompt_ids))
@@ -514,10 +498,8 @@ command_run :: proc(args: []string) {
 			prompt_u32[idx] = u32(token)
 		}
 		dflash2_logits = make([]f32, session_vocab_size(session))
-		step := metrics_step_begin(session, .Prefill)
 		session.lfm_dflash2.fixed_size = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
 		vk_check(model.lfm3_vk_dflash2_prefill(&engine.exec, session.lfm_dflash2, prompt_u32, dflash2_logits), "DFlash2 prefill")
-		metrics_step_end(session, .Prefill, step, 0, len(prompt_ids))
 		logits = dflash2_logits
 	} else {
 		logits = prefill_tokens(session, prompt_ids, 0)
@@ -579,32 +561,26 @@ command_run :: proc(args: []string) {
 			if queue_head >= queue_len {
 				limit := min(len(queue), max_tokens - generated, session.ctx - position)
 				if session.lfm_cpu_dflash2 != nil {
-					step := metrics_step_begin(session, .Decode)
 					queue_len, _ = model.lfm3_cpu_dflash2_round(
 						session.lfm_cpu_dflash2, next, position, queue[:limit], stop_tokens[:], &sampler, history[:],
 					)
 					if queue_len == 0 {
 						fail("CPU DFlash2 verification failed")
 					}
-					metrics_step_end(session, .Decode, step, position, queue_len)
 				} else if session.lfm_dflash2 != nil {
 					engine := session.engine.(^Lfm3_Vk_Engine)
-					step := metrics_step_begin(session, .Decode)
 					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
 					written, _, err := model.lfm3_vk_dflash2_round(
 						&engine.exec, session.lfm_dflash2, next, position, queue[:limit], stop_tokens[:],
 						spec_sampler, spec_history,
 					)
 					vk_check(err, "DFlash2 verify")
-					metrics_step_end(session, .Decode, step, position, written)
 					queue_len = written
 				} else if use_dflash {
-					step := metrics_step_begin(session, .Decode)
 					queue_len = session_dflash_round(session, next, queue[:limit], stop_tokens[:])
 					if queue_len == 0 {
 						fail("DFlash verification failed")
 					}
-					metrics_step_end(session, .Decode, step, position, queue_len)
 				} else if spec.ready {
 					if generated == 1 {
 						if begin_err := model.qwen4_vk_spec_begin(&spec, prompt_ids, next); begin_err != .None {
@@ -617,14 +593,12 @@ command_run :: proc(args: []string) {
 					if generated == 1 {
 						vk_check(model.lfm3_vk_spec_begin(&draft_engine.exec, &prompt_lookup, prompt_ids, next), "start prompt lookup")
 					}
-					step := metrics_step_begin(session, .Decode)
 					spec_sampler, spec_history := spec_sampling_args(device_greedy, &sampler, history[:])
 					written, _, err := model.lfm3_vk_spec_round(
 						&draft_engine.exec, &prompt_lookup, next, position, queue[:limit], stop_tokens[:], &draft_stats,
 						spec_sampler, spec_history,
 					)
 					vk_check(err, "verify prompt lookup")
-					metrics_step_end(session, .Decode, step, position, written)
 					queue_len = written
 				} else {
 					queue_len = greedy_chain_run(&chain, session, next, position, queue[:min(chain.steps, limit)])
@@ -634,17 +608,13 @@ command_run :: proc(args: []string) {
 			pending = queue[queue_head]
 			queue_head += 1
 		} else if device_greedy {
-			step := metrics_step_begin(session, .Decode)
 			if engine, ok := session.engine.(^Qwen4_Vk_Engine); ok {
 				pending = greedy_qwen4_step(session, engine, history[:], position, &recovery_used, vision.input)
 			} else {
 				pending = session_greedy_token(session, next, position)
 			}
-			metrics_step_end(session, .Decode, step, position, 1)
 		} else {
-			step := metrics_step_begin(session, .Decode)
 			logits = session_forward_token(session, next, position)
-			metrics_step_end(session, .Decode, step, position, 1)
 		}
 		position += 1
 		// A long generation must not accumulate temp allocations from any helper
@@ -681,7 +651,7 @@ command_run :: proc(args: []string) {
 		stats := session.lfm_cpu_dflash2 != nil ? session.lfm_cpu_dflash2.stats : session.lfm_dflash2.stats
 		fmt.eprintfln("DFlash2: %d accepted, %d rounds, %.2f tokens/round",
 			stats.accepted, stats.steps, stats.avg_tokens_per_step)
-		if session.lfm_dflash2 != nil && metrics.enabled {
+		if session.lfm_dflash2 != nil && profile {
 			fmt.eprintfln("DFlash2 stages: %s", model.lfm3_vk_dflash2_profile_summary(session.lfm_dflash2.profile))
 		}
 	} else if use_dflash {
@@ -693,7 +663,6 @@ command_run :: proc(args: []string) {
 			draft_stats.accepted, draft_stats.drafted, 100 * draft_stats.acceptance_rate, draft_stats.steps, draft_stats.avg_tokens_per_step)
 		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(&prompt_lookup, context.temp_allocator))
 	}
-	metrics_finish(session, "run", len(prompt_ids), cache_before, cache_at_capture)
 	if session.has_projector {
 		model_load_ms := max(session.load_seconds - session.mmproj_load_seconds, 0) * 1000.0
 		fmt.eprintfln(
@@ -848,7 +817,6 @@ greedy_chain_close :: proc(chain: ^Greedy_Chain, session: ^Session) {
 @(private)
 greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, position: int, out: []i32) -> int {
 	engine := session.engine.(^Lfm3_Vk_Engine)
-	step := metrics_step_begin(session, .Decode)
 	generated, err := model.lfm3_vk_forward_greedy_chain(
 		&engine.exec,
 		&chain.chain,
@@ -861,7 +829,6 @@ greedy_chain_run :: proc(chain: ^Greedy_Chain, session: ^Session, token: i32, po
 	if generated != len(out) {
 		fail(fmt.tprintf("chained decode produced %d of %d tokens", generated, len(out)))
 	}
-	metrics_step_end(session, .Decode, step, position, generated)
 	return generated
 }
 
@@ -955,7 +922,6 @@ greedy_mtp_round :: proc(
 	sampler: ^model.Sampler = nil,
 	spec_history: []i32 = nil,
 ) -> int {
-	step := metrics_step_begin(session, .Decode)
 	drafted := spec.stats.mtp_drafted
 	accepted := spec.stats.mtp_accepted
 	verify_ns := spec.stats.verify_ns
@@ -964,7 +930,6 @@ greedy_mtp_round :: proc(
 	if err != .None {
 		if prefix, recover := begin_qwen4_recovery(session, history, position, used, spec.last_hybrid_err, spec, err); recover {
 			out[0] = replay_qwen4_step(session, prefix, token, vision, sampler, spec_history)
-			metrics_step_end(session, .Decode, step, position, 1)
 			return 1
 		}
 		qwen4_vk_check(spec.last_hybrid_err, "speculative decode")
@@ -973,7 +938,6 @@ greedy_mtp_round :: proc(
 		}
 		fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(err)))
 	}
-	metrics_step_end(session, .Decode, step, position, written)
 	if engine.exec.profile_enabled {
 		fmt.eprintfln("MTP pos %d, accepted %d/%d, verify %.3f ms, emitted %d", position,
 			spec.stats.mtp_accepted-accepted, spec.stats.mtp_drafted-drafted, f64(spec.stats.verify_ns-verify_ns)/1e6, written)
@@ -1002,9 +966,7 @@ prefill_tokens :: proc(session: ^Session, tokens: []i32, start_pos: int) -> (log
 	for position < start_pos + len(tokens) {
 		taken := min(chunk, start_pos + len(tokens) - position)
 		last := position + taken == start_pos + len(tokens)
-		step := metrics_step_begin(session, .Prefill)
 		logits = session_forward_tokens(session, tokens[position - start_pos:][:taken], position, last)
-		metrics_step_end(session, .Prefill, step, position, taken)
 		position += taken
 	}
 	return logits

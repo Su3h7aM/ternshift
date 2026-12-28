@@ -1989,7 +1989,6 @@ serve_qwen4_prefill :: proc(
 	for offset := 0; offset < len(tokens); offset += chunk {
 		part := tokens[offset:min(offset+chunk, len(tokens))]
 		last := compute_logits && offset+len(part) == len(tokens)
-		step := metrics_step_begin(session, .Prefill)
 		if !gpu {
 			host := session.engine.(^Qwen4_Cpu_Engine)
 			ok: bool
@@ -2008,7 +2007,6 @@ serve_qwen4_prefill :: proc(
 				&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, part, start+offset, last,
 			)
 		}
-		metrics_step_end(session, .Prefill, step, start+offset, len(part))
 		if err != .None {
 			return nil, err
 		}
@@ -2091,8 +2089,6 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 	for offset := 0; offset < len(tokens); offset += chunk {
 		part := tokens[offset:min(offset+chunk, len(tokens))]
 		last := compute_logits && offset+len(part) == len(tokens)
-		step := metrics_step_begin(session, .Prefill)
-		defer metrics_step_end(session, .Prefill, step, start+offset, len(part))
 		#partial switch engine in session.engine {
 		case ^Lfm3_Vk_Engine:
 			result, err := session_lfm3_batch(engine, part, start+offset, last)

@@ -229,7 +229,7 @@ qwen4_vk_verify_graph_record_route :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	batch := executor.batch
 	slots := &batch.verify_graph.layers[layer]
-	cacheable := executor.ctx.metrics == nil && executor.weights.blocks[layer].kind == .Recurrent
+	cacheable := executor.weights.blocks[layer].kind == .Recurrent
 	if cacheable && slots.route_cached && slots.route_combine == combine^ {
 		return .None
 	}
@@ -265,8 +265,7 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	batch := executor.batch
 	graph := &batch.verify_graph
 	slots := &graph.layers[layer]
-	cacheable := executor.ctx.metrics == nil
-	if cacheable && slots.experts_cached {
+	if slots.experts_cached {
 		return .None
 	}
 	slots.experts_cached = false
@@ -295,7 +294,7 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
-	slots.experts_cached = cacheable
+	slots.experts_cached = true
 	return .None
 }
 
@@ -547,11 +546,11 @@ qwen4_vk_verify_graph_run :: proc(
 	}
 	defer if err != .None {
 		for &slots in graph.layers[graph.submitted:] {
-			vk.metrics_cmd_discard(ctx, slots.route.buffer)
-			vk.metrics_cmd_discard(ctx, slots.experts.buffer)
+			vk.gpu_trace_discard(ctx, slots.route.buffer)
+			vk.gpu_trace_discard(ctx, slots.experts.buffer)
 		}
 		if graph.pending != &graph.tail {
-			vk.metrics_cmd_discard(ctx, graph.tail.buffer)
+			vk.gpu_trace_discard(ctx, graph.tail.buffer)
 		}
 		if graph.pending != nil {
 			executor.trunk_bind.poisoned = true

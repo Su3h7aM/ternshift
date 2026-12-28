@@ -146,7 +146,6 @@ Compute_Context :: struct {
 	transfer_timestamp_bits:     u32,
 	calibrated_timestamp:        vulkan.ProcGetCalibratedTimestampsKHR,
 	cmd_push_descriptor_set:     vulkan.ProcCmdPushDescriptorSet,
-	metrics:                     ^Metrics,
 	api_version:                 u32,
 	caps:                        Device_Caps,
 	last_result:                 vulkan.Result,
@@ -392,9 +391,6 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
 		}
 		submission_log_destroy(ctx)
-		if ctx.metrics != nil {
-			metrics_destroy(ctx, ctx.metrics)
-		}
 		if !submission_owner(ctx).device_lost {
 			save_pipeline_cache(ctx)
 		}

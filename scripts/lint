@@ -56,7 +56,7 @@ lint_shader_sources() {
 # identity may only key caches, match a DRM card or label a report.
 lint_device_identity() {
 	search 'caps\.(vendor_id|device_id|name)\b|properties\.(vendorID|deviceID|deviceName)|driverID' 'src/*.odin' |
-		grep -vE '^src/(vk/context|vk/pipeline_cache|cli_metrics)\.odin:' |
+		grep -vE '^src/(vk/context|vk/pipeline_cache)\.odin:' |
 		grep -vE '^src/model/qwen4_vk_hybrid\.odin:[0-9]+:.*vendor_ok && device_ok' |
 		report device-identity "select kernels by capability, never by vendor, device or name"
 }
