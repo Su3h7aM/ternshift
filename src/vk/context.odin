@@ -424,6 +424,12 @@ device_name :: proc(ctx: ^Compute_Context) -> string {
 	return fixed_string(ctx.caps.name[:])
 }
 
+when tracy.ENABLED {
+	device_pci_ids :: proc(ctx: ^Compute_Context) -> (vendor_id, device_id: u32) {
+		return ctx.caps.vendor_id, ctx.caps.device_id
+	}
+}
+
 // Queries heap sizes and current budget/usage for this device.
 //
 // The optional extension reports per-heap budgets; without it each heap's budget

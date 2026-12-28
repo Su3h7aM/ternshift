@@ -150,6 +150,7 @@ mem_sample :: proc(ctx: ^Compute_Context = nil) {
 		if !tracy.connected() {
 			return
 		}
+		gpu_state_sample(ctx)
 		card: u64
 		if ctx != nil && ctx.caps.memory_budget_supported {
 			budget := query_memory_budget(ctx)

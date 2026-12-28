@@ -414,6 +414,7 @@ command_bench :: proc(args: []string) {
 		dflash2_logits = make([]f32, session_vocab_size(session))
 	}
 
+	run_info(session, &options)
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
 	bench_pass_impl(
 		false,
@@ -426,6 +427,7 @@ command_bench :: proc(args: []string) {
 		if prefetch != nil {
 			prefetch^ = {}
 		}
+		run_prompt(prompt)
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
 			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
 			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,

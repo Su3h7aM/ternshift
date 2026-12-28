@@ -391,6 +391,7 @@ command_serve :: proc(args: []string) {
 		fail("serve does not know the chat template of this model")
 	}
 	defer serve_state_teardown(state)
+	run_info(session, &options, &state.config.defaults, state.config.seed_set)
 
 	worker := thread.create_and_start_with_poly_data(state, serve_worker)
 	if worker == nil {
@@ -1501,6 +1502,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		return
 	}
 	state.session_serial += 1
+	run_prompt(job.prompt)
 	if job.kind == .Decision {
 		serve_run_decision(state, job)
 		return

@@ -327,6 +327,59 @@ struct Record
     int64_t zones, untimed, missing, time;
 };
 
+struct RunRecord
+{
+    bool present = false;
+    std::vector<std::pair<std::string, std::string>> fields;
+    std::map<std::string, std::string> values;
+    std::set<std::string> prompt_hashes;
+};
+
+const std::string* FindRunField( const RunRecord& run, const std::string& key )
+{
+    const auto at = run.values.find( key );
+    return at == run.values.end() ? nullptr : &at->second;
+}
+
+void CompareRun( const RunRecord& run, const RunRecord& plain, std::vector<std::string>& warnings )
+{
+    if( !run.present || !plain.present ) return;
+    std::vector<std::string> model;
+    for( const char* key : { "arch", "name", "quant", "model_bytes" } )
+    {
+        const auto a = FindRunField( run, key ), b = FindRunField( plain, key );
+        if( !a && !b ) continue;
+        if( a && b && *a == *b ) continue;
+        model.push_back( std::string( key ) + " " + ( a ? *a : "-" ) + " vs " + ( b ? *b : "-" ) );
+    }
+    if( !model.empty() )
+    {
+        std::string text = "WARNING: model differs (";
+        for( size_t i = 0; i < model.size(); i++ ) text += ( i ? "; " : "" ) + model[i];
+        warnings.push_back( text + ")" );
+    }
+    if( run.prompt_hashes != plain.prompt_hashes ) warnings.push_back( "WARNING: prompt hash differs" );
+    const auto a = FindRunField( run, "device" ), b = FindRunField( plain, "device" );
+    if( ( a || b ) && ( !a || !b || *a != *b ) )
+        warnings.push_back( "WARNING: device differs (" + ( a ? *a : "-" ) + " vs " + ( b ? *b : "-" ) + ")" );
+}
+
+struct GpuStat
+{
+    double min = 0, max = 0, sum = 0;
+    size_t count = 0;
+    void Add( double value )
+    {
+        if( !count ) min = max = value;
+        else { min = std::min( min, value ); max = std::max( max, value ); }
+        sum += value;
+        count++;
+    }
+    double Mean() const { return count ? sum / count : 0; }
+};
+
+const char* const GPU_STATE_NAMES[] = { "gpu.clock_mhz", "gpu.mem_clock_mhz", "gpu.temp_c", "gpu.power_w" };
+
 struct Batch
 {
     int64_t time;
@@ -340,6 +393,7 @@ struct Records
     std::map<std::string, std::string> clocks;
     std::set<std::string> lost;
     std::vector<std::pair<int64_t, std::string>> untimed;
+    RunRecord run;
     bool ended = false;
 };
 
@@ -358,8 +412,74 @@ Records ReadRecords( tracy::Worker& worker )
         else if( kind == "gpu.lost" ) r.lost.insert( text.substr( 9 ) );
         else if( kind == "untimed:" ) r.untimed.emplace_back( m->time, text );
         else if( kind == "trace.end" ) r.ended = true;
+        else if( kind == "run.info" )
+        {
+            r.run = {};
+            r.run.present = true;
+            size_t pos = 9;
+            while( pos < text.size() )
+            {
+                while( pos < text.size() && text[pos] == ' ' ) pos++;
+                if( pos >= text.size() ) break;
+                const auto end = text.find( ' ', pos );
+                const auto item = text.substr( pos, end == std::string::npos ? std::string::npos : end - pos );
+                const auto eq = item.find( '=' );
+                if( eq != std::string::npos )
+                {
+                    const auto key = item.substr( 0, eq ), value = item.substr( eq + 1 );
+                    if( !r.run.values.count( key ) ) r.run.fields.emplace_back( key, value );
+                    r.run.values[key] = value;
+                }
+                if( end == std::string::npos ) break;
+                pos = end;
+            }
+        }
+        else if( kind == "run.prompt" )
+        {
+            if( const auto hash = Field( text, "hash" ); !hash.empty() ) r.run.prompt_hashes.insert( hash );
+        }
     }
     return r;
+}
+
+void PrintRunJson( const RunRecord& run )
+{
+    putchar( '{' );
+    bool first = true;
+    for( auto& [key, value] : run.fields )
+    {
+        if( !first ) putchar( ',' );
+        first = false;
+        printf( "%s:", Json( key ).c_str() );
+        bool numeric = false;
+        for( const char* name : { "model_bytes", "threads", "ctx", "chunk", "depth", "gpu_layers", "expert_cache_bytes", "temp", "top_k", "seed" } )
+        {
+            if( key == name ) { numeric = true; break; }
+        }
+        if( numeric && !value.empty() )
+        {
+            char* end = nullptr;
+            strtod( value.c_str(), &end );
+            if( end && *end == '\0' ) { printf( "%s", value.c_str() ); continue; }
+        }
+        printf( "%s", Json( value ).c_str() );
+    }
+    putchar( '}' );
+}
+
+void PrintGpuStateJson( const std::map<std::string, GpuStat>& state )
+{
+    putchar( '{' );
+    bool first = true;
+    for( const char* name : GPU_STATE_NAMES )
+    {
+        const auto at = state.find( name );
+        if( at == state.end() || !at->second.count ) continue;
+        if( !first ) putchar( ',' );
+        first = false;
+        printf( "%s:{\"min\":%.3f,\"mean\":%.3f,\"max\":%.3f}", Json( name ).c_str(), at->second.min, at->second.Mean(), at->second.max );
+    }
+    putchar( '}' );
 }
 
 // Why the trace does not hold the whole run. openZones comes from the last Walk.
@@ -1090,6 +1210,14 @@ bool Waits( const std::string& name )
 void Summary( Reader& r, const std::string& path, const std::string& within, const Options& o )
 {
     const Records records = ReadRecords( r.worker );
+    std::map<std::string, GpuStat> gpu_state;
+    Plots( r.worker, [&]( const std::string& name, int64_t time, double value ) {
+        bool wanted = false;
+        for( const char* item : GPU_STATE_NAMES ) wanted |= name == item;
+        if( !wanted ) return;
+        if( !r.windows.empty() && Clip( r.windows, time, time ).empty() ) return;
+        gpu_state[name].Add( value );
+    } );
     std::map<std::string, Stat> kernels, cpu;
     std::vector<Context> ctx( r.worker.GetGpuData().size() );
     std::vector<std::vector<Parent>> parents( ctx.size() );
@@ -1321,7 +1449,11 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
         printf( "],\"lost\":[" );
         size_t n = 0;
         for( auto& l : records.lost ) printf( "%s%s", n++ ? "," : "", Json( l ).c_str() );
-        printf( "]},\"contexts\":[" );
+        printf( "]},\"run\":" );
+        PrintRunJson( records.run );
+        printf( ",\"gpu_state\":" );
+        PrintGpuStateJson( gpu_state );
+        printf( ",\"contexts\":[" );
         for( size_t i = 0; i < ctx.size(); i++ )
         {
             auto& x = ctx[i];
@@ -1378,6 +1510,25 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
     }
     if( !r.windows.empty() ) printf( "Within %s: %zu windows, %.3f ms. All times are clipped to them, but not the longest buffer and batch.\n", within.c_str(), r.windows.size(), Ms( windowTime ) );
     else if( cpu.count( "bench.prefill" ) && cpu.count( "bench.decode" ) ) puts( "Add --within bench.prefill or --within bench.decode to see one timed part of bench." );
+    if( records.run.present )
+    {
+        printf( "Run:" );
+        for( auto& [key, value] : records.run.fields ) printf( " %s=%s", key.c_str(), value.c_str() );
+        putchar( '\n' );
+    }
+    if( !gpu_state.empty() )
+    {
+        printf( "GPU state:" );
+        bool first = true;
+        for( const char* name : GPU_STATE_NAMES )
+        {
+            const auto at = gpu_state.find( name );
+            if( at == gpu_state.end() || !at->second.count ) continue;
+            printf( "%s %s min=%.3f mean=%.3f max=%.3f", first ? "" : ";", name, at->second.min, at->second.Mean(), at->second.max );
+            first = false;
+        }
+        putchar( '\n' );
+    }
     if( ctx.empty() ) puts( "GPU: the trace has no GPU context" );
     else puts( "GPU context\twall_ms\tbusy_ms\tuncovered_ms\tidle_ms\tbuffers\tbatches\tlongest_buffer_ms\tlongest_batch_ms\tstart_delay_p50_ms\tp95_ms\tin_flight_p50\tmax\tclock" );
     for( size_t i = 0; i < ctx.size(); i++ )
@@ -1780,6 +1931,7 @@ struct PlainRate
 {
     int64_t steps = 0, tokens = 0, ns = 0;
     std::string source, problem;
+    RunRecord run;
     double PerToken() const { return tokens ? double( ns ) / tokens : 0; }
 };
 
@@ -1796,6 +1948,7 @@ PlainRate ReadPlain( const std::string& path )
     if( !file ) { p.problem = "cannot open " + path; return p; }
     auto worker = std::make_unique<tracy::Worker>( *file, tracy::EventType::Messages, false );
     Reader r { *worker, {}, {} };
+    p.run = ReadRecords( *worker ).run;
     if( !ReadSpec( r ).empty() ) { p.problem = path + " has speculation records"; return p; }
     Intervals bench, chains, tokens, steps;
     r.Walk( [&]( const Zone& z ) {
@@ -1928,7 +2081,8 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
     busy = Merge( std::move( busy ) );
     occupied = Merge( std::move( occupied ) );
     for( auto& part : zones ) for( auto& [_, v] : part ) v = Merge( std::move( v ) );
-    const auto incomplete = Incomplete( ReadRecords( r.worker ), r.openZones );
+    const auto records = ReadRecords( r.worker );
+    const auto incomplete = Incomplete( records, r.openZones );
 
     PlainRate own;
     std::map<std::string, PlainRate> reasons;
@@ -1975,6 +2129,8 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
     // A second trace can come from a machine with another load. The steps of this trace show it.
     const bool compare = known && !o.plain.empty() && inside.tokens > 0;
     const double difference = compare ? 100 * ( P / inside.PerToken() - 1 ) : 0;
+    std::vector<std::string> warnings;
+    CompareRun( records.run, plain.run, warnings );
 
     const bool weak = difference > 10 || difference < -10;
 
@@ -1986,20 +2142,24 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
             own.steps, own.tokens, afterRound, own.tokens ? std::to_string( Ms( own.PerToken() ) ).c_str() : "null", trunk.steps, trunk.tokens ? std::to_string( Ms( trunk.PerToken() ) ).c_str() : "null" );
         size_t n = 0;
         for( auto& [reason, p] : reasons ) printf( "%s{\"reason\":%s,\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"ms_per_token\":%.6f}", n++ ? "," : "", Json( reason ).c_str(), p.steps, p.tokens, Ms( p.PerToken() ) );
-        printf( "]},\"baseline\":{\"source\":%s,\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"ms_per_token\":%s,\"problem\":%s,\"difference_to_this_trace_percent\":%s},\"kinds\":[", Json( plain.source ).c_str(), plain.steps, plain.tokens,
+        printf( "]},\"baseline\":{\"source\":%s,\"steps\":%" PRId64 ",\"tokens\":%" PRId64 ",\"ms_per_token\":%s,\"problem\":%s,\"difference_to_this_trace_percent\":%s},\"warnings\":[", Json( plain.source ).c_str(), plain.steps, plain.tokens,
             known ? std::to_string( Ms( P ) ).c_str() : "null", known ? "null" : Json( plain.problem ).c_str(), compare ? std::to_string( difference ).c_str() : "null" );
+        for( size_t i = 0; i < warnings.size(); i++ ) printf( "%s%s", i ? "," : "", Json( warnings[i] ).c_str() );
+        printf( "],\"kinds\":[" );
     }
     else
     {
         for( auto& why : incomplete ) printf( "INCOMPLETE: %s\n", why.c_str() );
+        for( auto& warning : warnings ) printf( "%s\n", warning.c_str() );
         if( within.empty() && bench ) puts( "Add --within bench.decode to leave out the warm-up of bench." );
         printf( "Plain steps in this trace: %" PRId64 " steps, %" PRId64 " tokens", own.steps, own.tokens );
         if( own.tokens ) printf( ", %.3f ms/token, %zu directly after a round", Ms( own.PerToken() ), afterRound );
         putchar( '\n' );
         for( auto& [reason, p] : reasons ) printf( "  %s: %" PRId64 " steps, %" PRId64 " tokens, %.3f ms/token\n", reason.c_str(), p.steps, p.tokens, Ms( p.PerToken() ) );
         if( trunk.steps ) printf( "  in rounds that did not verify their draft: %" PRId64 " more steps, %.3f ms/token\n", trunk.steps, Ms( trunk.PerToken() ) );
-        if( known ) printf( "Baseline: %.3f ms/token from %s (%" PRId64 " steps, %" PRId64 " tokens)%s\n", Ms( P ), plain.source.c_str(), plain.steps, plain.tokens,
-            o.plain.empty() ? "" : "; the reader cannot check that it is the same model and prompt" );
+        const char* check = o.plain.empty() ? "" : "; the reader cannot check that it is the same model and prompt";
+        if( !o.plain.empty() && records.run.present && plain.run.present ) check = warnings.empty() ? "; the run records agree" : "; the run records differ";
+        if( known ) printf( "Baseline: %.3f ms/token from %s (%" PRId64 " steps, %" PRId64 " tokens)%s\n", Ms( P ), plain.source.c_str(), plain.steps, plain.tokens, check );
         else printf( "Baseline: none. %s.%s\n", plain.problem.c_str(), o.plain.empty() ? " Give a trace with no speculation: --plain FILE" : "" );
         if( weak )
             printf( "WEAK BASELINE: it is %+.1f%% from the %" PRId64 " plain steps of this trace (%.3f ms/token). The load of the machine can differ between the runs, or plain steps next to rounds can be slower; do not trust a small gain.\n", difference, inside.steps, Ms( inside.PerToken() ) );
@@ -2210,7 +2370,7 @@ int main( int argc, char** argv )
             fprintf( stderr, "tracy-report: cannot open %s\n", argv[2] );
             return 1;
         }
-        const bool plots = command == "plots" || command == "tokens" || report;
+        const bool plots = command == "plots" || command == "tokens" || report || summary;
         const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) | ( memory ? tracy::EventType::Memory : 0 ) );
         auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };

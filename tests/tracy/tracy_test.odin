@@ -67,6 +67,8 @@ main :: proc() {
 		if len(os.args) > 1 && os.args[1] == "spec" {
 			// Three rounds that verify, one that does not, and seven plain steps of 10 ms.
 			{
+				tracy.message("run.info arch=lfm3 name=LFM3-1.7B-QAD-Q4_0.gguf quant=Q4_0 model_bytes=1049615680 device=AMD_Radeon_RX_580_Series threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test")
+				tracy.message("run.prompt tokens=3 hash=0123456789abcdef")
 				tracy.zone("test.round")
 				tracy.message("spec.round kind=mtp depth=2 drafted=2 accepted=2 emitted=3 draft_ns=2000000 verify_ns=12000000 commit_ns=1000000 total_ns=16000000")
 			}
@@ -78,6 +80,20 @@ main :: proc() {
 			}
 			tracy.exit(0)
 		}
+		if len(os.args) > 1 && (os.args[1] == "plain" || os.args[1] == "plain-alt") {
+			if os.args[1] == "plain" {
+				tracy.message("run.info arch=lfm3 name=LFM3-1.7B-QAD-Q4_0.gguf quant=Q4_0 model_bytes=1049615680 device=AMD_Radeon_RX_580_Series threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test")
+				tracy.message("run.prompt tokens=3 hash=0123456789abcdef")
+			} else {
+				tracy.message("run.info arch=lfm3 name=Other.gguf quant=Q8_0 model_bytes=42 device=CPU threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test")
+				tracy.message("run.prompt tokens=3 hash=fedcba9876543210")
+			}
+			for _ in 0 ..< 8 {
+				tracy.zone("qwen4.vk_token")
+				time.sleep(time.Millisecond)
+			}
+			tracy.exit(0)
+		}
 		if len(os.args) > 1 {
 			// A run that stops early: an open zone and no end mark.
 			z := tracy.___tracy_emit_zone_begin(&cut, 1)
@@ -85,6 +101,14 @@ main :: proc() {
 			time.sleep(500 * time.Millisecond)
 			libc._Exit(0)
 		}
+		tracy.message("run.info arch=lfm3 name=LFM3-1.7B-QAD-Q4_0.gguf quant=Q4_0 model_bytes=1049615680 device=AMD_Radeon_RX_580_Series threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test")
+		tracy.message("run.prompt tokens=3 hash=0123456789abcdef")
+		tracy.plot("gpu.clock_mhz", 300)
+		tracy.plot("gpu.clock_mhz", 900)
+		tracy.plot("gpu.clock_mhz", 600)
+		tracy.plot("gpu.mem_clock_mhz", 500)
+		tracy.plot("gpu.temp_c", 42)
+		tracy.plot("gpu.power_w", 48.5)
 		{
 			tracy.zone("fix.step", 7)
 			tracy.zone("first")
@@ -269,6 +293,11 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(transfers, want), "no %q in:\n%s", want, transfers)
 	}
+	// Old traces with no run or GPU state records still give a summary.
+	old, _ := run(t, {report, "summary", records, "--json"})
+	testing.expectf(t, strings.contains(old, `"run":{},"gpu_state":{}`), "old summary:\n%s", old)
+	old_text, _ := run(t, {report, "summary", records})
+	testing.expectf(t, !strings.contains(old_text, "Run:") && !strings.contains(old_text, "GPU state:"), "old text:\n%s", old_text)
 
 	if !record(t, capture, program, trace) || !record(t, capture, program, cut, "cut") {
 		return
@@ -305,8 +334,17 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		`"ms":999.970000,"state":"partly"`,
 		`"ms":0.011000,"state":"waiting"`,
 		`{"text":"untimed: copy","count":1}`,
+		`"run":{"arch":"lfm3","name":"LFM3-1.7B-QAD-Q4_0.gguf","quant":"Q4_0","model_bytes":1049615680,"device":"AMD_Radeon_RX_580_Series","threads":4,"ctx":512,"chunk":512,"gpu_layers":16,"temp":0,"top_k":50,"seed":1,"build":"test"}`,
+		`"gpu_state":{"gpu.clock_mhz":{"min":300.000,"mean":600.000,"max":900.000},"gpu.mem_clock_mhz":{"min":500.000,"mean":500.000,"max":500.000},"gpu.temp_c":{"min":42.000,"mean":42.000,"max":42.000},"gpu.power_w":{"min":48.500,"mean":48.500,"max":48.500}}`,
 	}) {
 		testing.expectf(t, strings.contains(summary, want), "no %q in:\n%s", want, summary)
+	}
+	summary_text, _ := run(t, {report, "summary", trace})
+	for want in ([]string {
+		"Run: arch=lfm3 name=LFM3-1.7B-QAD-Q4_0.gguf quant=Q4_0 model_bytes=1049615680 device=AMD_Radeon_RX_580_Series threads=4 ctx=512 chunk=512 gpu_layers=16 temp=0 top_k=50 seed=1 build=test",
+		"GPU state: gpu.clock_mhz min=300.000 mean=600.000 max=900.000; gpu.mem_clock_mhz min=500.000 mean=500.000 max=500.000; gpu.temp_c min=42.000 mean=42.000 max=42.000; gpu.power_w min=48.500 mean=48.500 max=48.500",
+	}) {
+		testing.expectf(t, strings.contains(summary_text, want), "no %q in:\n%s", want, summary_text)
 	}
 	shapes, _ := run(t, {report, "summary", trace, "--by", "shape"})
 	testing.expectf(t, strings.contains(shapes, "\ta\tgroups=4x1x1 rows=2 cols=3 batch=1 bytes=10000\t0.005\t2.000\t100.0\tn/a\tn/a\t"), "shapes:\n%s", shapes)
@@ -374,11 +412,30 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(verdict, want), "no %q in:\n%s", want, verdict)
 	}
+	plain := fmt.tprintf("%s/plain.tracy", dir)
+	plain_alt := fmt.tprintf("%s/plain-alt.tracy", dir)
+	if !record(t, capture, program, plain, "plain") || !record(t, capture, program, plain_alt, "plain-alt") {
+		return
+	}
+	matched, _ := run(t, {report, "spec", speculative, "--plain", plain, "--json"})
+	testing.expectf(t, strings.contains(matched, `"warnings":[]`) && strings.contains(matched, `"steps":8,"tokens":8`), "matched spec:\n%s", matched)
+	mismatch, _ := run(t, {report, "spec", speculative, "--plain", plain_alt, "--json"})
+	for want in ([]string {
+		`"warnings":["WARNING: model differs (`,
+		`WARNING: prompt hash differs`,
+		`WARNING: device differs (`,
+	}) {
+		testing.expectf(t, strings.contains(mismatch, want), "no %q in:\n%s", want, mismatch)
+	}
+	mismatch_text, _ := run(t, {report, "spec", speculative, "--plain", plain_alt})
+	for want in ([]string{"WARNING: model differs (", "WARNING: prompt hash differs", "WARNING: device differs ("}) {
+		testing.expectf(t, strings.contains(mismatch_text, want), "no %q in:\n%s", want, mismatch_text)
+	}
 	// No verdict without plain steps, here or in the second trace.
 	unknown, _ := run(t, {report, "spec", speculative, "--within", "test.round", "--plain", trace, "--json"})
 	testing.expectf(t, strings.contains(unknown, `"result":"unknown","weak":false,"ms_per_token":5.333333}`) && strings.contains(unknown, " plain decode steps"), "spec:\n%s", unknown)
 	rounds, _ := run(t, {report, "tokens", speculative, "--name", "test.round"})
 	testing.expectf(t, strings.contains(rounds, "\tmtp\t2\t2\t2\t3\t2000000\t12000000\t1000000\n"), "rounds:\n%s", rounds)
 	messages, _ := run(t, {export, "-m", trace})
-	testing.expectf(t, strings.contains(messages, "hello"), "messages:\n%s", messages)
+	testing.expectf(t, strings.contains(messages, "hello") && strings.contains(messages, "run.info arch=lfm3") && strings.contains(messages, "run.prompt tokens=3 hash=0123456789abcdef"), "messages:\n%s", messages)
 }

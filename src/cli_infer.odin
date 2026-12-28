@@ -466,6 +466,8 @@ command_run :: proc(args: []string) {
 		}
 		spec_engine = engine
 	}
+	run_info(session, &options, &params)
+	run_prompt(prompt_ids)
 	started := time.tick_now()
 	logits: []f32
 	dflash2_logits: []f32
