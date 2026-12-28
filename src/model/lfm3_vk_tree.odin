@@ -1280,7 +1280,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	for first_layer := 0; first_layer < cfg.block_count; first_layer += slice_layers {
 		end_layer := min(first_layer + slice_layers, cfg.block_count)
 		cur_sample := &ex.prefill_timing[slot]
-		command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split)
+		command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split, first_layer)
 		if cmd_err != .None {
 			if prev_slot >= 0 {
 				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")

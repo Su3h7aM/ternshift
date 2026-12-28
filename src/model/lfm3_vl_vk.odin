@@ -1144,7 +1144,7 @@ vision_vk_acquire_out_slot :: proc(v: ^Vision_Vk, bytes: u64) -> (slot: ^Vision_
 }
 
 @(private)
-vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int) -> (command: vk.Command, err: LFM3_Vk_Error) {
+vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int, layer: Maybe(int) = nil) -> (command: vk.Command, err: LFM3_Vk_Error) {
 	if index < 0 || index >= len(v.chain_buffers) || v.chain_buffers[index] == nil {
 		return {}, .Submit_Failed
 	}
@@ -1160,12 +1160,14 @@ vision_vk_chain_begin :: proc(v: ^Vision_Vk, index: int) -> (command: vk.Command
 		v.ctx.last_result = result
 		return {}, .Submit_Failed
 	}
+	vk.submission_sample_begin(v.ctx, buffer, .Split, layer, "vision")
 	vk.metrics_cmd_begin(v.ctx, buffer, phase = .Split)
 	return vk.Command{ctx = v.ctx, buffer = buffer, active = true}, .None
 }
 
 @(private)
 vision_vk_chain_end :: proc(v: ^Vision_Vk, command: ^vk.Command) -> LFM3_Vk_Error {
+	vk.submission_sample_end(v.ctx, command.buffer)
 	vk.metrics_cmd_end(v.ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
@@ -1276,7 +1278,7 @@ vision_vk_encode :: proc(
 	ended += 1
 
 	for start := 0; start < len(v.blocks); start += slice_blocks {
-		command, cmd_err = vision_vk_chain_begin(v, ended)
+		command, cmd_err = vision_vk_chain_begin(v, ended, start)
 		if cmd_err != .None {
 			rec_err = cmd_err
 			break

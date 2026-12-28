@@ -139,7 +139,7 @@ lfm3_vk_decision_run :: proc(
 	for slice in 0 ..< slice_count {
 		first_layer := slice * slice_layers
 		end_layer := min(first_layer + slice_layers, ex.cfg.block_count)
-		command, command_err := lfm3_vk_pass_cmd_begin(ex, slice)
+		command, command_err := lfm3_vk_pass_cmd_begin(ex, slice, first_layer)
 		if command_err != .None {
 			record_failed = command_err
 			break

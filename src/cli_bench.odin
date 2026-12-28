@@ -497,6 +497,7 @@ command_bench :: proc(args: []string) {
 	pp_mean, pp_sigma := mean_sigma(pp_rates)
 	tg_mean, tg_sigma := mean_sigma(tg_rates)
 	ttft_mean, _ := mean_sigma(ttfts)
+	bench_report_submissions(session)
 	if peak := vk.vram_usage().vram_peak_bytes; peak > 0 {
 		fmt.eprintfln("bench: peak engine VRAM %.2f MiB", f64(peak) / (1 << 20))
 	}
@@ -524,6 +525,29 @@ command_bench :: proc(args: []string) {
 		vram_label,
 		bench_format_rate(metrics_expert_rate(hits, misses)),
 		bench_format_rate(metrics_expert_rate(gpu, host)),
+	)
+}
+
+// bench_report_submissions prints the longest GPU submission since the model load.
+// scripts/lib/gpu-ceiling.sh reads this line: keep its format.
+@(private)
+bench_report_submissions :: proc(session: ^Session) {
+	ctx := session_vk_context(session)
+	if ctx == nil {
+		return
+	}
+	if err := vk.wait_queued_work(ctx, "submission report", true); err != .None {
+		fail(fmt.tprintf("the GPU did not finish: %s", vk.vk_error_string(err)))
+	}
+	report := vk.submission_report(ctx)
+	layer := "-"
+	if index, known := report.longest.layer.?; known {
+		layer = fmt.tprint(index)
+	}
+	fmt.eprintfln(
+		"gpu submissions: max_ms=%.3f samples=%d unsampled=%d label=%s phase=%s layer=%s",
+		f64(report.longest.ns)/1e6, report.samples, report.unsampled,
+		report.longest.label != "" ? report.longest.label : "-", vk.submission_phase_label(report.longest.phase), layer,
 	)
 }
 

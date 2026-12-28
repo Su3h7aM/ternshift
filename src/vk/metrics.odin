@@ -630,9 +630,13 @@ queue_submit_raw :: proc(
 	metrics_active := ctx.metrics != nil && ctx.metrics.submissions != nil
 	guard_active := ctx.submit_guard.enabled && !ctx.submit_guard.in_chain && fence != 0
 	started := (metrics_active || guard_active) ? time.tick_now() : time.Tick{}
+	submission_log_prepare(ctx, infos)
 	result := vulkan.QueueSubmit(queue, u32(len(infos)), raw_data(infos), fence)
 	if result == .ERROR_DEVICE_LOST {
 		submission_owner(ctx).device_lost = true
+	}
+	if result == .SUCCESS {
+		submission_log_submitted(ctx, infos)
 	}
 	if guard_active && result == .SUCCESS {
 		ctx.submit_guard.submit_start = started

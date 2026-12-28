@@ -1310,6 +1310,20 @@ session_on_gpu :: proc(session: ^Session) -> bool {
 	return false
 }
 
+// session_vk_context is the Vulkan context of the engine, or nil on the CPU.
+session_vk_context :: proc(session: ^Session) -> ^vk.Compute_Context {
+	switch engine in session.engine {
+	case ^Inkling2_Vk_Engine:
+		return &engine.ctx
+	case ^Lfm3_Vk_Engine:
+		return &engine.exec.ctx
+	case ^Qwen4_Vk_Engine:
+		return &engine.exec.ctx
+	case ^Lfm3_Cpu_Engine, ^Qwen4_Cpu_Engine, ^model.Inkling2_State:
+	}
+	return nil
+}
+
 // session_device_name is the backend label reports print.
 session_device_name :: proc(session: ^Session) -> string {
 	return session_on_gpu(session) ? "vk" : "cpu"

@@ -9,6 +9,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Added
 
 - `scripts/build --tracy` makes `build/ternshift-tracy`, a release build with the Tracy 0.15.1 profiler.
+- `bench` on a GPU prints the longest GPU submission since the model load, with its phase and layer.
 
 ### Changed
 

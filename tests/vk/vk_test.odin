@@ -465,13 +465,13 @@ submission_sample_accumulates_only_gpu_timestamps :: proc(t: ^testing.T) {
 	}
 	ctx := Compute_Context{compute_timestamp_bits = 8, timestamp_period_ns = 2}
 	sample := Submission_Sample{queries = {valid = true}}
-	collect_submission_sample(&ctx, &sample)
-	collect_submission_sample(&ctx, &sample)
+	collect_submission_sample(&ctx, &sample, ctx.compute_timestamp_bits)
+	collect_submission_sample(&ctx, &sample, ctx.compute_timestamp_bits)
 	testing.expect_value(t, sample.duration, Submission_Duration{32, 2, 16})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 	sample.queries.valid = false
 	vulkan.GetQueryPoolResults = nil
-	collect_submission_sample(&ctx, &sample)
+	collect_submission_sample(&ctx, &sample, ctx.compute_timestamp_bits)
 	testing.expect_value(t, sample.duration, Submission_Duration{32, 2, 16})
 	testing.expect_value(t, ctx.last_submission_ns, 16)
 }
@@ -530,6 +530,13 @@ copy_and_zero_buffer_cross_chunk_bounds :: proc(t: ^testing.T) {
 	zeros := make([]u8, int(bytes))
 	defer delete(zeros)
 	testing.expect(t, slice.equal(got, zeros))
+
+	// Copies and fills report their GPU duration, on the transfer queue too.
+	if ctx.compute_timestamp_bits > 0 && ctx.transfer_timestamp_bits > 0 && ctx.caps.host_query_reset {
+		report := submission_report(&ctx)
+		testing.expect(t, report.samples > 0 && report.longest.ns > 0)
+		testing.expect_value(t, report.unsampled, u64(0))
+	}
 }
 
 // make_cache_home creates an empty directory to use as XDG_CACHE_HOME. The caller

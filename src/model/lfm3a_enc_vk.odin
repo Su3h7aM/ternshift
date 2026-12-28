@@ -1138,7 +1138,7 @@ lfm3a_vk_encode_mel_device :: proc(
 		// LFM stack slices, carrying position and KV state.
 		for first_layer := 0; first_layer < a.n_layer; first_layer += slice_layers {
 			end_layer := min(first_layer + slice_layers, a.n_layer)
-			layer_cmd, layer_cmd_err := lfm3_vk_pass_cmd_begin(ex, ended)
+			layer_cmd, layer_cmd_err := lfm3_vk_pass_cmd_begin(ex, ended, first_layer)
 			if layer_cmd_err != .None {
 				record_failed = layer_cmd_err
 				break

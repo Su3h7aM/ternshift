@@ -1455,6 +1455,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 			record_failed = .Command_Record_Failed
 			break
 		}
+		vk.submission_sample_begin(ex.ctx, buffer, .Split, first_layer, "codec")
 		vk.metrics_cmd_begin(ex.ctx, buffer, phase = .Split)
 		ex.command = vk.Command{ctx = ex.ctx, buffer = buffer, active = true}
 
@@ -1529,6 +1530,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 			ink_vk_cmd_copy(&ex.command, ex.c_polar_host, ex.c_polar, tokens*width)
 			vk.cmd_barrier_host_read(&ex.command)
 		}
+		vk.submission_sample_end(ex.ctx, ex.command.buffer)
 		vk.metrics_cmd_end(ex.ctx, ex.command.buffer)
 		result := vulkan.EndCommandBuffer(ex.command.buffer)
 		ex.command.active = false

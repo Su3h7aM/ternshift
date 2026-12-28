@@ -499,7 +499,7 @@ test_host_query_reset_and_dispatch_counter_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, host_reset_counters.cmd_resets, 0)
 	testing.expect(t, !sample.queries.host_reset)
 	cmd_end_submission_sample(&cmd, &sample)
-	collect_submission_sample(&ctx, &sample)
+	collect_submission_sample(&ctx, &sample, ctx.compute_timestamp_bits)
 	testing.expect_value(t, host_reset_counters.host_resets, 2)
 	testing.expect(t, sample.queries.host_reset)
 

@@ -154,6 +154,7 @@ Compute_Context :: struct {
 	submission_owner:            ^Compute_Context,
 	wait_error:                  Vk_Error,
 	last_submission_ns:          u64,
+	submission_log:              Submission_Log,
 	last_submission_label:       string,
 	last_submission_layer:       Maybe(int),
 	last_submission_phase:       Maybe(Submission_Phase),
@@ -338,6 +339,8 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		vk_destroy(ctx)
 		return err
 	}
+	ctx.submission_log.slots = make(map[vulkan.CommandBuffer]Submission_Slot)
+	ctx.submission_log.spare = make([dynamic]Timestamp_Queries)
 	if err := create_pools(ctx); err != .None {
 		vk_destroy(ctx)
 		return err
@@ -388,6 +391,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		if ctx.command_pool != 0 {
 			vulkan.DestroyCommandPool(ctx.device, ctx.command_pool, nil)
 		}
+		submission_log_destroy(ctx)
 		if ctx.metrics != nil {
 			metrics_destroy(ctx, ctx.metrics)
 		}

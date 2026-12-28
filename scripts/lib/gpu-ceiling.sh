@@ -10,29 +10,31 @@ report=$(mktemp)
 trap 'rm -f -- "$report"' EXIT
 failed=0 measured=0
 measure() { # NAME MODEL OPTIONS...
-	local name=$1 model=$2 longest
+	local name=$1 model=$2 line longest samples
 	shift 2
 	if [ ! -f "$model" ]; then echo "gpu-ceiling: $name: skipped, no $model"; return; fi
-	# The performance profile records the longest submissions.
+	# The performance profile records the longest submissions. The line covers the model
+	# load, the warm-up and the timed runs, with the submissions of normal use.
 	if ! build/ternshift bench "$model" --device vk --profile performance --pp 4096 --tg 32 --reps 1 \
-		--metrics --metrics-json "$report" "$@" >"$report.log" 2>&1; then
+		"$@" >"$report" 2>&1; then
 		echo "gpu-ceiling: $name: bench failed" >&2
-		tail -5 "$report.log" >&2
+		tail -5 "$report" >&2
 		failed=1
 	else
-		longest=$(jq -r '.responsiveness.submission | select(.samples > 0) | .max_ms' "$report")
-		if [ -z "$longest" ]; then
+		line=$(sed -nE 's/^gpu submissions: (max_ms=[0-9.]+ samples=[0-9]+ .*)$/\1/p' "$report" | tail -1)
+		longest=$(sed -E 's/^max_ms=([0-9.]+) .*/\1/' <<<"$line")
+		samples=$(sed -E 's/.* samples=([0-9]+) .*/\1/' <<<"$line")
+		if [ "${samples:-0}" = 0 ]; then
 			echo "gpu-ceiling: $name: no GPU timestamps" >&2
 			failed=1
 		elif jq -en "$longest > $ceiling_ms" >/dev/null; then
-			echo "gpu-ceiling: $name: a submission took $longest ms, the ceiling is $ceiling_ms ms" >&2
+			echo "gpu-ceiling: $name: a submission took $longest ms, the ceiling is $ceiling_ms ms ($line)" >&2
 			failed=1
 		else
-			echo "gpu-ceiling: $name: longest submission $longest ms"
+			echo "gpu-ceiling: $name: longest submission $longest ms ($line)"
 			measured=$((measured + 1))
 		fi
 	fi
-	rm -f -- "$report.log"
 	scripts/lib/gpu-health.sh || { echo "gpu-ceiling: $name: the GPU reported a fault" >&2; exit 1; }
 }
 measure LFM3 "$(scripts/models path Lfm3)"

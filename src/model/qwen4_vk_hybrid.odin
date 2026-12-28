@@ -9207,6 +9207,7 @@ qwen4_vk_hybrid_submit_no_fence :: proc(
 	if err := vk.submission_status(ctx); err != .None {
 		return err
 	}
+	vk.submission_sample_end(ctx, command.buffer)
 	vk.metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result

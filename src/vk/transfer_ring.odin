@@ -114,6 +114,7 @@ transfer_ring_submit :: proc(
 	if result := vulkan.BeginCommandBuffer(command^, &begin); result != .SUCCESS {
 		return submission_error(ctx, result)
 	}
+	submission_sample_begin(ctx, command^, .Promotion, layer, transfer = ring.queue != ctx.queue)
 	metrics_cmd_begin(ctx, command^, ring.queue != ctx.queue, .Promotion)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(slot*ring.slot_bytes),
@@ -121,6 +122,7 @@ transfer_ring_submit :: proc(
 		size = vulkan.DeviceSize(bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
+	submission_sample_end(ctx, command^)
 	metrics_cmd_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
 		metrics_cmd_discard(ctx, command^)
@@ -170,6 +172,7 @@ transfer_ring_retire :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring, comple
 	}
 	slot := ring.retired%TRANSFER_RING_SLOTS
 	tag = ring.tags[slot]
+	submission_sample_retire(ctx, ring.commands[slot])
 	metrics_cmd_retire(ctx, ring.commands[slot])
 	ring.retired += 1
 	ctx.transfer_acquire = {ring.timeline, ring.retired}
@@ -213,6 +216,9 @@ transfer_ring_destroy :: proc(ctx: ^Compute_Context, ring: ^Transfer_Ring) -> Vk
 	}
 	if ring.timeline != 0 && ctx.transfer_ring_owner == ring.timeline {
 		ctx.transfer_ring_owner = 0
+	}
+	for command in ring.commands {
+		submission_sample_release(ctx, command)
 	}
 	if ring.commands[0] != nil {
 		vulkan.FreeCommandBuffers(ctx.device, ring.pool, TRANSFER_RING_SLOTS, &ring.commands[0])
@@ -398,6 +404,7 @@ transfer_stream_submit :: proc(
 	if result := vulkan.BeginCommandBuffer(command^, &begin); result != .SUCCESS {
 		return 0, submission_error(ctx, result)
 	}
+	submission_sample_begin(ctx, command^, phase, layer, transfer = stream.queue != ctx.queue)
 	metrics_cmd_begin(ctx, command^, stream.queue != ctx.queue, phase)
 	region := vulkan.BufferCopy {
 		srcOffset = vulkan.DeviceSize(u64(slot)*stream.slot_bytes),
@@ -405,6 +412,7 @@ transfer_stream_submit :: proc(
 		size = vulkan.DeviceSize(copy_bytes),
 	}
 	vulkan.CmdCopyBuffer(command^, stream.staging.handle, dst.handle, 1, &region)
+	submission_sample_end(ctx, command^)
 	metrics_cmd_end(ctx, command^)
 	if result := vulkan.EndCommandBuffer(command^); result != .SUCCESS {
 		metrics_cmd_discard(ctx, command^)
@@ -460,6 +468,7 @@ transfer_stream_wait_all :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream
 transfer_stream_retire :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream, completed: u64) {
 	for &value, slot in stream.slot_values[:stream.slot_count] {
 		if value != 0 && value <= completed {
+			submission_sample_retire(ctx, stream.commands[slot])
 			metrics_cmd_retire(ctx, stream.commands[slot])
 			value = 0
 		}
@@ -499,6 +508,9 @@ transfer_stream_destroy :: proc(ctx: ^Compute_Context, stream: ^Transfer_Stream)
 		for command in stream.commands[:stream.slot_count] {
 			metrics_cmd_discard(ctx, command)
 		}
+	}
+	for command in stream.commands[:stream.slot_count] {
+		submission_sample_release(ctx, command)
 	}
 	if stream.commands[0] != nil && stream.slot_count > 0 {
 		vulkan.FreeCommandBuffers(ctx.device, stream.pool, u32(stream.slot_count), &stream.commands[0])

@@ -142,6 +142,7 @@ cmd_begin :: proc(ctx: ^Compute_Context) -> (command: Command, err: Vk_Error) {
 		return {}, .Command_Record_Failed
 	}
 	command.active = true
+	submission_sample_begin(ctx, command.buffer, label = "one-shot")
 	metrics_cmd_begin(ctx, command.buffer)
 	return command, .None
 }
@@ -436,10 +437,12 @@ cmd_end_and_submit :: proc(command: ^Command) -> Vk_Error {
 		metrics_cmd_discard(ctx, command.buffer)
 		return err
 	}
+	submission_sample_end(ctx, command.buffer)
 	metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
 	command.active = false
+	defer submission_sample_release(ctx, command.buffer)
 	defer metrics_cmd_discard(ctx, command.buffer)
 	if result != .SUCCESS {
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &command.buffer)
@@ -466,6 +469,7 @@ cmd_cancel :: proc(command: ^Command) {
 		return
 	}
 	metrics_cmd_discard(command.ctx, command.buffer)
+	submission_sample_release(command.ctx, command.buffer)
 	vulkan.FreeCommandBuffers(
 		command.ctx.device,
 		command.ctx.command_pool,
@@ -548,6 +552,7 @@ destroy_command_resources :: proc(ctx: ^Compute_Context, resources: ^Command_Res
 		return err
 	}
 	if resources.buffer != nil {
+		submission_sample_release(ctx, resources.buffer)
 		vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, 1, &resources.buffer)
 	}
 	if resources.fence != 0 {
@@ -599,6 +604,7 @@ cmd_begin_reuse :: proc(
 	if ctx.submission_owner != nil {
 		ctx.metrics = ctx.submission_owner.metrics
 	}
+	submission_sample_begin(ctx, command.buffer, resources.phase, resources.layer)
 	metrics_cmd_begin(ctx, command.buffer, phase = resources.phase)
 	if sample := resources.timing; sample != nil {
 		cmd_begin_submission_sample(&command, sample)
@@ -648,6 +654,7 @@ cmd_end_reuse :: proc(ctx: ^Compute_Context, command: ^Command, resources: ^Comm
 	if sample := resources.timing; sample != nil {
 		cmd_end_submission_sample(command, sample)
 	}
+	submission_sample_end(ctx, command.buffer)
 	metrics_cmd_end(ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	ctx.last_result = result
@@ -1068,6 +1075,7 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	err := wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing, resources.phase)
 	if err == .None {
 		trace_retire_submit(ctx, resources.trace_seq)
+		submission_sample_retire(ctx, resources.buffer)
 		metrics_cmd_retire(ctx, resources.buffer)
 	}
 	if err == .None || err == .Device_Lost {
@@ -1085,6 +1093,7 @@ cmd_mark_retired :: proc(ctx: ^Compute_Context, resources: ^Command_Resources, r
 	}
 	resources.in_flight = false
 	trace_retire_submit(ctx, resources.trace_seq)
+	submission_sample_retire(ctx, resources.buffer)
 	if retire_metrics {
 		metrics_cmd_retire(ctx, resources.buffer)
 	}
@@ -1133,6 +1142,8 @@ host_query_reset_enabled :: proc(ctx: ^Compute_Context) -> bool {
 Submission_Sample :: struct {
 	queries: Timestamp_Queries,
 	duration: Submission_Duration,
+	// Query of the last timestamp. Zero selects query 1.
+	last_query: u32,
 }
 
 cmd_begin_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample) {
@@ -1147,32 +1158,43 @@ cmd_begin_submission_sample :: proc(command: ^Command, sample: ^Submission_Sampl
 
 cmd_end_submission_sample :: proc(command: ^Command, sample: ^Submission_Sample) {
 	if sample.queries.valid {
-		cmd_write_timestamp(command, &sample.queries, 1)
+		cmd_write_timestamp(command, &sample.queries, max(sample.last_query, 1))
 	}
 }
 
 @(private)
-collect_submission_sample :: proc(ctx: ^Compute_Context, sample: ^Submission_Sample) {
+collect_submission_sample :: proc(
+	ctx: ^Compute_Context,
+	sample: ^Submission_Sample,
+	valid_bits: u32,
+	reset := true,
+) -> (ticks: [2]u64, ok: bool) {
 	if !sample.queries.valid {
 		return
 	}
-	ticks: [2]u64
+	last := max(sample.last_query, 1)
 	result := vulkan.GetQueryPoolResults(
-		ctx.device, sample.queries.pool, 0, 2, size_of(ticks), &ticks[0], size_of(u64), {._64},
+		ctx.device, sample.queries.pool, 0, last == 1 ? 2 : 1, size_of(ticks), &ticks[0], size_of(u64), {._64},
 	)
-	if host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) && sample.queries.pool != 0 {
+	if last > 1 && result == .SUCCESS {
+		result = vulkan.GetQueryPoolResults(
+			ctx.device, sample.queries.pool, last, 1, size_of(u64), &ticks[1], size_of(u64), {._64},
+		)
+	}
+	if reset && host_query_reset_enabled(ctx) && !submission_wait_failed(ctx) && sample.queries.pool != 0 {
 		vulkan.ResetQueryPool(ctx.device, sample.queries.pool, 0, sample.queries.count)
 		sample.queries.host_reset = true
 	}
 	if result != .SUCCESS {
 		return
 	}
-	duration := timestamp_delta(ticks[0], ticks[1], ctx.compute_timestamp_bits)
+	duration := timestamp_delta(ticks[0], ticks[1], valid_bits)
 	duration_ns := ticks_to_ns(ctx, duration)
 	sample.duration.gpu_ns += duration_ns
 	sample.duration.submissions += 1
 	sample.duration.max_gpu_ns = max(sample.duration.max_gpu_ns, duration_ns)
 	submission_owner(ctx).last_submission_ns = duration_ns
+	return ticks, true
 }
 
 // Creates a timestamp query pool when the selected queue supports timestamps.
@@ -1558,7 +1580,7 @@ wait_for_submission :: proc(
 		owner.last_submission_layer = layer
 		owner.last_submission_phase = phase
 		if sample != nil {
-			collect_submission_sample(ctx, sample)
+			collect_submission_sample(ctx, sample, ctx.compute_timestamp_bits)
 		}
 	}
 	return err

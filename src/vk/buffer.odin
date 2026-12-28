@@ -325,6 +325,8 @@ copy_buffer_range :: proc(
 	if result != .SUCCESS {
 		return .Command_Record_Failed
 	}
+	submission_sample_begin(ctx, command, ctx.has_dedicated_transfer ? .SDMA : .Dense, label = "one-shot-copy", transfer = ctx.has_dedicated_transfer)
+	defer submission_sample_release(ctx, command)
 	metrics_cmd_begin(ctx, command, ctx.has_dedicated_transfer, ctx.has_dedicated_transfer ? .SDMA : .Dense)
 	defer metrics_cmd_discard(ctx, command)
 
@@ -354,6 +356,7 @@ copy_buffer_range :: proc(
 		record_host_read_barrier(command, {.TRANSFER}, {.TRANSFER_WRITE})
 	}
 
+	submission_sample_end(ctx, command)
 	metrics_cmd_end(ctx, command)
 	result = vulkan.EndCommandBuffer(command)
 	ctx.last_result = result

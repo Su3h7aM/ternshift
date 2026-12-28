@@ -2923,6 +2923,7 @@ lfm3_vk_cmd_begin :: proc(
 	ex: ^LFM3_Vk_Executor,
 	slot := -1,
 	phase: vk.Submission_Phase = .Dense,
+	layer: Maybe(int) = nil,
 ) -> (command: vk.Command, err: LFM3_Vk_Error) {
 	if ex.submission_failed {
 		return {}, .Submit_Failed
@@ -2940,6 +2941,7 @@ lfm3_vk_cmd_begin :: proc(
 		return {}, .Submit_Failed
 	}
 	ex.recording_slot = use_slot
+	vk.submission_sample_begin(&ex.ctx, ex.command_buffers[use_slot], phase, layer)
 	vk.metrics_cmd_begin(&ex.ctx, ex.command_buffers[use_slot], phase = phase)
 	return vk.Command{ctx = &ex.ctx, buffer = ex.command_buffers[use_slot], active = true}, .None
 }
@@ -2947,7 +2949,7 @@ lfm3_vk_cmd_begin :: proc(
 // lfm3_vk_pass_cmd_begin starts recording slice `index` of a decision pass
 // into its persistent command buffer.
 @(private)
-lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int) -> (command: vk.Command, err: LFM3_Vk_Error) {
+lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int, layer: Maybe(int) = nil) -> (command: vk.Command, err: LFM3_Vk_Error) {
 	if ex.submission_failed || index < 0 || index >= len(ex.pass_buffers) {
 		return {}, .Submit_Failed
 	}
@@ -2965,6 +2967,7 @@ lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int) -> (command: v
 	if result != .SUCCESS {
 		return {}, .Submit_Failed
 	}
+	vk.submission_sample_begin(&ex.ctx, buffer, .Split, layer)
 	vk.metrics_cmd_begin(&ex.ctx, buffer, phase = .Split)
 	return vk.Command{ctx = &ex.ctx, buffer = buffer, active = true}, .None
 }
@@ -2972,6 +2975,7 @@ lfm3_vk_pass_cmd_begin :: proc(ex: ^LFM3_Vk_Executor, index: int) -> (command: v
 // lfm3_vk_pass_cmd_end ends one recorded decision-pass slice.
 @(private)
 lfm3_vk_pass_cmd_end :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) -> LFM3_Vk_Error {
+	vk.submission_sample_end(&ex.ctx, command.buffer)
 	vk.metrics_cmd_end(&ex.ctx, command.buffer)
 	result := vulkan.EndCommandBuffer(command.buffer)
 	command.active = false
@@ -3004,6 +3008,7 @@ lfm3_vk_discard_recording :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 // lfm3_vk_submit_async ends one submission slot and queues it behind its fence.
 @(private)
 lfm3_vk_submit_async :: proc(ex: ^LFM3_Vk_Executor, slot: int) -> LFM3_Vk_Error {
+	vk.submission_sample_end(&ex.ctx, ex.command_buffers[slot])
 	vk.metrics_cmd_end(&ex.ctx, ex.command_buffers[slot])
 	result := vulkan.EndCommandBuffer(ex.command_buffers[slot])
 	if ex.recording_slot == slot {
@@ -6032,7 +6037,7 @@ lfm3_vk_run_step :: proc(
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)
 			cur_sample := &ex.prefill_timing[slot]
-			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split)
+			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split, first_layer)
 			if command_err != .None {
 				if prev_slot >= 0 {
 					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer)
