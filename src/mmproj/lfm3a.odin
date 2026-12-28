@@ -496,7 +496,6 @@ lfm3a_encode_mel :: proc(
 			}
 			cpu.vec_add_inplace(x, h)
 		}
-		cpu.vec_add_inplace(x, h)
 
 		{
 			tracy.zone("encoder.audio_mlp", u64(layer))
