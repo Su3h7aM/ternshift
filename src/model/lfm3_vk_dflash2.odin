@@ -3,6 +3,7 @@ package model
 import "core:fmt"
 import "core:time"
 import gguf "../gguf"
+import tracy "../tracy"
 import vk "../vk"
 
 // DFLASH2_DEFAULT_TREE_NODES is the default number of draft tree nodes
@@ -368,6 +369,7 @@ lfm3_vk_dflash2_prefill :: proc(
 			return .Pipeline_Failed
 		}
 		if want_logits && is_last {
+			tracy.zone("lfm3.logits_copy")
 			copy(logits_out[:ex.cfg.vocab_size], logits)
 		}
 	}
@@ -409,6 +411,7 @@ lfm3_vk_dflash2_round :: proc(
 	round_start := time.tick_now()
 	active_nodes := s.fixed_size ? max_nodes : lfm3_dflash2_gov_choose(&s.governor, max_nodes)
 	if active_nodes <= 0 {
+		tracy.zone("dflash2.plain")
 		if pos < s.drafter.max_seq && len(s.weights.cfg.target_layer_ids) > 0 {
 			if s.plain_count == DFLASH2_PLAIN_TAPS || pos != s.plain_pos + s.plain_count {
 				if !lfm3_vk_dflash2_flush_plain(s) {
@@ -472,6 +475,7 @@ lfm3_vk_dflash2_round :: proc(
 
 @(private)
 lfm3_vk_dflash2_pick_token :: proc(logits: []f32, sampler: ^Sampler, history: []i32) -> i32 {
+	tracy.zone("dflash2.sample")
 	if sampler != nil && !sampler_is_greedy(sampler.params) {
 		return sample(sampler, logits, history)
 	}

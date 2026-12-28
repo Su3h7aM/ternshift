@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import tracy "../tracy"
 import vk "../vk"
 import vulkan "vendor:vulkan"
 
@@ -16,13 +17,16 @@ lfm3_vk_record_overlay :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command) {
 	}
 	vulkan.CmdPipelineBarrier(command.buffer, {.COMPUTE_SHADER}, {.TRANSFER}, {}, 1, &to_transfer, 0, nil, 0, nil)
 	for &region, index in ex.overlay_regions {
-		vulkan.CmdCopyBuffer(
-			command.buffer,
-			ex.overlay_sources[index],
-			ex.act_buffer.handle,
-			1,
-			&region,
-		)
+		{
+			vk.gpu_zone(command.ctx, command.buffer, "copy.overlay")
+			vulkan.CmdCopyBuffer(
+				command.buffer,
+				ex.overlay_sources[index],
+				ex.act_buffer.handle,
+				1,
+				&region,
+			)
+		}
 	}
 	to_compute := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
@@ -158,12 +162,14 @@ lfm3_vk_forward_multimodal :: proc(
 		offset += count
 	}
 	if last_hidden != nil {
+		tracy.zone("lfm3.readback")
 		mem.copy(raw_data(last_hidden), ex.hidden_buffer.mapped, len(last_hidden) * size_of(f32))
 	}
 	if !compute_logits {
 		return nil, .None
 	}
 	if ex.logits_staging.mapped != nil {
+		tracy.zone("lfm3.logits_copy")
 		mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, ex.cfg.vocab_size * size_of(f32))
 	}
 	return ex.host_logits[:ex.cfg.vocab_size], .None

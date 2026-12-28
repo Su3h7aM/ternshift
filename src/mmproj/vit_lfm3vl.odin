@@ -158,16 +158,19 @@ encode_lfm3vl :: proc(
 	x := take(&buffers, n_tok*n, work) or_return
 	h := take(&buffers, n_tok*n, work) or_return
 	{
-		linear(&enc, x, w.patch_w0, patches, n_tok, nil) or_return
-		if w.has_patch_w1 {
-			linear(&enc, h, w.patch_w1, patches, n_tok, nil) or_return
-			for i in 0..<len(x) {
-				x[i] += h[i]
+		tracy.zone("encoder.lfm3vl_patch")
+		{
+			linear(&enc, x, w.patch_w0, patches, n_tok, nil) or_return
+			if w.has_patch_w1 {
+				linear(&enc, h, w.patch_w1, patches, n_tok, nil) or_return
+				for i in 0..<len(x) {
+					x[i] += h[i]
+				}
 			}
 		}
-	}
-	for t in 0..<n_tok {
-		cpu.rms_norm(x[t*n:][:n], x[t*n:][:n], w.embd_norm_w, cfg.eps)
+		for t in 0..<n_tok {
+			cpu.rms_norm(x[t*n:][:n], x[t*n:][:n], w.embd_norm_w, cfg.eps)
+		}
 	}
 
 	cos_t := take(&buffers, n_tok*half, work) or_return
@@ -185,99 +188,112 @@ encode_lfm3vl :: proc(
 
 	for &b, layer in w.blocks {
 		tracy.zone("encoder.lfm3vl_layer", u64(layer))
-		for t in 0..<n_tok {
-			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, cfg.eps)
-		}
-		if b.is_conv {
-			// in_proj splits into (first, middle, third): first*third goes
-			// through the depthwise conv, then gates middle.
-			linear(&enc, wide, b.conv_in, h, n_tok, nil) or_return
+		{
+			tracy.zone("encoder.lfm3vl_attention", u64(layer))
 			for t in 0..<n_tok {
-				row := wide[t*3*n:]
-				for c in 0..<n {
-					tmp[t*n + c] = row[c]*row[2*n + c]
-				}
+				cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln1_w, cfg.eps)
 			}
-			conv := tmp
-			if b.conv_spatial != nil {
-				lfm3vl_depthwise_conv3(q, tmp, b.conv_spatial, gh, gw, n)
-				conv = q
-			}
-			for t in 0..<n_tok {
-				row := wide[t*3*n:]
-				for c in 0..<n {
-					h[t*n + c] = row[n + c]*conv[t*n + c]
-				}
-			}
-			linear(&enc, tmp, b.conv_out, h, n_tok, nil) or_return
-		} else {
-			linear(&enc, tmp, b.attn_q, h, n_tok, nil) or_return
-			for t in 0..<n_tok {
-				for head in 0..<n_head {
-					out := q[(head*n_tok + t)*hd:][:hd]
-					copy(out, tmp[t*n + head*hd:][:hd])
-					if b.q_norm != nil {
-						cpu.rms_norm(out, out, b.q_norm, cfg.eps)
-					}
-					rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
-				}
-			}
-			// K and V are expanded to every query head of their group.
-			linear(&enc, wide, b.attn_k, h, n_tok, nil) or_return
-			for t in 0..<n_tok {
-				for kvh in 0..<n_head_kv {
-					head0 := kvh*group
-					out := k[(head0*n_tok + t)*hd:][:hd]
-					copy(out, wide[t*n_kv + kvh*hd:][:hd])
-					if b.k_norm != nil {
-						cpu.rms_norm(out, out, b.k_norm, cfg.eps)
-					}
-					rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
-					for g in 1..<group {
-						copy(k[((head0 + g)*n_tok + t)*hd:][:hd], out)
+			if b.is_conv {
+				// in_proj splits into (first, middle, third): first*third goes
+				// through the depthwise conv, then gates middle.
+				linear(&enc, wide, b.conv_in, h, n_tok, nil) or_return
+				for t in 0..<n_tok {
+					row := wide[t*3*n:]
+					for c in 0..<n {
+						tmp[t*n + c] = row[c]*row[2*n + c]
 					}
 				}
-			}
-			linear(&enc, wide, b.attn_v, h, n_tok, nil) or_return
-			for t in 0..<n_tok {
-				for head in 0..<n_head {
-					copy(v[(head*n_tok + t)*hd:][:hd], wide[t*n_kv + (head/group)*hd:][:hd])
+				conv := tmp
+				if b.conv_spatial != nil {
+					lfm3vl_depthwise_conv3(q, tmp, b.conv_spatial, gh, gw, n)
+					conv = q
 				}
+				for t in 0..<n_tok {
+					row := wide[t*3*n:]
+					for c in 0..<n {
+						h[t*n + c] = row[n + c]*conv[t*n + c]
+					}
+				}
+				linear(&enc, tmp, b.conv_out, h, n_tok, nil) or_return
+			} else {
+				linear(&enc, tmp, b.attn_q, h, n_tok, nil) or_return
+				for t in 0..<n_tok {
+					for head in 0..<n_head {
+						out := q[(head*n_tok + t)*hd:][:hd]
+						copy(out, tmp[t*n + head*hd:][:hd])
+						if b.q_norm != nil {
+							cpu.rms_norm(out, out, b.q_norm, cfg.eps)
+						}
+						rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
+					}
+				}
+				// K and V are expanded to every query head of their group.
+				linear(&enc, wide, b.attn_k, h, n_tok, nil) or_return
+				for t in 0..<n_tok {
+					for kvh in 0..<n_head_kv {
+						head0 := kvh*group
+						out := k[(head0*n_tok + t)*hd:][:hd]
+						copy(out, wide[t*n_kv + kvh*hd:][:hd])
+						if b.k_norm != nil {
+							cpu.rms_norm(out, out, b.k_norm, cfg.eps)
+						}
+						rope_neox_apply(out, cos_t[t*half:][:half], sin_t[t*half:][:half])
+						for g in 1..<group {
+							copy(k[((head0 + g)*n_tok + t)*hd:][:hd], out)
+						}
+					}
+				}
+				linear(&enc, wide, b.attn_v, h, n_tok, nil) or_return
+				for t in 0..<n_tok {
+					for head in 0..<n_head {
+						copy(v[(head*n_tok + t)*hd:][:hd], wide[t*n_kv + (head/group)*hd:][:hd])
+					}
+				}
+				transpose_keys_heads(k_t, k, n_tok, n_head, hd)
+				attention_full(h, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
+				linear(&enc, tmp, b.attn_out, h, n_tok, nil) or_return
 			}
-			transpose_keys_heads(k_t, k, n_tok, n_head, hd)
-			attention_full(h, q, k, v, k_t, scores, n_tok, n_head, hd, p.pool)
-			linear(&enc, tmp, b.attn_out, h, n_tok, nil) or_return
-		}
-		for i in 0..<len(x) {
-			x[i] += tmp[i]
+			for i in 0..<len(x) {
+				x[i] += tmp[i]
+			}
 		}
 
-		for t in 0..<n_tok {
-			cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, cfg.eps)
-		}
-		ffn := wide[:n_tok*cfg.n_ff]
-		linear(&enc, gate, b.ffn_gate, h, n_tok, nil) or_return
-		linear(&enc, ffn, b.ffn_up, h, n_tok, nil) or_return
-		cpu.swiglu_simd(ffn, gate, ffn)
-		linear(&enc, tmp, b.ffn_down, ffn, n_tok, nil) or_return
-		for i in 0..<len(x) {
-			x[i] += tmp[i]
+		{
+			tracy.zone("encoder.lfm3vl_mlp", u64(layer))
+			for t in 0..<n_tok {
+				cpu.rms_norm(h[t*n:][:n], x[t*n:][:n], b.ln2_w, cfg.eps)
+			}
+			ffn := wide[:n_tok*cfg.n_ff]
+			linear(&enc, gate, b.ffn_gate, h, n_tok, nil) or_return
+			linear(&enc, ffn, b.ffn_up, h, n_tok, nil) or_return
+			cpu.swiglu_simd(ffn, gate, ffn)
+			linear(&enc, tmp, b.ffn_down, ffn, n_tok, nil) or_return
+			for i in 0..<len(x) {
+				x[i] += tmp[i]
+			}
 		}
 	}
 
 	// No post norm: projector LayerNorm, 2x2 merge, MLP.
-	for t in 0..<n_tok {
-		layer_norm(x[t*n:][:n], x[t*n:][:n], w.mm_norm_w, w.mm_norm_b, LFM3VL_PROJ_NORM_EPS)
-	}
 	merged := take(&buffers, n_merged*merged_cols, work) or_return
-	inkling2v_merge(merged, x, gh, gw, merge, n)
+	{
+		tracy.zone("encoder.lfm3vl_merge")
+		for t in 0..<n_tok {
+			layer_norm(x[t*n:][:n], x[t*n:][:n], w.mm_norm_w, w.mm_norm_b, LFM3VL_PROJ_NORM_EPS)
+		}
+		inkling2v_merge(merged, x, gh, gw, merge, n)
+	}
 	mid := take(&buffers, n_merged*hidden, work) or_return
-	linear(&enc, mid, w.mm0, merged, n_merged, w.mm0_b) or_return
-	cpu.gelu_erf_simd_inplace(mid)
-	embeddings := alloc_f32(n_merged*proj, allocator) or_return
-	if lerr := linear(&enc, embeddings, w.mm2, mid, n_merged, w.mm2_b); lerr != .None {
-		delete(embeddings, allocator)
-		return {}, lerr
+	embeddings: []f32
+	{
+		tracy.zone("encoder.lfm3vl_projector")
+		linear(&enc, mid, w.mm0, merged, n_merged, w.mm0_b) or_return
+		cpu.gelu_erf_simd_inplace(mid)
+		embeddings = alloc_f32(n_merged*proj, allocator) or_return
+		if lerr := linear(&enc, embeddings, w.mm2, mid, n_merged, w.mm2_b); lerr != .None {
+			delete(embeddings, allocator)
+			return {}, lerr
+		}
 	}
 	return Encoded_Image{
 		embeddings = embeddings,

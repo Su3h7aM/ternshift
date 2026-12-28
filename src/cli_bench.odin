@@ -6,6 +6,7 @@ import "core:os"
 import "core:time"
 import model "./model"
 import tokenizer "./tokenizer"
+import tracy "./tracy"
 import vk "./vk"
 
 // BENCH_DEFAULT_PROFILE is the profile a benchmark runs under: benchmarks take
@@ -405,7 +406,8 @@ command_bench :: proc(args: []string) {
 	defer delete(chain_out)
 
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
-	bench_pass(
+	bench_pass_impl(
+		false,
 		session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
 		freeze_after_prefill = freeze_residency_requested(&options),
 	)
@@ -414,7 +416,9 @@ command_bench :: proc(args: []string) {
 		if prefetch != nil {
 			prefetch^ = {}
 		}
-		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass(session, prompt, gen_tokens, &chain, chain_out, spec_ptr)
+		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
+			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+		)
 
 		pp_rates[rep] = pp_seconds > 0 ? f64(prompt_tokens)/pp_seconds : 0
 		tg_rates[rep] = gen_tokens > 0 && tg_seconds > 0 ? f64(gen_tokens)/tg_seconds : 0
@@ -637,7 +641,8 @@ bench_format_rate :: proc(rate: Maybe(f64)) -> string {
 // A ready `chain` runs the generation as chained submissions into `chain_out`
 // (len gen_tokens); a nil or unready chain takes one submission per step.
 @(private)
-bench_pass :: proc(
+bench_pass_impl :: proc(
+	$timed: bool,
 	session: ^Session,
 	prompt: []i32,
 	gen_tokens: int,
@@ -648,83 +653,94 @@ bench_pass :: proc(
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Counts) {
 	session_reset(session)
 
-	started := time.tick_now()
-	logits := prefill_tokens(session, prompt, 0)
-	pp_seconds = seconds_since(started)
-	if freeze_after_prefill {
-		freeze_residency(session)
+	token: i32
+	{
+		when timed {
+			tracy.zone("bench.prefill")
+		}
+		started := time.tick_now()
+		logits := prefill_tokens(session, prompt, 0)
+		pp_seconds = seconds_since(started)
+		if freeze_after_prefill {
+			freeze_residency(session)
+		}
+		token = argmax_token(logits)
+		// The first output token now exists, so this is the request's TTFT.
+		ttft_seconds = seconds_since(started)
 	}
-	token := argmax_token(logits)
-	// The first output token now exists, so this is the request's TTFT.
-	ttft_seconds = seconds_since(started)
 
 	decode_start := len(prompt)
 	experts_before := bench_experts(session)
-	tg_started := time.tick_now()
-	if session.dflash.target != nil && gen_tokens > 0 {
-		generated := 0
-		for generated < gen_tokens {
-			written := session_dflash_round(session, token, chain_out[generated:gen_tokens], nil)
-			if written <= 0 {
-				fail("DSpark decode produced no token")
-			}
-			generated += written
-			token = chain_out[generated-1]
+	{
+		when timed {
+			tracy.zone("bench.decode")
 		}
-	} else if spec != nil && spec.qwen != nil && gen_tokens > 0 {
-		if begin_err := model.qwen4_vk_spec_begin(spec.qwen, prompt, token); begin_err != .None {
-			fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
-		}
-		generated := 0
-		for generated < gen_tokens {
-			limit := gen_tokens-generated
-			written, round_err := model.qwen4_vk_spec_round(
-				spec.qwen, &spec.qwen_engine.scratch, &spec.qwen_engine.pool,
-				token, chain_out[generated:][:limit], nil,
-			)
-			if round_err != .None {
-				qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
-				if spec.qwen.last_mtp_err != .None {
-					if spec.qwen.last_mtp_err == .Vulkan && spec.qwen.mtp.vk_error != .None {
-						fail(fmt.tprintf("Qwen4 MTP draft failed: %s (%s)", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err), vk.vk_error_string(spec.qwen.mtp.vk_error)))
-					}
-					fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err)))
+		tg_started := time.tick_now()
+		if session.dflash.target != nil && gen_tokens > 0 {
+			generated := 0
+			for generated < gen_tokens {
+				written := session_dflash_round(session, token, chain_out[generated:gen_tokens], nil)
+				if written <= 0 {
+					fail("DSpark decode produced no token")
 				}
-				fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(round_err)))
+				generated += written
+				token = chain_out[generated-1]
 			}
-			if written <= 0 {
-				fail("Qwen4 speculative decode produced no token")
+		} else if spec != nil && spec.qwen != nil && gen_tokens > 0 {
+			if begin_err := model.qwen4_vk_spec_begin(spec.qwen, prompt, token); begin_err != .None {
+				fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 			}
-			generated += written
-			token = chain_out[generated-1]
-		}
-	} else if spec != nil && spec.lfm != nil && gen_tokens > 0 {
-		if spec.lfm_stats != nil {
-			spec.lfm_stats^ = {}
-		}
-		vk_check(model.lfm3_vk_spec_begin(&spec.lfm_engine.exec, spec.lfm, prompt, token), "start prompt lookup")
-		generated := 0
-		for generated < gen_tokens {
-			limit := gen_tokens-generated
-			written, _, round_err := model.lfm3_vk_spec_round(
-				&spec.lfm_engine.exec, spec.lfm, token, decode_start+generated,
-				chain_out[generated:][:limit], nil, spec.lfm_stats,
-			)
-			vk_check(round_err, "verify prompt lookup")
-			if written <= 0 {
-				fail("prompt-lookup decode produced no token")
+			generated := 0
+			for generated < gen_tokens {
+				limit := gen_tokens-generated
+				written, round_err := model.qwen4_vk_spec_round(
+					spec.qwen, &spec.qwen_engine.scratch, &spec.qwen_engine.pool,
+					token, chain_out[generated:][:limit], nil,
+				)
+				if round_err != .None {
+					qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
+					if spec.qwen.last_mtp_err != .None {
+						if spec.qwen.last_mtp_err == .Vulkan && spec.qwen.mtp.vk_error != .None {
+							fail(fmt.tprintf("Qwen4 MTP draft failed: %s (%s)", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err), vk.vk_error_string(spec.qwen.mtp.vk_error)))
+						}
+						fail(fmt.tprintf("Qwen4 MTP draft failed: %s", model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err)))
+					}
+					fail(fmt.tprintf("Qwen4 speculative decode failed: %s", model.qwen4_vk_spec_error_string(round_err)))
+				}
+				if written <= 0 {
+					fail("Qwen4 speculative decode produced no token")
+				}
+				generated += written
+				token = chain_out[generated-1]
 			}
-			generated += written
-			token = chain_out[generated-1]
+		} else if spec != nil && spec.lfm != nil && gen_tokens > 0 {
+			if spec.lfm_stats != nil {
+				spec.lfm_stats^ = {}
+			}
+			vk_check(model.lfm3_vk_spec_begin(&spec.lfm_engine.exec, spec.lfm, prompt, token), "start prompt lookup")
+			generated := 0
+			for generated < gen_tokens {
+				limit := gen_tokens-generated
+				written, _, round_err := model.lfm3_vk_spec_round(
+					&spec.lfm_engine.exec, spec.lfm, token, decode_start+generated,
+					chain_out[generated:][:limit], nil, spec.lfm_stats,
+				)
+				vk_check(round_err, "verify prompt lookup")
+				if written <= 0 {
+					fail("prompt-lookup decode produced no token")
+				}
+				generated += written
+				token = chain_out[generated-1]
+			}
+		} else if chain != nil && chain.ready && gen_tokens > 0 {
+			greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
+		} else {
+			for position := decode_start; position < decode_start+gen_tokens; position += 1 {
+				token = session_greedy_token(session, token, position)
+			}
 		}
-	} else if chain != nil && chain.ready && gen_tokens > 0 {
-		greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
-	} else {
-		for position := decode_start; position < decode_start+gen_tokens; position += 1 {
-			token = session_greedy_token(session, token, position)
-		}
+		tg_seconds = seconds_since(tg_started)
 	}
-	tg_seconds = seconds_since(tg_started)
 	experts = bench_experts(session)
 	experts.gpu_assignments -= experts_before.gpu_assignments
 	experts.cpu_assignments -= experts_before.cpu_assignments

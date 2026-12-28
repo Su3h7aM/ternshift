@@ -23,6 +23,7 @@ package model
 import "core:math"
 import "core:mem"
 import "vendor:vulkan"
+import tracy "../tracy"
 import vk "../vk"
 
 LFM3_VK_TREE_ATTN_MAX_SPLITS :: 32
@@ -711,6 +712,7 @@ lfm3_vk_tree_record_slice :: proc(
 	first_layer, end_layer: int,
 	readback_logits: bool,
 ) {
+	tracy.zone("lfm3.record", u64(first_layer))
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
 	ff := cfg.feed_forward_length
@@ -887,7 +889,10 @@ lfm3_vk_tree_record_slice :: proc(
 		copy_region := vulkan.BufferCopy {
 			size = vulkan.DeviceSize(m * cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 		}
-		vulkan.CmdCopyBuffer(command.buffer, s.verify_logits.handle, s.verify_logits_readback.handle, 1, &copy_region)
+		{
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+			vulkan.CmdCopyBuffer(command.buffer, s.verify_logits.handle, s.verify_logits_readback.handle, 1, &copy_region)
+		}
 	} else {
 		vk.cmd_barrier_compute(command)
 		lfm3_vk_tree_dispatch_argmax(ex, s, command, m)
@@ -903,6 +908,7 @@ lfm3_vk_tree_commit :: proc(
 	res: ^DFlash2_Verify_Result,
 	inject_drafter: ^DFlash2_Vk_Engine = nil,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.tree_commit")
 	cfg := &ex.cfg
 	emb := cfg.embedding_length
 	path_len := res.accepted_count + 1
@@ -998,6 +1004,7 @@ lfm3_vk_tree_commit :: proc(
 		}
 
 		Copy_Batch :: struct {
+			ctx:     ^vk.Compute_Context,
 			cb:      vulkan.CommandBuffer,
 			src_buf: vulkan.Buffer,
 			dst_buf: vulkan.Buffer,
@@ -1006,7 +1013,10 @@ lfm3_vk_tree_commit :: proc(
 		}
 		flush_batch :: proc(b: ^Copy_Batch) {
 			if b.count > 0 {
-				vulkan.CmdCopyBuffer(b.cb, b.src_buf, b.dst_buf, u32(b.count), &b.regions[0])
+				{
+					vk.gpu_zone(b.ctx, b.cb, "copy.kv")
+					vulkan.CmdCopyBuffer(b.cb, b.src_buf, b.dst_buf, u32(b.count), &b.regions[0])
+				}
 				b.count = 0
 			}
 		}
@@ -1020,6 +1030,7 @@ lfm3_vk_tree_commit :: proc(
 
 		if !ring_alias && waves <= 2 {
 			batch := Copy_Batch {
+				ctx     = &ex.ctx,
 				cb      = command.buffer,
 				src_buf = ex.state_buffer.handle,
 				dst_buf = ex.state_buffer.handle,
@@ -1064,6 +1075,7 @@ lfm3_vk_tree_commit :: proc(
 			flush_batch(&batch)
 		} else if !ring_alias && s.kv_compact_buf.handle != 0 {
 			to_scratch := Copy_Batch {
+				ctx     = &ex.ctx,
 				cb      = command.buffer,
 				src_buf = ex.state_buffer.handle,
 				dst_buf = s.kv_compact_buf.handle,
@@ -1100,6 +1112,7 @@ lfm3_vk_tree_commit :: proc(
 			emit_barrier(command.buffer)
 
 			from_scratch := Copy_Batch {
+				ctx     = &ex.ctx,
 				cb      = command.buffer,
 				src_buf = s.kv_compact_buf.handle,
 				dst_buf = ex.state_buffer.handle,
@@ -1165,7 +1178,10 @@ lfm3_vk_tree_commit :: proc(
 							size      = vulkan.DeviceSize(v_row_bytes),
 						},
 					}
-					vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
+					{
+						vk.gpu_zone(&ex.ctx, command.buffer, "copy.kv")
+						vulkan.CmdCopyBuffer(command.buffer, ex.state_buffer.handle, ex.state_buffer.handle, 2, &regions[0])
+					}
 				}
 			}
 		}
@@ -1182,7 +1198,10 @@ lfm3_vk_tree_commit :: proc(
 				size      = vulkan.DeviceSize(tap_row_bytes),
 			}
 		}
-		vulkan.CmdCopyBuffer(command.buffer, s.tree_taps_buf.handle, s.accepted_taps_buf.handle, u32(path_len), &regions[0])
+		{
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.taps")
+			vulkan.CmdCopyBuffer(command.buffer, s.tree_taps_buf.handle, s.accepted_taps_buf.handle, u32(path_len), &regions[0])
+		}
 
 		// 4. Fuse DFlash2 tap injection into the same command buffer and fence wait.
 		if inject_drafter != nil {
@@ -1225,6 +1244,7 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	res: DFlash2_Verify_Result,
 	err: LFM3_Vk_Error,
 ) {
+	tracy.zone("lfm3.tree_verify")
 	if ex == nil || s == nil || tree == nil || s.exec != ex || !s.ready || !ex.kernels_ready {
 		return {}, .Invalid_Argument
 	}
@@ -1268,61 +1288,70 @@ lfm3_vk_tree_verify_and_commit :: proc(
 	}
 
 	// Execute trunk + head in sliced, double-buffered submissions so GPU work stays short.
-	ex.prefill_timing[0].duration = {}
-	ex.prefill_timing[1].duration = {}
-	slot := ex.active_slot
-	prev_slot := -1
-	prev_first_layer := 0
-	slice_layers := lfm3_vk_tree_slice_layers(s, ex, pos, m)
-	for first_layer := 0; first_layer < cfg.block_count; first_layer += slice_layers {
-		end_layer := min(first_layer + slice_layers, cfg.block_count)
-		cur_sample := &ex.prefill_timing[slot]
-		command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split, first_layer)
-		if cmd_err != .None {
-			if prev_slot >= 0 {
-				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
+	{
+		tracy.zone("dflash2.verify")
+		ex.prefill_timing[0].duration = {}
+		ex.prefill_timing[1].duration = {}
+		slot := ex.active_slot
+		prev_slot := -1
+		prev_first_layer := 0
+		slice_layers := lfm3_vk_tree_slice_layers(s, ex, pos, m)
+		for first_layer := 0; first_layer < cfg.block_count; first_layer += slice_layers {
+			end_layer := min(first_layer + slice_layers, cfg.block_count)
+			cur_sample := &ex.prefill_timing[slot]
+			command, cmd_err := lfm3_vk_cmd_begin(ex, slot, .Split, first_layer)
+			if cmd_err != .None {
+				if prev_slot >= 0 {
+					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
+				}
+				return {}, cmd_err
 			}
-			return {}, cmd_err
-		}
-		vk.cmd_begin_submission_sample(&command, cur_sample)
-		lfm3_vk_tree_record_slice(ex, s, &command, m, pos, first_layer, end_layer, sampling)
-		vk.cmd_end_submission_sample(&command, cur_sample)
-		if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
-			if prev_slot >= 0 {
-				_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
+			vk.cmd_begin_submission_sample(&command, cur_sample)
+			lfm3_vk_tree_record_slice(ex, s, &command, m, pos, first_layer, end_layer, sampling)
+			vk.cmd_end_submission_sample(&command, cur_sample)
+			if submit_err := lfm3_vk_submit_async(ex, slot); submit_err != .None {
+				if prev_slot >= 0 {
+					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify")
+				}
+				return {}, submit_err
 			}
-			return {}, submit_err
+			if prev_slot >= 0 {
+				lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify") or_return
+			}
+			prev_slot = slot
+			prev_first_layer = first_layer
+			slot ~= 1
 		}
 		if prev_slot >= 0 {
 			lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify") or_return
 		}
-		prev_slot = slot
-		prev_first_layer = first_layer
-		slot ~= 1
+		lfm3_vk_tree_observe_slice(s, max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns))
+		ex.active_slot = slot
 	}
-	if prev_slot >= 0 {
-		lfm3_vk_wait(ex, prev_slot, prev_first_layer, &ex.prefill_timing[prev_slot], "LFM3 tree verify") or_return
-	}
-	lfm3_vk_tree_observe_slice(s, max(ex.prefill_timing[0].duration.max_gpu_ns, ex.prefill_timing[1].duration.max_gpu_ns))
-	ex.active_slot = slot
 
 	// Verify draft tree against target predictions.
-	if sampling {
-		vocab := cfg.vocab_size
-		logits := (cast([^]f32)s.verify_logits_readback.mapped)[:m * vocab]
-		res = dflash2_verify_tree_sampled(tree, logits, vocab, history, sampler)
-		if res.bonus_token < 0 {
-			return {}, .Invalid_Argument
+	{
+		tracy.zone("dflash2.sample")
+		if sampling {
+			vocab := cfg.vocab_size
+			logits := (cast([^]f32)s.verify_logits_readback.mapped)[:m * vocab]
+			res = dflash2_verify_tree_sampled(tree, logits, vocab, history, sampler)
+			if res.bonus_token < 0 {
+				return {}, .Invalid_Argument
+			}
+		} else {
+			argmax: [DFLASH2_MAX_TREE_ROWS]i32
+			for step in 0 ..< m {
+				argmax[step] = lfm3_vk_tree_finish_argmax(ex, s, step)
+			}
+			res = dflash2_verify_tree_greedy(tree, argmax[:m])
 		}
-	} else {
-		argmax: [DFLASH2_MAX_TREE_ROWS]i32
-		for step in 0 ..< m {
-			argmax[step] = lfm3_vk_tree_finish_argmax(ex, s, step)
-		}
-		res = dflash2_verify_tree_greedy(tree, argmax[:m])
 	}
 
 	// Commit accepted ShortConv state, KV rows, and target taps (plus optional fused inject).
-	lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
+	{
+		tracy.zone("dflash2.commit")
+		lfm3_vk_tree_commit(ex, s, pos, &res, inject_drafter) or_return
+	}
 	return res, .None
 }

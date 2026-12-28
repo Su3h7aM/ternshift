@@ -399,6 +399,7 @@ lfm3a_encode_mel :: proc(
 	// Downsampler, one piece of at most LFM3A_MAX_FRAMES frames at a time.
 	x := take(&buffers, n_rows*n, work) or_return
 	{
+		tracy.zone("encoder.audio_downsample")
 		piece := min(frames, LFM3A_MAX_FRAMES)
 		t1, t2, t3 := (piece + 1)/2, (piece + 3)/4, (piece + 7)/8
 		in0 := take(&buffers, piece*MEL_BINS, work) or_return
@@ -512,18 +513,22 @@ lfm3a_encode_mel :: proc(
 	}
 
 	LFM3A_PROJECTOR_EPS :: f32(1e-5)
-	for t in 0..<n_rows {
-		row := x[t*n:][:n]
-		cpu.rms_norm(row, row, w.post_ln, cfg.eps)
-		layer_norm(row, row, w.mm0_w, w.mm0_b, LFM3A_PROJECTOR_EPS)
-	}
 	mid := take(&buffers, n_rows*hidden, work) or_return
-	linear(&enc, mid, w.mm1, x, n_rows, w.mm1_b) or_return
-	cpu.gelu_erf_simd_inplace(mid)
-	embeddings := alloc_f32(n_rows*proj, allocator) or_return
-	if lerr := linear(&enc, embeddings, w.mm3, mid, n_rows, w.mm3_b); lerr != .None {
-		delete(embeddings, allocator)
-		return {}, lerr
+	embeddings: []f32
+	{
+		tracy.zone("encoder.audio_projector")
+		for t in 0..<n_rows {
+			row := x[t*n:][:n]
+			cpu.rms_norm(row, row, w.post_ln, cfg.eps)
+			layer_norm(row, row, w.mm0_w, w.mm0_b, LFM3A_PROJECTOR_EPS)
+		}
+		linear(&enc, mid, w.mm1, x, n_rows, w.mm1_b) or_return
+		cpu.gelu_erf_simd_inplace(mid)
+		embeddings = alloc_f32(n_rows*proj, allocator) or_return
+		if lerr := linear(&enc, embeddings, w.mm3, mid, n_rows, w.mm3_b); lerr != .None {
+			delete(embeddings, allocator)
+			return {}, lerr
+		}
 	}
 	return Encoded_Audio{embeddings = embeddings, n_tokens = n_rows, n_embd = proj, allocator = allocator}, .None
 }

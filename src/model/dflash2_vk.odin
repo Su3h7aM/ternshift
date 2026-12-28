@@ -6,6 +6,7 @@ import "vendor:vulkan"
 import "../cpu"
 import "../quant"
 import "../tensor"
+import tracy "../tracy"
 import "../vk"
 
 // DFLASH2_VK_INJECT_CHUNK bounds the number of trunk positions projected per
@@ -482,6 +483,7 @@ dflash2_vk_draft :: proc(
 	max_nodes: int,
 	out_tree: ^DFlash2_Tree,
 ) -> bool {
+	tracy.zone("dflash2.draft")
 	if eng == nil || eng.ctx == nil || eng.weights == nil || out_tree == nil {
 		return false
 	}

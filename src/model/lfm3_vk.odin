@@ -81,6 +81,7 @@ import "core:sys/linux"
 import "vendor:vulkan"
 import quant "../quant"
 import tensor "../tensor"
+import tracy "../tracy"
 import vk "../vk"
 
 // LFM3_VK_GEMM_TILE is the number of tokens one GEMM workgroup covers. It must
@@ -1227,12 +1228,14 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 		for &buffer in ex.command_buffers {
 			if buffer != nil {
 				vk.gpu_trace_discard(&ex.ctx, buffer)
+				vk.submission_sample_release(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
 		for &buffer in ex.pass_buffers {
 			if buffer != nil {
 				vk.gpu_trace_discard(&ex.ctx, buffer)
+				vk.submission_sample_release(&ex.ctx, buffer)
 				vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, 1, &buffer)
 			}
 		}
@@ -5118,13 +5121,19 @@ lfm3_vk_record_layer_taps :: proc(
 			}
 			region_count += 1
 			if region_count == len(regions) {
-				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+				{
+					vk.gpu_zone(command.ctx, command.buffer, "copy.taps")
+					vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+				}
 				region_count = 0
 			}
 		}
 	}
 	if region_count > 0 {
-		vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+		{
+			vk.gpu_zone(command.ctx, command.buffer, "copy.taps")
+			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, tap_buffer, u32(region_count), &regions[0])
+		}
 	}
 	from_transfer := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
@@ -5455,7 +5464,10 @@ lfm3_vk_record_score :: proc(ex: ^LFM3_Vk_Executor, command: ^vk.Command, norm_s
 	copy := vulkan.BufferCopy {
 		size = vulkan.DeviceSize(rows) * vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
-	vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
+	{
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+		vulkan.CmdCopyBuffer(command.buffer, ex.score_logits.handle, ex.score_staging.handle, 1, &copy)
+	}
 	vk.cmd_barrier_host_read(command)
 	return .None
 }
@@ -5478,6 +5490,7 @@ lfm3_vk_record :: proc(
 	end_layer: int = -1,
 	compute_last_hidden: bool = false,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.record", u64(first_layer))
 	cfg := &ex.cfg
 	last_layer := end_layer < 0 ? cfg.block_count : end_layer
 
@@ -5519,7 +5532,10 @@ lfm3_vk_record :: proc(
 				srcOffset = vulkan.DeviceSize(ex.acts.lm_in.offset),
 				size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
 			}
-			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+			{
+				vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden")
+				vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+			}
 			vk.cmd_barrier_host_read(command)
 		}
 		return .None
@@ -5558,13 +5574,19 @@ lfm3_vk_record :: proc(
 		dstOffset = 0,
 		size      = vulkan.DeviceSize(ex.cfg.vocab_size) * vulkan.DeviceSize(size_of(f32)),
 	}
-	vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
+	{
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.logits")
+		vulkan.CmdCopyBuffer(command.buffer, ex.logits_buffer.handle, ex.logits_staging.handle, 1, &copy)
+	}
 	if ex.copy_hidden && ex.hidden_buffer.handle != 0 {
 		hidden := vulkan.BufferCopy {
 			srcOffset = vulkan.DeviceSize(ex.acts.lm_in.offset),
 			size      = vulkan.DeviceSize(ex.cfg.embedding_length) * vulkan.DeviceSize(size_of(f32)),
 		}
-		vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+		{
+			vk.gpu_zone(&ex.ctx, command.buffer, "copy.hidden")
+			vulkan.CmdCopyBuffer(command.buffer, ex.act_buffer.handle, ex.hidden_buffer.handle, 1, &hidden)
+		}
 	}
 	vk.cmd_barrier_host_read(command)
 	return .None
@@ -5731,6 +5753,7 @@ lfm3_vk_run_step :: proc(
 	compute_last_hidden: bool = false,
 	prerecord: bool = true,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.step", u64(pos))
 	slot := ex.active_slot
 	if prefill {
 		ex.prefill_timing[0].duration = {}
@@ -5749,7 +5772,7 @@ lfm3_vk_run_step :: proc(
 		for first_layer := 0; first_layer < ex.cfg.block_count; first_layer += slice_layers {
 			end_layer := lfm3_vk_prefill_slice_end(first_layer, ex.cfg.block_count, slice_layers)
 			cur_sample := &ex.prefill_timing[slot]
-			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Split, first_layer)
+			command, command_err := lfm3_vk_cmd_begin(ex, slot, .Prefill_Dense, first_layer)
 			if command_err != .None {
 				if prev_slot >= 0 {
 					_ = lfm3_vk_wait(ex, prev_slot, prev_first_layer)
@@ -5822,6 +5845,7 @@ lfm3_vk_run_step :: proc(
 	// is worth predicting.
 	if prerecord && !prefill && score_rows == 0 && tokens == 1 && pos + 1 < ex.kv_capacity &&
 	   (len(ex.tap_layers) == 0 || ex.tap_buffer.handle == 0) {
+		tracy.zone("lfm3.prerecord")
 		next_slot := slot ~ 1
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			if record_err := lfm3_vk_record(
@@ -5893,7 +5917,10 @@ lfm3_vk_forward_batch :: proc(
 	// mirror, and the fence above published that copy.
 	bytes := ex.cfg.vocab_size * size_of(f32)
 	if ex.logits_staging.mapped != nil {
-		mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, bytes)
+		{
+			tracy.zone("lfm3.logits_copy")
+			mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, bytes)
+		}
 	}
 	return ex.host_logits[:ex.cfg.vocab_size], .None
 }
@@ -5934,7 +5961,10 @@ lfm3_vk_forward_batch_logits :: proc(
 		lfm3_vk_run_step(ex, count, pos + offset, false, false, count, prefill = true) or_return
 		work := lfm3_vk_prefill_work(&ex.cfg, pos + offset + count, true)
 		vk.submit_budget_observe(&ex.prefill_budgets[1], work, count, ex.prefill_timing[0].duration)
-		mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
+		{
+			tracy.zone("lfm3.logits_copy")
+			mem.copy(raw_data(out[offset*vocab:]), ex.score_staging.mapped, count * vocab * size_of(f32))
+		}
 		offset += count
 	}
 	return .None

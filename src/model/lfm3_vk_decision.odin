@@ -1,8 +1,9 @@
 package model
 
-import vk "../vk"
 import "core:mem"
 import "vendor:vulkan"
+import tracy "../tracy"
+import vk "../vk"
 
 // lfm3_vk_decision_forward is the Vulkan `lfm3_decision_forward`: one packed
 // decision set through a noncausal LFM3, returning `len(readout_positions)`
@@ -32,6 +33,7 @@ lfm3_vk_decision_forward :: proc(
 	if alloc_err != nil {
 		return nil, .Out_Of_Memory
 	}
+	tracy.zone("lfm3.logits_copy")
 	mem.copy(raw_data(output), raw_data(view), len(output) * size_of(f32))
 	return output, .None
 }
@@ -59,6 +61,7 @@ lfm3_vk_decision_run :: proc(
 	logits: []f32,
 	err: LFM3_Vk_Error,
 ) {
+	tracy.zone("lfm3.decision")
 	if ex == nil || !ex.kernels_ready || ex.cfg.causal || ex.scope_buffer.mapped == nil {
 		return nil, .Invalid_Argument
 	}
@@ -272,13 +275,16 @@ lfm3_vk_record_decision_readout :: proc(
 		0,
 		nil,
 	)
-	vulkan.CmdCopyBuffer(
-		command.buffer,
-		ex.act_buffer.handle,
-		ex.act_buffer.handle,
-		u32(readouts),
-		raw_data(regions),
-	)
+	{
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.readout")
+		vulkan.CmdCopyBuffer(
+			command.buffer,
+			ex.act_buffer.handle,
+			ex.act_buffer.handle,
+			u32(readouts),
+			raw_data(regions),
+		)
+	}
 	to_compute := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
 		srcAccessMask = {.TRANSFER_WRITE},

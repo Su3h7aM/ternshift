@@ -7,6 +7,7 @@ import cpu "../cpu"
 import mmproj "../mmproj"
 import quant "../quant"
 import tensor "../tensor"
+import tracy "../tracy"
 import vk "../vk"
 import vulkan "vendor:vulkan"
 
@@ -980,7 +981,10 @@ lfm3a_vk_save_left_row :: proc(
 		dstOffset = vulkan.DeviceSize(dst.offset),
 		size      = vulkan.DeviceSize(dst.bytes),
 	}
-	vulkan.CmdCopyBuffer(command.buffer, a.act_buffer.handle, a.conv_buffer.handle, 1, &copy)
+	{
+		vk.gpu_zone(&ex.ctx, command.buffer, "copy.left")
+		vulkan.CmdCopyBuffer(command.buffer, a.act_buffer.handle, a.conv_buffer.handle, 1, &copy)
+	}
 	post := vulkan.MemoryBarrier{
 		sType = .MEMORY_BARRIER,
 		srcAccessMask = {.TRANSFER_WRITE},
@@ -1298,6 +1302,7 @@ lfm3a_vk_encode_audio_device :: proc(
 	samples: []f32,
 	row_offset := 0,
 ) -> (rows: int, err: LFM3_Vk_Error) {
+	tracy.zone("audio.encode")
 	if projector == nil || ex == nil || !ex.audio.ready {
 		return 0, .Invalid_Argument
 	}

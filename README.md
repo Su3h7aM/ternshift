@@ -118,7 +118,6 @@ These are the options you will use most:
 | `--mtp N` | Speculative decoding for Qwen4, from 1 to 4 tokens |
 | `--draft N` | Speculative decoding for LFM3, from 1 to 4 tokens |
 | `--lora adapter.gguf` | Applies a [LoRA adapter](#lora-adapters) |
-| `--metrics` | Prints a speed and memory report |
 
 `ternshift --help` explains every command and option.
 

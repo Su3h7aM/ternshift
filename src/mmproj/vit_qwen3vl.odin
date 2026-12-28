@@ -471,24 +471,27 @@ encode_qwen3vl :: proc(
 
 	x := take(&buffers, n_tok*n, work) or_return
 	{
-		patches := take(&buffers, n_tok*patch_cols, work) or_return
-		patchify(patches, resized, patch, merge, cfg.image_mean, cfg.image_std)
-		linear(&enc, x, w.patch_w0, patches, n_tok, w.patch_b) or_return
-		if w.has_patch_w1 {
-			second := take(&buffers, n_tok*n, work) or_return
-			linear(&enc, second, w.patch_w1, patches, n_tok, nil) or_return
-			for i in 0..<len(x) {
-				x[i] += second[i]
+		tracy.zone("encoder.qwen3vl_patch")
+		{
+			patches := take(&buffers, n_tok*patch_cols, work) or_return
+			patchify(patches, resized, patch, merge, cfg.image_mean, cfg.image_std)
+			linear(&enc, x, w.patch_w0, patches, n_tok, w.patch_b) or_return
+			if w.has_patch_w1 {
+				second := take(&buffers, n_tok*n, work) or_return
+				linear(&enc, second, w.patch_w1, patches, n_tok, nil) or_return
+				for i in 0..<len(x) {
+					x[i] += second[i]
+				}
 			}
 		}
-	}
-	{
-		grid := w.pos_grid
-		table := take(&buffers, grid*grid*n, work) or_return
-		for row in 0..<grid*grid {
-			cpu.embed_row(w.pos_embd.data, w.pos_embd.dtype, row, n, table[row*n:][:n])
+		{
+			grid := w.pos_grid
+			table := take(&buffers, grid*grid*n, work) or_return
+			for row in 0..<grid*grid {
+				cpu.embed_row(w.pos_embd.data, w.pos_embd.dtype, row, n, table[row*n:][:n])
+			}
+			interpolate_pos_embd(x, table, grid, n, gh, gw, merge)
 		}
-		interpolate_pos_embd(x, table, grid, n, gh, gw, merge)
 	}
 
 	cos_t := take(&buffers, n_tok*half, work) or_return
@@ -547,20 +550,25 @@ encode_qwen3vl :: proc(
 		}
 	}
 
-	for t in 0..<n_tok {
-		layer_norm(x[t*n:][:n], x[t*n:][:n], w.post_ln_w, w.post_ln_b, cfg.eps)
-	}
-	// Tokens are already in merge order, so each run of merge*merge rows is one
-	// merged token of `n*merge*merge` features.
-	mid := take(&buffers, n_merged*hidden, work) or_return
-	linear(&enc, mid, w.mm0, x, n_merged, w.mm0_b) or_return
-	for &value in mid {
-		value = gelu_erf(value)
-	}
-	embeddings := alloc_f32(n_merged*proj, allocator) or_return
-	if lerr := linear(&enc, embeddings, w.mm2, mid, n_merged, w.mm2_b); lerr != .None {
-		delete(embeddings, allocator)
-		return {}, lerr
+	mid: []f32
+	embeddings: []f32
+	{
+		tracy.zone("encoder.qwen3vl_projector")
+		for t in 0..<n_tok {
+			layer_norm(x[t*n:][:n], x[t*n:][:n], w.post_ln_w, w.post_ln_b, cfg.eps)
+		}
+		// Tokens are already in merge order, so each run of merge*merge rows is one
+		// merged token of `n*merge*merge` features.
+		mid = take(&buffers, n_merged*hidden, work) or_return
+		linear(&enc, mid, w.mm0, x, n_merged, w.mm0_b) or_return
+		for &value in mid {
+			value = gelu_erf(value)
+		}
+		embeddings = alloc_f32(n_merged*proj, allocator) or_return
+		if lerr := linear(&enc, embeddings, w.mm2, mid, n_merged, w.mm2_b); lerr != .None {
+			delete(embeddings, allocator)
+			return {}, lerr
+		}
 	}
 	grid_h, grid_w := gh/merge, gw/merge
 	return Encoded_Image{

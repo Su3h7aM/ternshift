@@ -115,7 +115,6 @@ submission_sample_retire :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBu
 
 // submission_sample_release gives back the queries of a command buffer that the
 // caller frees. Do not call it for a cached buffer: its recording uses them.
-@(private)
 submission_sample_release :: proc(ctx: ^Compute_Context, buffer: vulkan.CommandBuffer) {
 	gpu_trace_release(ctx, buffer)
 	log := &submission_owner(ctx).submission_log

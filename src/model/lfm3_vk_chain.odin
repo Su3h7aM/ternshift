@@ -34,6 +34,7 @@ package model
 
 import "core:time"
 import "vendor:vulkan"
+import tracy "../tracy"
 import vk "../vk"
 
 // LFM3_VK_CHAIN_MAX_STEPS is the deepest greedy chain one submission records.
@@ -350,6 +351,7 @@ lfm3_vk_forward_greedy_chain_stops :: proc(
 	generated: int,
 	err: LFM3_Vk_Error,
 ) {
+	tracy.zone("lfm3.chain")
 	generated = 0
 	if ex == nil || chain == nil {
 		return 0, .Invalid_Argument

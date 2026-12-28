@@ -22,6 +22,7 @@ import "../cpu"
 import "../mmproj"
 import "../quant"
 import "../tensor"
+import tracy "../tracy"
 import "../vk"
 import vulkan "vendor:vulkan"
 
@@ -1088,6 +1089,11 @@ lfm3a_vk_destroy :: proc(ex: ^LFM3A_Vk_Engine) {
 			vulkan.DestroyFence(ex.ctx.device, ex.codec_chain_fence, nil)
 		}
 		if ex.codec_chain_buffers[0] != nil {
+			for buffer in ex.codec_chain_buffers {
+				if buffer != nil {
+					vk.submission_sample_release(ex.ctx, buffer)
+				}
+			}
 			vulkan.FreeCommandBuffers(ex.ctx.device, ex.ctx.command_pool, u32(len(ex.codec_chain_buffers)), &ex.codec_chain_buffers[0])
 		}
 		vk.descriptor_arena_destroy(ex.ctx, &ex.arena)
@@ -1291,6 +1297,7 @@ lfm3a_vk_depth_logits :: proc(
 		return err
 	}
 	src := slice.from_ptr((^f32)(ex.d_logits_host.mapped), count)
+	tracy.zone("lfm3a.logits_copy")
 	copy(logits, src)
 	return .None
 }
@@ -1417,6 +1424,7 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	if ex.c_pos < 0 || u64(ex.c_pos) + u64(tokens) > u64(1 << 31) {
 		return .Buffer_Too_Small
 	}
+	tracy.zone("lfm3a.codec")
 	if prelude_err := lfm3a_vk_codec_prelude(ex, codes, frames); prelude_err != .None {
 		return prelude_err
 	}
@@ -1554,7 +1562,10 @@ lfm3a_vk_codec_submit :: proc(ex: ^LFM3A_Vk_Engine, codes: []i32, polar_out: []f
 	for buffer in submitted[:ended] {
 		vk.gpu_trace_retire(ex.ctx, buffer)
 	}
-	mem.copy(raw_data(polar_out), ex.c_polar_host.mapped, tokens*width*size_of(f32))
+	{
+		tracy.zone("lfm3a.readback")
+		mem.copy(raw_data(polar_out), ex.c_polar_host.mapped, tokens*width*size_of(f32))
+	}
 	ex.c_pos += tokens
 	return .None
 }

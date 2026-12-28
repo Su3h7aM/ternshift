@@ -19,6 +19,7 @@ import "vendor:vulkan"
 import cpu "../cpu"
 import mmproj "../mmproj"
 import tensor "../tensor"
+import tracy "../tracy"
 import vk "../vk"
 
 VISION_VK_DEFAULT_PATCH_TOKENS :: 2048
@@ -713,6 +714,11 @@ vision_vk_destroy :: proc(v: ^Vision_Vk) {
 			vulkan.DestroyFence(ctx.device, v.chain_fence, nil)
 		}
 		if v.chain_buffers[0] != nil {
+			for buffer in v.chain_buffers {
+				if buffer != nil {
+					vk.submission_sample_release(ctx, buffer)
+				}
+			}
 			vulkan.FreeCommandBuffers(ctx.device, ctx.command_pool, u32(len(v.chain_buffers)), &v.chain_buffers[0])
 		}
 	}
@@ -1195,6 +1201,7 @@ vision_vk_encode :: proc(
 	projector: ^mmproj.Projector,
 	img: mmproj.Image_RGB,
 ) -> (out: Vision_Vk_Output, err: LFM3_Vk_Error) {
+	tracy.zone("vision.encode")
 	if v == nil || !v.ready || v.ctx == nil || projector == nil {
 		return {}, .Invalid_Argument
 	}
@@ -1256,7 +1263,10 @@ vision_vk_encode :: proc(
 		dstOffset = vulkan.DeviceSize(v.layout.patches.offset),
 		size      = vulkan.DeviceSize(u64(patch_floats) * size_of(f32)),
 	}
-	vulkan.CmdCopyBuffer(command.buffer, v.patches_staging.handle, v.act_buffer.handle, 1, &copy)
+	{
+		vk.gpu_zone(v.ctx, command.buffer, "copy.patch")
+		vulkan.CmdCopyBuffer(command.buffer, v.patches_staging.handle, v.act_buffer.handle, 1, &copy)
+	}
 	transfer_to_compute := vulkan.MemoryBarrier {
 		sType         = .MEMORY_BARRIER,
 		srcAccessMask = {.TRANSFER_WRITE},

@@ -34,6 +34,7 @@ import "core:mem"
 import "core:time"
 import "core:strings"
 import "vendor:vulkan"
+import tracy "../tracy"
 import vk "../vk"
 
 // LFM3_VK_SPEC_MAX_M is the compile-time column bound MAX_M of the
@@ -697,7 +698,10 @@ lfm3_vk_spec_copy :: proc(
 		dstOffset = vulkan.DeviceSize(dst_offset),
 		size      = vulkan.DeviceSize(size),
 	}
-	vulkan.CmdCopyBuffer(command.buffer, src, dst, 1, &region)
+	{
+		vk.gpu_zone(command.ctx, command.buffer, "copy.spec")
+		vulkan.CmdCopyBuffer(command.buffer, src, dst, 1, &region)
+	}
 }
 
 // The dense GEMV, fixed-width GEMV and GEMM layouts all bind the same three
@@ -765,6 +769,7 @@ lfm3_vk_spec_record_verify :: proc(
 	pos: int,
 	first_layer, end_layer: int,
 ) -> LFM3_Vk_Error {
+	tracy.zone("lfm3.record", u64(first_layer))
 	cfg := &ex.cfg
 	ff := cfg.feed_forward_length
 
@@ -1159,6 +1164,7 @@ lfm3_vk_spec_verify :: proc(
 	next_slot := slot ~ 1
 	recorded_next := false
 	if !readback_logits && next_pos + m <= ex.kv_capacity && next_pos + m <= ex.max_seq {
+		tracy.zone("lfm3.prerecord")
 		if command, command_err := lfm3_vk_cmd_begin(ex, next_slot); command_err == .None {
 			verify_err := lfm3_vk_spec_record_verify(
 				ex, spec, &command, m, next_pos, 0, ex.cfg.block_count,

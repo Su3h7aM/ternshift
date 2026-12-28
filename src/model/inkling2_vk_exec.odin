@@ -5,6 +5,7 @@ import "core:math"
 import "core:slice"
 import "vendor:vulkan"
 import "../cpu"
+import tracy "../tracy"
 import "../vk"
 
 @(private)
@@ -84,7 +85,10 @@ ink_vk_cmd_copy :: proc(command: ^vk.Command, dst, src: ^vk.Buffer, count: int, 
 		region := vulkan.BufferCopy{
 			srcOffset = vulkan.DeviceSize(4*from), dstOffset = vulkan.DeviceSize(4*to), size = vulkan.DeviceSize(4*count),
 		}
-		vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
+		{
+			vk.gpu_zone(command.ctx, command.buffer, "copy")
+			vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, 1, &region)
+		}
 	}
 }
 
@@ -504,6 +508,7 @@ ink_vk_batch_layer :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Err
 
 @(private)
 ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score: bool, greedy := false, last_only := false, images: []f32 = nil) -> vk.Vk_Error {
+	tracy.zone("inkling2.step")
 	// Every token-sized buffer, the expert tile table and the indirect
 	// dispatch counts the GPU writes are sized for one prefill chunk.
 	if len(tokens) < 1 || len(tokens) > INKLING2_VK_PREFILL_CHUNK {
@@ -536,6 +541,7 @@ ink_vk_chunk :: #force_inline proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, s
 
 @(private)
 ink_vk_chunk_embedded :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, score, greedy, last_only: bool) -> vk.Vk_Error {
+	tracy.zone("inkling2.record")
 	capture := engine.host.tap != nil || engine.host.draft != nil || engine.dflash_ready
 	for visit := 0; visit < engine.visits; {
 		if engine.tokens == 1 {
@@ -664,6 +670,7 @@ inkling2_vk_forward :: proc(engine: ^Inkling2_Vk_Engine, tokens: []i32, start: i
 		if score {
 			rows := slice.from_ptr((^f32)(engine.readback.mapped), (all == nil ? 1 : end-first)*vocab)
 			if all != nil {
+				tracy.zone("inkling2.logits_copy")
 				copy(all[first*vocab:], rows)
 				logits = all[(end-1)*vocab:][:vocab]
 			} else {
