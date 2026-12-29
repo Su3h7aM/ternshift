@@ -4,7 +4,8 @@
 # compiles the reduce and norm_core libraries these kernels use.
 
 compile_kernel block_mix
-link_spv_variants block_mix "$SBC_DIR/block_mix.sbc" "${NORM_LIBS[@]}"
+link_spv_variants block_mix --feature="MixSpec.Pair=false" "$SBC_DIR/block_mix.sbc" "${NORM_LIBS[@]}"
+link_spv_variants block_mix_pair --feature="MixSpec.Pair=true" "$SBC_DIR/block_mix.sbc" "${NORM_LIBS[@]}"
 
 compile_kernel loop_ctrl
 link_spv_variants loop_ctrl_concat --entry=concat "$SBC_DIR/loop_ctrl.sbc" "${NORM_LIBS[@]}"

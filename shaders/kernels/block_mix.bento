@@ -17,9 +17,14 @@ const MIX_NORM_CURRENT: u32 = 1;
 const MIX_STORE_CURRENT: u32 = 2;
 const MIX_PASSTHROUGH: u32 = 4;
 const MIX_OUTPUT_NORM: u32 = 8;
+const MIX_PAIR_NORM: u32 = 16;
 
 // Stored rows plus the current row.
 const MAX_SCORES: u32 = 128;
+
+feature MixSpec {
+	Pair: b8,
+}
 
 [[layout(.Std430)]]
 struct Params {
@@ -39,6 +44,7 @@ struct Params {
 	out_offset:     u32,
 	out_stride:     u32,
 	out_row_stride: u32,
+	pair_offset:    u32,
 }
 
 struct Bindings {
@@ -48,6 +54,7 @@ struct Bindings {
 	[[storage(2)]]   query:   [array; _]f32x4,
 	[[storage(3)]]   norm:    [array; _]f32x4,
 	[[storage(4)]]   out:     [array; _]f32x4,
+	[[storage(5), requires(MixSpec.Pair)]] pair: [array; _]f32x4,
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -143,7 +150,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let cur_w = current_scale * scores[rows];
 			let store_cur = (flags & MIX_STORE_CURRENT) != 0 && query_row == 0;
 			let stored = blocks_base + rows * n4;
-			let out_norm = (flags & MIX_OUTPUT_NORM) != 0;
+			let out_norm = (flags & (MIX_OUTPUT_NORM | MIX_PAIR_NORM)) != 0;
 			for let i: u32 = lane; i < n4; i += 256 {
 				let cur = cs.current[current_base + i];
 				if store_cur {
@@ -177,7 +184,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 
 		workgroup if (flags & MIX_PASSTHROUGH) != 0 {
-			let out_norm = (flags & MIX_OUTPUT_NORM) != 0;
+			let out_norm = (flags & (MIX_OUTPUT_NORM | MIX_PAIR_NORM)) != 0;
 			for let i: u32 = lane; i < n4; i += 256 {
 				let value = cs.current[current_base + i];
 				cs.out[out_base + i] = value;
@@ -232,6 +239,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	}
 
+	const if MixSpec.Pair {
+		workgroup if (flags & MIX_PAIR_NORM) != 0 {
+			let pair_scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.current_eps);
+			let pair_base = (token * (2 * cs.pc.width) + cs.pc.pair_offset) >> 2;
+			for let i: u32 = lane; i < n4; i += 256 {
+				cs.pair[pair_base + i] = cs.out[out_base + i] * pair_scale;
+			}
+		}
+	}
 	workgroup if (flags & MIX_OUTPUT_NORM) != 0 {
 		let norm_scale = norm_core::rms_scale(reduce::sum_256(squares, lane, &scratch), cs.pc.width, cs.pc.eps);
 		let norm_base = (cs.pc.norm_offset + query_row * cs.pc.norm_stride) >> 2;

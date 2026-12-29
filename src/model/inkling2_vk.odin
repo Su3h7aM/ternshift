@@ -646,7 +646,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 	engine.arena = vk.descriptor_arena_create(&engine.ctx, sets, 13*sets) or_return
 	Spec :: struct {name: string, bindings, words: int}
 	for spec in ([?]Spec{
-		{"block_mix.spv", 5, 16}, {"loop_ctrl_concat.spv", 7, 10}, {"loop_ctrl_apply.spv", 7, 10},
+		{"block_mix.spv", 5, 17}, {"block_mix_pair.spv", 6, 17}, {"loop_ctrl_concat.spv", 7, 10}, {"loop_ctrl_apply.spv", 7, 10},
 		{"conv_causal.spv", 5, 13}, {engine.prep, 9, 18}, {"attn_rel_bias16.spv", 3, 4}, {engine.prefill, 7, 18}, {"attn_gqa_prefill_rel_dim128.spv", 7, 18},
 		{engine.split, 13, 18}, {"attn_gqa_merge_rel.spv", 13, 18},
 		{"moe_bucket.spv", 9, 18}, {"moe_plan_batch.spv", 7, 14},

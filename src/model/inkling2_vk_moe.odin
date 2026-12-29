@@ -9,7 +9,7 @@ ink_vk_copy_rows :: proc(engine: ^Inkling2_Vk_Engine, dst, src: ^vk.Buffer, rows
 	width := u32(engine.weights.cfg.width)
 	zero := engine.zero
 	return ink_vk_dispatch(engine, "block_mix.spv", {zero, src, zero, zero, dst},
-		{width, 0, 4, 0, 0, 0, 0, 0, width, 0, 0, 0, 0, 0, width, 0}, 1, rows)
+		{width, 0, 4, 0, 0, 0, 0, 0, width, 0, 0, 0, 0, 0, width, 0, 0}, 1, rows)
 }
 
 @(private)

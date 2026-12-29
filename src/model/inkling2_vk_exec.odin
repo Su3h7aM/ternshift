@@ -242,14 +242,19 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 
 @(private)
 ink_vk_mix :: proc(engine: ^Inkling2_Vk_Engine, dst, blocks, current: ^vk.Buffer, query, norm: Tensor_View,
-	rows, query_row, flags: int, offset := 0) -> vk.Vk_Error {
+	rows, query_row, flags: int, offset := 0, pair: ^vk.Buffer = nil, pair_offset := 0, barrier := true) -> vk.Vk_Error {
 	cfg := &engine.weights.cfg
 	width := u32(cfg.width)
+	params := []u32{width, u32(rows), u32(flags), transmute(u32)cfg.epsilon, transmute(u32)f32(1e-6),
+		u32(offset)*width, u32(engine.block_rows)*width, 0, width, u32(query_row)*width, 0, 0, 0, 0, width, 0, u32(pair_offset)}
+	if pair != nil {
+		return ink_vk_dispatch(engine, "block_mix_pair.spv",
+			{blocks, current, ink_vk_weight(engine, query), ink_vk_weight(engine, norm), dst, pair},
+			params, 1, engine.tokens, barrier = barrier)
+	}
 	return ink_vk_dispatch(engine, "block_mix.spv",
 		{blocks, current, ink_vk_weight(engine, query), ink_vk_weight(engine, norm), dst},
-		{width, u32(rows), u32(flags), transmute(u32)cfg.epsilon, transmute(u32)f32(1e-6),
-		 u32(offset)*width, u32(engine.block_rows)*width, 0, width, u32(query_row)*width, 0, 0, 0, 0, width, 0},
-		1, engine.tokens)
+		params, 1, engine.tokens, barrier = barrier)
 }
 
 @(private)
@@ -258,18 +263,19 @@ ink_vk_input :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, rows, 
 	query := branch == 3 ? layer.ffn_query : layer.attn_query
 	norm := branch == 3 ? layer.ffn_norm : layer.norm[branch]
 	flags := 1+2*int(store)+4*int(query.rows == 0)+8*int(!repeat)
-	ink_vk_mix(engine, repeat ? engine.mixed : engine.branch, engine.blocks, engine.cur, query, norm,
-		rows, query.rows > 1 ? branch : 0, flags) or_return
 	if !repeat {
-		return .None
+		return ink_vk_mix(engine, engine.branch, engine.blocks, engine.cur, query, norm,
+			rows, query.rows > 1 ? branch : 0, flags)
 	}
+	width := u32(cfg.width)
+	// Fuse loop_ctrl_concat into both independent mixes and overlap them.
+	ink_vk_mix(engine, engine.mixed, engine.blocks, engine.cur, query, norm,
+		rows, query.rows > 1 ? branch : 0, flags|16, pair = engine.pair, pair_offset = 0, barrier = false) or_return
 	first := cfg.core_start/cfg.block_size+1
 	ink_vk_mix(engine, engine.message, engine.bank, engine.tail, layer.msg_query, {},
-		cfg.core_end/cfg.block_size-first, branch, 1, first) or_return
-	width := u32(cfg.width)
+		cfg.core_end/cfg.block_size-first, branch, 1|16, first, pair = engine.pair, pair_offset = cfg.width) or_return
 	params := []u32{width, 1, transmute(u32)cfg.epsilon, transmute(u32)f32(1e-6), width, width, 2*width, width, width, 0}
 	buffers := []^vk.Buffer{engine.mixed, engine.message, engine.pair, engine.gain, engine.forget, ink_vk_weight(engine, norm), engine.branch}
-	ink_vk_dispatch(engine, "loop_ctrl_concat.spv", buffers, params, engine.tokens) or_return
 	ctrl := &layer.ctrl[branch]
 	ink_vk_project(engine, engine.rank, ctrl.down, engine.pair) or_return
 	ink_vk_project(engine, engine.gain, ctrl.gain, engine.rank, barrier = false) or_return
