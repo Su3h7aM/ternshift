@@ -247,6 +247,10 @@ options:
       need a head size that is a multiple of 32. Qwen4 supports only f16.
       Inkling2 supports f16 (default), f32, q8_0 and q4_0 on Vulkan and
       only f32 on CPU. Block types require head sizes divisible by 32.
+  --kv-ram keeps the Qwen4 Vulkan KV cache in system memory and gives its VRAM
+      to the experts, for long contexts. The commands with --cache-type-k take
+      it. The GPU then reads the cache through the PCIe bus, which makes the
+      attention slower. The answers do not change. Off by default.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
@@ -315,12 +319,15 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION}
+OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, KV_RAM_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
 ADAPTIVE_DEPTH_OPTION :: "adaptive-depth"
 RESERVE_MTP_OPTION :: "reserve-mtp"
+
+// KV_RAM_OPTION keeps the Qwen4 K and V caches in system memory.
+KV_RAM_OPTION :: "kv-ram"
 
 // ACCURACY_OPTION is the process-wide accuracy switch. It selects engine
 // behaviour rather than a command argument, so `options_parse` accepts it for

@@ -9,6 +9,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Added
 
 - The `serve` and router log lines start with the local date and time. A request logs when it starts, with the number of tokens that it reuses, then its progress each 10 seconds while it reads the prompt and while it generates, with the speed now and the mean speed.
+- `--kv-ram`, and `kv-ram` in a models preset, keeps the KV cache of Qwen4 on Vulkan in system memory and gives its VRAM to the experts: 11.25 KiB for each token with q8_0 and 20 KiB with F16. The GPU reads the cache through the PCIe bus, which makes the attention slower. The cache of the MTP drafter stays in VRAM.
 
 ### Changed
 

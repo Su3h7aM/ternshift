@@ -37,7 +37,7 @@ Batch_Result :: struct {
 }
 
 command_infer_batch :: proc(args: []string) {
-	options := options_parse(args, []string{"file", "ctx", "threads", "device", "prio", "draft", "draft-model", DRAFT_STEPS_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v"})
+	options := options_parse(args, []string{"file", "ctx", "threads", "device", "prio", "draft", "draft-model", DRAFT_STEPS_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", KV_RAM_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 	request_path := option_string(&options, "file", "")

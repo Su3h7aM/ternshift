@@ -616,6 +616,11 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	shared_bias_batch: []vulkan.DescriptorSet,
 	gdn_sets:       []vulkan.DescriptorSet,
 	qsa_set:        []vulkan.DescriptorSet,
+	// kv_stage_b holds K and V of one layer during a large prefill when the
+	// caches are in system memory. The attention reads it through qsa_stage_set.
+	// Without it, the attention reads the caches in place.
+	kv_stage_b:     vk.Buffer,
+	qsa_stage_set:  []vulkan.DescriptorSet,
 	ple_set:        []vulkan.DescriptorSet,
 	slab_gate:      []vulkan.DescriptorSet,
 	slab_up:        []vulkan.DescriptorSet,
@@ -940,6 +945,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 			&batch.offload_staging,
 			&batch.router_logits_b, &batch.router_ids_b, &batch.router_weights_b,
 			&batch.list_b, &batch.combine_routes_b, &batch.combine_shared_b, &batch.row_ids_b, &batch.grouped_tiles,
+			&batch.kv_stage_b,
 		}
 		for &buffer in buffers {
 			if buffer.handle == 0 || (batch.borrowed && buffer.kind == .Device_Local) {
@@ -1030,6 +1036,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	delete(batch.shared_bias_batch, allocator, loc)
 	delete(batch.gdn_sets, allocator, loc)
 	delete(batch.qsa_set, allocator, loc)
+	delete(batch.qsa_stage_set, allocator, loc)
 	delete(batch.ple_set, allocator, loc)
 	delete(batch.slab_gate, allocator, loc)
 	delete(batch.slab_up, allocator, loc)
@@ -1772,6 +1779,13 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 		batch.offload_scratch_slots = scratch_slots
 	}
 
+	if _, stage_bytes := qwen4_kv_stage_layout(executor, executor.trunk_bind.max_seq); stage_bytes > 0 && !batch.borrowed {
+		vk_error := executor.last_vk_error
+		if err := qwen4_vk_hybrid_create_buffer(executor, &batch.kv_stage_b, stage_bytes, dev); err != .None {
+			executor.last_vk_error = vk_error
+		}
+	}
+
 	batch.argmax_groups = qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, 1024)
 	return .None
 }
@@ -1829,6 +1843,7 @@ qwen4_vk_hybrid_batch_alloc_sets :: proc(
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.sh_gate_up_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.gdn_sets, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_set, layers, allocator, loc)
+	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.qsa_stage_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.ple_set, layers, allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_gate, len(executor.slabs), allocator, loc)
 	sets_ok = sets_ok && qwen4_vk_hybrid_batch_alloc_set_array(&batch.slab_up, len(executor.slabs), allocator, loc)
@@ -2418,6 +2433,12 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return set_err
 			}
 			batch.qsa_set[layer] = set
+			if batch.kv_stage_b.handle != 0 {
+				v_offset, _ := qwen4_kv_stage_layout(executor, capacity)
+				ranges[5] = qwen4_vk_hybrid_batch_range(&batch.kv_stage_b, 0, k_layer)
+				ranges[6] = qwen4_vk_hybrid_batch_range(&batch.kv_stage_b, v_offset, v_layer)
+				batch.qsa_stage_set[layer] = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &executor.pipelines.qsa, ranges[:]) or_return
+			}
 		}
 		if block.has_ple {
 			ranges := [13]vk.Buffer_Range{
@@ -3782,6 +3803,11 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	}
 	split_qsa_stages := split_dense && sparse_needed && pool_total >= QWEN4_QSA_PROACTIVE_SPLIT_POOLS
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
+	attn_set := batch.qsa_set[layer]
+	if split_dense && !use_split_attn && batch.kv_stage_b.handle != 0 && qwen4_kv_stage_pays(seq_len, tokens) {
+		qwen4_kv_record_stage(executor, command, layer, layer_data.attn_slot, seq_len, trunk_submitted, dense_slot) or_return
+		attn_set = batch.qsa_stage_set[layer]
+	}
 	for base := 0; base < tokens; base += slice_rows {
 		rows := min(slice_rows, tokens-base)
 		params.token_base = u32(base)
@@ -3853,7 +3879,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		} else {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_full_op, idx_dim)
 			qwen4_trace_qsa(executor, command, attn_full_op, attn_groups_x, pos, tokens, base, rows, 0)
-			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows))
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, attn_set, &params, attn_groups_x, u32(rows))
 			vk.cmd_barrier_compute_buffers(command, {&batch.attn_out_b})
 		}
 	}

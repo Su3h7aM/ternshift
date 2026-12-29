@@ -286,7 +286,7 @@ serve_options :: proc(args: []string) -> Options {
 			NGRAM_OPTION,
 			"lora",
 			"mmproj",
-			"cache-type-k", "cache-type-v",
+			"cache-type-k", "cache-type-v", KV_RAM_OPTION,
 			"host",
 			"port",
 			"ctx",

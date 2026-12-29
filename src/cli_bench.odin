@@ -27,7 +27,7 @@ BENCH_CORPUS :: string(#load("../testdata/baselines/ppl_corpus.txt"))
 command_perplexity :: proc(args: []string) {
 	options := options_parse(
 		args,
-		[]string{"file", "ctx", "chunks", "threads", "device", "prio", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
+		[]string{"file", "ctx", "chunks", "threads", "device", "prio", "save-logits", "kld", FREEZE_RESIDENCY_OPTION, NGRAM_OPTION, "cache-type-k", "cache-type-v", KV_RAM_OPTION, VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION},
 	)
 	defer options_destroy(&options)
 	path := model_path(&options)
@@ -176,7 +176,7 @@ bench_options :: proc(args: []string) -> Options {
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "prio",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			NGRAM_OPTION,
-			"cache-type-k", "cache-type-v", "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
+			"cache-type-k", "cache-type-v", KV_RAM_OPTION, "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
 			FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",

@@ -39,6 +39,7 @@ Session_Options :: struct {
 	mmproj_path: string,
 	lora_path: string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
+	kv_ram: bool,
 	draft_steps: int,
 	draft_tree: int,
 	// allow_decision opens non-causal LFM3 decision models; generative commands
@@ -59,6 +60,7 @@ session_options :: proc(options: ^Options) -> Session_Options {
 	result.ram_limit_bytes = option_limit_bytes(options, RAM_LIMIT_OPTION)
 	result.mmproj_path = option_string(options, "mmproj", "")
 	result.lora_path = option_string(options, "lora", "")
+	result.kv_ram = option_flag(options, KV_RAM_OPTION)
 	for name in ([]string{"cache-type-k", "cache-type-v"}) {
 		if value, given := options.named[name]; given {
 			dtype, ok := quant.parse_kv_cache_type(value)
@@ -354,6 +356,7 @@ Session :: struct {
 	cpu_threads:       int,
 	cache_type_k:      quant.KV_Cache_Type,
 	cache_type_v:      quant.KV_Cache_Type,
+	kv_ram:            bool,
 	ctx:                 int,
 	draft_steps:         int,
 	// spec/spec_weights hold the Qwen4 speculative-decode state the serve
@@ -456,6 +459,7 @@ open_session :: proc(
 	session.cpu_threads = resources.threads
 	session.cache_type_k = options.cache_type_k
 	session.cache_type_v = options.cache_type_v
+	session.kv_ram = options.kv_ram
 
 	file, open_failure := open_cli_model(path, ngram_path)
 	if open_failure != "" {
@@ -497,6 +501,10 @@ open_session :: proc(
 	}
 	if qwen4_slab_limit > 0 && (arch != .Qwen4 || selected_device == .Cpu) {
 		fmt.eprintfln("ternshift: --slab-limit requires Qwen4 on Vulkan")
+		return nil, false
+	}
+	if options.kv_ram && (arch != .Qwen4 || selected_device == .Cpu) {
+		fmt.eprintfln("ternshift: --%s requires Qwen4 on Vulkan", KV_RAM_OPTION)
 		return nil, false
 	}
 	if qwen4_mtp && arch != .Qwen4 {
@@ -1145,6 +1153,7 @@ open_qwen4_vk_engine :: proc(
 	options.dynamic_vram = true
 	options.cache_type_k = session.cache_type_k
 	options.cache_type_v = session.cache_type_v
+	options.kv_ram = session.kv_ram
 	options.vram_reserve = model.VRAM_RESERVE
 	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
@@ -1179,6 +1188,9 @@ open_qwen4_vk_engine :: proc(
 		delete(engine.profile_path)
 		free(engine)
 		return
+	}
+	if session.kv_ram && engine.exec.trunk_enabled && !model.qwen4_vk_hybrid_kv_in_ram(&engine.exec) {
+		fmt.eprintfln("ternshift: --%s: this GPU has no separate system memory for the KV cache, so it stays in VRAM", KV_RAM_OPTION)
 	}
 	session.engine = engine
 	return ""

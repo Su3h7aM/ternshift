@@ -1,5 +1,6 @@
 package model
 
+import "../cpu"
 import vk "../vk"
 
 // The trunk KV and indexer caches grow in place. Each buffer has the address
@@ -10,7 +11,9 @@ import vk "../vk"
 // push all the experts out at each growth.
 //
 // Each cache has a memory kind. The raw indexer keys are in system memory: the
-// GPU writes each row once and reads it again only to make its pool key.
+// GPU writes each row once and reads it again only to make its pool key. With
+// `kv_ram`, K and V are there too: decode, verify and small batches read them in
+// place, and a large prefill batch copies one layer at a time to VRAM.
 
 @(private)
 QWEN4_KV_PAGED :: bit_set[Qwen4_Vk_State_Buffer]{.K, .V, .Index_Raw, .Index_Pool}
@@ -26,13 +29,82 @@ Qwen4_Kv_Page :: struct {
 }
 
 // qwen4_kv_cache_kinds selects the memory of each KV and indexer cache. All of
-// them are in VRAM when the device cannot use system memory for them.
+// them are in VRAM when the device cannot use system memory for them. `kv_ram`
+// also moves K and V.
 @(private)
-qwen4_kv_cache_kinds :: proc(ctx: ^vk.Compute_Context) -> (kinds: [Qwen4_Vk_State_Buffer]vk.Buffer_Kind) {
+qwen4_kv_cache_kinds :: proc(ctx: ^vk.Compute_Context, kv_ram := false) -> (kinds: [Qwen4_Vk_State_Buffer]vk.Buffer_Kind) {
 	if vk.device_gtt_supported(ctx) {
 		kinds[.Index_Raw] = .Device_GTT
+		if kv_ram {
+			kinds[.K], kinds[.V] = .Device_GTT, .Device_GTT
+		}
 	}
 	return
+}
+
+// qwen4_vk_hybrid_kv_in_ram reports whether K and V are in system memory.
+qwen4_vk_hybrid_kv_in_ram :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	return executor.kv_kinds[.K] == .Device_GTT && executor.kv_kinds[.V] == .Device_GTT
+}
+
+// QWEN4_KV_STAGE_CHUNK_BYTES is the most that one submission copies to the
+// staging buffer: 6 ms on the RX 580, 24 ms on a bus with a quarter of its speed.
+@(private)
+QWEN4_KV_STAGE_CHUNK_BYTES :: u64(64) << 20
+
+// qwen4_kv_stage_layout gives the staging buffer of the prefill workspace, which
+// holds K and then V of one layer at `capacity` positions. It is empty when the
+// caches are in VRAM and in the small workspace of decode.
+@(private)
+qwen4_kv_stage_layout :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, capacity: int) -> (v_offset, bytes: u64) {
+	if !qwen4_vk_hybrid_kv_in_ram(executor) || qwen4_vk_hybrid_batch_rows(executor) <= QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS {
+		return 0, 0
+	}
+	cfg := &executor.weights.cfg
+	alignment := max(executor.alignment, QWEN4_VK_HYBRID_ALIGNMENT_FLOOR)
+	v_offset = qwen4_vk_hybrid_align_up(u64(capacity)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k), alignment)
+	return v_offset, v_offset + u64(capacity)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v)
+}
+
+// qwen4_kv_stage_pays reports whether a prefill batch of `rows` that ends at
+// position `live` copies K and V to VRAM before it reads them.
+//
+// On the RX 580, the copy costs 90 ps for each byte, once. A row that reads in
+// place costs 16 ps (q8_0) or 21 ps (F16) more for each byte that it reads, of at
+// most QWEN4_QSA_TOP_K positions. Thus the copy pays when the rows read 4 to 6
+// times the live bytes: at 155000 positions, from 450 rows.
+@(private)
+qwen4_kv_stage_pays :: proc(live, rows: int) -> bool {
+	return rows*min(live, cpu.QWEN4_QSA_TOP_K) >= 6*live
+}
+
+// qwen4_kv_record_stage copies the live K and V rows of attention layer `slot` to
+// the staging buffer. Each part ends its submission, so the length of none grows
+// with the context.
+@(private)
+qwen4_kv_record_stage :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer, slot, live: int, trunk_submitted: ^bool, dense_slot: ^int,
+) -> Qwen4_Vk_Hybrid_Error {
+	vk.copy_scope("copy.kv_stage")
+	cfg := &executor.weights.cfg
+	bind := &executor.trunk_bind
+	stage := &executor.batch.kv_stage_b
+	v_offset, _ := qwen4_kv_stage_layout(executor, bind.max_seq)
+	parts := [2]struct{src: ^vk.Buffer, src_offset, dst_offset, size: u64}{
+		{&bind.k_cache, u64(slot)*bind.k_stride, 0, u64(live)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k)},
+		{&bind.v_cache, u64(slot)*bind.v_stride, v_offset, u64(live)*qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v)},
+	}
+	for part in parts {
+		for done := u64(0); done < part.size; {
+			size := min(part.size-done, QWEN4_KV_STAGE_CHUNK_BYTES)
+			qwen4_vk_hybrid_cmd_copy_begin(command)
+			qwen4_vk_hybrid_cmd_copy_raw(command, part.src, part.src_offset+done, stage, part.dst_offset+done, size)
+			qwen4_vk_hybrid_cmd_copy_end(command, false)
+			qwen4_vk_hybrid_batch_split_dense(executor, command, true, trunk_submitted, dense_slot, layer) or_return
+			done += size
+		}
+	}
+	return .None
 }
 
 // qwen4_kv_page_sizes gives the paged buffers the size and stride of the whole
@@ -144,7 +216,8 @@ qwen4_kv_unback_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, page: ^Qwen4_K
 }
 
 // qwen4_kv_plan_bytes is the VRAM that the plan keeps for the state at `capacity`
-// positions, with the prefill scratch that grows with it and the drafter's caches.
+// positions, with the prefill scratch and staging buffer that grow with it and the
+// drafter's caches.
 @(private)
 qwen4_kv_plan_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, capacity: int) -> u64 {
 	_, state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v, executor.kv_kinds)
@@ -152,6 +225,8 @@ qwen4_kv_plan_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, capacity: int) 
 	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
 	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
 	extra_words := max(scores+list-initial_scores-initial_list, 0)
+	_, stage_bytes := qwen4_kv_stage_layout(executor, capacity)
+	state_bytes = saturating_add(state_bytes, stage_bytes)
 	return saturating_add(saturating_add(state_bytes, u64(extra_words)*size_of(f32)), executor.mtp_kv_growth_bytes)
 }
 

@@ -170,7 +170,7 @@ command_tokenize :: proc(args: []string) {
 // command_dump_logits writes the float32 logits of the final position to a raw
 // binary file, the format llama-debug produces.
 command_dump_logits :: proc(args: []string) {
-	options := options_parse(args, []string{"tokens", "out", "threads", "device", "prio", NGRAM_OPTION, "cache-type-k", "cache-type-v", VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
+	options := options_parse(args, []string{"tokens", "out", "threads", "device", "prio", NGRAM_OPTION, "cache-type-k", "cache-type-v", KV_RAM_OPTION, VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION})
 	defer options_destroy(&options)
 	path := model_path(&options)
 
@@ -241,7 +241,7 @@ run_options :: proc(args: []string) -> Options {
 			NGRAM_OPTION,
 			"lora",
 			"image", "audio", "mmproj",
-			"cache-type-k", "cache-type-v",
+			"cache-type-k", "cache-type-v", KV_RAM_OPTION,
 			"prompt",
 			"max-tokens",
 			"temp",

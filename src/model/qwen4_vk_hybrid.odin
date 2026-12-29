@@ -325,6 +325,8 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	vram_reserve:        Vram_Reserve,
 	// Zero takes vk.SPARSE_BLOCK_BYTES.
 	vram_block_bytes:    u64,
+	// kv_ram keeps the K and V caches in system memory if the device can use it.
+	kv_ram:              bool,
 	// Formats of the trunk's K and V caches; `.Auto` is F16.
 	cache_type_k:        quant.KV_Cache_Type,
 	cache_type_v:        quant.KV_Cache_Type,
@@ -4321,7 +4323,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	executor.batch_tokens = executor.resident_tokens
 	executor.slab_limit_pinned = options.slab_limit > 0
 	executor.kv_paged = options.dynamic_vram && executor.ctx.caps.sparse_buffers
-	executor.kv_kinds = qwen4_kv_cache_kinds(&executor.ctx)
+	executor.kv_kinds = qwen4_kv_cache_kinds(&executor.ctx, options.kv_ram)
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when
 	// enabled) and the caller's own reservation as dense VRAM, and the
 	// recurrent/KV state at its initial physical capacity as KV/SSM space;
@@ -4346,7 +4348,8 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if executor.trunk_enabled {
 		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(executor.max_seq, options.kv_initial_rows, plan_budget)
 		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment, options.cache_type_k, options.cache_type_v, executor.kv_kinds)
-		state_bytes = initial_bytes
+		_, stage_bytes := qwen4_kv_stage_layout(executor, executor.kv_initial_rows)
+		state_bytes = saturating_add(initial_bytes, stage_bytes)
 		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes_at(executor, qwen4_vk_hybrid_resident_chunk(executor)))
 		snapshot := sizes[.Recurrent].bytes + 2*sizes[.Conv].bytes + sizes[.Ple_Conv].bytes
 		reserved = saturating_add(reserved, snapshot)

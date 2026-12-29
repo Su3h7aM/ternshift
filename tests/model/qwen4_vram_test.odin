@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:slice"
 import "core:testing"
 import "core:time"
+import "../quant"
 import vk "../vk"
 
 // The pool loses most of its memory in the middle of a generation and gets it
@@ -125,6 +126,92 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 			testing.expect(t, executor.ctx.vram_allocated_bytes+grown <= held+qwen4_vram_backed_bytes(&executor)-backed, "the memory of the long sequence is still held")
 			expect_close(t, logits, expected[0], 0)
 			testing.expect(t, executor.counters.gpu_experts > 0)
+		}
+	}
+}
+
+// K and V in system memory must give the results of K and V in VRAM: in prefill
+// from the staging buffer and in place, after two growths, after a rewind, in
+// decode and in a verify round. The small workspace of decode has no staging
+// buffer, and the plan counts it only while the large one exists.
+@(test)
+test_qwen4_kv_ram_matches_vram :: proc(t: ^testing.T) {
+	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+	shape.seq = 8192
+	shape.heads, shape.v_heads, shape.indexer_heads = 8, 16, 16
+	prompt: [4600]i32
+	for &token, at in prompt {
+		token = i32((at*7 + 3) % shape.vocab)
+	}
+	// Tokens and first position of each batch. The third grows the caches past
+	// 4096 positions and the last one rewinds.
+	batches := [?][2]int{{3000, 0}, {100, 3000}, {1500, 3100}, {600, 3998}}
+	verify := [4]i32{5, 11, 17, 23}
+	for dtype in ([2]quant.KV_Cache_Type{.F16, .Q8_0}) {
+		expected: [dynamic]f32
+		defer delete(expected)
+		for kv_ram in ([2]bool{false, true}) {
+			fx: Qwen4_Vk_Hybrid_Fixture
+			if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
+				return
+			}
+			defer qwen4_vk_hybrid_fixture_destroy(&fx)
+			executor: Qwen4_Vk_Hybrid_Executor
+			if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {
+				vram_total_bytes = 6 << 30, dynamic_vram = true, vram_block_bytes = 64 << 10, max_seq = shape.seq,
+				kv_initial_rows = 1024, cache_type_k = dtype, cache_type_v = dtype, kv_ram = kv_ram,
+			}) {
+				return
+			}
+			defer qwen4_vk_hybrid_destroy(&executor)
+			if len(executor.sparse_slabs) == 0 || (kv_ram && !qwen4_vk_hybrid_kv_in_ram(&executor)) {
+				fmt.println("skipping: this device cannot follow free VRAM or keep the KV cache in system memory")
+				return
+			}
+			qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
+			got: [dynamic]f32
+			defer delete(got)
+			for batch in batches {
+				executor.vram_follow.checked = time.tick_now()
+				count, first := batch[0], batch[1]
+				logits, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prompt[:count], first)
+				if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				append(&got, ..logits)
+				large := count > QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS
+				testing.expect_value(t, executor.batch.kv_stage_b.handle != 0, kv_ram && large)
+				if kv_ram && large {
+					staged, cached: [4096]u8
+					testing.expect_value(t, vk.download_bytes(&executor.ctx, &executor.batch.kv_stage_b, staged[:]), vk.Vk_Error.None)
+					testing.expect_value(t, vk.download_bytes(&executor.ctx, &executor.trunk_bind.k_cache, cached[:]), vk.Vk_Error.None)
+					testing.expect(t, staged == cached && staged != {}, "the staging buffer was not used")
+				}
+				_, state_bytes := qwen4_vk_hybrid_state_sizes(&fx.weights, executor.trunk_bind.max_seq, executor.alignment, dtype, dtype, executor.kv_kinds)
+				testing.expect(t, executor.residency.kv_ssm_bytes >= state_bytes+executor.batch.kv_stage_b.size)
+			}
+			testing.expect_value(t, len(executor.trunk_bind.pages), 3)
+			testing.expect_value(t, executor.trunk_bind.k_cache.kind, vk.Buffer_Kind.Device_GTT if kv_ram else vk.Buffer_Kind.Device_Local)
+			for token in verify {
+				logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, token, fx.state.pos)
+				if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
+					return
+				}
+				append(&got, ..logits)
+			}
+			rows: [4*QWEN4_VK_HYBRID_BATCH_SHAPE.vocab]f32
+			_, err := qwen4_vk_hybrid_verify_batch(&executor, &fx.state, verify[:], rows[:], nil, &fx.scratch, &fx.pool)
+			testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+			append(&got, ..rows[:])
+			if !kv_ram {
+				expected, got = got, expected
+				continue
+			}
+			worst: f32
+			for value, at in got {
+				worst = max(worst, abs(value-expected[at]))
+			}
+			testing.expectf(t, worst < 5.0e-5, "%v: K and V in system memory change the logits by %v", dtype, worst)
 		}
 	}
 }

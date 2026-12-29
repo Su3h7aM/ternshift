@@ -117,6 +117,7 @@ These are the options you will use most:
 | `--temp`, `--top-k`, `--top-p`, `--seed` | Sampling |
 | `--mtp N` | Speculative decoding for Qwen4, from 1 to 4 tokens |
 | `--draft N` | Speculative decoding for LFM3, from 1 to 4 tokens |
+| `--kv-ram` | Keeps the KV cache of Qwen4 in system memory, to leave more VRAM for the experts on long contexts |
 | `--lora adapter.gguf` | Applies a [LoRA adapter](#lora-adapters) |
 
 `ternshift --help` explains every command and option.
