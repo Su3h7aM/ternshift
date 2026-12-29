@@ -749,7 +749,7 @@ cmd_submit_reuse :: proc(
 		lead.trace_seq = trace_record_submit(
 			ctx, submission_phase_label(lead.phase), lead.phase, lead.layer,
 			lead.trace_dispatches, lead.trace_indirect_count, lead.trace_workgroups,
-			lead.trace_first_pipeline, lead.trace_last_pipeline, resources.fence,
+			lead.trace_first_pipeline, lead.trace_last_pipeline, 0,
 		)
 	}
 	resources.trace_seq = trace_record_submit(
