@@ -515,6 +515,7 @@ Command_Resources :: struct {
 	in_flight:   bool,
 	reuse_count: u64,
 	trace_seq:            u64,
+	lead_trace_seq:       u64,
 	trace_dispatches:     u32,
 	trace_indirect_count: u32,
 	trace_workgroups:     u64,
@@ -745,12 +746,14 @@ cmd_submit_reuse :: proc(
 		return submission_error(ctx, result)
 	}
 	resources.in_flight = true
+	resources.lead_trace_seq = 0
 	if lead != nil {
 		lead.trace_seq = trace_record_submit(
 			ctx, submission_phase_label(lead.phase), lead.phase, lead.layer,
 			lead.trace_dispatches, lead.trace_indirect_count, lead.trace_workgroups,
 			lead.trace_first_pipeline, lead.trace_last_pipeline, 0,
 		)
+		resources.lead_trace_seq = lead.trace_seq
 	}
 	resources.trace_seq = trace_record_submit(
 		ctx, submission_phase_label(resources.phase), resources.phase, resources.layer,
@@ -758,11 +761,7 @@ cmd_submit_reuse :: proc(
 		resources.trace_first_pipeline, resources.trace_last_pipeline, resources.fence,
 	)
 	if should_sync_submit(ctx, resources.phase) {
-		err := cmd_wait_reuse(ctx, resources)
-		if err == .None && lead != nil {
-			trace_retire_submit(ctx, lead.trace_seq)
-		}
-		return err
+		return cmd_wait_reuse(ctx, resources)
 	}
 	return .None
 }
@@ -1069,6 +1068,10 @@ cmd_wait_reuse :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) -> 
 	err := wait_for_submission(ctx, &resources.fence, label, resources.layer, resources.timing, resources.phase)
 	if err == .None {
 		trace_retire_submit(ctx, resources.trace_seq)
+		if resources.lead_trace_seq != 0 {
+			trace_retire_submit(ctx, resources.lead_trace_seq)
+			resources.lead_trace_seq = 0
+		}
 		submission_sample_retire(ctx, resources.buffer)
 		gpu_trace_retire(ctx, resources.buffer)
 	}
@@ -1087,6 +1090,10 @@ cmd_mark_retired :: proc(ctx: ^Compute_Context, resources: ^Command_Resources) {
 	}
 	resources.in_flight = false
 	trace_retire_submit(ctx, resources.trace_seq)
+	if resources.lead_trace_seq != 0 {
+		trace_retire_submit(ctx, resources.lead_trace_seq)
+		resources.lead_trace_seq = 0
+	}
 	submission_sample_retire(ctx, resources.buffer)
 	gpu_trace_retire(ctx, resources.buffer)
 }
