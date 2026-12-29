@@ -875,6 +875,8 @@ export fn strip_multi_lds(
 	let x_stride = k >> 2;
 	let sub = lane & 7;
 	workgroup for let block: u32 = 0; block < (k >> 8); block += 1 {
+		// All lanes must be done with the tile of the last block.
+		subgroups::wg_barrier();
 		quant_decode::stage_activations(&tile, x, x_base + block * 64, x_stride, lane, columns, FMT, COLS, 64, false);
 		subgroups::wg_barrier();
 		const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K {

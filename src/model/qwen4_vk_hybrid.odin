@@ -3338,7 +3338,8 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 	vk.copy_scope("copy.residual_readback")
 	qwen4_vk_hybrid_cmd_copy_raw(command, &tb.res_hc, 0, &tb.res_readback, 0, u64(hidden)*size_of(f32))
 	qwen4_vk_hybrid_cmd_copy_end(command, true)
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.res_hc})
+	// The mixer writes the residual that the copy reads.
+	qwen4_vk_hybrid_barrier_all(command)
 	if !compute_logits {
 		return .None
 	}

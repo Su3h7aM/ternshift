@@ -6840,7 +6840,8 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 		qwen4_vk_hybrid_cmd_copy_raw(command, &snap.recurrent, snap.recurrent_sz, &snap.conv, 0, snap.conv_sz)
 	}
 	qwen4_vk_hybrid_cmd_copy_end(command, true)
-	vk.cmd_barrier_compute(command)
+	// The mixer writes the residual that the copy reads.
+	qwen4_vk_hybrid_barrier_all(command)
 	head_mixer := qwen4_vk_hybrid_batch_head_mixer(executor, batch)
 	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, head_mixer, tokens) or_return
 	if mode == .Verify || score_rows {
