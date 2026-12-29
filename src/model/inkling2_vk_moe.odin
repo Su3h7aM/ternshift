@@ -146,7 +146,7 @@ ink_vk_chain_from_budget :: proc(budget: vk.Submit_Budget) -> int {
 @(private)
 ink_vk_tile_stride :: proc(layer: ^Inkling2_Layer, cfg: ^Inkling2_Config) -> int {
 	routes := INKLING2_VK_PREFILL_CHUNK*layer.used
-	return (cfg.experts+routes/64)*((max(2*layer.hidden, cfg.width)+127)/128)
+	return (2*cfg.experts+routes/64)*((max(2*layer.hidden, cfg.width)+127)/128)
 }
 
 @(private)
@@ -275,6 +275,10 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 	residency := visit >= 0 ? engine.residency : engine.wave
 	index := u32(max(0, visit))
 	stride := u32(ink_vk_tile_stride(layer, cfg))
+	small_table := u32(0)
+	if grouped && engine.grouped16[layer.gate_up.dtype] != "" && layer.gate_up.cols%256 == 0 {
+		small_table = 2*stride
+	}
 	slabs := u32(max(2, int(buffer.size)/cache.stride))
 	ids, offset := engine.sorted, engine.tokens*layer.used
 	vk.cmd_trace_layer(&engine.command, physical)
@@ -290,7 +294,7 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 			{engine.ids, engine.probs, residency, engine.tiles, engine.row_ids, engine.sorted, engine.meta, engine.indirect, engine.bucket},
 			{index, u32(cfg.experts), u32(layer.used), u32(engine.tokens), 1, slabs, qwen4_vk_plan_reciprocal(slabs),
 			 u32(cache.stride), 0, u32(cache.down_offset), u32((2*layer.hidden+127)/128), u32((cfg.width+127)/128),
-			 stride, stride, 2, qwen4_vk_plan_reciprocal(u32(layer.used))}, 1) or_return
+			 stride, stride, 2, qwen4_vk_plan_reciprocal(u32(layer.used)), small_table}, 1) or_return
 	}
 	if grouped || visit >= 0 {
 		vk.cmd_barrier_compute_to_indirect(&engine.command)
@@ -308,8 +312,16 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 				vk.cmd_describe_dispatch(&engine.command, u32(width), u32(view.cols), 0,
 					u64(active_experts)*u64(expert_slice_bytes(view)))
 			}
+			use_small := stage == 0 && small_table != 0
 			ink_vk_dispatch(engine, engine.grouped[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
-				{u32(width), u32(view.cols), u32(stage)*stride, 0, 0}, 1, indirect_offset = 12*stage) or_return
+				{u32(width), u32(view.cols), u32(stage)*stride, 0, 0}, 1, indirect_offset = 12*stage, barrier = !use_small) or_return
+			if use_small {
+				when tracy.ENABLED {
+					vk.cmd_describe_dispatch(&engine.command, u32(width), u32(view.cols), 0, 0)
+				}
+				ink_vk_dispatch(engine, engine.grouped16[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
+					{u32(width), u32(view.cols), small_table, 0, 0}, 1, indirect_offset = 28) or_return
+			}
 		} else {
 			ink_vk_expert_rows(engine, layer, buffer, rows, stage == 1, visit >= 0) or_return
 		}

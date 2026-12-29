@@ -70,7 +70,7 @@ Inkling2_Vk_Engine :: struct {
 	buffers: [dynamic]^vk.Buffer,
 	uploaded: map[rawptr]^vk.Buffer,
 	pipes: map[string]vk.Compute_Pipeline,
-	gemv, gemv_split, gemm, expert, expert_rows, grouped: [tensor.DType]string,
+	gemv, gemv_split, gemm, expert, expert_rows, grouped, grouped16: [tensor.DType]string,
 	gemv_m: [tensor.DType][4]string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	prep, prefill, split: string,
@@ -285,6 +285,11 @@ ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := f
 			engine.expert[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_down"), 4, 6) or_return
 			engine.expert_rows[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_rows"), 4, 6) or_return
 			engine.grouped[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm_grouped", dtype), 5, 5) or_return
+			if key, err := ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm_grouped16", dtype), 5, 5); err == .None {
+				engine.grouped16[dtype] = key
+			} else if err != .Shader_Not_Found {
+				return err
+			}
 		}
 		return .None
 	}
@@ -448,10 +453,10 @@ ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error 
 	logit_count := DFLASH_BLOCK*cfg.n_vocab_unpadded
 	engine.logits = ink_vk_alias(engine, engine.gate_up, 4*logit_count) or_return
 	for buffer in ([?]Buffer{{&engine.single, max(2*width, cfg.rank, max_query)},
-		{&engine.split_partials, split_words}, {&engine.tiles, 16*tile_stride}}) {
+		{&engine.split_partials, split_words}, {&engine.tiles, 24*tile_stride}}) {
 		buffer.dst^ = ink_vk_buffer(engine, 4*buffer.count) or_return
 	}
-	engine.indirect = ink_vk_buffer(engine, 7*4, .Device_Local, {.STORAGE_BUFFER, .INDIRECT_BUFFER}) or_return
+	engine.indirect = ink_vk_buffer(engine, 10*4, .Device_Local, {.STORAGE_BUFFER, .INDIRECT_BUFFER}) or_return
 	usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER}
 	if engine.ctx.caps.conditional_rendering {
 		usage += {.CONDITIONAL_RENDERING_EXT}
@@ -644,7 +649,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 		{"block_mix.spv", 5, 16}, {"loop_ctrl_concat.spv", 7, 10}, {"loop_ctrl_apply.spv", 7, 10},
 		{"conv_causal.spv", 5, 13}, {engine.prep, 9, 18}, {engine.prefill, 7, 18}, {"attn_gqa_prefill_rel_dim128.spv", 7, 18},
 		{engine.split, 13, 18}, {"attn_gqa_merge_rel.spv", 13, 18},
-		{"moe_bucket.spv", 9, 16}, {"moe_plan_batch.spv", 7, 14},
+		{"moe_bucket.spv", 9, 17}, {"moe_plan_batch.spv", 7, 14},
 		{"moe_route_sigmoid_fused.spv", 13, 16}, {"moe_combine_no_shared.spv", 6, 4},
 		{"moe_route_sigmoid_batch.spv", 13, 16}, {"situ.spv", 5, 7}, {"moe_combine_batch_no_shared.spv", 6, 4},
 		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4}, {"gemm_merge.spv", 3, 5},

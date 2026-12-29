@@ -65,6 +65,8 @@ struct Params {
 	down_table:       u32,
 	readback_stride:  u32,
 	top_k_reciprocal: u32,
+	// Start entry of the 16-token gate tile table (0 disables grouped16 tiles).
+	small_table:      u32,
 }
 
 struct Bindings {
@@ -97,9 +99,9 @@ fn write_tile(tiles: &storage [array; _]u32, entry: u32, weight_base: u32, row_t
 }
 
 fn scan_inclusive_256(
-	value: u32x2, lane: u32,
-	scan_a: &workgroup [array; MAX_EXPERTS]u32x2,
-	scan_b: &workgroup [array; MAX_EXPERTS]u32x2,
+	value: u32x4, lane: u32,
+	scan_a: &workgroup [array; MAX_EXPERTS]u32x4,
+	scan_b: &workgroup [array; MAX_EXPERTS]u32x4,
 ) {
 	scan_a[lane] = value;
 	subgroups::wg_barrier();
@@ -123,8 +125,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let counts: workgroup [array; MAX_EXPERTS]u32;
 	let classes: workgroup [array; MAX_EXPERTS]u32;
 	let cursors: workgroup [array; MAX_EXPERTS]u32;
-	let scan_a: workgroup [array; MAX_EXPERTS]u32x2;
-	let scan_b: workgroup [array; MAX_EXPERTS]u32x2;
+	let scan_a: workgroup [array; MAX_EXPERTS]u32x4;
+	let scan_b: workgroup [array; MAX_EXPERTS]u32x4;
 	let bad_any: workgroup [array; 1]u32;
 
 	let lane = wg.thread.id.x;
@@ -168,26 +170,46 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let count = counts[lane];
 	let my_start: u32 = 0;
 	let my_first_tile: u32 = 0;
+	let my_first_down_tile: u32 = 0;
+	let my_first_small_tile: u32 = 0;
+	let small_enabled = pc.small_table != 0;
 
 	// 2. Parallel workgroup exclusive prefix sum over counts and token tiles,
 	// chunk by chunk, then over CPU misses and invalid-class experts.
 	let row: u32 = 0;
 	let valid_tiles: u32 = 1;
+	let total_small_gate_tiles: u32 = 0;
 	workgroup for let chunk: u32 = 0; chunk < pc.chunks; chunk += 1 {
 		let in_chunk = expert < pc.experts && class == chunk;
 		let c = in_chunk ? count : 0;
-		let t = in_chunk ? (count + TILE_TOKENS - 1) / TILE_TOKENS : 0;
-		scan_inclusive_256(u32x2 { c, t }, lane, &scan_a, &scan_b);
-		let excl = scan_a[lane] - u32x2 { c, t };
+		let t_down = in_chunk ? (count + TILE_TOKENS - 1) / TILE_TOKENS : 0;
+		let t_wide: u32 = 0;
+		let t_small: u32 = 0;
+		thread if in_chunk {
+			let full = count / TILE_TOKENS;
+			let rem = count - full * TILE_TOKENS;
+			if small_enabled && rem > 0 && rem <= 32 {
+				t_wide = full;
+				t_small = (rem + 15) / 16;
+			} else {
+				t_wide = t_down;
+			}
+		}
+		scan_inclusive_256(u32x4 { c, t_wide, t_down, t_small }, lane, &scan_a, &scan_b);
+		let excl = scan_a[lane] - u32x4 { c, t_wide, t_down, t_small };
 		let totals = scan_a[MAX_EXPERTS - 1];
 		thread if in_chunk {
 			my_start = row + excl.x;
 			my_first_tile = excl.y;
+			my_first_down_tile = excl.z;
+			my_first_small_tile = total_small_gate_tiles + excl.w;
 		}
 		row += totals.x;
+		total_small_gate_tiles += totals.w;
 		let gate_tiles = totals.y * pc.gate_row_tiles;
-		let down_tiles = totals.y * pc.down_row_tiles;
-		if gate_tiles > pc.tile_stride || down_tiles > pc.tile_stride {
+		let down_tiles = totals.z * pc.down_row_tiles;
+		let small_tiles = totals.w * pc.gate_row_tiles;
+		if gate_tiles > pc.tile_stride || down_tiles > pc.tile_stride || small_tiles > pc.tile_stride {
 			valid_tiles = 0;
 		}
 		thread if lane == 0 {
@@ -205,7 +227,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let is_cpu = expert < pc.experts && class == CPU;
 	let miss_c = is_cpu ? count : 0;
 	let invalid_flag: u32 = (expert < pc.experts && class == INVALID && count != 0) ? 1 : 0;
-	scan_inclusive_256(u32x2 { miss_c, invalid_flag }, lane, &scan_a, &scan_b);
+	scan_inclusive_256(u32x4 { miss_c, invalid_flag, 0, 0 }, lane, &scan_a, &scan_b);
 	let excl_miss = scan_a[lane].x - miss_c;
 	let miss_totals = scan_a[MAX_EXPERTS - 1];
 	let misses = miss_totals.x;
@@ -220,15 +242,20 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 
 	thread if lane == 0 {
 		let gpu_rows = row;
+		let small_args = 2 * total_small_gate_tiles * pc.gate_row_tiles;
 		if valid == 0 {
 			// No tiles or GPU rows run on an invalid plan: the host replans or falls back.
 			gpu_rows = 0;
+			small_args = 0;
 			for let chunk: u32 = 0; chunk < pc.chunks; chunk += 1 {
 				cs.dispatches[6 * chunk] = 0;
 				cs.dispatches[6 * chunk + 3] = 0;
 			}
 		}
 		cs.dispatches[6 * pc.chunks] = gpu_rows;
+		cs.dispatches[6 * pc.chunks + 1] = small_args;
+		cs.dispatches[6 * pc.chunks + 2] = 1;
+		cs.dispatches[6 * pc.chunks + 3] = 1;
 		cs.readback[base] = misses;
 		cs.readback[base + 1] = valid;
 	}
@@ -266,14 +293,36 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	// 4. Each resident expert with routes writes its gemm_grouped tiles.
 	thread if expert < pc.experts && count != 0 && class < CPU && valid != 0 {
 		let end = my_start + count;
-		let token_tiles = (count + TILE_TOKENS - 1) / TILE_TOKENS;
-		for let tile: u32 = 0; tile < token_tiles; tile += 1 {
+		let down_tiles = (count + TILE_TOKENS - 1) / TILE_TOKENS;
+		let full = count / TILE_TOKENS;
+		let rem = count - full * TILE_TOKENS;
+		let wide_tiles = down_tiles;
+		let small_tiles: u32 = 0;
+		let wide_end = end;
+		if small_enabled && rem > 0 && rem <= 32 {
+			wide_tiles = full;
+			small_tiles = (rem + 15) / 16;
+			wide_end = my_start + full * TILE_TOKENS;
+		}
+		for let tile: u32 = 0; tile < wide_tiles; tile += 1 {
 			let first = my_start + tile * TILE_TOKENS;
 			let token_tile = my_first_tile + tile;
 			for let row_tile: u32 = 0; row_tile < pc.gate_row_tiles; row_tile += 1 {
 				let entry = class * pc.tile_stride + token_tile * pc.gate_row_tiles + row_tile;
+				write_tile(&cs.tiles, entry, offset + pc.gate_offset, row_tile, first, wide_end, 0);
+			}
+		}
+		for let tile: u32 = 0; tile < small_tiles; tile += 1 {
+			let first = wide_end + tile * 16;
+			let token_tile = my_first_small_tile + tile;
+			for let row_tile: u32 = 0; row_tile < pc.gate_row_tiles; row_tile += 1 {
+				let entry = pc.small_table + token_tile * pc.gate_row_tiles + row_tile;
 				write_tile(&cs.tiles, entry, offset + pc.gate_offset, row_tile, first, end, 0);
 			}
+		}
+		for let tile: u32 = 0; tile < down_tiles; tile += 1 {
+			let first = my_start + tile * TILE_TOKENS;
+			let token_tile = my_first_down_tile + tile;
 			for let row_tile: u32 = 0; row_tile < pc.down_row_tiles; row_tile += 1 {
 				let entry = pc.down_table + class * pc.tile_stride + token_tile * pc.down_row_tiles + row_tile;
 				write_tile(&cs.tiles, entry, offset + pc.down_offset, row_tile, first, end, routes);
