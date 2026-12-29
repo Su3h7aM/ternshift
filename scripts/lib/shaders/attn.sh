@@ -1,4 +1,5 @@
 compile_lib attn_core
+compile_lib qsa_core
 compile_lib rope
 compile_kernel attn_gqa
 compile_kernel attn_qsa
@@ -7,7 +8,7 @@ compile_kernel qsa_score
 compile_kernel qk_norm_rope
 compile_kernel attn_rel
 
-attn_libs=("$SBC_DIR/attn_core.sbc" "$SBC_DIR/rope.sbc" "$SBC_DIR/subgroups.sbc" "$QUANT_SBC")
+attn_libs=("$SBC_DIR/attn_core.sbc" "$SBC_DIR/qsa_core.sbc" "$SBC_DIR/rope.sbc" "$SBC_DIR/subgroups.sbc" "$QUANT_SBC")
 
 link_attn() {
   local out="$1" entry="$2" mode="$3"

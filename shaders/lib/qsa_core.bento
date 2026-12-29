@@ -1,0 +1,94 @@
+module qsa_core;
+
+import std;
+import subgroups;
+
+// The push constants and the helpers that the QSA kernels share.
+
+[[layout(.Std430)]]
+export struct Params {
+	operation:     u32,
+	seq_len:       u32,
+	pos_offset:    u32,
+	token_count:   u32,
+	max_seq:       u32,
+	n_head:        u32,
+	n_head_kv:     u32,
+	head_dim:      u32,
+	idx_heads:     u32,
+	idx_dim:       u32,
+	kpool:         u32,
+	top_k:         u32,
+	pool_top_k:    u32,
+	n_rot:         u32,
+	freq_base:     f32,
+	eps:           f32,
+	scale:         f32,
+	// Token slice of this dispatch: rows [token_base, token_base + slice_rows)
+	// of the `token_count` batch rows. `slice_rows == 0` means the rest of the
+	// batch. The host slices the position-dependent ops so no submission
+	// grows with context length.
+	token_base:    u32,
+	slice_rows:    u32,
+	rope_delta:    u32,
+	rope_base:     u32,
+	rope_h:        u32,
+	rope_w:        u32,
+	// IMROPE time limit (3 * sections[0]) and the section total.
+	rope_t:        u32,
+	rope_sections: u32,
+	// The scores hold rows from `score_row` on. The tiled selection sorts behind
+	// the first `score_rows` rows; zero means the whole batch.
+	score_row:     u32,
+	score_rows:    u32,
+}
+
+export const QSA_OP_MASK: u32 = 0x1fffffff;
+export const QSA_KV_F16_BIT: u32 = 0x80000000;
+export const QSA_INTERLEAVED_BIT: u32 = 0x40000000;
+export const QSA_INDEX_F16_BIT: u32 = 0x20000000;
+export const LN2: f32 = 0.6931471805599453;
+
+export fn sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp2(-x * 1.4426950408889634));
+}
+
+export fn finite_relu(value: f32) -> f32 {
+	return (value > 0.0 && value < std::uint_bits_to_float(0x7f800000)) ? value : 0.0;
+}
+
+export fn safe_score(s: f32) -> f32 {
+	let pos_inf = std::uint_bits_to_float(0x7f800000);
+	return s < pos_inf ? s : -pos_inf;
+}
+
+export fn safe_exp2(diff: f32) -> f32 {
+	return diff == diff ? std::exp2(std::min(diff, 0.0)) : 0.0;
+}
+
+export fn dot4(q: f32x4, k: f32x4) -> f32 {
+	return std::fma(q.x, k.x, std::fma(q.y, k.y, std::fma(q.z, k.z, q.w * k.w)));
+}
+
+export fn reduce4(v: f32x4, lane: u32, red: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(v, .Reduce);
+	} else {
+		let out = subgroups::reduce_vec4_subrow(v, lane, 64, red);
+		subgroups::wg_barrier();
+		return out;
+	}
+}
+
+// pool_score_key maps the bits of a score to an integer of the same order. Zero is a
+// pool that no row can select: hidden (-inf) or NaN.
+export fn pool_score_key(bits: u32) -> u32 {
+	let mag = bits & 0x7fffffff;
+	if mag > 0x7f800000 || bits == 0xff800000 {
+		return 0;
+	}
+	if mag == 0 {
+		return 0x80000000;
+	}
+	return (bits & 0x80000000) != 0 ? ~bits : (bits | 0x80000000);
+}
