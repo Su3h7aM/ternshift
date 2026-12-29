@@ -585,6 +585,7 @@ open_session :: proc(
 			if on_gpu && vk_engine.dflash_ready {
 				session.dflash.weights = draft_weights
 				session.dflash.target = state
+				session.dflash.spec_gate = {enabled = true}
 				state.draft = &session.dflash
 			} else {
 				if on_gpu {

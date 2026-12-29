@@ -11,6 +11,7 @@ DFlash_State :: struct {
 	keys, values, features, contexts, block, queries: []f32,
 	row, norm, attended, scores, gate, up, joint, chunks, logits, bias: []f32,
 	stride, drafted, accepted: int,
+	spec_gate: Qwen4_Vk_Spec_Gate,
 }
 
 dflash_state_destroy :: proc(state: ^DFlash_State) {
@@ -66,6 +67,7 @@ dflash_state_init :: proc(state: ^DFlash_State, weights: ^DFlash_Weights, target
 	}
 	state.weights = weights
 	state.target = target
+	state.spec_gate = {enabled = true}
 	target.draft = state
 	return true
 }

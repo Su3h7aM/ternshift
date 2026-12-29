@@ -334,6 +334,8 @@ inkling2_vk_prefill_decode_rollback :: proc(t: ^testing.T) {
 		return
 	}
 	defer dflash_state_destroy(&draft)
+	// The full block: the gate would verify fewer drafts.
+	draft.spec_gate.enabled = false
 	_, err = inkling2_vk_forward(&engine, tokens[:1], 0, false)
 	testing.expect(t, err == .None)
 	output: [DFLASH_BLOCK]i32

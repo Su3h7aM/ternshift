@@ -1,7 +1,7 @@
 package model
 
 import "core:slice"
-@(require) import "core:time"
+import "core:time"
 import "../tracy"
 import "../vk"
 
@@ -16,8 +16,19 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 	if state == nil || start < 1 || count < 1 || anchor < 0 || int(anchor) >= state.weights.vocab {
 		return 0, .Invalid_Buffer_Size
 	}
-	when tracy.ENABLED {
-		round_start := time.tick_now()
+	round_start := time.tick_now()
+	gated := state.spec_gate.enabled && count > 1
+	paused := gated && qwen4_vk_spec_gate_paused(&state.spec_gate)
+	if gated {
+		drafts := 0
+		if !paused {
+			drafts = qwen4_vk_spec_gate_draft_len(&state.spec_gate, .Mtp, min(count-1, QWEN4_VK_SPEC_MAX_DRAFT))
+			if drafts == 0 {
+				qwen4_vk_spec_gate_decline(&state.spec_gate)
+				paused = qwen4_vk_spec_gate_paused(&state.spec_gate)
+			}
+		}
+		count = 1+drafts
 	}
 	tokens: [DFLASH_BLOCK]i32
 	tokens[0] = anchor
@@ -42,6 +53,7 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 		ink_vk_chunk(engine, tokens[:count], true, true) or_return
 	}
 	state.drafted += count-1
+	accepted_this := 0
 	for index in 0..<count {
 		next := ink_vk_winner(engine, index)
 		if next < 0 {
@@ -52,16 +64,28 @@ inkling2_vk_dflash_round :: proc(engine: ^Inkling2_Vk_Engine, anchor: i32, outpu
 		written += 1
 		match := written < count && next == tokens[written]
 		state.accepted += int(match)
+		accepted_this += int(match)
 		if !match || slice.contains(stops, next) {
 			break
 		}
 	}
 	when tracy.ENABLED {
 		verified_at := time.tick_now()
-		inkling2_vk_rollback(engine, start+written) or_return
-		dspark_trace(count, state.accepted-accepted, written, round_start, drafted_at, verified_at)
-		return written, .None
-	} else {
-		return written, inkling2_vk_rollback(engine, start+written)
 	}
+	inkling2_vk_rollback(engine, start+written) or_return
+	if gated {
+		round_ns := f64(time.tick_since(round_start))
+		if count == 1 {
+			qwen4_vk_spec_gate_record_m1(&state.spec_gate, round_ns)
+			if paused {
+				qwen4_vk_spec_gate_consume_pause(&state.spec_gate)
+			}
+		} else {
+			qwen4_vk_spec_gate_record_round(&state.spec_gate, .Mtp, count-1, accepted_this, round_ns)
+		}
+	}
+	when tracy.ENABLED {
+		dspark_trace(count, state.accepted-accepted, written, round_start, drafted_at, verified_at)
+	}
+	return written, .None
 }
