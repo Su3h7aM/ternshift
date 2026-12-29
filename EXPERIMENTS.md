@@ -58,6 +58,13 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: a block needs 144 to 252 registers, thus one wave runs on each SIMD. The first form, one word of all columns at a time (M=3 553 us), also read each cache line up to four times.
 - Retry if: the device has more registers or a larger L1 cache, or the cause of the NaN with `WORDS=2/4` is found.
 
+## LFM3 decode
+
+### Drop trailing barriers from `norm_residual` (`norm.bento`)
+- 2026-12, RX 580, LFM3-1.7B QAD-Q4_0 decode trace (`tg64`): `norm_residual.spv` went 27.85 -> 28.24 ms (0.0091 -> 0.0092 ms/call, +1.4%, noise).
+- Why: at 9.1 us per single-workgroup dispatch, `norm_residual` is dominated by inter-dispatch latency/barriers rather than its internal LDS barriers.
+- Retry if: `norm_residual` is fused into the preceding GEMV or following projection.
+
 ## Inkling2 decode
 
 ### Prefetch raw words across all 4 rows for IQ2_S and IQ3_XXS in `matvec_core::strip`
