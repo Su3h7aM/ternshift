@@ -10,22 +10,8 @@ feature GdnSpec {
 	Phase: GdnPhase,
 }
 
-[[layout(.Std430)]]
-struct Params {
-	n_qk_heads:       u32,
-	n_v_heads:        u32,
-	head_dim:         u32,
-	kernel_size:      u32,
-	n_tokens:         u32,
-	snapshot_enabled: u32,
-	state_offset:     u32,
-	eps:              f32,
-	operation:        u32,
-	window_start:     u32,
-}
-
 struct Bindings {
-	[[immediate(0)]] pc:              Params,
+	[[immediate(0)]] pc:              gdn_core::Params,
 	[[storage(0)]]   conv_input:      [array; _]f32,
 	[[storage(1)]]   conv_state:      [array; _]f32,
 	[[storage(2)]]   conv_weight:     [array; _]f32,

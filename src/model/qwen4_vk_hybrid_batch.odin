@@ -528,6 +528,9 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// `gdn_prefill` shares the trunk pipeline's 10-binding layout,
 	// so the per-layer `gdn_sets` bind to either.
 	gdn_prefill_pipe: vk.Compute_Pipeline,
+	// Walks the state over a prefill batch in place of `gdn_prefill` operation 1, with
+	// the same sets. Zero on a device without subgroups of 64.
+	gdn_walk_pipe: vk.Compute_Pipeline,
 	combine_pipe: vk.Compute_Pipeline,
 	gemm_merge_pipe: vk.Compute_Pipeline,
 	// Column-split GEMMs whose partial outputs `merge_gemms` still has to add.
@@ -1008,6 +1011,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		}
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_walk_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemm_merge_pipe)
 	}
@@ -1128,6 +1132,7 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	}
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.argmax_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gdn_prefill_pipe)
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gdn_walk_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.combine_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gemm_merge_pipe)
 }
@@ -1298,6 +1303,9 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 	); err != .None {
 		return err
 	}
+	last_result, last_vk_error := executor.ctx.last_result, executor.last_vk_error
+	_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gdn_walk_pipe, "gdn_walk.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params)))
+	executor.ctx.last_result, executor.last_vk_error = last_result, last_vk_error
 	qwen4_vk_hybrid_batch_load_gemv_m_pipelines(executor, batch)
 	return .None
 }
@@ -3683,18 +3691,21 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 	} else {
 		// Whole prompt, three ops with a barrier between them: conv + SiLU +
 		// Q/K L2 norm, the state walk, then RMSNorm + sigmoid(Z).
-		pipeline := &batch.gdn_prefill_pipe
+		pipelines := [3]^vk.Compute_Pipeline{&batch.gdn_prefill_pipe, &batch.gdn_prefill_pipe, &batch.gdn_prefill_pipe}
 		n_qk := u32(cfg.head_count)
 		n_v := u32(cfg.ssm_time_step_rank)
 		groups := [3][2]u32{{n_qk+n_v, 1}, {4, n_v}, {n_v, (u32(tokens)+1)/2}}
-		vk.cmd_bind_pipeline(command, pipeline)
-		qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
+		if batch.gdn_walk_pipe.pipeline != 0 {
+			pipelines[1] = &batch.gdn_walk_pipe
+			groups[1].x = 2
+		}
 		for op in 0 ..< 3 {
 			if op > 0 && split_dense {
 				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
-				vk.cmd_bind_pipeline(command, pipeline)
-				qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 			}
+			pipeline := pipelines[op]
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.gdn_sets[layer])
 			params := Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params{
 				base = {
 					n_qk_heads       = n_qk,

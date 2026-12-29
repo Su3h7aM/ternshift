@@ -1,0 +1,188 @@
+import std;
+import subgroups;
+import gdn_core;
+
+// The walk of the recurrent state over the tokens of a prefill batch, for a head
+// size of 128. It does the steps of `gdn` operation 1, one token after the other:
+//
+//   S = S * decay;  delta = (v - k.S) * beta;  S += k * delta;  out = q.S
+//
+// Each lane owns 8 state rows of 4 columns, and the 16 lanes that share the columns
+// are in one subgroup. Thus the sums need no barrier; only the load of the next
+// BLOCK tokens does. The decays go to `scale`, not to the state, until they are
+// small: this saves one multiplication of the state for each token.
+//
+// It needs subgroups of 64. Other devices use `gdn` operation 1. A larger BLOCK or
+// more rows for each lane needs more registers, and then fewer waves run.
+
+struct Bindings {
+	[[immediate(0)]] pc:              gdn_core::Params,
+	[[storage(0)]]   conv_input:      [array; _]f32,
+	[[storage(3)]]   beta_alpha:      [array; _]f32,
+	[[storage(4)]]   ssm_a:           [array; _]f32,
+	[[storage(5)]]   dt_bias:         [array; _]f32,
+	[[storage(6)]]   recurrent_state: [array; _]f32,
+	[[storage(8)]]   output_data:     [array; _]f32,
+}
+
+const DIM: u32 = 128;
+const THREADS: u32 = 256;
+const ROWS: u32 = 8;
+const COLS: u32 = 4;
+const LANES: u32 = DIM / ROWS;
+const LANE_STEPS: u32 = 4;
+// The host dispatches DIM / TILE_COLS workgroups for each value head.
+const TILE_COLS: u32 = THREADS / LANES * COLS;
+const BLOCK: u32 = 8;
+const KQ_ITEMS: u32 = 2 * BLOCK * DIM / THREADS;
+const V_ITEMS: u32 = BLOCK * TILE_COLS / THREADS;
+const MIN_SCALE: f32 = 1.0e-6;
+
+fn load4(sh: &workgroup [array; const N]f32, base: u32) -> f32x4 {
+	return f32x4 { sh[base], sh[base + 1], sh[base + 2], sh[base + 3] };
+}
+
+fn dot_add(a: f32x4, b: f32x4, sum: f32) -> f32 {
+	return std::fma(a.w, b.w, std::fma(a.z, b.z, std::fma(a.y, b.y, std::fma(a.x, b.x, sum))));
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	// The keys of the block, then its queries.
+	let kq: workgroup [array; 2 * BLOCK * DIM]f32;
+	let v_sh: workgroup [array; BLOCK * TILE_COLS]f32;
+	// The beta of each token of the block, then its decay.
+	let gate: workgroup [array; 2 * BLOCK]f32;
+
+	let tid = wg.thread.id.x;
+	let col_tile = wg.id.x;
+	let vh = wg.id.y;
+	let tokens = cs.pc.n_tokens;
+	workgroup if cs.pc.head_dim != DIM || cs.pc.n_qk_heads == 0 || tokens == 0 ||
+		col_tile >= DIM / TILE_COLS || vh >= cs.pc.n_v_heads {
+		return;
+	}
+	let qk_width = cs.pc.n_qk_heads * DIM;
+	let v_width = cs.pc.n_v_heads * DIM;
+	let channels = 2 * qk_width + 2 * v_width;
+	let q_base = (vh % cs.pc.n_qk_heads) * DIM;
+	let v_base = 2 * qk_width + vh * DIM + col_tile * TILE_COLS;
+	let a_log = cs.ssm_a[vh];
+	let bias = cs.dt_bias[vh];
+	let out_scale = std::inverse_sqrt(DIM as f32);
+
+	let lane = tid % LANES;
+	let row_base = lane * ROWS;
+	let col_base = (tid / LANES) * COLS;
+	let head_base = cs.pc.state_offset + vh * DIM * DIM + col_tile * TILE_COLS + col_base;
+	let s: [array; COLS * ROWS / 4]f32x4;
+	const for let c: u32 = 0; c < COLS; c += 1 {
+		const for let r: u32 = 0; r < ROWS / 4; r += 1 {
+			let i = head_base + c + (row_base + r * 4) * DIM;
+			s[c * (ROWS / 4) + r] = f32x4 { cs.recurrent_state[i], cs.recurrent_state[i + DIM], cs.recurrent_state[i + 2 * DIM], cs.recurrent_state[i + 3 * DIM] };
+		}
+	}
+
+	let kq_next: [array; KQ_ITEMS]f32;
+	let v_next: [array; V_ITEMS]f32;
+	let beta_next: f32 = 0.0;
+	let decay_next: f32 = 1.0;
+	let scale: f32 = 1.0;
+	let blocks = (tokens + BLOCK - 1) / BLOCK;
+	// Each pass issues the loads of one block before it works on the block that the
+	// pass before it loaded. The first pass only loads.
+	workgroup for let pass: u32 = 0; pass <= blocks; pass += 1 {
+		workgroup if pass > 0 {
+			subgroups::wg_barrier();
+			const for let i: u32 = 0; i < KQ_ITEMS; i += 1 {
+				kq[tid + i * THREADS] = kq_next[i];
+			}
+			const for let i: u32 = 0; i < V_ITEMS; i += 1 {
+				v_sh[tid + i * THREADS] = v_next[i];
+			}
+			thread if tid < BLOCK {
+				gate[tid] = beta_next;
+				gate[BLOCK + tid] = decay_next;
+			}
+		}
+		if pass < blocks {
+			const for let i: u32 = 0; i < KQ_ITEMS; i += 1 {
+				let index = tid + i * THREADS;
+				let token = pass * BLOCK + (index / DIM) % BLOCK;
+				kq_next[i] = 0.0;
+				if token < tokens {
+					kq_next[i] = cs.conv_input[token * channels + (index / DIM >= BLOCK ? 0 : qk_width) + q_base + index % DIM];
+				}
+			}
+			const for let i: u32 = 0; i < V_ITEMS; i += 1 {
+				let index = tid + i * THREADS;
+				let token = pass * BLOCK + index / TILE_COLS;
+				v_next[i] = 0.0;
+				if token < tokens {
+					v_next[i] = cs.conv_input[token * channels + v_base + index % TILE_COLS];
+				}
+			}
+			thread if tid < BLOCK && pass * BLOCK + tid < tokens {
+				let g = (pass * BLOCK + tid) * 2 * cs.pc.n_v_heads + vh;
+				beta_next = gdn_core::safe_sigmoid(cs.beta_alpha[g]);
+				decay_next = gdn_core::gdn_decay(a_log, cs.beta_alpha[g + cs.pc.n_v_heads] + bias);
+			}
+		}
+		workgroup if pass > 0 {
+			subgroups::wg_barrier();
+			let first = (pass - 1) * BLOCK;
+			let live = std::min(BLOCK, tokens - first);
+			for let t: u32 = 0; t < live; t += 1 {
+				let beta = gate[t];
+				// The true state is `s * scale`.
+				scale *= gate[BLOCK + t];
+				if scale < MIN_SCALE {
+					const for let i: u32 = 0; i < COLS * ROWS / 4; i += 1 {
+						s[i] = s[i] * scale;
+					}
+					scale = 1.0;
+				}
+				let k: [array; ROWS / 4]f32x4;
+				let pred = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				const for let r: u32 = 0; r < ROWS / 4; r += 1 {
+					k[r] = load4(&kq, t * DIM + row_base + r * 4);
+					const for let c: u32 = 0; c < COLS; c += 1 {
+						pred[c] = dot_add(s[c * (ROWS / 4) + r], k[r], pred[c]);
+					}
+				}
+				pred = subgroups::shuffle_sum_vec4(pred, LANES, LANE_STEPS);
+				let inv = 1.0 / scale;
+				let delta: [array; COLS]f32;
+				const for let c: u32 = 0; c < COLS; c += 1 {
+					delta[c] = gdn_core::finite_or_zero((v_sh[t * TILE_COLS + col_base + c] - pred[c] * scale) * beta) * inv;
+				}
+				let out = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				const for let r: u32 = 0; r < ROWS / 4; r += 1 {
+					let q = load4(&kq, (BLOCK + t) * DIM + row_base + r * 4);
+					const for let c: u32 = 0; c < COLS; c += 1 {
+						let d = delta[c];
+						s[c * (ROWS / 4) + r] = std::fma(k[r], f32x4 { d, d, d, d }, s[c * (ROWS / 4) + r]);
+						out[c] = dot_add(s[c * (ROWS / 4) + r], q, out[c]);
+					}
+				}
+				out = subgroups::shuffle_sum_vec4(out, LANES, LANE_STEPS);
+				thread if lane == 0 {
+					const for let c: u32 = 0; c < COLS; c += 1 {
+						cs.output_data[(first + t) * v_width + vh * DIM + col_tile * TILE_COLS + col_base + c] = out[c] * (scale * out_scale);
+					}
+				}
+			}
+		}
+	}
+
+	const for let c: u32 = 0; c < COLS; c += 1 {
+		const for let r: u32 = 0; r < ROWS / 4; r += 1 {
+			let i = head_base + c + (row_base + r * 4) * DIM;
+			let clean = gdn_core::finite_or_zero4(s[c * (ROWS / 4) + r] * scale);
+			cs.recurrent_state[i] = clean.x;
+			cs.recurrent_state[i + DIM] = clean.y;
+			cs.recurrent_state[i + 2 * DIM] = clean.z;
+			cs.recurrent_state[i + 3 * DIM] = clean.w;
+		}
+	}
+}

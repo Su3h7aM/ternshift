@@ -54,6 +54,13 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: primary buffers raised the GPU wait in a trace from 3.8 to 8.9 ms for each token. Secondary buffers: not traced, and they had no Tracy GPU zones.
 - Retry if: the position leaves the push constants and recorded visits are used again for the next token.
 
+## Prefill, recurrent layers
+
+### Walk the GDN state in blocks of tokens (compact WY form, `gdn_walk.bento`)
+- 2026-12, benchmark, 2048 tokens, one token at a time in `gdn_prefill` 4.45 ms: blocks of 4 tokens 8.2 ms, of 8 tokens 8.9 to 18.9 ms, of 16 tokens 19 to 67 ms. The error against F64 stays near 3e-7.
+- Why: the sums and deltas of a block need 207 to 364 registers for each lane, thus one wave runs on each SIMD, or the kernel spills. With the decays kept out of the state, the walk of one token does the same number of multiplications.
+- Retry if: the compiler keeps the block below 128 registers, or the device has more registers.
+
 ## Prefill, `gemm`
 
 ### Other tiles for the routed experts (`gemm.bento`, `Grouped` and `main_grouped16`)

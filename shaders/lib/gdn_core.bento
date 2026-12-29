@@ -3,6 +3,21 @@ module gdn_core;
 import std;
 import norm_core;
 
+// The push constants of `gdn` and `gdn_walk`.
+[[layout(.Std430)]]
+export struct Params {
+	n_qk_heads:       u32,
+	n_v_heads:        u32,
+	head_dim:         u32,
+	kernel_size:      u32,
+	n_tokens:         u32,
+	snapshot_enabled: u32,
+	state_offset:     u32,
+	eps:              f32,
+	operation:        u32,
+	window_start:     u32,
+}
+
 // Shared numerical helpers for Qwen4 Gated DeltaNet kernels (`gdn`, `gdn_verify`).
 
 // Overflow-safe softplus: take the linear branch before evaluating exp2 so
