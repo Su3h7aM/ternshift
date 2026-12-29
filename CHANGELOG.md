@@ -30,6 +30,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Qwen4 on Vulkan selects the top pools of its sparse attention with one kernel in prefill, decode and verify. On an RX 580 with 101000 positions, the selection of a layer drops from 219 to 83 us for one token, from 260 to 82 us for a round of 2 and from 273 to 83 us for a round of 3. For 512 prefill rows it drops from 1.20 to 0.80 ms.
 - Qwen4 on Vulkan runs the sparse attention of decode and verify with a new kernel. On an RX 580 with q8_0 keys and values, a layer drops from 97 to 85 us for one token, from 182 to 93 us for a round of 2 and from 267 to 119 us for a round of 3. With F16 it drops from 174 to 117 us for a round of 2.
 - Qwen4 on Vulkan reads whole cache lines of the index pools when it scores them in decode and verify. On an RX 580 the scores of a layer drop from 115 to 66 us for a round of 2 with 101000 positions, and from 440 to 96 us with 156000 positions, where the pools do not fit in the L2 cache of the GPU.
+- The Qwen4 MTP drafter on Vulkan scores and selects its index pools and attends with the kernels of the other layers. In a benchmark on an RX 580 with 101000 positions, its sparse attention drops from 2.63 to 0.34 ms for each draft step. It takes about 0.4 MiB more VRAM.
 
 ### Fixed
 

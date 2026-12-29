@@ -338,6 +338,9 @@ Qwen4_Mtp_Vk_Pipelines :: struct {
 	hc:        vk.Compute_Pipeline,
 	hc_fused:  vk.Compute_Pipeline,
 	qsa:       vk.Compute_Pipeline,
+	qsa_score:  vk.Compute_Pipeline,
+	qsa_select: vk.Compute_Pipeline,
+	qsa_split:  vk.Compute_Pipeline,
 	swiglu:    vk.Compute_Pipeline,
 	combine:   vk.Compute_Pipeline,
 	shortlist: vk.Compute_Pipeline,
@@ -794,6 +797,9 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 			&state.pipes.hc,
 			&state.pipes.hc_fused,
 			&state.pipes.qsa,
+			&state.pipes.qsa_score,
+			&state.pipes.qsa_select,
+			&state.pipes.qsa_split,
 			&state.pipes.swiglu,
 			&state.pipes.combine,
 			&state.pipes.shortlist,
@@ -1091,15 +1097,7 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_qsa_dispatch(state, &cmd, &qsa, 1, u32(dims.idx_heads+1), 1)
 	mtp_barrier(&cmd)
-	seq_len := pos + 1
-	pool_count := seq_len / dims.kpool
-	if pool_count > 0 {
-		mtp_qsa_dispatch(state, &cmd, &qsa, 2, u32(pool_count), 1)
-		mtp_barrier(&cmd)
-	}
-	mtp_qsa_dispatch(state, &cmd, &qsa, 3, 1, 1)
-	mtp_barrier(&cmd)
-	mtp_qsa_dispatch(state, &cmd, &qsa, 4, u32(dims.n_heads), 1)
+	mtp_qsa_attention(state, &cmd, &qsa)
 	mtp_barrier(&cmd)
 	mtp_gemv(state, &cmd, block.attn_output.dtype, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*head_dim, 0)
 	mtp_barrier(&cmd)
@@ -1642,8 +1640,11 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		"moe_route_resident.spv",
 		"argmax_finish.spv",
 		"gemv_m_q4_k.spv",
+		"qsa_score_drafter.spv",
+		"qsa_select.spv",
+		"attn_qsa_split.spv",
 	}
-	bindings := [len(names)]int{3, 9, 9, 16, 3, 6, 4, 2, 3, 5, 6, 3, 3}
+	bindings := [len(names)]int{3, 9, 9, 16, 3, 6, 4, 2, 3, 5, 6, 3, 3, 16, 16, 16}
 	push := [len(names)]u32{
 		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
 		size_of(Qwen4_Mtp_Vk_HC_Params),
@@ -1658,6 +1659,9 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		size_of(Qwen4_Mtp_Gpu_Route_Params),
 		size_of(Qwen4_Mtp_Gpu_Finish_Params),
 		size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params),
+		size_of(Qwen4_Mtp_Vk_QSA_Params),
+		size_of(Qwen4_Mtp_Vk_QSA_Params),
+		size_of(Qwen4_Mtp_Vk_QSA_Params),
 	}
 	pipes := [len(names)]^vk.Compute_Pipeline{
 		&state.pipes.gemv_m_q5,
@@ -1673,6 +1677,9 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		&state.gpu.route_pipe,
 		&state.gpu.finish_pipe,
 		&state.pipes.gemv_m_q4,
+		&state.pipes.qsa_score,
+		&state.pipes.qsa_select,
+		&state.pipes.qsa_split,
 	}
 	gpu_moe := state.gpu.active > 0
 	needed := bit_set[tensor.DType]{state.output_dtype}
@@ -2030,9 +2037,8 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	vk.mem_use(.Drafter)
 	d := state.dims
 	b := &state.bufs
-	pool_cap := max(1, state.capacity/d.kpool)
 	mtp_allocate_caches(state) or_return
-	mtp_alloc(state, &b.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &b.pool_scores, mtp_qsa_scratch_bytes(d, state.capacity), .Device_Local)
 	mtp_alloc(state, &b.token_list, u64(qwen4_vk_qsa_list_words(state.capacity, d.kpool)*size_of(u32)), .Device_Local)
 
 	// Only the activations the host crosses between the two submissions are
@@ -2243,14 +2249,13 @@ qwen4_mtp_vk_cache_bytes_for :: proc(dims: Qwen4_Mtp_Vk_Dims, capacity: int, pag
 		return 0
 	}
 	kpool := max(dims.kpool, 1)
-	pool_cap := max(1, capacity/kpool)
 	total: u64
 	for size, index in mtp_cache_sizes(dims, capacity, paged) {
 		if kinds[index] == .Device_Local {
 			total += size
 		}
 	}
-	return total + u64(pool_cap*size_of(f32)) +
+	return total + mtp_qsa_scratch_bytes(dims, capacity) +
 		u64(qwen4_vk_qsa_list_words(capacity, kpool)*size_of(u32))
 }
 
@@ -2359,7 +2364,6 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 		executor.residency.kv_ssm_bytes = prev_kv_ssm_bytes
 		qwen4_vk_hybrid_regrow_slab_pool(executor)
 	}
-	pool_cap := max(1, capacity/d.kpool)
 	new_k, new_v, new_idx, new_pool, new_scores, new_list: vk.Buffer
 	replacements := [4]^vk.Buffer{&new_k, &new_v, &new_idx, &new_pool}
 	if !state.kv_paged {
@@ -2367,7 +2371,7 @@ qwen4_mtp_vk_ensure_capacity :: proc(state: ^Qwen4_Mtp_Vk_State, needed: int) ->
 			mtp_alloc(state, replacements[index], size, state.kv_kinds[index])
 		}
 	}
-	mtp_alloc(state, &new_scores, u64(pool_cap*size_of(f32)), .Device_Local)
+	mtp_alloc(state, &new_scores, mtp_qsa_scratch_bytes(d, capacity), .Device_Local)
 	mtp_alloc(state, &new_list, u64(qwen4_vk_qsa_list_words(capacity, d.kpool)*size_of(u32)), .Device_Local)
 	mtp_forget :: proc(state: ^Qwen4_Mtp_Vk_State, buffer: ^vk.Buffer) {
 		handle := buffer.handle
@@ -3119,8 +3123,58 @@ mtp_hc_post :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, residual: vk.B
 	mtp_dispatch(state, cmd, &state.pipes.hc_fused, binds[:], &params, size_of(params), 1, u32((d.width+255)/256))
 }
 
+// mtp_qsa_split_groups is the grid of attn_qsa_split.bento for `positions` positions
+// in view. Zero: attn_qsa operation 4 attends instead.
 @(private)
-mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qwen4_Mtp_Vk_QSA_Params, operation: u32, groups_x, groups_y: u32) {
+mtp_qsa_split_groups :: proc(d: Qwen4_Mtp_Vk_Dims, positions: int) -> (heads, splits: int) {
+	if QWEN4_VK_F32_KV || d.head_dim != 256 || d.n_kv <= 0 || d.n_heads%(8*d.n_kv) != 0 {
+		return 0, 0
+	}
+	return d.n_heads/8, qwen4_vk_hybrid_qsa_decode_splits(min(positions, d.top_k+d.kpool-1))
+}
+
+// mtp_qsa_scratch_bytes sizes the buffer of the pool scores, which the partial
+// outputs of the split attention use after the selection.
+@(private)
+mtp_qsa_scratch_bytes :: proc(d: Qwen4_Mtp_Vk_Dims, capacity: int) -> u64 {
+	_, splits := mtp_qsa_split_groups(d, capacity)
+	return u64(max(1, capacity/max(d.kpool, 1), splits*d.n_heads*(d.head_dim+2)))*size_of(f32)
+}
+
+// mtp_qsa_attention scores and selects the pools and attends for the row of `qsa`.
+@(private)
+mtp_qsa_attention :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, qsa: ^Qwen4_Mtp_Vk_QSA_Params) {
+	d := state.dims
+	positions := int(qsa.seq_len)
+	if positions > d.top_k {
+		pools := positions/d.kpool
+		if qwen4_vk_qsa_lane_score(d.idx_heads, d.idx_dim) {
+			groups, _ := qwen4_vk_qsa_lane_score_grid(pools, 1)
+			mtp_qsa_dispatch(state, cmd, qsa, 2, groups, 1, pipe = &state.pipes.qsa_score)
+		} else {
+			mtp_qsa_dispatch(state, cmd, qsa, 2, u32(pools), 1)
+		}
+		mtp_barrier(cmd)
+		mtp_qsa_dispatch(state, cmd, qsa, 3, 1, 1, pipe = &state.pipes.qsa_select)
+		mtp_barrier(cmd)
+	}
+	heads, splits := mtp_qsa_split_groups(d, positions)
+	if splits == 0 {
+		mtp_qsa_dispatch(state, cmd, qsa, 4, u32(d.n_heads), 1)
+		return
+	}
+	mtp_qsa_dispatch(state, cmd, qsa, QWEN4_VK_HYBRID_QSA_SPLIT_OP, u32(heads), 1, u32(splits), &state.pipes.qsa_split)
+	mtp_barrier(cmd)
+	mtp_qsa_dispatch(state, cmd, qsa, 14, u32(d.n_heads), 1, 4)
+}
+
+// mtp_qsa_dispatch records one operation of attn_qsa, or of `pipe`, a kernel with the
+// same bindings.
+@(private)
+mtp_qsa_dispatch :: proc(
+	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qwen4_Mtp_Vk_QSA_Params,
+	operation: u32, groups_x, groups_y: u32, groups_z: u32 = 1, pipe: ^vk.Compute_Pipeline = nil,
+) {
 	if state.err != .None {
 		return
 	}
@@ -3145,7 +3199,13 @@ mtp_qsa_dispatch :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, base: ^Qw
 		mtp_whole(b.attn_context),
 		mtp_whole(b.dummy),
 	}
-	mtp_dispatch(state, cmd, &state.pipes.qsa, binds[:], &params, size_of(params), groups_x, groups_y)
+	if mtp_bind_pipeline(state, cmd, pipe if pipe != nil else &state.pipes.qsa, binds[:], &params, size_of(params)) {
+		// The grid of the scores grows with the context.
+		if operation == 2 {
+			vk.cmd_describe_dispatch(cmd, batch = 1, ctx = u32(trace_round_ctx(int(params.seq_len), 1)))
+		}
+		vk.cmd_dispatch(cmd, groups_x, groups_y, groups_z)
+	}
 }
 
 // mtp_hc_premix runs the HC norm, down projection, SiLU, up projection,

@@ -2,6 +2,7 @@ package model
 
 import "core:fmt"
 import "core:math"
+import "core:math/rand"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -1428,4 +1429,111 @@ test_qwen4_mtp_shared_reserve_tight_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, dims_err, Qwen4_Mtp_Vk_Error.None)
 	bank := qwen4_mtp_gpu_bank_layout(dims, qwen4_mtp_expert_dtypes(b), 64, 0)
 	testing.expect(t, full_reserve - tight_reserve > bank.bytes)
+}
+
+// The QSA chain of the drafter must select the pools of attn_qsa operations 2 and 3
+// and attend as operation 4 does, with a dense and with a sparse context.
+@(test)
+test_qwen4_mtp_vk_qsa_attention_matches_serial :: proc(t: ^testing.T) {
+	state: Qwen4_Mtp_Vk_State
+	if vk_err := vk.vk_init(&state.ctx); vk_err != .None {
+		fmt.printfln("[qwen4-mtp-vk] skipped QSA test: vk_init=%v", vk_err)
+		return
+	}
+	state.ctx_owned = true
+	defer qwen4_mtp_vk_destroy(&state)
+	CAPACITY :: 12_004
+	state.allocator = context.allocator
+	state.ready = true
+	state.dims = {
+		width = 64, n_heads = 16, n_kv = 2, head_dim = 256, kv_dim = 512, rope_dim = 256, idx_heads = 4, idx_dim = 128,
+		kpool = 4, top_k = cpu.QWEN4_QSA_TOP_K, eps = 1e-6, freq_base = 1e6,
+	}
+	d := state.dims
+	state.capacity, state.max_seq = CAPACITY, CAPACITY
+	state.owned = make([dynamic]vk.Buffer, 0, 16, context.allocator)
+	state.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, 8, context.allocator)
+	arena, arena_err := vk.descriptor_arena_create(&state.ctx, 8, 8*16)
+	if !testing.expect_value(t, arena_err, vk.Vk_Error.None) {
+		return
+	}
+	state.arena = arena
+	for entry in ([4]struct{pipe: ^vk.Compute_Pipeline, name: string}{
+		{&state.pipes.qsa, "attn_qsa.spv"}, {&state.pipes.qsa_score, "qsa_score_drafter.spv"},
+		{&state.pipes.qsa_select, "qsa_select.spv"}, {&state.pipes.qsa_split, "attn_qsa_split.spv"},
+	}) {
+		if !testing.expect_value(t, mtp_load_matrix(&state, entry.pipe, entry.name, 16, size_of(Qwen4_Mtp_Vk_QSA_Params)), Qwen4_Mtp_Vk_Error.None) {
+			return
+		}
+	}
+	b := &state.bufs
+	context.random_generator = rand.default_random_generator()
+	rand.reset(0x5a17)
+	for entry in ([5]struct{buffer: ^vk.Buffer, words: int, half: bool}{
+		{&b.query, 2*d.n_heads*d.head_dim, false}, {&b.index_query, d.idx_heads*d.idx_dim, false},
+		{&b.pool_keys, CAPACITY/d.kpool*d.idx_dim, false},
+		{&b.k_cache, CAPACITY*d.kv_dim/2, true}, {&b.v_cache, CAPACITY*d.kv_dim/2, true},
+	}) {
+		words := make([]u32, entry.words, context.temp_allocator)
+		for &word in words {
+			x, y := rand.float32()*2-1, rand.float32()*2-1
+			word = transmute(u32)[2]f16{f16(x), f16(y)} if entry.half else transmute(u32)x
+		}
+		mtp_alloc(&state, entry.buffer, u64(len(words)*size_of(u32)), .Device_Local)
+		if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) || !testing.expect_value(t, vk.upload_bytes(&state.ctx, entry.buffer, slice.to_bytes(words)), vk.Vk_Error.None) {
+			return
+		}
+	}
+	mtp_alloc(&state, &b.dummy, 4096, .Device_Local)
+	mtp_alloc(&state, &b.pool_scores, mtp_qsa_scratch_bytes(d, CAPACITY), .Device_Local)
+	mtp_alloc(&state, &b.token_list, u64(qwen4_vk_qsa_list_words(CAPACITY, d.kpool)*size_of(u32)), .Readback)
+	mtp_alloc(&state, &b.attn_context, u64(d.n_heads*d.head_dim*size_of(f32)), .Readback)
+	for buffer in ([8]^vk.Buffer{&b.key, &b.value, &b.index_keys, &b.norm_attn_q, &b.norm_attn_k, &b.norm_idx_q, &b.norm_idx_k, &b.dummy}) {
+		buffer^ = b.dummy
+	}
+	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {
+		return
+	}
+	list := ([^]u32)(b.token_list.mapped)[:d.top_k+d.kpool]
+	got := ([^]f32)(b.attn_context.mapped)[:d.n_heads*d.head_dim]
+	want_list := make([]u32, len(list), context.temp_allocator)
+	want := make([]f32, len(got), context.temp_allocator)
+	for positions in ([4]int{1, 1501, 2051, CAPACITY-1}) {
+		for serial in ([2]bool{true, false}) {
+			slice.zero(list)
+			slice.zero(got)
+			cmd, cmd_err := vk.cmd_begin(&state.ctx)
+			if !testing.expect_value(t, cmd_err, vk.Vk_Error.None) {
+				return
+			}
+			defer vk.cmd_cancel(&cmd)
+			qsa := qwen4_mtp_vk_qsa_params(&state, positions-1)
+			if serial {
+				for groups, operation in ([5]u32{2 = u32(positions/d.kpool), 3 = 1, 4 = u32(d.n_heads)}) {
+					if groups > 0 {
+						mtp_qsa_dispatch(&state, &cmd, &qsa, u32(operation), groups, 1)
+						mtp_barrier(&cmd)
+					}
+				}
+			} else {
+				mtp_qsa_attention(&state, &cmd, &qsa)
+			}
+			vk.cmd_barrier_host_read(&cmd)
+			if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) || !testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None) {
+				return
+			}
+			if serial {
+				copy(want_list, list)
+				copy(want, got)
+			}
+		}
+		testing.expectf(t, slice.equal(list, want_list), "%d positions: the pools differ", positions)
+		testing.expect_value(t, list[0], u32(positions > d.top_k ? d.top_k + positions%d.kpool : 0))
+		worst, peak: f32
+		for value, index in got {
+			worst = max(worst, math.is_nan(value) ? math.INF_F32 : abs(value-want[index]))
+			peak = max(peak, abs(want[index]))
+		}
+		testing.expectf(t, peak > 0.001 && worst <= 1e-5*peak, "%d positions: error %f of peak %f", positions, worst, peak)
+	}
 }
