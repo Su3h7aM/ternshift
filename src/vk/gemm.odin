@@ -33,3 +33,28 @@ gemm_small_plan :: proc(rows, cols, tokens: int, fused: bool, split_room := 1) -
 	z = u32(clamp((GEMM_SMALL_TARGET_GROUPS + int(x * y) - 1) / int(x * y), 1, max(limit, 1)))
 	return
 }
+
+// Splits of a dense GEMM (`gemm_*`, `gemm64_*`): the columns of a dispatch with
+// few workgroups are divided until it has GEMM_SMALL_TARGET_GROUPS, because its
+// time is the latency of one workgroup and not the throughput of the device.
+GEMM_MAX_SPLITS :: 8
+GEMM_MIN_SPLIT_COLS :: 512
+
+// gemm_splits is the `z` of a dense dispatch of `groups` (row tiles times token
+// tiles) workgroups. `split_room` is how many copies of the output the bound range
+// holds. Above 1, the caller must add the copies with `gemm_merge.spv` after a
+// barrier.
+gemm_splits :: proc(groups, cols, split_room: int) -> u32 {
+	limit := min(GEMM_MAX_SPLITS, cols/GEMM_MIN_SPLIT_COLS, split_room)
+	return u32(clamp(GEMM_SMALL_TARGET_GROUPS/max(groups, 1), 1, max(limit, 1)))
+}
+
+// gemm_split_tokens is how many token rows of output a buffer must hold so that
+// `gemm_splits` has room at each token count up to `max_tokens`.
+gemm_split_tokens :: proc(rows, max_tokens: int) -> int {
+	if max_tokens <= GEMM_SMALL_MAX_TOKENS {
+		return max_tokens
+	}
+	row_tiles := max((rows + 127) / 128, 1)
+	return max(max_tokens, min(GEMM_MAX_SPLITS*max_tokens, GEMM_SMALL_TARGET_GROUPS*64/row_tiles))
+}

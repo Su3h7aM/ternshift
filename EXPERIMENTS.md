@@ -63,8 +63,19 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ### Multiply only the live rows of a small row tile (`gemm_core.bento`, `accumulate`)
 - 2026-12, 3 runs, Qwen4: pp512 equal, pp2048 400 to 391 tok/s.
-- Why, not traced: the 4-row and the 256-row dispatch of the HC mixer run at the same time, so the longer one sets the time.
-- Retry if: a small dispatch runs alone.
+- Kept later, with the skewed column walk: together they take the HC pair (256 and 4 rows, 8192 columns) from 4.09 to 2.68 ms at 2048 rows.
+
+### One pass for the 256-row and the 4-row output of the HC mixer
+- 2026-12, microbenchmark, RX 580: a tile of 128 + 4 rows with a second output takes the same time as two dispatches with live rows only (0.63 and 0.61 ms at 400 rows, 2.66 and 2.60 ms at 2048 rows, medians).
+- Why: the 4 rows cost little when their tile multiplies only live rows, and each tile pays for the extra rows.
+
+### Split the columns of a dispatch that already fills the device
+- 2026-12, microbenchmark, 256 rows by 8192 columns, 2048 tokens, with the skewed walk: 2.45 ms whole, 2.35 ms in 2 parts, 2.44 ms in 4 parts. A 512 x 2048 matrix goes from 1.13 to 1.21 ms in 2 parts.
+- Why: the partial sums and the merge cost more than the better balance gives. `gemm_splits` splits only below 72 workgroups.
+
+### Skewed column walk for many row tiles, and for the fused gate and up
+- 2026-12, microbenchmark, 2048 tokens: 8192 x 256 goes from 2.02 to 2.09 ms and 12288 x 2048 from 26.6 to 27.1 ms. The fused 512 x 2048 gate and up is equal (2.28 and 2.27 ms).
+- Why, not traced: many row tiles share each activation read in the L2 cache, and the skew stops the token tiles from sharing the weights.
 
 ### Token tile of 32 or 16 for dispatches with fewer workgroups than compute units
 - 2026-12, 3 runs: tile 32 gave Qwen4 pp512 equal, pp2048 400 to 398 tok/s, LFM3 no clear change. Tile 16 was slower in a first test.

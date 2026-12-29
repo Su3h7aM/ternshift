@@ -31,9 +31,13 @@ struct Bindings {
 	[[storage(4)]] row_ids: [array; _]u32,
 }
 
+const SKEW_MAX_ROWS: u32 = 1024;
+
 fn run(
 	rows: u32,
 	cols: u32,
+	slices: u32x2,
+	skew: b32,
 	row_base: u32,
 	token: u32,
 	token_end: u32,
@@ -49,11 +53,11 @@ fn run(
 ) with (wg: std::WorkGroup) {
 	const if GemmSpec.Mode == .Dense {
 		let tile_w: workgroup [array; gemm_core::TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
-		gemm_core::run_gemm(rows, cols, row_base, token, token_end,
+		gemm_core::run_gemm(rows, cols, slices.x, slices.y, skew, row_base, token, token_end,
 			x_row, weight_base, output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
 	} else {
 		let tile_w: workgroup [array; gemm_core::EXPERT_TILE_ROWS * gemm_core::ROW_SLOTS]f32x2;
-		gemm_core::run_gemm(rows, cols, row_base, token, token_end,
+		gemm_core::run_gemm(rows, cols, slices.x, slices.y, skew, row_base, token, token_end,
 			x_row, weight_base, output_offset, weights, activations, output_data, grid, FMT, BLOCK_BYTES, &tile_w);
 	}
 }
@@ -70,6 +74,15 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let x_row = token_base + stage_row;
 	let weight_base: u32 = 0;
 	let output_offset = cs.pc.output_offset;
+	let slices = u32x2 { 0, cols >> 5 };
+	let skew: b32 = true;
+	const if GemmSpec.Mode == .Dense || GemmSpec.Mode == .Dense64 {
+		// `wg.count.z` workgroups share a tile. Each sums its own columns into
+		// its own copy of the output; `gemm_merge` adds the copies.
+		slices = gemm_core::split_slices(cols, wg.id.z, wg.count.z);
+		output_offset += wg.id.z * token_end;
+		skew = rows <= SKEW_MAX_ROWS;
+	}
 	const if GemmSpec.Mode == .Dense64 {
 		row_base = wg.id.x * gemm_core::EXPERT_TILE_ROWS;
 	} else const if GemmSpec.Mode == .Grouped {
@@ -93,7 +106,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	}
 
 	let grid: workgroup [array; FORMAT_GRID]u32;
-	run(rows, cols, row_base, token, token_end, x_row, weight_base, output_offset,
+	run(rows, cols, slices, skew, row_base, token, token_end, x_row, weight_base, output_offset,
 		&cs.weights, &cs.activations, &cs.output_data, &grid, FORMAT, FORMAT_BYTES);
 }
 

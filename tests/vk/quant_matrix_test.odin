@@ -67,7 +67,7 @@ matrix_test_weights :: proc(dtype: tensor.DType, weights: []u8) {
 matrix_test_dispatch :: proc(
 	t: ^testing.T, ctx: ^Compute_Context, shader: string,
 	weights, input: ^Buffer, params: rawptr, size, groups: u32, expected: []f32,
-	gate: ^Buffer = nil,
+	gate: ^Buffer = nil, groups_y: u32 = 1, splits: u32 = 1,
 ) {
 	bindings := [4]^Buffer{gate, weights, input, nil}
 	first := gate == nil ? 1 : 0
@@ -76,14 +76,26 @@ matrix_test_dispatch :: proc(
 		return
 	}
 	defer qwen4_pipeline_destroy(ctx, &pipeline)
-	output, allocated := qwen4_buffer_create(t, ctx, u64(len(expected)*size_of(f32)), .Device_Local)
+	output, allocated := qwen4_buffer_create(t, ctx, u64(splits)*u64(len(expected)*size_of(f32)), .Device_Local)
 	if !allocated {
 		return
 	}
 	defer destroy_buffer(ctx, &output)
 	bindings[3] = &output
-	if !qwen4_dispatch_single(t, ctx, &pipeline, bindings[first:], params, size, groups) {
+	if !qwen4_dispatch_single(t, ctx, &pipeline, bindings[first:], params, size, groups, groups_y, splits) {
 		return
+	}
+	if splits > 1 {
+		merge, merge_ready := qwen4_pipeline_create(t, ctx, "gemm_merge.spv", 3, size)
+		if !merge_ready {
+			return
+		}
+		defer qwen4_pipeline_destroy(ctx, &merge)
+		merge_params := (^Gemm_Params)(params)^
+		merge_params.row_id_base = splits
+		if !qwen4_dispatch_single(t, ctx, &merge, bindings[1:], &merge_params, size, u32(len(expected)+GEMM_MERGE_VALUES-1)/GEMM_MERGE_VALUES) {
+			return
+		}
 	}
 	got, downloaded := qwen4_download_f32(t, ctx, &output, len(expected))
 	if !downloaded {
@@ -219,6 +231,67 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemm%d_gate_up_%s.spv", width, name),
 					&weight_buffer, &input, &gemm, size_of(gemm), (rows+31)/32, fused[:], &gate)
 			}
+		}
+	}
+}
+
+// A dense GEMM with several token tiles, whole and with its columns split
+// between workgroups. The last row tile has only a few live rows.
+@(test)
+gemm_column_splits_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	rows, cols, tokens :: 132, 1792, 137
+	activations := make([]f32, tokens*cols)
+	defer delete(activations)
+	state := u32(0x2f6e2b1)
+	for &value in activations {
+		value = f32(i32(lfm3_rand_u32(&state) >> 28)-8) / 32
+	}
+	input, input_ok := qwen4_upload_f32(t, &ctx, activations)
+	if !input_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &input)
+	decoded := make([]f32, rows*cols)
+	defer delete(decoded)
+	expected := make([]f32, tokens*rows)
+	defer delete(expected)
+	Case :: struct {
+		dtype:  tensor.DType,
+		shader: string,
+	}
+	for entry in ([]Case{{.Q8_0, "gemm_q8_0.spv"}, {.Q4_K, "gemm_q4_k_reuse_header.spv"}}) {
+		weights := make([]u8, tensor.dtype_byte_size(entry.dtype, rows*cols))
+		defer delete(weights)
+		matrix_test_weights(entry.dtype, weights)
+		for row in 0..<rows {
+			cpu.embed_row(weights, entry.dtype, row, cols, decoded[row*cols:][:cols])
+			for token in 0..<tokens {
+				sum: f64
+				for value, col in decoded[row*cols:][:cols] {
+					sum += f64(value) * f64(activations[token*cols+col])
+				}
+				expected[token*rows+row] = f32(sum)
+			}
+		}
+		upload := weights
+		if entry.dtype == .Q8_0 {
+			upload, _ = quant.repack_q8_0_for_gpu(weights)
+		}
+		defer if entry.dtype == .Q8_0 { delete(upload) }
+		weight_buffer, uploaded := qwen4_upload_raw(t, &ctx, upload, GEMV_WEIGHT_TAIL_BYTES)
+		if !uploaded {
+			return
+		}
+		defer destroy_buffer(&ctx, &weight_buffer)
+		params := Gemm_Params{rows = rows, cols = cols, tokens = tokens}
+		for splits in ([]u32{1, 3}) {
+			matrix_test_dispatch(t, &ctx, entry.shader, &weight_buffer, &input, &params, size_of(params),
+				(rows+127)/128, expected, groups_y = (tokens+63)/64, splits = splits)
 		}
 	}
 }

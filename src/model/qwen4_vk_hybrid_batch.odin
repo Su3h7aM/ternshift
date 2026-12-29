@@ -529,6 +529,10 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// so the per-layer `gdn_sets` bind to either.
 	gdn_prefill_pipe: vk.Compute_Pipeline,
 	combine_pipe: vk.Compute_Pipeline,
+	gemm_merge_pipe: vk.Compute_Pipeline,
+	// Column-split GEMMs whose partial outputs `merge_gemms` still has to add.
+	gemm_merges:      [2]Qwen4_Vk_Hybrid_Batch_Gemm_Merge,
+	gemm_merge_count: int,
 	combine_set:  vulkan.DescriptorSet,
 	submit:         vk.Command_Resources,
 	split_submits:  [QWEN4_VK_HYBRID_BATCH_DENSE_SLOTS - 1]vk.Command_Resources,
@@ -1005,6 +1009,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.argmax_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gdn_prefill_pipe)
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.combine_pipe)
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemm_merge_pipe)
 	}
 	qwen4_batch_routes_destroy(&batch.routes, loc)
 	qwen4_ple_batch_destroy(&batch.ple_scratch, loc)
@@ -1124,6 +1129,7 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.argmax_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gdn_prefill_pipe)
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.combine_pipe)
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gemm_merge_pipe)
 }
 
 @(private)
@@ -1269,6 +1275,9 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 		2,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params)),
 	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm_merge_pipe, "gemm_merge.spv", 3, size_of(vk.Gemm_Params)); err != .None {
 		return err
 	}
 	if err := qwen4_vk_hybrid_create_pipeline(
@@ -1473,8 +1482,8 @@ qwen4_vk_hybrid_batch_specs :: proc(
 		{&batch.normed_down_b, dev, hidden*max_tok},
 		{&batch.normed_mix_b, dev, hidden*max_tok},
 		{&batch.gate_b, dev, hidden*max_tok},
-		{&batch.proj_low_b, dev, low*max_tok},
-		{&batch.inject_b, dev, streams*max_tok},
+		{&batch.proj_low_b, dev, low*vk.gemm_split_tokens(low, max_tok)},
+		{&batch.inject_b, dev, streams*vk.gemm_split_tokens(streams, max_tok)},
 		{&batch.attn_mixed_b, dev, width*max_tok},
 		{&batch.ffn_mixed_b, dev, width*max_tok},
 		{&batch.gdn_conv_in_b, dev, max(conv_channels, 2*q_dim)*max_tok},
@@ -1503,7 +1512,7 @@ qwen4_vk_hybrid_batch_specs :: proc(
 		{}, {}, {}, {},
 	}
 	if gpu_router {
-		specs[31] = {&batch.router_logits_b, dev, max_tok*cfg.expert_count}
+		specs[31] = {&batch.router_logits_b, dev, cfg.expert_count*vk.gemm_split_tokens(cfg.expert_count, max_tok)}
 		specs[32] = {&batch.router_ids_b, readback, route_elems}
 		specs[33] = {&batch.router_weights_b, readback, route_elems}
 	}
@@ -2748,6 +2757,32 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 }
 
 @(private)
+Qwen4_Vk_Hybrid_Batch_Gemm_Merge :: struct {
+	set:    vulkan.DescriptorSet,
+	params: vk.Gemm_Params,
+}
+
+// qwen4_vk_hybrid_batch_merge_gemms adds the partial outputs of the column-split
+// GEMMs recorded since the last call. The caller still ends with a barrier.
+@(private)
+qwen4_vk_hybrid_batch_merge_gemms :: proc(batch: ^Qwen4_Vk_Hybrid_Batch, command: ^vk.Command) {
+	if batch.gemm_merge_count == 0 {
+		return
+	}
+	pipeline := &batch.gemm_merge_pipe
+	vk.cmd_barrier_compute(command)
+	vk.cmd_bind_pipeline(command, pipeline)
+	for &merge in batch.gemm_merges[:batch.gemm_merge_count] {
+		qwen4_vk_hybrid_bind_set(command, pipeline, merge.set)
+		vk.cmd_push_constants(command, pipeline, &merge.params, size_of(merge.params))
+		vk.cmd_dispatch(command, (merge.params.rows*merge.params.tokens+vk.GEMM_MERGE_VALUES-1)/vk.GEMM_MERGE_VALUES)
+	}
+	batch.gemm_merge_count = 0
+}
+
+// `split_out` is the output buffer of a GEMM that can split its columns: the caller
+// must then call `qwen4_vk_hybrid_batch_merge_gemms` before anything reads it.
+@(private)
 qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
@@ -2755,6 +2790,7 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
+	split_out: ^vk.Buffer = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if rows <= 0 || cols <= 0 || tokens <= 0 || set == 0 {
 		return .Invalid_Argument
@@ -2779,7 +2815,16 @@ qwen4_vk_hybrid_batch_dispatch_gemm :: proc(
 	params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(tokens)}
 	vk.cmd_push_constants(command, pipeline, &params, size_of(params))
 	qwen4_trace_matrix(command, kernel, rows, cols, tokens)
-	vk.cmd_dispatch(command, groups_x, groups_y)
+	splits := u32(1)
+	if split_out != nil && variant == .Base && tokens > vk.GEMM_SMALL_MAX_TOKENS && batch.gemm_merge_count < len(batch.gemm_merges) {
+		splits = vk.gemm_splits(int(groups_x*groups_y), cols, int(split_out.size/u64(rows*tokens*size_of(f32))))
+	}
+	vk.cmd_dispatch(command, groups_x, groups_y, splits)
+	if splits > 1 {
+		params.row_id_base = splits
+		batch.gemm_merges[batch.gemm_merge_count] = {set, params}
+		batch.gemm_merge_count += 1
+	}
 	return .None
 }
 
@@ -3064,11 +3109,12 @@ qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m :: proc(
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	set: vulkan.DescriptorSet,
 	rows, cols, tokens: int,
+	split_out: ^vk.Buffer = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) {
 		return qwen4_vk_hybrid_batch_dispatch_gemv_m(executor, batch, command, kernel, set, rows, cols, tokens)
 	}
-	return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, set, rows, cols, tokens)
+	return qwen4_vk_hybrid_batch_dispatch_gemm(executor, batch, command, kernel, set, rows, cols, tokens, split_out)
 }
 
 // qwen4_vk_hybrid_batch_project writes `rows x cols` GEMM/GEMV rows for every
@@ -3333,17 +3379,19 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	vk.cmd_barrier_compute(command)
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
+	batch.gemm_merge_count = 0 // a recording that failed may have left some
 	if !hc_per_token &&
 	   qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
 	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, batch) {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens); err != .None {
+		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens, &batch.proj_low_b); err != .None {
 			return err
 		}
 		if mixer.has_inject {
-			if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_inj[mixer.set_index], streams, hidden, tokens); err != .None {
+			if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_inj[mixer.set_index], streams, hidden, tokens, &batch.inject_b); err != .None {
 				return err
 			}
 		}
+		qwen4_vk_hybrid_batch_merge_gemms(batch, command)
 	} else {
 		for token in 0 ..< tokens {
 			qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -4755,7 +4803,8 @@ qwen4_vk_hybrid_batch_record_route :: proc(
 	if tokens == 1 {
 		qwen4_vk_hybrid_dispatch_gemv(executor, command, router_kernel, set, experts, width, 0) or_return
 	} else {
-		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, router_kernel, set, experts, width, tokens) or_return
+		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, router_kernel, set, experts, width, tokens, &batch.router_logits_b) or_return
+		qwen4_vk_hybrid_batch_merge_gemms(batch, command)
 	}
 	qwen4_vk_hybrid_apply_lora(
 		executor, command, layer, .Ffn_Gate_Inp,

@@ -10,6 +10,8 @@ feature GemmStage {
 
 export const TILE_ROWS: u32 = 128;
 export const EXPERT_TILE_ROWS: u32 = 64;
+// A tile with at most this many live rows multiplies only them.
+const FEW_ROWS: u32 = 32;
 export const TILE_TOKENS: u32 = 64;
 export const GATE_UP_TILE_ROWS: u32 = EXPERT_TILE_ROWS;
 export const GATE_UP_TILE_TOKENS: u32 = TILE_TOKENS;
@@ -47,6 +49,7 @@ fn prefetch_weight(
 	const FMT: quant_decode::Format,
 	const BLOCK_BYTES: u32,
 	const SINGLE_PART: b32,
+	const FIRST: b32,
 ) -> WeightSlice {
 	let zero4 = u32x4 { 0, 0, 0, 0 };
 	let carry = WeightSlice {
@@ -68,7 +71,7 @@ fn prefetch_weight(
 	const if FMT == .Q4_K || FMT == .Q5_K {
 		let base = (row_bytes + (slice >> 3) * BLOCK_BYTES) >> 2;
 		let in_block = slice & 7;
-		if GemmStage.Header == .Slice || in_block == 0 {
+		if FIRST || GemmStage.Header == .Slice || in_block == 0 {
 			carry.header = quant_decode::load_u32x4(weights, base);
 		}
 		const if FMT == .Q4_K {
@@ -341,9 +344,9 @@ fn accumulate(
 	tile_x: &workgroup [array; TILE_TOKENS * ROW_SLOTS]f32x2,
 	row_group: u32, token_group: u32,
 	const LIVE: u32,
-) -> Acc8 requires LIVE <= 4 && TILE_LEN <= TILE_ROWS * ROW_SLOTS {
+	const ROWS: u32,
+) -> Acc8 requires LIVE <= 4 && ROWS * ROW_GROUPS * ROW_SLOTS <= TILE_LEN && TILE_LEN <= TILE_ROWS * ROW_SLOTS {
 	let acc = acc_in;
-	const ROWS: u32 = TILE_LEN / ROW_SLOTS / ROW_GROUPS;
 	for let kstep: u32 = 0; kstep < 16; kstep += 1 {
 		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
@@ -393,8 +396,26 @@ fn assume_cols_aligned(cols: u32, const FMT: quant_decode::Format) {
 	}
 }
 
+// First slice of a token tile, which goes around its columns from there. A row
+// of activations is often a multiple of the memory channel stride, thus tiles
+// that walk the columns together all read from one channel (256 bytes, two
+// slices, for each channel). Many row tiles share those reads in the cache; then
+// `skew` false is faster, because it also shares the weights.
+fn skewed_slice(first: u32, end: u32, token_base: u32, skew: b32) -> u32 {
+	return skew && end > first ? first + (2 * ((token_base / TILE_TOKENS) & 31)) % (end - first) : first;
+}
+
+// Columns of split `part` of `parts` in 32-wide slices, cut at 256-wide blocks.
+export fn split_slices(cols: u32, part: u32, parts: u32) -> u32x2 {
+	let blocks = cols >> 8;
+	return u32x2 {
+		8 * (blocks * part / parts),
+		part + 1 == parts ? cols >> 5 : 8 * (blocks * (part + 1) / parts),
+	};
+}
+
 export fn run_gemm(
-	rows: u32, cols: u32, row_base: u32,
+	rows: u32, cols: u32, slice_first: u32, slice_end: u32, skew: b32, row_base: u32,
 	token_base: u32, token_end: u32, x_row: u32,
 	weight_base: u32, output_offset: u32,
 	weights: &storage [array; _]u32,
@@ -434,8 +455,7 @@ export fn run_gemm(
 	let quarter = tid & 3;
 	let x_slot = (tid >> 2) * ROW_SLOTS + quarter * 4;
 	let x_base = x_row * (cols >> 2);
-	let slices = cols >> 5;
-	let row_blocks = quant_decode::block_index(slices, FMT);
+	let row_blocks = quant_decode::block_index(cols >> 5, FMT);
 	let row_bytes = weight_base + stage_row * row_blocks * BLOCK_BYTES;
 
 	quant_decode::load_grid(grid, tid, THREADS, FMT);
@@ -465,35 +485,39 @@ export fn run_gemm(
 	let coop_row_stride = row_blocks * BLOCK_BYTES;
 	let x_a = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let x_b = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-	if slices > 0 {
+	let slice_start = skewed_slice(slice_first, slice_end, token_base, skew);
+	if slice_first < slice_end {
 		const if FMT == .F32 {
 			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
 				let g_row = row_base + coop_row0 + r * 32;
 				coop_f32[r] = g_row < rows
-					? quant_decode::load_f32x4(weights, ((weight_base + g_row * coop_row_stride) >> 2) + coop_col * 4)
+					? quant_decode::load_f32x4(weights, ((weight_base + g_row * coop_row_stride + slice_start * BLOCK_BYTES) >> 2) + coop_col * 4)
 					: zero;
 			}
 		} else const if FMT == .F8_E4M3 {
 			const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
 				let g_row = row_base + coop_row0 + r * 32;
 				coop_f8[r] = g_row < rows
-					? weights[((weight_base + g_row * coop_row_stride) >> 2) + coop_col]
+					? weights[((weight_base + g_row * coop_row_stride + slice_start * BLOCK_BYTES) >> 2) + coop_col]
 					: 0;
 			}
 		} else {
 			thread if stages_weight {
-				carry = prefetch_weight(weights, carry.header, row_bytes, 0, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
+				carry = prefetch_weight(weights, carry.header, row_bytes, slice_start, weight_part, FMT, BLOCK_BYTES, SINGLE_PART, true);
 			}
 		}
 		thread if token_live {
-			let src = x_base + activation_slice_offset(0, quarter, FMT);
+			let src = x_base + activation_slice_offset(slice_start, quarter, FMT);
 			x_a = activations[src];
 			x_b = activations[src + 1];
 		}
 	}
 
 	let remaining = token_end - token_base;
-	workgroup for let slice: u32 = 0; slice < slices; slice += 1 {
+	const OUT_ROWS: u32 = TILE_LEN / ROW_SLOTS / ROW_GROUPS;
+	let few_rows = row_base + FEW_ROWS >= rows;
+	let slice = slice_start;
+	workgroup for let step = slice_first; step < slice_end; step += 1 {
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
 		const if FMT == .F32 {
@@ -527,8 +551,8 @@ export fn run_gemm(
 		tile_x[x_slot + 2] = x_b.xy;
 		tile_x[x_slot + 3] = x_b.zw;
 
-		let next = slice + 1;
-		if next < slices {
+		let next = slice + 1 == slice_end ? slice_first : slice + 1;
+		if step + 1 < slice_end {
 			const if FMT == .F32 {
 				let next_w = (next * BLOCK_BYTES) >> 2;
 				const for let r: u32 = 0; r < TILE_LEN / ROW_SLOTS / 32; r += 1 {
@@ -547,7 +571,7 @@ export fn run_gemm(
 				}
 			} else {
 				thread if stages_weight {
-					carry = prefetch_weight(weights, carry.header, row_bytes, next, weight_part, FMT, BLOCK_BYTES, SINGLE_PART);
+					carry = prefetch_weight(weights, carry.header, row_bytes, next, weight_part, FMT, BLOCK_BYTES, SINGLE_PART, false);
 				}
 			}
 			thread if token_live {
@@ -560,17 +584,21 @@ export fn run_gemm(
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
 
 		if remaining > 3 * TOKEN_GROUPS {
-			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 4);
+			if few_rows {
+				acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 4, FEW_ROWS / ROW_GROUPS);
+			} else {
+				acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 4, OUT_ROWS);
+			}
 		} else if remaining > 2 * TOKEN_GROUPS {
-			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 3);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 3, OUT_ROWS);
 		} else if remaining > TOKEN_GROUPS {
-			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 2);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 2, OUT_ROWS);
 		} else {
-			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 1);
+			acc = accumulate(acc, tile_w, &tile_x, row_group, token_group, 1, OUT_ROWS);
 		}
+		slice = next;
 	}
 
-	const OUT_ROWS: u32 = TILE_LEN / ROW_SLOTS / ROW_GROUPS;
 	const if OUT_ROWS > 0 { store_row(output_data, rows, row_base + row_group + 0 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r0); }
 	const if OUT_ROWS > 1 { store_row(output_data, rows, row_base + row_group + 1 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r1); }
 	const if OUT_ROWS > 2 { store_row(output_data, rows, row_base + row_group + 2 * ROW_GROUPS, token_base + token_group, token_end, output_offset, acc.r2); }
@@ -727,9 +755,9 @@ export fn run_gemm_gate_up(
 	if slices > 0 {
 		thread if stages_weight {
 			if is_up {
-				carry = prefetch_weight(weights_up, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
+				carry = prefetch_weight(weights_up, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false, true);
 			} else {
-				carry = prefetch_weight(weights, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false);
+				carry = prefetch_weight(weights, carry.header, row_bytes, 0, 0, FMT, BLOCK_BYTES, false, true);
 			}
 		}
 		thread if token_live {
@@ -772,9 +800,9 @@ export fn run_gemm_gate_up(
 		if next < slices {
 			thread if stages_weight {
 				if is_up {
-					carry = prefetch_weight(weights_up, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
+					carry = prefetch_weight(weights_up, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false, false);
 				} else {
-					carry = prefetch_weight(weights, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false);
+					carry = prefetch_weight(weights, carry.header, row_bytes, next, 0, FMT, BLOCK_BYTES, false, false);
 				}
 			}
 			thread if token_live {
