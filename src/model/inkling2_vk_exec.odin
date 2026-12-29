@@ -199,9 +199,21 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 				{u32(rows), u32(cols), 0, params.lanes_per_row_log2, u32(engine.tokens), 0}, int(groups), barrier = barrier)
 		}
 		groups, tiles := lfm3_vk_gemm_groups(rows, engine.tokens)
+		splits := u32(1)
+		if barrier && engine.tokens > vk.GEMM_SMALL_MAX_TOKENS {
+			split_room := int(dst.size) / (4 * rows * engine.tokens)
+			splits = vk.gemm_splits(int(groups * tiles), cols, split_room)
+		}
 		ink_vk_describe(&engine.command, view, rows, engine.tokens)
-		return ink_vk_dispatch(engine, engine.gemm[view.dtype], buffers,
-			{u32(rows), u32(cols), u32(engine.tokens), 0, 0}, int(groups), int(tiles), barrier = barrier)
+		ink_vk_dispatch(engine, engine.gemm[view.dtype], buffers,
+			{u32(rows), u32(cols), u32(engine.tokens), 0, 0}, int(groups), int(tiles),
+			barrier = barrier || splits > 1, depth = int(splits)) or_return
+		if splits > 1 {
+			return ink_vk_dispatch(engine, "gemm_merge.spv", buffers,
+				{u32(rows), u32(cols), u32(engine.tokens), splits, 0},
+				(rows*engine.tokens + vk.GEMM_MERGE_VALUES - 1) / vk.GEMM_MERGE_VALUES, barrier = barrier)
+		}
+		return .None
 	}
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = max(32, cols)})
 	name := engine.gemv[view.dtype]

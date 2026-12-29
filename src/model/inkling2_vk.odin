@@ -419,16 +419,25 @@ ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error 
 		{&engine.zero, max(width, cfg.experts)}, {&engine.cur, width}, {&engine.prelude, width},
 		{&engine.blocks, width*engine.block_rows}, {&engine.bank, width*engine.block_rows}, {&engine.tail, width},
 		{&engine.branch, width}, {&engine.mixed, width},
-		{&engine.rank, max(1, cfg.rank)}, {&engine.gain, width}, {&engine.forget, width}, {&engine.result, width},
+		{&engine.gain, width}, {&engine.forget, width}, {&engine.result, width},
 		{&engine.key, max_kv}, {&engine.value, max_kv}, {&engine.relative, max_heads*((cfg.relative+31)&~31)},
-		{&engine.sinks, max_heads}, {&engine.gate, max_query}, {&engine.taps, max_heads*cfg.conv},
-		{&engine.router, cfg.experts}, {&engine.gate_up, used*hidden*2},
+		{&engine.sinks, max_heads}, {&engine.gate, max_query},
+		{&engine.gate_up, used*hidden*2},
 		{&engine.activated, used*hidden}, {&engine.down, used*width},
 		{&engine.row_ids, 2*used}, {&engine.sorted, 2*used}, {&engine.meta, 2*used},
 		{&engine.probs, used},
 	}
 	for buffer in buffers {
 		buffer.dst^ = ink_vk_buffer(engine, 4*INKLING2_VK_PREFILL_CHUNK*buffer.count) or_return
+	}
+	// Small dense GEMMs split columns across z copies before gemm_merge adds them.
+	for buffer in ([?]Buffer{
+		{&engine.rank, max(1, cfg.rank)},
+		{&engine.router, cfg.experts},
+		{&engine.taps, max_heads*cfg.conv},
+	}) {
+		split_tokens := vk.gemm_split_tokens(buffer.count, INKLING2_VK_PREFILL_CHUNK)
+		buffer.dst^ = ink_vk_buffer(engine, 4*split_tokens*buffer.count) or_return
 	}
 	// Alias attention/controller scratch whose lifetimes never overlap MoE or each other.
 	engine.rel_table = ink_vk_alias(engine, engine.gate_up, 4*INKLING2_VK_PREFILL_CHUNK*table) or_return
@@ -638,7 +647,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 		{"moe_bucket.spv", 9, 16}, {"moe_plan_batch.spv", 7, 14},
 		{"moe_route_sigmoid_fused.spv", 13, 16}, {"moe_combine_no_shared.spv", 6, 4},
 		{"moe_route_sigmoid_batch.spv", 13, 16}, {"situ.spv", 5, 7}, {"moe_combine_batch_no_shared.spv", 6, 4},
-		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4},
+		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4}, {"gemm_merge.spv", 3, 5},
 	}) {
 		_ = ink_vk_pipeline(engine, spec.name, spec.bindings, spec.words) or_return
 	}
