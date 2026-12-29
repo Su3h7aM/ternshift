@@ -266,7 +266,9 @@ qwen4_vram_adapt_reserve :: proc(follow: ^Qwen4_Vram_Follow, evicted: u64, since
 	grown := evicted - min(evicted, follow.evicted_bytes)
 	follow.evicted_bytes = evicted
 	if grown > 0 {
-		qwen4_vram_raise_reserve(follow, max(grown, vk.SPARSE_BLOCK_BYTES))
+		// The pool already gives back what was evicted. The reserve only learns
+		// that the margin was too small.
+		qwen4_vram_raise_reserve(follow, clamp(grown, vk.SPARSE_BLOCK_BYTES, QWEN4_VRAM_GROW_BLOCKS*vk.SPARSE_BLOCK_BYTES))
 	} else if evicted < vk.SPARSE_BLOCK_BYTES && since_moved > QWEN4_VRAM_CALM_INTERVAL && follow.reserve_bytes > follow.floor_bytes {
 		follow.reserve_bytes = max(follow.floor_bytes, follow.reserve_bytes-min(follow.reserve_bytes, vk.SPARSE_BLOCK_BYTES))
 		follow.reserve_moved = time.tick_now()
@@ -297,7 +299,11 @@ qwen4_vram_rebalance :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hy
 	if !found || !match {
 		return .None
 	}
-	qwen4_vram_adapt_reserve(follow, qwen4_vram_evicted_bytes(follow), time.tick_since(follow.reserve_moved))
+	evicted := qwen4_vram_evicted_bytes(follow)
+	qwen4_vram_adapt_reserve(follow, evicted, time.tick_since(follow.reserve_moved))
+	// The card is full at most. Without the part that the kernel moved out, a pool
+	// that is too large looks as if it fits, and grows again.
+	used = saturating_add(used, evicted)
 	backed := qwen4_vram_backed_bytes(executor)
 	reserved := qwen4_vram_reserved_bytes(&executor.residency)
 	ledger := vk.vram_usage()
@@ -351,21 +357,37 @@ qwen4_vram_evicted_bytes :: proc(follow: ^Qwen4_Vram_Follow) -> u64 {
 	return bytes
 }
 
+// qwen4_vram_parse_evicted reads the fdinfo file at `path`. Some kernels report no
+// eviction for memory that may also live in system memory, so what the process
+// asked for and does not have in VRAM counts too.
 @(private)
 qwen4_vram_parse_evicted :: proc(path: string) -> (bytes: u64, ok: bool) {
-	KEY :: "amd-evicted-vram:"
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil {
 		return 0, false
 	}
-	at := strings.index(string(data), KEY)
-	if at < 0 {
-		return 0, false
+	return qwen4_vram_evicted_from(string(data))
+}
+
+@(private)
+qwen4_vram_evicted_from :: proc(fdinfo: string) -> (bytes: u64, ok: bool) {
+	field :: proc(text, key: string) -> (bytes: u64, ok: bool) {
+		at := strings.index(text, key)
+		if at < 0 {
+			return 0, false
+		}
+		line := text[at+len(key):]
+		if end := strings.index_byte(line, '\n'); end >= 0 {
+			line = line[:end]
+		}
+		kib, parsed := linux_parse_decimal_u64(strings.trim_space(line), " KiB")
+		return kib*1024, parsed
 	}
-	line := string(data[at+len(KEY):])
-	if end := strings.index_byte(line, '\n'); end >= 0 {
-		line = line[:end]
+	bytes = field(fdinfo, "amd-evicted-vram:") or_return
+	requested, has_requested := field(fdinfo, "amd-requested-vram:")
+	resident, has_resident := field(fdinfo, "drm-resident-vram:")
+	if has_requested && has_resident {
+		bytes = max(bytes, requested-min(requested, resident))
 	}
-	kib, parsed := linux_parse_decimal_u64(strings.trim_space(line), " KiB")
-	return kib*1024, parsed
+	return bytes, true
 }

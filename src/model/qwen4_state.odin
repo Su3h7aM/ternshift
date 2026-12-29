@@ -493,6 +493,13 @@ qwen4_state_alloc_caches :: proc(state: ^Qwen4_State, allocate_host_kv: bool, lo
 	if !allocate_host_kv {
 		return .None
 	}
+	return qwen4_state_alloc_host_kv(state, loc)
+}
+
+// qwen4_state_alloc_host_kv adds the KV and indexer caches that the CPU attention
+// reads. They hold the whole context, several GiB for a long one.
+qwen4_state_alloc_host_kv :: proc(state: ^Qwen4_State, loc := #caller_location) -> (err: Qwen4_Error) {
+	cfg := &state.cfg
 	attention, attention_err := make([]Qwen4_Attention_State, cfg.trunk_block_count, state.allocator, loc)
 	if attention_err != nil {
 		return .Out_Of_Memory

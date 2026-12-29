@@ -806,6 +806,12 @@ test_qwen4_vk_verify_graph_mixed_rows_m2_m5 :: proc(t: ^testing.T) {
 		return
 	}
 	defer qwen4_vk_hybrid_snapshot_destroy_on(&snap, &executor)
+	// An image in system memory restores the same state.
+	host_snap: Qwen4_Vk_Hybrid_Snapshot
+	if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&host_snap, &executor, &fx.state, in_vram = false), Qwen4_Vk_Hybrid_Error.None) {
+		return
+	}
+	defer qwen4_vk_hybrid_snapshot_destroy_on(&host_snap, &executor)
 	for accepted in ([]int{0, 2, 4}) {
 		qwen4_state_reset(&fx.state)
 		if _, err := qwen4_vk_hybrid_forward_batch(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, prefix, 0, false); !testing.expectf(t, err == .None, "accepted %d prefix: %v", accepted, err) {
@@ -827,7 +833,7 @@ test_qwen4_vk_verify_graph_mixed_rows_m2_m5 :: proc(t: ^testing.T) {
 			delete(want_logits)
 			return
 		}
-		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &fx.state, &snap); !testing.expectf(t, save_err == .None, "accepted %d save: %v", accepted, save_err) {
+		if save_err := qwen4_vk_hybrid_snapshot_save(&executor, &fx.state, accepted > 0 ? &snap : &host_snap); !testing.expectf(t, save_err == .None, "accepted %d save: %v", accepted, save_err) {
 			delete(want_logits)
 			return
 		}
@@ -840,7 +846,7 @@ test_qwen4_vk_verify_graph_mixed_rows_m2_m5 :: proc(t: ^testing.T) {
 			delete(want_logits)
 			return
 		}
-		if commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, &snap, 4, accepted, verify_tokens, &fx.scratch, &fx.pool); !testing.expectf(t, commit_err == .None, "accepted %d commit: %v", accepted, commit_err) {
+		if commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &fx.state, accepted > 0 ? &snap : &host_snap, 4, accepted, verify_tokens, &fx.scratch, &fx.pool); !testing.expectf(t, commit_err == .None, "accepted %d commit: %v", accepted, commit_err) {
 			delete(want_logits)
 			return
 		}

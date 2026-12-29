@@ -7088,6 +7088,9 @@ qwen4_vk_hybrid_forward_batch :: proc(
 		// `qwen4_mtp_vk_prefill_kv_gpu` can grow MTP KV capacity, which
 		// destroys and frees `executor.batch`. Avoid touching the freed
 		// `batch` / `budget` pointers.
+		if progress := executor.prefill_progress; progress.report != nil {
+			progress.report(progress.data, start_pos+offset+count)
+		}
 		if executor.batch != batch {
 			offset += count
 			continue
@@ -7333,12 +7336,13 @@ qwen4_vk_hybrid_snapshot_alloc_buffer :: proc(
 	dst: ^vk.Buffer,
 	src_size: u64,
 	sz: ^u64,
+	kind := vk.Buffer_Kind.Device_Local,
 ) -> Qwen4_Vk_Hybrid_Error {
 	vk.mem_use(.Kv)
 	if src_size == 0 {
 		return .None
 	}
-	if create_err := qwen4_vk_hybrid_create_buffer(executor, dst, src_size, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); create_err != .None {
+	if create_err := qwen4_vk_hybrid_create_buffer(executor, dst, src_size, kind, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); create_err != .None {
 		return create_err
 	}
 	sz^ = src_size
@@ -7351,12 +7355,15 @@ qwen4_vk_hybrid_snapshot_alloc_buffer :: proc(
 // recurrent, convolution and PLE histories. Call
 // `qwen4_vk_hybrid_snapshot_save` at the base position, verify, then
 // `qwen4_vk_hybrid_commit_or_rollback` with the accepted prefix length.
+// `in_vram = false` keeps the image in system memory, for a state that is
+// saved now and then and rarely restored; verify cannot fill such an image.
 qwen4_vk_hybrid_snapshot_init :: proc(
 	snap: ^Qwen4_Vk_Hybrid_Snapshot,
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
 	allocator := context.allocator,
 	loc := #caller_location,
+	in_vram := true,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if snap == nil || executor == nil || state == nil || executor.weights == nil {
 		return .Invalid_Argument
@@ -7410,18 +7417,19 @@ qwen4_vk_hybrid_snapshot_init :: proc(
 			return bind_err
 		}
 		bind := &executor.trunk_bind
+		kind := vk.Buffer_Kind.Device_Local if in_vram else vk.Buffer_Kind.Readback
 		// Reserve bind.conv.size at the tail of built.recurrent so gdn.bento
 		// op 0 can snapshot post-t==0 conv_state inline (record_head copies
 		// the tail into built.conv in one transfer); built.recurrent_sz keeps
 		// the recurrent-only size used by save/restore/commit.
-		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.recurrent, bind.recurrent.size + bind.conv.size, &built.recurrent_sz); alloc_err != .None {
+		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.recurrent, bind.recurrent.size + (bind.conv.size if in_vram else 0), &built.recurrent_sz, kind); alloc_err != .None {
 			return alloc_err
 		}
 		built.recurrent_sz = bind.recurrent.size
-		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.conv, bind.conv.size, &built.conv_sz); alloc_err != .None {
+		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.conv, bind.conv.size, &built.conv_sz, kind); alloc_err != .None {
 			return alloc_err
 		}
-		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.ple_conv, bind.ple_conv.size, &built.ple_conv_sz); alloc_err != .None {
+		if alloc_err := qwen4_vk_hybrid_snapshot_alloc_buffer(executor, &built.ple_conv, bind.ple_conv.size, &built.ple_conv_sz, kind); alloc_err != .None {
 			return alloc_err
 		}
 	}

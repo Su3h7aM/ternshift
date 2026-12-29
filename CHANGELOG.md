@@ -6,6 +6,15 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+### Changed
+
+- The KV cache of Qwen4 on Vulkan grows in place, 4096 positions at a time. Before, each growth kept the old and the new cache in VRAM and moved most experts out: above 131072 tokens of context this occurred each 4096 tokens. A new conversation gives the memory of a long one back to the experts.
+- Qwen4 on Vulkan no longer keeps a copy of the KV cache in RAM. With `--ctx 256000` this copy used about 6 GB of RAM or swap.
+
+### Fixed
+
+- Qwen4 on Vulkan sees when the kernel moved its VRAM to system memory on systems that report no eviction (`amd-evicted-vram: 0`), and makes the expert cache smaller. Before, some GiB stayed behind the PCIe bus in long sessions.
+
 ## 26.12.28
 
 ### Added

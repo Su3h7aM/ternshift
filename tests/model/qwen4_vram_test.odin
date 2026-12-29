@@ -7,24 +7,37 @@ import "core:time"
 import vk "../vk"
 
 // The pool loses most of its memory in the middle of a generation and gets it
-// back later. The output must not change, and the experts kept must be the ones
-// worth the most.
+// back later, and the KV cache grows in place. The output must not change, and the
+// experts kept must be the ones worth the most. A new sequence starts from an
+// empty cache of the first size.
 @(test)
 test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 	TOKENS :: 18
+	FIRST_ROWS :: 8
+	expect_close :: proc(t: ^testing.T, logits, expected: []f32, token: int) {
+		scale, worst: f32
+		for value, at in logits {
+			scale = max(scale, abs(expected[at]))
+			worst = max(worst, abs(value-expected[at]))
+		}
+		testing.expectf(t, worst <= 1e-2*scale, "token %d differs by %v of %v", token, worst, scale)
+	}
 	expected: [TOKENS][]f32
 	defer for row in expected {
 		delete(row)
 	}
 	for resize in ([2]bool{false, true}) {
 		fx: Qwen4_Vk_Hybrid_Fixture
-		if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx)) {
+		shape := QWEN4_VK_HYBRID_BATCH_SHAPE
+		shape.seq = 8192
+		if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape)) {
 			return
 		}
 		defer qwen4_vk_hybrid_fixture_destroy(&fx)
 		executor: Qwen4_Vk_Hybrid_Executor
 		if !qwen4_vk_hybrid_test_init(t, &executor, &fx, {
 			vram_total_bytes = 1 << 30, dynamic_vram = resize, vram_block_bytes = 64 << 10,
+			max_seq = shape.seq, kv_initial_rows = FIRST_ROWS,
 		}) {
 			return
 		}
@@ -69,15 +82,21 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 				expected[index] = slice.clone(logits)
 				continue
 			}
-			scale, worst: f32
-			for value, at in logits {
-				scale = max(scale, abs(expected[index][at]))
-				worst = max(worst, abs(value-expected[index][at]))
-			}
-			testing.expectf(t, worst <= 1e-2*scale, "token %d differs by %v of %v", index, worst, scale)
+			expect_close(t, logits, expected[index], index)
 		}
 		if resize {
 			testing.expect_value(t, executor.slab_pool[0].handle, handle)
+			testing.expect(t, executor.trunk_bind.paged && len(executor.trunk_bind.pages) == 2 && executor.trunk_bind.pages[1].memory.size > 0)
+			held := executor.ctx.vram_allocated_bytes
+			grown := executor.trunk_bind.pages[1].memory.size
+			backed := qwen4_vram_backed_bytes(&executor)
+			qwen4_state_reset(&fx.state)
+			executor.vram_follow.checked = time.tick_now()
+			logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, 1, 0)
+			testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+			testing.expect_value(t, executor.trunk_bind.max_seq, FIRST_ROWS)
+			testing.expect(t, executor.ctx.vram_allocated_bytes+grown <= held+qwen4_vram_backed_bytes(&executor)-backed, "the memory of the long sequence is still held")
+			expect_close(t, logits, expected[0], 0)
 			testing.expect(t, executor.counters.gpu_experts > 0)
 		}
 	}
@@ -130,4 +149,18 @@ test_qwen4_vram_reserve_reacts_to_new_evictions_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, follow.reserve_bytes, u64(39*BLOCK))
 	qwen4_vram_adapt_reserve(&follow, 3*BLOCK, 0)
 	testing.expect(t, follow.reserve_bytes > 41*BLOCK)
+}
+
+// Linux 7.4 reported no eviction while 4 GiB of this process were in system memory.
+@(test)
+test_qwen4_vram_counts_memory_that_is_not_in_vram :: proc(t: ^testing.T) {
+	bytes, ok := qwen4_vram_evicted_from(
+		"drm-resident-gtt:\t4370972 KiB\ndrm-resident-vram:\t6985560 KiB\namd-evicted-vram:\t0 KiB\namd-requested-vram:\t11217520 KiB\n",
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, bytes, u64(11217520-6985560)*1024)
+	bytes, ok = qwen4_vram_evicted_from("amd-evicted-vram:\t12 KiB\n")
+	testing.expect(t, ok && bytes == 12*1024)
+	_, ok = qwen4_vram_evicted_from("drm-driver:\ti915\n")
+	testing.expect(t, !ok)
 }

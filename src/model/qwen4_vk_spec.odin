@@ -879,7 +879,28 @@ qwen4_vk_spec_align_mtp_prefill :: proc(spec: ^Qwen4_Vk_Spec_State, position: in
 	if !qwen4_vk_hybrid_mtp_aligned(&spec.mtp, spec.state) {
 		return true
 	}
+	spec.catchup_count = 0
 	return qwen4_mtp_vk_rewind(&spec.mtp, position)
+}
+
+// qwen4_vk_spec_settle writes the drafter rows that still wait for the next
+// draft, so that a prefill or a snapshot can continue from the state as it is
+// between two rounds. It reports false when the drafter did not follow the trunk.
+qwen4_vk_spec_settle :: proc(spec: ^Qwen4_Vk_Spec_State) -> bool {
+	if spec == nil || !spec.mtp_ready || spec.mtp.gpu.active == 0 || !qwen4_vk_hybrid_mtp_aligned(&spec.mtp, spec.state) {
+		return true
+	}
+	if spec.catchup_count > 0 {
+		if err := qwen4_mtp_vk_append_kv_host(
+			&spec.mtp, spec.catchup_h[:spec.catchup_count*spec.hidden], spec.catchup_tokens[:spec.catchup_count],
+			spec.executor.weights.token_embd, spec.mtp.pos,
+		); err != .None {
+			spec.last_mtp_err = err
+			return false
+		}
+		spec.catchup_count = 0
+	}
+	return spec.mtp_origin == 0 && spec.mtp.pos == max(spec.state.pos-1, 0)
 }
 
 // qwen4_vk_spec_reset forgets the drafter history, the MTP cursor and KV

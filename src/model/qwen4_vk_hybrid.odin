@@ -832,6 +832,10 @@ Qwen4_Vk_Hybrid_Bind_State :: struct {
 	idx_raw_stride:   u64,
 	idx_pool_stride:  u64,
 	list_stride:      u64,
+	// With `paged`, the KV and indexer buffers have the address range of the
+	// whole context and `pages` holds the memory, one block for each growth.
+	paged:            bool,
+	pages:            [dynamic]Qwen4_Kv_Page,
 }
 
 // Qwen4_Vk_Hybrid_Slab is one L1 expert slot: the chunk that owns it, the byte
@@ -957,6 +961,11 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// The fast CPU MoE tier: one pre-allocated workspace whose workers stream
 	// the missed experts in a single dispatch, and the per-slot refs it consumes.
 	mtp_prefill:       ^Qwen4_Mtp_Vk_State,
+	// prefill_progress.report gets the position after each prefill chunk.
+	prefill_progress:  struct {
+		report: proc(data: rawptr, position: int),
+		data:   rawptr,
+	},
 	moe_cpu:           Qwen4_Moe_Cpu_Scratch,
 	cpu_refs:          []Qwen4_Moe_Cpu_Expert_Ref,
 	shared_gate_host:  [1]f32,
@@ -973,6 +982,8 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// at `kv_initial_rows` and doubles as the sequence grows.
 	max_seq:           int,
 	kv_initial_rows:   int,
+	// kv_paged asks for KV caches that grow in place.
+	kv_paged:          bool,
 	// plan_budget_bytes is the VRAM budget the layout was planned against; KV
 	// growth shrinks the slab pool to this budget minus the new cache size.
 	plan_budget_bytes: u64,
@@ -4276,6 +4287,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	executor.plan_budget_bytes = plan_budget
 	executor.resident_tokens = qwen4_vk_hybrid_resident_chunk(executor)
 	executor.slab_limit_pinned = options.slab_limit > 0
+	executor.kv_paged = options.dynamic_vram && executor.ctx.caps.sparse_buffers
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when
 	// enabled) and the caller's own reservation as dense VRAM, and the
 	// recurrent/KV state at its initial physical capacity as KV/SSM space;
@@ -6626,6 +6638,10 @@ qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	for &buffer in buffers {
 		vk.destroy_buffer(&executor.ctx, buffer)
 	}
+	for &page in bind.pages {
+		vk.free_backing(&executor.ctx, &page.memory)
+	}
+	delete(bind.pages)
 	bind^ = {}
 }
 
@@ -7195,8 +7211,12 @@ qwen4_vk_hybrid_sync_trunk_state :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 				return err
 			}
 		case .Full_Attention, .Mtp:
-			attn := &state.attention[layer]
 			slot := layer_data.attn_slot
+			if len(state.attention) == 0 {
+				qwen4_kv_zero_layer(executor, slot, max_seq) or_return
+				continue
+			}
+			attn := &state.attention[layer]
 			if len(attn.k) < max_seq*kv_dim || len(attn.v) < max_seq*kv_dim ||
 				len(attn.idx_raw) < max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
 				return .Unsupported_Weights
@@ -7327,6 +7347,9 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		qwen4_vk_hybrid_batch_wait_pending(executor) or_return
 		qwen4_vk_hybrid_batch_destroy(executor)
 	}
+	if bind.paged {
+		return qwen4_kv_grow_paged(executor, needed)
+	}
 	old_capacity := bind.max_seq
 	old_k_stride, old_v_stride, old_idx_stride, old_pool_stride := bind.k_stride, bind.v_stride, bind.idx_raw_stride, bind.idx_pool_stride
 	old_sizes, old_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
@@ -7345,7 +7368,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		known = true
 	}
 	capacity := qwen4_vk_hybrid_kv_grow_rows(old_capacity, needed, executor.max_seq, qwen4_vk_hybrid_kv_row_bytes(executor), free_bytes, known)
-	new_sizes, new_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
+	new_sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
 	// Both old_* and new_* stay simultaneously alive during the prefix copy,
 	// so shrink the slab pool against the full transient peak (`old + new`),
 	// then restore `post_kv_ssm_bytes` once old_* is destroyed (or
@@ -7360,11 +7383,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 		previous_bytes = saturating_add(previous_bytes, bind.token_list.size)
 	}
 	prev_kv_ssm_bytes := executor.residency.kv_ssm_bytes
-	tokens := qwen4_vk_hybrid_resident_chunk(executor)
-	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
-	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
-	extra_words := max(scores+list-initial_scores-initial_list, 0)
-	post_kv_ssm_bytes := saturating_add(saturating_add(new_state_bytes, u64(extra_words)*size_of(f32)), executor.mtp_kv_growth_bytes)
+	post_kv_ssm_bytes := qwen4_kv_plan_bytes(executor, capacity)
 	peak_kv_ssm_bytes := saturating_add(post_kv_ssm_bytes, previous_bytes)
 	shrunk := false
 	if peak_kv_ssm_bytes > prev_kv_ssm_bytes && !executor.slab_limit_pinned {
@@ -7574,7 +7593,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	cfg := &executor.weights.cfg
 	hidden := cfg.hc_count*cfg.embedding_length
 	if state.max_seq <= 0 || len(state.recurrent) != cfg.trunk_block_count ||
-		len(state.attention) != cfg.trunk_block_count || len(state.res_hc) < hidden {
+		len(state.attention) != 0 && len(state.attention) != cfg.trunk_block_count || len(state.res_hc) < hidden {
 		return .Invalid_Argument
 	}
 	if state.max_seq > executor.max_seq {
@@ -7599,6 +7618,9 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		// throw away a grown KV cache and hand the freed VRAM back to the slab
 		// pool, whose chunks were already physically released.
 		if force_sync && bind.max_seq <= state.max_seq {
+			if bind.paged {
+				qwen4_kv_release_pages(executor) or_return
+			}
 			sync_err := qwen4_vk_hybrid_sync_trunk_state(executor)
 			bind.poisoned = sync_err != .None
 			return sync_err
@@ -7633,6 +7655,9 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 				return .Unsupported_Weights
 			}
 		case .Full_Attention, .Mtp:
+			if len(state.attention) == 0 {
+				continue
+			}
 			attn := &state.attention[layer]
 			if len(attn.k) < state.max_seq*kv_dim || len(attn.v) < state.max_seq*kv_dim ||
 				len(attn.idx_raw) < state.max_seq*idx_dim || len(attn.idx_pooled) < pools*idx_dim {
@@ -7653,6 +7678,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 	// Physical capacity: the initial window, never the whole logical ceiling.
 	capacity := qwen4_vk_hybrid_kv_initial_rows(state.max_seq, executor.kv_initial_rows)
 	sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
+	paged := qwen4_kv_page_sizes(executor, &sizes)
 	conv_layer := sizes[.Conv].layer_bytes
 	k_layer := sizes[.K].layer_bytes
 	idx_raw_layer := sizes[.Index_Raw].layer_bytes
@@ -7693,6 +7719,15 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		if sizes[kind].bytes == 0 {
 			continue
 		}
+		if paged && kind in QWEN4_KV_PAGED {
+			vk_err: vk.Vk_Error
+			buffer^, vk_err = vk.create_unbacked_buffer(&executor.ctx, sizes[kind].bytes)
+			if vk_err != .None {
+				qwen4_vk_hybrid_destroy_bind_buffers(executor)
+				return qwen4_vk_hybrid_vk_failure(executor, vk_err)
+			}
+			continue
+		}
 		usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
 		if kind == .Ple_Weight {
 			usage -= {.TRANSFER_SRC}
@@ -7703,6 +7738,14 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		}
 	}
 	bind.state = state
+	if paged {
+		bind.paged = true
+		bind.pages = make([dynamic]Qwen4_Kv_Page, executor.allocator)
+		if err := qwen4_kv_add_page(executor, capacity); err != .None {
+			qwen4_vk_hybrid_destroy_bind_buffers(executor)
+			return err
+		}
+	}
 	bind.max_seq = capacity
 
 	tb := &executor.trunk_buffers
