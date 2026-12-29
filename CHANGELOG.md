@@ -20,6 +20,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Qwen4 on Vulkan no longer keeps a copy of the KV cache in RAM. With `--ctx 256000` this copy used about 6 GB of RAM or swap.
 
 - Qwen4 on Vulkan keeps the raw index keys of its sparse attention in system memory and gives their VRAM to the experts: 2.5 KiB for each token of context, and 0.5 KiB more with `--mtp`. At 155000 tokens this is about 380 MiB, or 450 MiB with `--mtp`. A GPU that shares its memory with the CPU can keep them where they were.
+- Qwen4 on Vulkan runs prefill sparse attention with a new kernel that loads 4 consecutive values per lane and updates the softmax once per 4-key block. On an RX 580 with 155000 positions, the attention phase of a 512-row slice drops from 30 ms to 14 ms in F16 and from 37 ms to 15 ms in q8_0.
 
 ### Fixed
 

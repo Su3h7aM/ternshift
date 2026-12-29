@@ -1,0 +1,194 @@
+import std;
+import subgroups;
+import attn_core;
+
+// Block-wise QSA prefill attention for head_dim == 256 (4 query heads per workgroup).
+// Loads 4 consecutive dims per lane with attn_core::load_kv4 (one Q8_0 block
+// header + code word per lane) and updates the base-2 online softmax once per
+// 4-key block instead of once per key.
+
+[[layout(.Std430)]]
+struct Params {
+	operation:     u32,
+	seq_len:       u32,
+	pos_offset:    u32,
+	token_count:   u32,
+	max_seq:       u32,
+	n_head:        u32,
+	n_head_kv:     u32,
+	head_dim:      u32,
+	idx_heads:     u32,
+	idx_dim:       u32,
+	kpool:         u32,
+	top_k:         u32,
+	pool_top_k:    u32,
+	n_rot:         u32,
+	freq_base:     f32,
+	eps:           f32,
+	scale:         f32,
+	token_base:    u32,
+	slice_rows:    u32,
+	rope_delta:    u32,
+	rope_base:     u32,
+	rope_h:        u32,
+	rope_w:        u32,
+	rope_t:        u32,
+	rope_sections: u32,
+	score_row:     u32,
+	score_rows:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:                       Params,
+	[[storage(0)]]   query_data:               [array; _]f32,
+	[[storage(1)]]   key_data:                 [array; _]f32,
+	[[storage(2)]]   value_data:               [array; _]f32,
+	[[storage(3)]]   query_norm:               [array; _]f32,
+	[[storage(4)]]   key_norm:                 [array; _]f32,
+	[[storage(5)]]   k_cache:                  [array; _]u32,
+	[[storage(6)]]   v_cache:                  [array; _]u32,
+	[[storage(7)]]   index_query:              [array; _]f32,
+	[[storage(8)]]   index_keys:               [array; _]u32,
+	[[storage(9)]]   index_query_norm:         [array; _]f32,
+	[[storage(10)]]  index_key_norm:           [array; _]u32,
+	[[storage(11)]]  pool_keys:                [array; _]u32,
+	[[storage(12)]]  qsa_scratch:              [array; _]u32,
+	[[storage(13)]]  token_list:               [array; _]u32,
+	[[storage(14)]]  attention_output:         [array; _]f32,
+	[[storage(15)]]  gate_or_index_projection: [array; _]f32,
+}
+
+const QSA_INTERLEAVED_BIT: u32 = 0x40000000;
+
+fn qsa_sigmoid(x: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp2(-x * attn_core::LOG2E));
+}
+
+fn safe_score(s: f32) -> f32 {
+	let pos_inf = std::uint_bits_to_float(0x7f800000);
+	return s < pos_inf ? s : -pos_inf;
+}
+
+fn safe_exp2(diff: f32) -> f32 {
+	return diff == diff ? std::exp2(std::min(diff, 0.0)) : 0.0;
+}
+
+fn dot4(q: f32x4, k: f32x4) -> f32 {
+	return std::fma(q.x, k.x, std::fma(q.y, k.y, std::fma(q.z, k.z, q.w * k.w)));
+}
+
+fn reduce4(v: f32x4, lane: u32, red: &workgroup [array; 64]f32x4) -> f32x4 with (simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Native {
+		return std::simdgroup_add(v, .Reduce);
+	} else {
+		let out = subgroups::reduce_vec4_subrow(v, lane, 64, red);
+		subgroups::wg_barrier();
+		return out;
+	}
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let red4: workgroup [array; 64]f32x4;
+	let lane = wg.thread.id.x;
+	let elem = lane * 4;
+	let head_base = wg.id.x * 4;
+	let tok = cs.pc.token_base + wg.id.y;
+	workgroup if tok >= cs.pc.token_count || head_base + 4 > cs.pc.n_head {
+		return;
+	}
+	let visible = cs.pc.pos_offset + tok + 1;
+	let kv_head = (head_base * cs.pc.n_head_kv) / cs.pc.n_head;
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, 0, cs.pc.n_head_kv, kv_head, cs.pc.head_dim);
+	let interleaved = (cs.pc.operation & QSA_INTERLEAVED_BIT) != 0;
+	let q_stride = interleaved ? 2 * cs.pc.head_dim : cs.pc.head_dim;
+	let q_scale = cs.pc.scale * attn_core::LOG2E;
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let zero4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let list_base = tok * (cs.pc.top_k + cs.pc.kpool);
+	let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
+	let sparse = visible > cs.pc.top_k;
+	let count = sparse ? std::min(cs.token_list[list_base], max_count) : visible;
+
+	let q: [array; 4]f32x4;
+	let acc: [array; 4]f32x4;
+	let peak: [array; 4]f32;
+	let mass: [array; 4]f32;
+	const for let h: u32 = 0; h < 4; h += 1 {
+		let qb = (tok * cs.pc.n_head + head_base + h) * q_stride + elem;
+		q[h] = f32x4 {
+			cs.query_data[qb],
+			cs.query_data[qb + 1],
+			cs.query_data[qb + 2],
+			cs.query_data[qb + 3],
+		} * q_scale;
+		acc[h] = zero4;
+		peak[h] = neg_inf;
+		mass[h] = 0.0;
+	}
+
+	let full_end = count & ~3;
+	workgroup for let item: u32 = 0; item < full_end; item += 4 {
+		let p0 = sparse ? cs.token_list[list_base + 1 + item] : item;
+		let p1 = sparse ? cs.token_list[list_base + 2 + item] : (item + 1);
+		let p2 = sparse ? cs.token_list[list_base + 3 + item] : (item + 2);
+		let p3 = sparse ? cs.token_list[list_base + 4 + item] : (item + 3);
+		let k0 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, p0), elem, k_layout.kind);
+		let k1 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, p1), elem, k_layout.kind);
+		let k2 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, p2), elem, k_layout.kind);
+		let k3 = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, p3), elem, k_layout.kind);
+		let v0 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, p0), elem, v_layout.kind);
+		let v1 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, p1), elem, v_layout.kind);
+		let v2 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, p2), elem, v_layout.kind);
+		let v3 = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, p3), elem, v_layout.kind);
+		const for let h: u32 = 0; h < 4; h += 1 {
+			let qh = q[h];
+			let raw = f32x4 { dot4(qh, k0), dot4(qh, k1), dot4(qh, k2), dot4(qh, k3) };
+			let scores = reduce4(raw, lane, &red4);
+			let s0 = safe_score(scores.x);
+			let s1 = safe_score(scores.y);
+			let s2 = safe_score(scores.z);
+			let s3 = safe_score(scores.w);
+			let old_peak = peak[h];
+			let new_peak = std::max(old_peak, std::max(std::max(s0, s1), std::max(s2, s3)));
+			let finite = new_peak > neg_inf;
+			let corr = (finite && old_peak > neg_inf) ? safe_exp2(old_peak - new_peak) : 0.0;
+			let w0 = (finite && s0 > neg_inf) ? safe_exp2(s0 - new_peak) : 0.0;
+			let w1 = (finite && s1 > neg_inf) ? safe_exp2(s1 - new_peak) : 0.0;
+			let w2 = (finite && s2 > neg_inf) ? safe_exp2(s2 - new_peak) : 0.0;
+			let w3 = (finite && s3 > neg_inf) ? safe_exp2(s3 - new_peak) : 0.0;
+			mass[h] = std::fma(mass[h], corr, (w0 + w1) + (w2 + w3));
+			let o = acc[h] * corr;
+			o = std::fma(v0, f32x4 { w0, w0, w0, w0 }, o);
+			o = std::fma(v1, f32x4 { w1, w1, w1, w1 }, o);
+			o = std::fma(v2, f32x4 { w2, w2, w2, w2 }, o);
+			o = std::fma(v3, f32x4 { w3, w3, w3, w3 }, o);
+			acc[h] = o;
+			peak[h] = new_peak;
+		}
+	}
+	workgroup for let item: u32 = full_end; item < count; item += 1 {
+		let p = sparse ? cs.token_list[list_base + 1 + item] : item;
+		let kv = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, attn_core::kv_head_word(k_layout, p), elem, k_layout.kind);
+		let vv = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, p), elem, v_layout.kind);
+		const for let h: u32 = 0; h < 4; h += 1 {
+			let score = safe_score(reduce4(f32x4 { dot4(q[h], kv), 0.0, 0.0, 0.0 }, lane, &red4).x);
+			let w = attn_core::softmax_weights_exp2(peak[h], score);
+			mass[h] = attn_core::merge_mass(mass[h], 1.0, w);
+			acc[h] = attn_core::merge_value4(acc[h], vv, w);
+			peak[h] = w.peak;
+		}
+	}
+	const for let h: u32 = 0; h < 4; h += 1 {
+		let slot = tok * cs.pc.n_head + head_base + h;
+		let out = slot * cs.pc.head_dim + elem;
+		let gate = interleaved ? (slot * q_stride + cs.pc.head_dim + elem) : out;
+		let inv_mass = mass[h] > 0.0 ? (1.0 / mass[h]) : 0.0;
+		let o = acc[h];
+		const for let c: u32 = 0; c < 4; c += 1 {
+			let gv = interleaved ? cs.query_data[gate + c] : cs.gate_or_index_projection[gate + c];
+			cs.attention_output[out + c] = o[c] * inv_mass * qsa_sigmoid(gv);
+		}
+	}
+}

@@ -3877,9 +3877,13 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, u32(cfg.head_count), u32(rows), 4)
 			vk.cmd_barrier_compute_buffers(command, {&batch.attn_out_b})
 		} else {
+			attn_pipeline := pipeline
+			if attn_full_op == 10 && executor.pipelines.qsa_prefill.pipeline != 0 {
+				attn_pipeline = &executor.pipelines.qsa_prefill
+			}
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_full_op, idx_dim)
 			qwen4_trace_qsa(executor, command, attn_full_op, attn_groups_x, pos, tokens, base, rows, 0)
-			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, attn_set, &params, attn_groups_x, u32(rows))
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, attn_pipeline, attn_set, &params, attn_groups_x, u32(rows))
 			vk.cmd_barrier_compute_buffers(command, {&batch.attn_out_b})
 		}
 	}

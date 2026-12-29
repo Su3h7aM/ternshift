@@ -309,3 +309,163 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
 }
+
+// The prefill kernel must match grouped op 10 for rows with different sparse
+// token lists and a non-zero pool tail in both F16 and Q8_0.
+@(test)
+qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA prefill test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	SEQ :: QWEN4_QSA_TOP_K + 67
+	ROWS :: 8
+	LIST_STRIDE :: QWEN4_QSA_TOP_K + QWEN4_QSA_KPOOL
+	POS_OFFSET :: SEQ - ROWS
+
+	query := make([]f32, ROWS*QWEN4_QSA_N_HEAD*2*QWEN4_QSA_HEAD_DIM, context.temp_allocator)
+	qwen4_fill_random(query, 0x71b1, 0.25)
+	query_buf, q_ok := qwen4_upload_f32(t, &ctx, query)
+	if !q_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &query_buf)
+
+	dummy, d_ok := qwen4_buffer_create(t, &ctx, 4096, .Device_Local)
+	if !d_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &dummy)
+
+	list := make([]u32, ROWS*LIST_STRIDE, context.temp_allocator)
+	for row in 0 ..< ROWS {
+		visible := POS_OFFSET + row + 1
+		tail := visible % QWEN4_QSA_KPOOL
+		pool_count := visible / QWEN4_QSA_KPOOL
+		base := row * LIST_STRIDE
+		selected_pools := min(pool_count, QWEN4_QSA_POOL_TOP_K)
+		list[base] = u32(selected_pools*QWEN4_QSA_KPOOL + tail)
+		for p in 0 ..< selected_pools {
+			// Shift each row's selected pools so neighbouring rows attend to different sets.
+			pool := (p + row*3) % pool_count
+			for m in 0 ..< QWEN4_QSA_KPOOL {
+				list[base + 1 + p*QWEN4_QSA_KPOOL + m] = u32(pool*QWEN4_QSA_KPOOL + m)
+			}
+		}
+		for m in 0 ..< tail {
+			list[base + 1 + selected_pools*QWEN4_QSA_KPOOL + m] = u32(pool_count*QWEN4_QSA_KPOOL + m)
+		}
+	}
+	list_buf, l_ok := qwen4_buffer_create(t, &ctx, u64(len(list)*size_of(u32)), .Device_Local)
+	if !l_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &list_buf)
+	if !testing.expect_value(t, upload_bytes(&ctx, &list_buf, slice.to_bytes(list)), Vk_Error.None) {
+		return
+	}
+
+	out_bytes := u64(ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM*size_of(f32))
+	out_bufs: [2]Buffer
+	defer for &b in out_bufs { destroy_buffer(&ctx, &b) }
+	for &b in out_bufs {
+		ok: bool
+		if b, ok = qwen4_buffer_create(t, &ctx, out_bytes, .Readback); !ok {
+			return
+		}
+	}
+
+	formats := [2]struct {
+		dtype: quant.KV_Cache_Type,
+		name:  string,
+	}{
+		{.F16, "F16"},
+		{.Q8_0, "Q8_0"},
+	}
+	for format in formats {
+		features := [2]Bento_Feature{
+			{feature = "attn_core::KvSpec", field = "Key", value = format.name},
+			{feature = "attn_core::KvSpec", field = "Value", value = format.name},
+		}
+		row_bytes := quant.kv_device_row_bytes(format.dtype, QWEN4_QSA_HEAD_DIM) * QWEN4_QSA_N_HEAD_KV
+		ggml_head_bytes := quant.kv_row_bytes(format.dtype, QWEN4_QSA_HEAD_DIM)
+		packed := make([]u8, ggml_head_bytes, context.temp_allocator)
+		kv_f32 := make([]f32, SEQ*QWEN4_QSA_N_HEAD_KV*QWEN4_QSA_HEAD_DIM, context.temp_allocator)
+		k_raw := make([]u8, SEQ*row_bytes, context.temp_allocator)
+		v_raw := make([]u8, SEQ*row_bytes, context.temp_allocator)
+		qwen4_fill_random(kv_f32, 0x71b2, 0.5)
+		for row in 0 ..< SEQ {
+			for head in 0 ..< QWEN4_QSA_N_HEAD_KV {
+				src := kv_f32[(row*QWEN4_QSA_N_HEAD_KV + head)*QWEN4_QSA_HEAD_DIM:][:QWEN4_QSA_HEAD_DIM]
+				head_bytes := row_bytes / QWEN4_QSA_N_HEAD_KV
+				dst_k := k_raw[row*row_bytes + head*head_bytes:][:head_bytes]
+				dst_v := v_raw[row*row_bytes + head*head_bytes:][:head_bytes]
+				quant.quantize_kv_row(format.dtype, src, packed)
+				quant.kv_row_to_device(format.dtype, packed, dst_k)
+				quant.kv_row_to_device(format.dtype, packed, dst_v)
+			}
+		}
+		k_buf, k_ok := qwen4_buffer_create(t, &ctx, u64(len(k_raw)), .Device_Local)
+		if !k_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &k_buf)
+		v_buf, v_ok := qwen4_buffer_create(t, &ctx, u64(len(v_raw)), .Device_Local)
+		if !v_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &v_buf)
+		if !testing.expect_value(t, upload_bytes(&ctx, &k_buf, k_raw), Vk_Error.None) {
+			return
+		}
+		if !testing.expect_value(t, upload_bytes(&ctx, &v_buf, v_raw), Vk_Error.None) {
+			return
+		}
+		buffers := [16]^Buffer{
+			&query_buf, &dummy, &dummy, &dummy, &dummy,
+			&k_buf, &v_buf, &dummy, &dummy, &dummy, &dummy, &dummy,
+			&dummy, &list_buf, &out_bufs[0], &dummy,
+		}
+		shaders := [2]string{"attn_qsa.spv", "attn_qsa_prefill.spv"}
+		for shader, index in shaders {
+			buffers[14] = &out_bufs[index]
+			pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)), features[:])
+			if !ok {
+				return
+			}
+			defer qwen4_pipeline_destroy(&ctx, &pipeline)
+			params := qwen4_qsa_batch_params(10, SEQ, POS_OFFSET, ROWS)
+			params.operation |= (u32(1) << 31) | (u32(1) << 30) | (u32(1) << 29)
+			params.token_base = 0
+			params.slice_rows = ROWS
+			command, command_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, QWEN4_QSA_N_HEAD/4, ROWS)
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+		}
+		want := ([^]f32)(out_bufs[0].mapped)[:ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM]
+		got := ([^]f32)(out_bufs[1].mapped)[:ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM]
+		max_err, peak: f32
+		for value, i in got {
+			if math.is_nan(value) {
+				max_err = math.INF_F32
+			}
+			max_err = max(max_err, abs(value-want[i]))
+			peak = max(peak, abs(want[i]))
+		}
+		testing.expectf(t, peak > 0.01 && max_err <= 1e-5*peak, "%s prefill error %f of peak %f", format.name, max_err, peak)
+	}
+}

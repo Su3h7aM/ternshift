@@ -2,6 +2,7 @@ compile_lib attn_core
 compile_lib rope
 compile_kernel attn_gqa
 compile_kernel attn_qsa
+compile_kernel attn_qsa_prefill
 compile_kernel qsa_score
 compile_kernel qk_norm_rope
 compile_kernel attn_rel
@@ -75,6 +76,7 @@ link_attn_variants attn_gqa_split_rel_gqa3 split_decode "$gqa_sbc" "${split3[@]}
 link_attn_variants attn_gqa_split_rel_gqa3_typed split_decode "$gqa_sbc" "${split3[@]}" "${kv_runtime[@]}" "${ext_rel[@]}"
 link_attn attn_gqa_merge_rel split_decode Portable "$gqa_sbc" --feature=SplitGqa.Stage=Merge --feature=SplitGqa.Heads=Three "${ext_rel[@]}"
 link_attn_variants attn_qsa main "$SBC_DIR/attn_qsa.sbc" "${kv_f16[@]}"
+link_attn_variants attn_qsa_prefill main "$SBC_DIR/attn_qsa_prefill.sbc" "${kv_f16[@]}"
 link_attn_variants attn_qsa_mask mask_attention "$SBC_DIR/attn_qsa.sbc" "${kv_f16[@]}"
 link_attn_variants qk_norm_rope main "$SBC_DIR/qk_norm_rope.sbc" "${kv_f16[@]}"
 link_attn_variants qk_norm_rope_typed main "$SBC_DIR/qk_norm_rope.sbc" "${kv_runtime[@]}"
