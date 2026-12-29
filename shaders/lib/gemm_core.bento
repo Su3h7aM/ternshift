@@ -386,7 +386,11 @@ fn assume_cols_aligned(cols: u32, const FMT: quant_decode::Format) {
 	const if FMT == .Q4_K || FMT == .Q5_K || FMT == .Q6_K || FMT == .IQ4_XS || FMT == .IQ3_XXS ||
 	         FMT == .IQ3_S || FMT == .IQ2_XXS || FMT == .IQ2_XS || FMT == .IQ2_S || FMT == .IQ1_S ||
 	         FMT == .IQ1_M || FMT == .Q2_K || FMT == .Q3_K || FMT == .TQ1_0 || FMT == .TQ2_0 || FMT == .Q8_K {
+		const if FMT == .IQ4_NL {
+		[[assume((cols & 127) == 0)]];
+	} else {
 		[[assume((cols & 255) == 0)]];
+	}
 	} else const if FMT == .Q1_0 || FMT == .PTQ1_0 || FMT == .PTQ1_S {
 		[[assume((cols & 127) == 0)]];
 	} else const if FMT == .NVFP4 || FMT == .Q2_0 {
@@ -1051,7 +1055,11 @@ export fn run_gemm_small_m(
 	         (!INDEXED || SMALL_THREADS == 256) &&
 	         TILE_X_LEN == SMALL_TOKENS * 64
 {
-	[[assume((cols & 255) == 0)]];
+	const if FMT == .IQ4_NL {
+		[[assume((cols & 127) == 0)]];
+	} else {
+		[[assume((cols & 255) == 0)]];
+	}
 	let tid = wg.thread.id.x;
 	let row_group = tid >> 3;
 	let sub = tid & 7;
@@ -1407,6 +1415,54 @@ export fn run_gemm_small_m(
 		}
 
 		std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+	}
+
+	// Optional 128-element tail block for independent 32-element formats (e.g. cols=1152).
+	const if FMT == .IQ4_NL {
+		workgroup if (cols & 128) != 0 && wg.id.z + 1 == splits {
+			let tail_block = num_blocks;
+			let tail_x = x_load_base + tail_block * 64;
+			const if INDEXED {
+				const for let part: u32 = 0; part < SMALL_TOKENS / 4; part += 1 {
+					let column = (tid >> 6) + part * 4;
+					let k4 = tid & 63;
+					let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+					if column < remaining && k4 < 32 {
+						value = activations[x_rows[part] * x_stride + tail_block * 64 + k4];
+					}
+					tile_x[column * 64 + quant_decode::swizzle_k4(k4, FMT)] = value;
+				}
+			} else {
+				const for let part: u32 = 0; part < SMALL_TOKENS / 4; part += 1 {
+					let column = (tid >> 6) + part * 4;
+					let k4 = tid & 63;
+					let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+					if column < remaining && k4 < 32 {
+						value = activations[tail_x + column * x_stride + k4];
+					}
+					tile_x[column * 64 + quant_decode::swizzle_k4(k4, FMT)] = value;
+				}
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+			thread if sub < 4 {
+				let unit = tail_block * 8 + sub;
+				const for let c: u32 = 0; c < SMALL_TOKENS; c += 1 {
+					let x: [array; 8]f32x4;
+					const for let w: u32 = 0; w < 4; w += 1 {
+						x[w] = tile_x[c * 64 + x_k_base[w]];
+						x[w + 4] = tile_x[c * 64 + (x_k_base[w] ^ 4)];
+					}
+					const for let r: u32 = 0; r < ROWS_PER_GROUP; r += 1 {
+						const if FUSED_GATE_UP && r == 1 {
+							acc[r][c] = quant_decode::dot32(weights_up, r_bytes[r], unit, x, acc[r][c], grid, FMT, BLOCK_BYTES);
+						} else {
+							acc[r][c] = quant_decode::dot32(weights, r_bytes[r], unit, x, acc[r][c], grid, FMT, BLOCK_BYTES);
+						}
+					}
+				}
+			}
+			std::barrier(.Workgroup, .Workgroup, WG_ORDERED);
+		}
 	}
 
 	// Reduce across the 8 sub-lanes of each row group.
