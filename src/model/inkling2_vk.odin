@@ -72,6 +72,7 @@ Inkling2_Vk_Engine :: struct {
 	pipes: map[string]vk.Compute_Pipeline,
 	gemv, gemv_split, gemm, expert, expert_rows, grouped, grouped16: [tensor.DType]string,
 	gemv_m: [tensor.DType][4]string,
+	gemv_m_var: [tensor.DType]string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
 	prep, prefill, split: string,
 	rel_input, rel_table, split_partials: ^vk.Buffer,
@@ -296,6 +297,14 @@ ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := f
 	if dense && engine.gemv[dtype] == "" {
 		engine.gemv[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv", dtype), 3, 6) or_return
 		engine.gemm[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
+		if shader := VK_GEMV_M_SHADERS[dtype].variable; shader != "" {
+			key, err := ink_vk_pipeline(engine, shader, 3, 6)
+			if err == .None {
+				engine.gemv_m_var[dtype] = key
+			} else if err != .Shader_Not_Found {
+				return err
+			}
+		}
 		if dtype != .F32 {
 			for shader, index in VK_GEMV_M_SHADERS[dtype].fixed {
 				if shader == "" {

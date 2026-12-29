@@ -179,10 +179,15 @@ ink_vk_describe :: proc(command: ^vk.Command, view: Tensor_View, rows, batch: in
 
 @(private)
 ink_vk_gemv_m :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View) -> string {
-	if engine.tokens < 2 || engine.tokens > DFLASH_VK_GEMV_M_MAX || view.dtype == .F32 || view.cols%32 != 0 {
+	if engine.tokens < 2 || engine.tokens > 9 || view.cols%32 != 0 {
 		return ""
 	}
-	return engine.gemv_m[view.dtype][engine.tokens-2]
+	if view.dtype != .F32 && engine.tokens <= DFLASH_VK_GEMV_M_MAX {
+		if shader := engine.gemv_m[view.dtype][engine.tokens-2]; shader != "" {
+			return shader
+		}
+	}
+	return engine.gemv_m_var[view.dtype]
 }
 
 @(private)
