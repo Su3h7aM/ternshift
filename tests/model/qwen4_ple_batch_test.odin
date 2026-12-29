@@ -354,3 +354,51 @@ ple_batch_check_matrix_table :: proc(t: ^testing.T, kind: gguf.GGML_Type, dtype:
 		testing.expect_value(t, loaded, 1)
 	}
 }
+
+@(test)
+test_qwen4_ple_prefetch :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	file, table, path, ok := ple_batch_setup(t, "ternshift_ple_prefetch.gguf")
+	if !ok {
+		delete(path)
+		return
+	}
+	defer ple_batch_teardown(file, path)
+	cache: PLE_Cold_Cache
+	scratch: Qwen4_Ple_Batch_Scratch
+	if !testing.expect(t, ple_cold_cache_init(&cache, table, 2*table.row_bytes) == .None) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+	if !testing.expect(t, qwen4_ple_batch_init(&scratch, 16) == .None) {
+		return
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+	next := []i32{55, 2, 55, 19}
+	changed := []i32{40, 7, 40, 13}
+	got, want: [4*128]f32
+	for &value in scratch.io.raw {
+		value = 0xa5
+	}
+	batches := [][]i32{next, changed, next}
+	for rows, index in batches {
+		testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, next))
+		if index == 2 {
+			qwen4_ple_batch_prefetch_drop(&scratch)
+			testing.expect_value(t, scratch.prefetch.count, 0)
+		}
+		testing.expect(t, ple_batch_reference(t, table, rows, want[:]))
+		_, _, _, fetched := qwen4_ple_batch_fetch(&cache, &scratch, rows, got[:])
+		testing.expect(t, fetched && ple_batch_expect_bits(t, got[:], want[:]))
+		if index == 0 {
+			for value in scratch.io.raw {
+				if !testing.expect_value(t, value, u8(0xa5)) {
+					break
+				}
+			}
+		}
+	}
+	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, changed))
+}

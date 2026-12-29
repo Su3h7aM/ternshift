@@ -34,6 +34,7 @@ Qwen4_Ple_Batch_Scratch :: struct {
 	unique_resident: []bool,
 	miss_rows:       []i32,
 	io:              Ple_IO,
+	prefetch:        Ple_Prefetch,
 }
 
 // qwen4_ple_batch_init allocates the scratch arrays for batches of at most
@@ -102,6 +103,7 @@ qwen4_ple_batch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch, loc := #calle
 		return
 	}
 	allocator := scratch.allocator
+	ple_prefetch_destroy(scratch)
 	ple_io_destroy(&scratch.io, allocator)
 	delete(scratch.pairs, allocator, loc)
 	delete(scratch.unique_rows, allocator, loc)
@@ -221,6 +223,11 @@ qwen4_ple_batch_fetch :: proc(
 		cache_hits += 1
 	}
 
+	job := &scratch.prefetch
+	ple_prefetch_wait(job)
+	defer job.count = 0
+	prefetched := job.count > 0 && job.ok && job.table.file == cache.table.file &&
+		job.table.info == cache.table.info && job.table.row_bytes == cache.row_bytes
 	indices: [PLE_IO_DEPTH]int
 	cursor := 0
 	for disk_reads < unique_rows - cache_hits {
@@ -234,12 +241,19 @@ qwen4_ple_batch_fetch :: proc(
 			row = scratch.unique_rows[cursor]
 			cursor += 1
 		}
-		if !ple_io_read(scratch, cache.table, rows, pool) {
+		prefetched = prefetched && disk_reads+size <= job.count &&
+			slice.equal(rows, job.rows[disk_reads:disk_reads+size])
+		raw := job.data
+		if prefetched {
+			raw = raw[disk_reads*cache.row_bytes:]
+		} else if !ple_io_read(scratch, cache.table, rows, pool) {
 			return unique_rows, cache_hits, disk_reads, false
+		} else {
+			raw = scratch.io.raw
 		}
 		for row, slot in rows {
 			start := slot * cache.row_bytes
-			data := scratch.io.raw[start:start + cache.row_bytes]
+			data := raw[start:start + cache.row_bytes]
 			ple_batch_insert(cache, row, data)
 			group := ple_batch_group(pairs, groups, indices[slot])
 			qwen4_ple_batch_write_row(group, data, table_dtype, out_embeddings, ple_dim)

@@ -6800,6 +6800,26 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 	return .None
 }
 
+@(private)
+qwen4_batch_ple_rows :: proc(cfg: ^Qwen4_Config, state: ^Qwen4_State, tokens, out: []i32, history: [2]i32) -> [2]i32 {
+	roll := history
+	heads := 2*cfg.ple.heads_per_ngram
+	for token, index in tokens {
+		prev := [2]i64{i64(roll[0]), i64(roll[1])}
+		rows: [32]u32
+		cpu.qwen4_ple_hash_token(
+			rows[:heads], i64(token), prev[:], cfg.ple.layer_multipliers,
+			state.ple.head_offsets, state.ple.head_vocab_sizes,
+			cfg.ple.heads_per_ngram, i64(cfg.ple.eos_token_id), i64(cfg.ple.image_token_id),
+		)
+		for head in 0 ..< heads {
+			out[index*heads+head] = i32(rows[head])
+		}
+		roll = {roll[1], token}
+	}
+	return roll
+}
+
 // qwen4_vk_hybrid_batch_run_chunk runs one token-parallel chunk (already
 // chunk-sized by the caller) through expand, every layer's dense block and
 // MoE, the FFN post-mix of the last layer, and the head. In prefill mode it
@@ -6820,6 +6840,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	snap_after_first: ^Qwen4_Vk_Hybrid_Snapshot = nil,
 	all_logits: []f32 = nil,
 	skip_argmax := false,
+	next_tokens: []i32 = nil,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	tracy.zone("qwen4.vk_chunk", u64(start_pos))
 	defer qwen4_trace_experts(executor, len(tokens), mode == .Prefill)
@@ -6845,6 +6866,25 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	width := cfg.embedding_length
 	hidden := cfg.hc_count*width
 	embd := slice.from_ptr((^f32)(batch.embd_b.mapped), tokens_count*width)
+	heads := 2*cfg.ple.heads_per_ngram
+	if batch.has_ple {
+		when tracy.ENABLED {
+			if batch.ple_scratch.prefetch.count == 0 {
+				io := &batch.ple_scratch.io
+				io.elapsed, io.calls, io.bytes = 0, 0, 0
+				batch.ple_scratch.prefetch.wait = 0
+			}
+		}
+		history := state.ple.history
+		if start_pos == 0 {
+			history = {-1, -1}
+		}
+		batch.ple_hist_roll = qwen4_batch_ple_rows(cfg, state, tokens, batch.ple_rows_flat, history)
+		if ODIN_OS == .Linux && mode == .Prefill && batch.ple_scratch.prefetch.count == 0 {
+			qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, batch.ple_rows_flat[:tokens_count*heads])
+		}
+	}
+
 	{
 		tracy.zone("qwen4.embed")
 		for token, index in tokens {
@@ -6853,27 +6893,6 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 	}
 	if batch.has_ple {
 		tracy.zone("qwen4.ple")
-		roll := batch.ple_hist_roll
-		if start_pos == 0 {
-			roll = {-1, -1}
-		} else {
-			roll = state.ple.history
-		}
-		heads := 2*cfg.ple.heads_per_ngram
-		for token, index in tokens {
-			history := [2]i64{i64(roll[0]), i64(roll[1])}
-			rows: [32]u32
-			cpu.qwen4_ple_hash_token(
-				rows[:heads], i64(token), history[:], cfg.ple.layer_multipliers,
-				state.ple.head_offsets, state.ple.head_vocab_sizes,
-				cfg.ple.heads_per_ngram, i64(cfg.ple.eos_token_id), i64(cfg.ple.image_token_id),
-			)
-			for head in 0 ..< heads {
-				batch.ple_rows_flat[index*heads+head] = i32(rows[head])
-			}
-			roll = {roll[1], token}
-		}
-		batch.ple_hist_roll = roll
 		ple_out := slice.from_ptr((^f32)(batch.ple_emb_b.mapped), tokens_count*2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length)
 		_, _, _, fetch_ok := qwen4_ple_batch_fetch(
 			&state.ple.cache, &batch.ple_scratch,
@@ -6881,6 +6900,22 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		)
 		if !fetch_ok {
 			return .Unsupported_Weights
+		}
+		when tracy.ENABLED {
+			io := &batch.ple_scratch.io
+			if mode == .Prefill {
+				tracy.plot("qwen4.ple_read_ms", f64(io.elapsed)/f64(time.Millisecond))
+				tracy.plot("qwen4.ple_wait_ms", f64(batch.ple_scratch.prefetch.wait)/f64(time.Millisecond))
+				tracy.plot("qwen4.ple_read_calls", f64(io.calls))
+				tracy.plot("qwen4.ple_read_bytes", f64(io.bytes))
+			}
+			io.elapsed, io.calls, io.bytes = 0, 0, 0
+			batch.ple_scratch.prefetch.wait = 0
+		}
+		if len(next_tokens) > 0 {
+			rows := batch.ple_rows_flat[:len(next_tokens)*heads]
+			qwen4_batch_ple_rows(cfg, state, next_tokens, rows, batch.ple_hist_roll)
+			qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows)
 		}
 	}
 	if mode == .Verify && qwen4_vk_verify_graph_supported(executor, tokens_count) {
@@ -7159,9 +7194,13 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	compute_logits := true,
 	all_logits: []f32 = nil,
 	max_chunk_tokens := QWEN4_VK_HYBRID_BATCH_MAX_TOKENS,
+	next_tokens: []i32 = nil,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	if weights == nil || state == nil || executor == nil || executor.weights != weights {
 		return nil, .Invalid_Argument
+	}
+	defer if err != .None && executor.batch != nil {
+		qwen4_ple_batch_prefetch_drop(&executor.batch.ple_scratch)
 	}
 	if start_pos < 0 || start_pos+len(tokens) > state.max_seq || max_chunk_tokens <= 0 {
 		return nil, .Invalid_Argument
@@ -7302,11 +7341,22 @@ qwen4_vk_hybrid_forward_batch :: proc(
 				slot.timing = nil
 			}
 		}
+		next: []i32
+		if ODIN_OS == .Linux && batch.has_ple {
+			next = last ? next_tokens : tokens[offset+count:]
+			if len(next) > 0 {
+				size := qwen4_vk_hybrid_prefill_rows(
+					&executor.ctx, &weights.cfg, min(chunk_tokens, len(next)), start_pos+offset+count,
+					score_rows, &batch.prefill_budgets,
+				)
+				next = next[:size]
+			}
+		}
 		tracy.window_chunk(start_pos+offset, count, compute_logits && last)
 		if chunk_err := qwen4_vk_hybrid_batch_run_chunk(
 			weights, state, work_scratch, pool, executor,
 			tokens[offset:offset+count], start_pos+offset,
-			compute_logits && last, .Prefill, all_logits = chunk_logits,
+			compute_logits && last, .Prefill, all_logits = chunk_logits, next_tokens = next,
 		); chunk_err != .None {
 			return nil, chunk_err
 		}

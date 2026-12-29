@@ -1116,7 +1116,11 @@ open_qwen4_vk_engine :: proc(
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
 	}
-	state, state_err := model.qwen4_state_init(&session.qwen4, budget, model.ple_cold_cache_bytes_for(ram_budget_bytes), allocate_host_kv = false)
+	cache_bytes := model.ple_cold_cache_bytes_for(ram_budget_bytes)
+	if ODIN_OS == .Linux && len(session.qwen4.cfg.ple.layers) > 0 {
+		cache_bytes -= model.PLE_PREFETCH_BYTES
+	}
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget, cache_bytes, allocate_host_kv = false)
 	if state_err != .None {
 		free(engine)
 		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))

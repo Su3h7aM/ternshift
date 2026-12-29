@@ -2181,8 +2181,14 @@ serve_qwen4_prefill :: proc(
 				&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, part, start+offset, last,
 			)
 		} else {
+			end := offset+len(part)
+			next := tokens[end:min(end+chunk, len(tokens))]
+			if len(next) == 1 && engine.exec.mtp_prefill == nil {
+				next = nil
+			}
 			logits, err = model.qwen4_vk_hybrid_forward_batch(
 				&session.qwen4, &engine.state, &engine.scratch, &engine.pool, &engine.exec, part, start+offset, last,
+				next_tokens = next,
 			)
 		}
 		if err != .None {

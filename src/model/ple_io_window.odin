@@ -4,6 +4,7 @@ import "core:mem"
 import gguf "../gguf"
 import tensor "../tensor"
 import tracy "../tracy"
+import "core:time"
 
 PLE_IO_DEPTH :: 64
 PLE_IO_RUN_MAX_BYTES :: 64 << 10
@@ -15,6 +16,8 @@ when ODIN_OS != .Linux {
 Ple_IO :: struct {
 	raw:   []u8,
 	async: Ple_IO_Ring,
+	calls, bytes: u64,
+	elapsed: time.Duration,
 }
 
 @(private)
@@ -56,6 +59,7 @@ ple_io_read :: proc(
 	table: Cold_Tensor_Ref,
 	rows: []i32,
 	pool: ^tensor.Thread_Pool = nil,
+	dst: []u8 = nil,
 ) -> bool {
 	zone := tracy.zone("io.ple_read")
 	state := &scratch.io
@@ -67,7 +71,7 @@ ple_io_read :: proc(
 	}
 	tracy.zone_bytes(zone, u64(width * len(rows)))
 	trace_read_bytes(u64(width * len(rows)))
-	if len(state.raw) < width * depth {
+	if dst == nil && len(state.raw) < width * depth {
 		raw, err := make([]u8, width * depth, scratch.allocator)
 		if err != nil {
 			return false
@@ -75,8 +79,22 @@ ple_io_read :: proc(
 		delete(state.raw, scratch.allocator)
 		state.raw = raw
 	}
-	window := Ple_IO_Window{table = table, rows = rows, raw = state.raw}
+	window := Ple_IO_Window{table = table, rows = rows, raw = dst != nil ? dst : state.raw}
 	ple_io_runs(&window)
+	when tracy.ENABLED {
+		started := time.tick_now()
+		state.calls += u64(window.run_count)
+		state.bytes += u64(width * len(rows))
+	}
+	defer {
+		when tracy.ENABLED {
+			duration := time.tick_since(started)
+			state.elapsed += duration
+			if dst == nil {
+				scratch.prefetch.wait += duration
+			}
+		}
+	}
 	when ODIN_OS == .Linux {
 		if window.run_count >= 4 {
 			ok, handled := ple_io_ring_read(&state.async, &window)
