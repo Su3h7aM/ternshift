@@ -77,6 +77,16 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: primary buffers raised the GPU wait in a trace from 3.8 to 8.9 ms for each token. Secondary buffers: not traced, and they had no Tracy GPU zones.
 - Retry if: the position leaves the push constants and recorded visits are used again for the next token.
 
+### Split promotable misses into a second stream wave plus GPU copy (`inkling2_vk_moe.odin`, `ink_vk_stage_routes`)
+- 2026-12, DSpark verify: w4 went from 120.3 to 133.0 ms/step (w8 199.3 to 216.1 ms/step). w1 improved slightly (p50 62.2 to 60.8 ms).
+- Why: staging promotable misses directly into `cache.buffer` runs one wave, while a second stream wave adds +14 compute submissions/step, +2.1 to +2.8 ms `gpu_wait`, and +5 to +8 ms `gpu_busy` for promotion copies.
+- Retry if: misses can be staged into `cache.buffer` before the layer finishes routing, without a second wave.
+
+### One row per workgroup or 4 columns in grouped expert GEMV (`gemv.bento`, `run_multi_expert`)
+- 2026-12, DSpark verify, RX 580: `g4` dropped to 26 GB/s on `iq4_nl` (vs 140 GB/s `M1`, 93 GB/s `g2`, 61 GB/s `g3`); `ROWS=1` (64 lanes/row) dropped w4 from 25.45 to 19.13 tok/s and w8 from 19.71 to 12.13 tok/s.
+- Why: `g4` spills VGPRs on Polaris10, and `ROWS=1` launches 4x more workgroups that re-read each activation line 4x.
+- Retry if: a GPU has more VGPRs per SIMD or a larger L1 cache.
+
 ## Prefill, recurrent layers
 
 ### Walk the GDN state in blocks of tokens (compact WY form, `gdn_walk.bento`)

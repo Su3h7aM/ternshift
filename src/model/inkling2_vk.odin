@@ -71,6 +71,7 @@ Inkling2_Vk_Engine :: struct {
 	uploaded: map[rawptr]^vk.Buffer,
 	pipes: map[string]vk.Compute_Pipeline,
 	gemv, gemv_split, gemm, expert, expert_rows, grouped, grouped16: [tensor.DType]string,
+	expert_g: [tensor.DType][3]string,
 	gemv_m: [tensor.DType][4]string,
 	gemv_m_var: [tensor.DType]string,
 	cache_type_k, cache_type_v: quant.KV_Cache_Type,
@@ -286,6 +287,14 @@ ink_vk_upload :: proc(engine: ^Inkling2_Vk_Engine, view: Tensor_View, dense := f
 			engine.expert[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_down"), 4, 6) or_return
 			engine.expert_rows[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, "_rows"), 4, 6) or_return
 			engine.grouped[dtype] = ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm_grouped", dtype), 5, 5) or_return
+			for cols in 2..=4 {
+				suffix := cols == 2 ? "_g2" : cols == 3 ? "_g3" : "_g4"
+				if key, err := ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemv_expert", dtype, suffix), 4, 6); err == .None {
+					engine.expert_g[dtype][cols-2] = key
+				} else if err != .Shader_Not_Found {
+					return err
+				}
+			}
 			if key, err := ink_vk_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm_grouped16", dtype), 5, 5); err == .None {
 				engine.grouped16[dtype] = key
 			} else if err != .Shader_Not_Found {
@@ -438,8 +447,7 @@ ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error 
 		{&engine.sinks, max_heads}, {&engine.gate, max_query},
 		{&engine.gate_up, used*hidden*2},
 		{&engine.activated, used*hidden}, {&engine.down, used*width},
-		{&engine.row_ids, 2*used}, {&engine.sorted, 2*used}, {&engine.meta, 2*used},
-		{&engine.probs, used},
+		{&engine.row_ids, 2*used},
 	}
 	for buffer in buffers {
 		buffer.dst^ = ink_vk_buffer(engine, 4*INKLING2_VK_PREFILL_CHUNK*buffer.count) or_return
@@ -472,7 +480,10 @@ ink_vk_state :: proc(engine: ^Inkling2_Vk_Engine, capacity: int) -> vk.Vk_Error 
 	}
 	engine.ready = ink_vk_buffer(engine, 4*(engine.visits+1), .Host_Visible, usage) or_return
 	engine.plans = ink_vk_buffer(engine, 4*5*used*INKLING2_VK_PREFILL_CHUNK, .Device_Mapped) or_return
+	engine.meta = ink_vk_buffer(engine, 4*2*used*INKLING2_VK_PREFILL_CHUNK, .Device_Mapped) or_return
+	engine.sorted = ink_vk_buffer(engine, 4*2*used*INKLING2_VK_PREFILL_CHUNK, .Device_Mapped) or_return
 	for buffer in ([?]Buffer{{&engine.embedding, width*INKLING2_VK_PREFILL_CHUNK}, {&engine.ids, used*INKLING2_VK_PREFILL_CHUNK},
+		{&engine.probs, used*INKLING2_VK_PREFILL_CHUNK},
 		{&engine.residency, engine.visits*cfg.experts}, {&engine.wave, cfg.experts},
 		{&engine.routes, engine.visits*(2+3*used)}, {&engine.bucket, 2*engine.visits+4*used*INKLING2_VK_PREFILL_CHUNK},
 		{&engine.readback, logit_count}, {&engine.partials, DFLASH_BLOCK*2*((cfg.n_vocab_unpadded+1023)/1024)},
@@ -662,7 +673,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 		{"moe_route_sigmoid_fused.spv", 13, 16}, {"moe_combine_no_shared.spv", 6, 4},
 		{"moe_route_sigmoid_batch.spv", 13, 16}, {"situ.spv", 5, 7}, {"moe_combine_batch_no_shared.spv", 6, 4},
 		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4}, {"gemm_merge.spv", 3, 5},
-		{"gemv_split_f32_r1.spv", 3, 6},
+		{"gemv_split_f32_r1.spv", 3, 6}, {"gemv_split_f32_m.spv", 3, 6},
 	}) {
 		_ = ink_vk_pipeline(engine, spec.name, spec.bindings, spec.words) or_return
 	}

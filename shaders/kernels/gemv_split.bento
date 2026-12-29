@@ -220,6 +220,82 @@ fn run_aligned_k(
 	store_split_rows(pc, output_data, sum, row_base, rows, tid, wave, lane, waves, PORTABLE);
 }
 
+fn run_f32_multi(
+	pc: Params, weights: &storage [array; _]u32, input_data: &storage [array; _]f32x4,
+	output_data: &storage [array; _]f32, const PORTABLE: b32,
+) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let n = pc.n;
+	let row = wg.id.x;
+	workgroup if n == 0 || row >= n { return; }
+	let tid = wg.thread.id.x;
+	let wave = tid >> 6;
+	let lane = tid & 63;
+	let waves: u32 = 4;
+	let step: u32 = 64;
+	const if !PORTABLE {
+		wave = simd.id;
+		lane = simd.lane;
+		waves = simd.count;
+		step = simd.size;
+	}
+	let cols = pc.rows;
+	let limit = pc.k >> 2;
+	let row_words = row * pc.k;
+	let x_stride = limit;
+	let sums: [array; 8]f32;
+	const for let c: u32 = 0; c < 8; c += 1 {
+		sums[c] = 0.0;
+	}
+	for let unit = wave * step + lane; unit < limit; unit += waves * step {
+		let w = quant_decode::load_f32x4(weights, row_words + unit * 4);
+		const for let c: u32 = 0; c < 8; c += 1 {
+			if cols > c {
+				sums[c] += std::dot(w, input_data[unit + c * x_stride]);
+			}
+		}
+	}
+	const if PORTABLE {
+		let scratch: workgroup [array; 256]f32;
+		workgroup for let c: u32 = 0; c < cols; c += 1 {
+			scratch[tid] = sums[c];
+			subgroups::wg_barrier();
+			workgroup for let distance: u32 = 128; distance > 0; distance >>= 1 {
+				thread if tid < distance { scratch[tid] += scratch[tid + distance]; }
+				subgroups::wg_barrier();
+			}
+			thread if tid == 0 {
+				output_data[pc.output_offset + c * n + row] = scratch[0];
+			}
+			subgroups::wg_barrier();
+		}
+	} else {
+		let partials: workgroup [array; 32][array; 8]f32;
+		const for let c: u32 = 0; c < 8; c += 1 {
+			workgroup if cols > c {
+				let sum_wave = std::simdgroup_add(sums[c], .Reduce);
+				thread if lane == 0 { partials[wave][c] = sum_wave; }
+			}
+		}
+		subgroups::wg_barrier();
+		thread if wave == 0 && lane < cols {
+			let total: f32 = 0.0;
+			for let other: u32 = 0; other < waves; other += 1 {
+				total += partials[other][lane];
+			}
+			output_data[pc.output_offset + lane * n + row] = total;
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn f32_multi(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	const if subgroups::SubgroupSpec.Mode == .Portable {
+		run_f32_multi(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, true);
+	} else {
+		run_f32_multi(cs.pc, &cs.weights, &cs.input_data, &cs.output_data, false);
+	}
+}
+
 [[stage(.Compute), workgroup_size(256)]]
 fn aligned_k(cs: AlignedBindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	const if subgroups::SubgroupSpec.Mode == .Portable {

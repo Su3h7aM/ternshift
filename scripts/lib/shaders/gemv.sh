@@ -35,6 +35,8 @@ for format in Q4_K Q5_K Q6_K Q8_0 BF16 F32 IQ4_XS IQ3_XXS IQ2_S; do
   link_spv_variants "gemv_split_${format,,}_r2" --entry="$split_entry" --feature="SplitGemvSpec.Format=$format" --feature="SplitGemvSpec.Rows=R2" \
     "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 done
+link_spv_variants "gemv_split_f32_m" --entry=f32_multi --feature="SplitGemvSpec.Format=F32" --feature="SplitGemvSpec.Rows=R1" \
+  "$SBC_DIR/gemv_split.sbc" "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc"
 
 link_gemv gemv_gate_up_q4_k Q4_K GateUp
 link_gemv gemv_shared_gate_up_q8_0 Q8_0 GateUp
@@ -44,6 +46,11 @@ multi_formats=(F32 BF16 Q8_0 IQ4_XS IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1
                Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16 Q2_0)
 for format in Q4_K Q5_K Q6_K "${multi_formats[@]}"; do
   link_gemv "gemv_m_${format,,}" "$format" Dense Dynamic
+done
+for format in IQ3_XXS IQ3_S IQ2_XXS IQ2_XS IQ2_S IQ1_S IQ1_M Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K IQ4_NL F16 Q2_0; do
+  for columns in 2 3 4; do
+    link_gemv "gemv_expert_${format,,}_g${columns}" "$format" ExpertRows "M${columns}"
+  done
 done
 link_gemv gemv_m_q8_0_small Q8_0 Dense Dynamic Rows1
 link_gemv gemv_m_q8_0_lds Q8_0 Dense Dynamic Rows4

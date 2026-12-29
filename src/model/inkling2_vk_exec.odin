@@ -197,6 +197,11 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 	cols := view.cols
 	buffers := []^vk.Buffer{ink_vk_weight(engine, view), src, dst}
 	if engine.tokens > 1 && cols%32 == 0 {
+		if view.dtype == .F32 && rows <= 128 && cols >= 512 && engine.tokens <= 8 {
+			ink_vk_describe(&engine.command, view, rows, engine.tokens)
+			return ink_vk_dispatch(engine, "gemv_split_f32_m.spv", buffers,
+				{u32(rows), u32(cols), 0, 6, u32(engine.tokens), 0}, rows, barrier = barrier)
+		}
 		if shader := ink_vk_gemv_m(engine, view); shader != "" {
 			params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = cols})
 			ink_vk_describe(&engine.command, view, rows, engine.tokens)

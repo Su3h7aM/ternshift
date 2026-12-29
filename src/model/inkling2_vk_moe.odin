@@ -179,7 +179,7 @@ ink_vk_route :: proc(engine: ^Inkling2_Vk_Engine, visit: int) -> vk.Vk_Error {
 
 @(private)
 ink_vk_expert_rows :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, buffer: ^vk.Buffer,
-	count: int, down, indirect: bool) -> vk.Vk_Error {
+	count: int, down, indirect: bool, barrier := true) -> vk.Vk_Error {
 	view := down ? layer.down : layer.gate_up
 	rows := down ? engine.weights.cfg.width : 2*layer.hidden
 	name := down ? engine.expert[view.dtype] : engine.expert_rows[view.dtype]
@@ -191,7 +191,7 @@ ink_vk_expert_rows :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, 
 	}
 	return ink_vk_dispatch(engine, name, {buffer, input, output, engine.plans},
 		{u32(rows), u32(view.cols), 0, u32(view.cols), 6, u32(rows)}, (rows+3)/4, count,
-		indirect_offset = indirect ? 12*int(down) : -1)
+		indirect_offset = indirect ? 12*int(down) : -1, barrier = barrier)
 }
 
 @(private)
@@ -208,6 +208,30 @@ ink_vk_resident :: proc(engine: ^Inkling2_Vk_Engine, physical: int, slot: ^Inkli
 	ink_vk_dispatch(engine, "moe_combine_no_shared.spv", {engine.down, engine.meta, zero, zero, zero, engine.result},
 		{u32(width), u32(layer.used), 0, 0}, (width+63)/64) or_return
 	return ink_vk_conv(engine, layer, slot, 3, engine.result, 2)
+}
+
+@(private)
+Ink_Expert_Buckets :: struct {
+	m1_count: int,
+	g_offset: [3]int,
+	g_count:  [3]int,
+	d_offset: [3]int,
+}
+
+@(private)
+ink_vk_expert_group :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, buffer: ^vk.Buffer,
+	cols, groups, entry_offset: int, down, barrier: bool) -> vk.Vk_Error {
+	view := down ? layer.down : layer.gate_up
+	rows := down ? engine.weights.cfg.width : 2*layer.hidden
+	name := engine.expert_g[view.dtype][cols-2]
+	input := down ? engine.activated : engine.branch
+	output := down ? engine.down : engine.gate_up
+	when tracy.ENABLED {
+		vk.cmd_describe_dispatch(&engine.command, u32(rows), u32(view.cols), 0,
+			u64(groups)*u64(expert_slice_bytes(view)))
+	}
+	return ink_vk_dispatch(engine, name, {buffer, input, output, engine.plans},
+		{u32(rows), u32(view.cols), u32(entry_offset), u32(view.cols), 6, u32(rows)}, (rows+3)/4, groups, barrier = barrier)
 }
 
 @(private)
@@ -230,24 +254,106 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 	// Small batches (e.g. DSpark 8-token verify) average 1-2 tokens per active
 	// expert; 64-token gemm_grouped tiles waste >95% compute vs gemv_expert.
 	grouped := ink_vk_grouped_batch(engine, layer)
+	use_g := !grouped && engine.tokens > 1 &&
+		engine.expert_g[layer.gate_up.dtype][0] != "" && engine.expert_g[layer.down.dtype][0] != ""
+	buckets: Ink_Expert_Buckets
 	if !grouped {
 		plans := slice.from_ptr((^[5]u32)(engine.plans.mapped), rows)
-		position := 0
-		for location, expert in locations {
-			if location < 0 || counts[expert] == 0 {
-				continue
-			}
-			base := int(location)*cache.stride
-			for id, route in ids {
-				if int(id) == expert {
-					plans[position] = {u32(base/16), 0, u32((base+cache.down_offset)/16), u32(position), u32(route/layer.used)}
-					position += 1
+		meta := slice.from_ptr((^[2]u32)(engine.meta.mapped), len(ids))
+		sorted := slice.from_ptr((^u32)(engine.sorted.mapped), rows)
+		probs := slice.from_ptr((^u32)(engine.probs.mapped), len(ids))
+		for &entry in meta {
+			entry = {0, max(u32)}
+		}
+		if use_g {
+			gate_lists: [3][64][8]u32
+			position := 0
+			for location, expert in locations {
+				if location < 0 || counts[expert] == 0 {
+					continue
+				}
+				base := int(location)*cache.stride
+				matched: [64]u32
+				nm := 0
+				for id, route in ids {
+					if int(id) == expert {
+						matched[nm] = u32(route)
+						nm += 1
+					}
+				}
+				idx := 0
+				for idx < nm {
+					rem := nm-idx
+					// Split counts of 4 into two g2 pairs: g4 spills VGPRs on RX 580 (~26 GB/s).
+					take := rem == 4 ? 2 : min(3, rem)
+					if take == 1 {
+						route := int(matched[idx])
+						plans[buckets.m1_count] = {u32(base/16), 0, u32((base+cache.down_offset)/16), u32(position), u32(route/layer.used)}
+						buckets.m1_count += 1
+						meta[route] = {probs[route], u32(position)}
+						sorted[position] = u32(expert)
+						position += 1
+					} else {
+						g: [8]u32
+						g[0] = u32(base/16)
+						g[1] = u32(position)
+						for c in 0..<take {
+							route := int(matched[idx+c])
+							g[2+c] = u32(route/layer.used)
+							meta[route] = {probs[route], u32(position)}
+							sorted[position] = u32(expert)
+							position += 1
+						}
+						bi := take-2
+						gate_lists[bi][buckets.g_count[bi]] = g
+						buckets.g_count[bi] += 1
+					}
+					idx += take
 				}
 			}
+			// Pack g2/g3/g4 entries starting at [8]u32 offset 64 (well past M1 [5]u32 entries).
+			all_g := slice.from_ptr((^[8]u32)(engine.plans.mapped), 64+4*rows)
+			cursor := 64
+			for bi in 0..<3 {
+				buckets.g_offset[bi] = cursor
+				for gi in 0..<buckets.g_count[bi] {
+					all_g[cursor] = gate_lists[bi][gi]
+					cursor += 1
+				}
+			}
+			for bi in 0..<3 {
+				buckets.d_offset[bi] = cursor
+				for gi in 0..<buckets.g_count[bi] {
+					g := gate_lists[bi][gi]
+					g[0] += u32(cache.down_offset/16)
+					for c in 0..<(bi+2) {
+						g[2+c] = g[1]+u32(c)
+					}
+					all_g[cursor] = g
+					cursor += 1
+				}
+			}
+		} else {
+			position := 0
+			for location, expert in locations {
+				if location < 0 || counts[expert] == 0 {
+					continue
+				}
+				base := int(location)*cache.stride
+				for id, route in ids {
+					if int(id) == expert {
+						plans[position] = {u32(base/16), 0, u32((base+cache.down_offset)/16), u32(position), u32(route/layer.used)}
+						meta[route] = {probs[route], u32(position)}
+						sorted[position] = u32(expert)
+						position += 1
+					}
+				}
+			}
+			buckets.m1_count = position
 		}
 	}
 	copy(slice.from_ptr((^i32)(engine.wave.mapped), cfg.experts), locations)
-	engine.bucket_pending = true
+	engine.bucket_pending = grouped
 	when tracy.ENABLED {
 		active := 0
 		for location, expert in locations {
@@ -256,9 +362,10 @@ ink_vk_wave :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buff
 			}
 		}
 		return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer,
-			active_experts = active)
+			active_experts = active, buckets = buckets)
 	}
-	return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer)
+	return ink_vk_batch_experts(engine, physical, buffer, rows, grouped, previous, output_buffer,
+		buckets = buckets)
 }
 
 @(private)
@@ -268,7 +375,7 @@ ink_vk_grouped_batch :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer
 
 @(private)
 ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer: ^vk.Buffer, rows: int,
-	grouped: bool, previous, output_buffer: ^vk.Buffer, visit := -1, active_experts := 0) -> vk.Vk_Error {
+	grouped: bool, previous, output_buffer: ^vk.Buffer, visit := -1, active_experts := 0, buckets := Ink_Expert_Buckets{}) -> vk.Vk_Error {
 	cfg := &engine.weights.cfg
 	layer := &engine.weights.layers[physical]
 	cache := &engine.cache[physical]
@@ -294,12 +401,14 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 			 u32((2*layer.hidden+3)/4), u32((cfg.width+3)/4), qwen4_vk_plan_reciprocal(slabs),
 			 u32(engine.tokens), 2, qwen4_vk_plan_reciprocal(u32(layer.used))}, 1) or_return
 		ids, offset = engine.ids, 0
-	} else {
+	} else if grouped || visit >= 0 {
 		ink_vk_dispatch(engine, "moe_bucket.spv",
 			{engine.ids, engine.probs, residency, engine.tiles, engine.row_ids, engine.sorted, engine.meta, engine.indirect, engine.bucket},
 			{index, u32(cfg.experts), u32(layer.used), u32(engine.tokens), 1, slabs, qwen4_vk_plan_reciprocal(slabs),
 			 u32(cache.stride), 0, u32(cache.down_offset), u32((2*layer.hidden+127)/128), u32((cfg.width+127)/128),
 			 stride, stride, 2, qwen4_vk_plan_reciprocal(u32(layer.used)), small_table, small_down_table}, 1) or_return
+	} else {
+		ids, offset = engine.sorted, 0
 	}
 	if grouped || visit >= 0 {
 		vk.cmd_barrier_compute_to_indirect(&engine.command)
@@ -327,6 +436,22 @@ ink_vk_batch_experts :: proc(engine: ^Inkling2_Vk_Engine, physical: int, buffer:
 				}
 				ink_vk_dispatch(engine, engine.grouped16[view.dtype], {buffer, input, output, engine.tiles, engine.row_ids},
 					{u32(width), u32(view.cols), stage_small, 0, 0}, 1, indirect_offset = stage == 0 ? 28 : 40) or_return
+			}
+		} else if visit < 0 {
+			last := -1
+			for bi in 0..<3 {
+				if buckets.g_count[bi] > 0 {
+					last = bi
+				}
+			}
+			if buckets.m1_count > 0 {
+				ink_vk_expert_rows(engine, layer, buffer, buckets.m1_count, stage == 1, false, barrier = last < 0) or_return
+			}
+			for bi in 0..<3 {
+				if buckets.g_count[bi] > 0 {
+					off := stage == 0 ? buckets.g_offset[bi] : buckets.d_offset[bi]
+					ink_vk_expert_group(engine, layer, buffer, bi+2, buckets.g_count[bi], off, stage == 1, barrier = bi == last) or_return
+				}
 			}
 		} else {
 			ink_vk_expert_rows(engine, layer, buffer, rows, stage == 1, visit >= 0) or_return
@@ -379,9 +504,15 @@ ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int, update_heat
 	changed := false
 	misses: [256]int
 	missing, resident := 0, 0
+	when tracy.ENABLED {
+		unique_experts := 0
+	}
 	for count, id in counts[:experts] {
 		if count == 0 {
 			continue
+		}
+		when tracy.ENABLED {
+			unique_experts += 1
 		}
 		if mirror[id] < 0 {
 			victim := -1
@@ -415,6 +546,10 @@ ink_vk_stage_routes :: proc(engine: ^Inkling2_Vk_Engine, visit: int, update_heat
 			changed = true
 		}
 		resident += count
+	}
+	when tracy.ENABLED {
+		tracy.plot("moe.unique", f64(unique_experts))
+		tracy.plot("moe.routes", f64(len(ids)))
 	}
 	if changed {
 		for other, index in engine.slots {

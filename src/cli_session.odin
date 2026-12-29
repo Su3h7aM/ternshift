@@ -42,6 +42,7 @@ Session_Options :: struct {
 	kv_ram: bool,
 	draft_steps: int,
 	draft_tree: int,
+	disable_spec_gate: bool,
 	// allow_decision opens non-causal LFM3 decision models; generative commands
 	// leave it false and reject them.
 	allow_decision: bool,
@@ -61,6 +62,7 @@ session_options :: proc(options: ^Options) -> Session_Options {
 	result.mmproj_path = option_string(options, "mmproj", "")
 	result.lora_path = option_string(options, "lora", "")
 	result.kv_ram = option_flag(options, KV_RAM_OPTION)
+	result.disable_spec_gate = !option_flag_enabled_by_default(options, SPEC_GATE_OPTION)
 	for name in ([]string{"cache-type-k", "cache-type-v"}) {
 		if value, given := options.named[name]; given {
 			dtype, ok := quant.parse_kv_cache_type(value)
@@ -585,7 +587,7 @@ open_session :: proc(
 			if on_gpu && vk_engine.dflash_ready {
 				session.dflash.weights = draft_weights
 				session.dflash.target = state
-				session.dflash.spec_gate = {enabled = true}
+				session.dflash.spec_gate = {enabled = !options.disable_spec_gate}
 				state.draft = &session.dflash
 			} else {
 				if on_gpu {
