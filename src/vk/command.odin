@@ -211,7 +211,9 @@ cmd_dispatch :: proc(
 		return
 	}
 	gpu_trace_zone_begin(command, {group_count_x, group_count_y, group_count_z})
+	marker := gpu_marker_begin(command, {group_count_x, group_count_y, group_count_z})
 	vulkan.CmdDispatch(command.buffer, group_count_x, group_count_y, group_count_z)
+	gpu_marker_end(command, marker)
 	gpu_trace_zone_end(command)
 	if command.ctx != nil {
 		owner := submission_owner(command.ctx)
@@ -234,7 +236,9 @@ cmd_dispatch_indirect :: proc(command: ^Command, arguments: ^Buffer, offset: u64
 		return
 	}
 	gpu_trace_zone_begin(command)
+	marker := gpu_marker_begin(command)
 	vulkan.CmdDispatchIndirect(command.buffer, arguments.handle, vulkan.DeviceSize(arguments.base+offset))
+	gpu_marker_end(command, marker)
 	gpu_trace_zone_end(command)
 	if command.ctx != nil {
 		owner := submission_owner(command.ctx)
@@ -1414,6 +1418,7 @@ log_submission_failure :: proc(
 		f64(owner.last_submission_ns)/1e6, f64(policy.watchdog_ns)/1e6, vram_str,
 	)
 	trace_dump_recent(owner)
+	gpu_markers_report(owner)
 }
 
 // trace_logf writes one line to stderr and, when TERNSHIFT_TRACE_FILE is open

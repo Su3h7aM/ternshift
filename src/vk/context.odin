@@ -177,6 +177,7 @@ Compute_Context :: struct {
 	trace_file:                  ^os.File,
 	trace_ring:                  [SUBMIT_TRACE_CAPACITY]Submit_Trace_Entry,
 	trace_seq:                   u64,
+	markers:                     Gpu_Markers,
 }
 
 SUBMIT_TRACE_CAPACITY :: 32
@@ -356,6 +357,10 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 		vk_destroy(ctx)
 		return err
 	}
+	if err := gpu_markers_init(ctx); err != .None {
+		vk_destroy(ctx)
+		return err
+	}
 	queue_kind_label := ctx.compute_has_graphics ? "graphics+compute" : "compute"
 	fmt.eprintfln("Vulkan queues: compute family %d (%s, %d timestamp bits), transfer family %d (%d timestamp bits), has_dedicated_transfer=%v",
 		ctx.compute_family, queue_kind_label, ctx.compute_timestamp_bits, ctx.transfer_family, ctx.transfer_timestamp_bits, ctx.has_dedicated_transfer)
@@ -400,6 +405,7 @@ vk_destroy :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		}
 		submission_log_destroy(ctx)
 		gpu_trace_destroy(ctx)
+		gpu_markers_destroy(ctx)
 		if !submission_owner(ctx).device_lost {
 			save_pipeline_cache(ctx)
 		}
@@ -1015,8 +1021,12 @@ create_device :: proc(ctx: ^Compute_Context, choice: Device_Choice, low_priority
 	core_13 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_3
 	core_14 := ctx.caps.effective_api_version >= vulkan.API_VERSION_1_4
 
-	extension_names: [11]cstring
+	extension_names: [12]cstring
 	extension_count := 0
+	if gpu_markers_wanted(ctx) {
+		extension_names[extension_count] = vulkan.AMD_BUFFER_MARKER_EXTENSION_NAME
+		extension_count += 1
+	}
 	if ctx.caps.memory_budget_supported {
 		extension_names[extension_count] = vulkan.EXT_MEMORY_BUDGET_EXTENSION_NAME
 		extension_count += 1
