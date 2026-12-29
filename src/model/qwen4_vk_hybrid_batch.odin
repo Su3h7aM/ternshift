@@ -1285,13 +1285,12 @@ qwen4_vk_hybrid_batch_iq_tiled_supported :: proc(caps: ^vk.Device_Caps, grid_wor
 	       caps.max_compute_shared_memory_size >= u32(tile_bytes) + grid_words * size_of(u32)
 }
 
-// K-quant fixed-width GEMV-M kernels gain 17–27% bandwidth from LDS activation
-// staging on RX 580 (Q4_K 106->125 GB/s, Q5_K 106->135 GB/s, Q6_K 150 GB/s),
-// whereas Q8_0 (94->46 GB/s) and IQ4_XS (95->76 GB/s) are faster on the 4-row
-// kernel (especially on smaller Qwen4 matrices).
+// The K-quants are faster with activations staged in LDS. On an RX 580 the
+// other formats are faster with the 4-row kernel: 12288x2048 with M=3 takes
+// 139 and not 213 us in Q8_0, and 182 and not 216 us in IQ3_XXS.
 @(private)
 qwen4_vk_hybrid_batch_uses_lds_gemv_m :: proc(kernel: Qwen4_Vk_Hybrid_Gemv) -> bool {
-	return kernel == .Q4_K || kernel == .Q5_K || kernel == .Q6_K || kernel == .IQ3_XXS
+	return kernel == .Q4_K || kernel == .Q5_K || kernel == .Q6_K
 }
 
 @(private)

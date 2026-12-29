@@ -79,14 +79,6 @@ fn load_q8_raw_strip(weights: &storage [array; _]u32, base: u32, unit: u32) -> Q
 	return Q8RawStrip { .scale = header.d, .q = q };
 }
 
-fn dot_q8_raw_strip(strip: Q8RawStrip, x: [array; 8]f32x4, acc: f32) -> f32 {
-	let bdot: f32 = 0.0;
-	const for let word: u32 = 0; word < 8; word += 1 {
-		bdot += std::dot(quant_decode::unpack_i8x4(strip.q[word]), x[word]);
-	}
-	return std::fma(strip.scale, bdot, acc);
-}
-
 fn dot_unit_scalar(
 	weights: &storage [array; _]u32, base: u32, unit: u32,
 	x: [array; 8]f32x4, acc: f32, grid: &workgroup [array; const GRID_LEN]u32,
@@ -1061,22 +1053,35 @@ struct MultiScalar {
 export fn strip_fixed_q8_0(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32,
-	first: u32, limit: u32, step: u32, const COLS: u32,
+	first: u32, limit: u32, step: u32, const COLS: u32, const WORDS: u32,
 ) -> [array; COLS]f32x4 {
 	[[assume(step > 0)]];
 	let sums: [array; COLS]f32x4;
 	const for let column: u32 = 0; column < COLS; column += 1 {
 		sums[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	}
-	for let unit: u32 = first; unit < limit; unit += step {
-		let inputs: [array; COLS][array; 8]f32x4;
+	const PARTS: u32 = 8 / WORDS;
+	for let part: u32 = first; part < limit * PARTS; part += step {
+		let unit = part / PARTS;
+		let skip = (part % PARTS) * WORDS;
+		let inputs: [array; COLS][array; WORDS]f32x4;
 		const for let column: u32 = 0; column < COLS; column += 1 {
-			inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .Q8_0);
+			const for let word: u32 = 0; word < WORDS; word += 1 {
+				inputs[column][word] = x[x_base + column * x_stride + unit * 8 + skip + word];
+			}
 		}
 		const for let row: u32 = 0; row < 4; row += 1 {
-			let decoded = load_q8_raw_strip(weights, rows[row], unit);
+			let header = quant_decode::load_q8_0_header(weights, rows[row] + unit * quant_decode::Q8_0_BLOCK_BYTES);
+			let q: [array; WORDS]u32;
+			const for let word: u32 = 0; word < WORDS; word += 1 {
+				q[word] = weights[header.word_base + 1 + skip + word];
+			}
 			const for let column: u32 = 0; column < COLS; column += 1 {
-				sums[column][row] = dot_q8_raw_strip(decoded, inputs[column], sums[column][row]);
+				let bdot: f32 = 0.0;
+				const for let word: u32 = 0; word < WORDS; word += 1 {
+					bdot += std::dot(quant_decode::unpack_i8x4(q[word]), inputs[column][word]);
+				}
+				sums[column][row] = std::fma(header.d, bdot, sums[column][row]);
 			}
 		}
 	}
@@ -1087,7 +1092,7 @@ export fn strip_multi_q8_0(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
 	first: u32, limit: u32, step: u32,
-	const COLS: u32, const ROWS: u32,
+	const ROWS: u32,
 ) -> MultiCols {
 	[[assume(step > 0)]];
 	[[assume(columns <= MAX_COLUMNS)]];
@@ -1125,38 +1130,24 @@ export fn strip_multi_q8_0(
 			}
 			let xb = x_base + unit * 8 + word;
 			s0 += dot_quad_vec4(w0, w1, w2, w3, x[xb], ROWS);
-			const if COLS == 0 {
-				if columns > 1 { s1 += dot_quad_vec4(w0, w1, w2, w3, x[xb + x_stride], ROWS); }
-				if columns > 2 { s2 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 2 * x_stride], ROWS); }
-				if columns > 3 { s3 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 3 * x_stride], ROWS); }
-				if columns > 4 { s4 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 4 * x_stride], ROWS); }
-			} else {
-				const if COLS > 1 { s1 += dot_quad_vec4(w0, w1, w2, w3, x[xb + x_stride], ROWS); }
-				const if COLS > 2 { s2 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 2 * x_stride], ROWS); }
-				const if COLS > 3 { s3 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 3 * x_stride], ROWS); }
-				const if COLS > 4 { s4 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 4 * x_stride], ROWS); }
-			}
+			if columns > 1 { s1 += dot_quad_vec4(w0, w1, w2, w3, x[xb + x_stride], ROWS); }
+			if columns > 2 { s2 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 2 * x_stride], ROWS); }
+			if columns > 3 { s3 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 3 * x_stride], ROWS); }
+			if columns > 4 { s4 += dot_quad_vec4(w0, w1, w2, w3, x[xb + 4 * x_stride], ROWS); }
 		}
 		let scales = f32x4 { h0.d, h1.d, h2.d, h3.d };
 		c0 = std::fma(scales, s0, c0);
-		const if COLS == 0 {
-			if columns > 1 { c1 = std::fma(scales, s1, c1); }
-			if columns > 2 { c2 = std::fma(scales, s2, c2); }
-			if columns > 3 { c3 = std::fma(scales, s3, c3); }
-			if columns > 4 { c4 = std::fma(scales, s4, c4); }
-		} else {
-			const if COLS > 1 { c1 = std::fma(scales, s1, c1); }
-			const if COLS > 2 { c2 = std::fma(scales, s2, c2); }
-			const if COLS > 3 { c3 = std::fma(scales, s3, c3); }
-			const if COLS > 4 { c4 = std::fma(scales, s4, c4); }
-		}
+		if columns > 1 { c1 = std::fma(scales, s1, c1); }
+		if columns > 2 { c2 = std::fma(scales, s2, c2); }
+		if columns > 3 { c3 = std::fma(scales, s3, c3); }
+		if columns > 4 { c4 = std::fma(scales, s4, c4); }
 	}
 	return MultiCols { .c0 = c0, .c1 = c1, .c2 = c2, .c3 = c3, .c4 = c4 };
 }
 
 fn eval_iq4_xs_row(
-	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
-	block_word: u32, sub: u32, xb_base: u32, x_stride: u32, columns: u32,
+	weights: &storage [array; _]u32, inputs: [array; MAX_COLUMNS][array; 8]f32x4,
+	block_word: u32, sub: u32, columns: u32,
 	grid: &workgroup [array; const GRID_LEN]u32,
 	acc: MultiScalar, const COLS: u32,
 ) -> MultiScalar {
@@ -1169,18 +1160,17 @@ fn eval_iq4_xs_row(
 	let s4: f32 = 0.0;
 	const for let c: u32 = 0; c < 4; c += 1 {
 		let p = quant_decode::unpack_iq4_word_grid(weights[q_base + c], grid);
-		let xb = xb_base + c;
-		s0 += std::dot(p.v0, x[xb]) + std::dot(p.v1, x[xb + 4]);
+		s0 += std::dot(p.v0, inputs[0][c]) + std::dot(p.v1, inputs[0][c + 4]);
 		const if COLS == 0 {
-			if columns > 1 { s1 += std::dot(p.v0, x[xb + x_stride]) + std::dot(p.v1, x[xb + 4 + x_stride]); }
-			if columns > 2 { s2 += std::dot(p.v0, x[xb + 2 * x_stride]) + std::dot(p.v1, x[xb + 4 + 2 * x_stride]); }
-			if columns > 3 { s3 += std::dot(p.v0, x[xb + 3 * x_stride]) + std::dot(p.v1, x[xb + 4 + 3 * x_stride]); }
-			if columns > 4 { s4 += std::dot(p.v0, x[xb + 4 * x_stride]) + std::dot(p.v1, x[xb + 4 + 4 * x_stride]); }
+			if columns > 1 { s1 += std::dot(p.v0, inputs[1][c]) + std::dot(p.v1, inputs[1][c + 4]); }
+			if columns > 2 { s2 += std::dot(p.v0, inputs[2][c]) + std::dot(p.v1, inputs[2][c + 4]); }
+			if columns > 3 { s3 += std::dot(p.v0, inputs[3][c]) + std::dot(p.v1, inputs[3][c + 4]); }
+			if columns > 4 { s4 += std::dot(p.v0, inputs[4][c]) + std::dot(p.v1, inputs[4][c + 4]); }
 		} else {
-			const if COLS > 1 { s1 += std::dot(p.v0, x[xb + x_stride]) + std::dot(p.v1, x[xb + 4 + x_stride]); }
-			const if COLS > 2 { s2 += std::dot(p.v0, x[xb + 2 * x_stride]) + std::dot(p.v1, x[xb + 4 + 2 * x_stride]); }
-			const if COLS > 3 { s3 += std::dot(p.v0, x[xb + 3 * x_stride]) + std::dot(p.v1, x[xb + 4 + 3 * x_stride]); }
-			const if COLS > 4 { s4 += std::dot(p.v0, x[xb + 4 * x_stride]) + std::dot(p.v1, x[xb + 4 + 4 * x_stride]); }
+			const if COLS > 1 { s1 += std::dot(p.v0, inputs[1][c]) + std::dot(p.v1, inputs[1][c + 4]); }
+			const if COLS > 2 { s2 += std::dot(p.v0, inputs[2][c]) + std::dot(p.v1, inputs[2][c + 4]); }
+			const if COLS > 3 { s3 += std::dot(p.v0, inputs[3][c]) + std::dot(p.v1, inputs[3][c + 4]); }
+			const if COLS > 4 { s4 += std::dot(p.v0, inputs[4][c]) + std::dot(p.v1, inputs[4][c + 4]); }
 		}
 	}
 	let c0 = std::fma(scale, s0, acc.c0);
@@ -1220,11 +1210,18 @@ export fn strip_multi_iq4_xs(
 	for let unit: u32 = first; unit < limit; unit += step {
 		let block_off = (unit >> 3) * quant_decode::IQ4_XS_BLOCK_BYTES;
 		let sub = unit & 7;
-		let xb = x_base + unit * 8;
-		r0 = eval_iq4_xs_row(weights, x, (rows.x + block_off) >> 2, sub, xb, x_stride, columns, grid, r0, COLS);
-		r1 = eval_iq4_xs_row(weights, x, (rows.y + block_off) >> 2, sub, xb, x_stride, columns, grid, r1, COLS);
-		r2 = eval_iq4_xs_row(weights, x, (rows.z + block_off) >> 2, sub, xb, x_stride, columns, grid, r2, COLS);
-		r3 = eval_iq4_xs_row(weights, x, (rows.w + block_off) >> 2, sub, xb, x_stride, columns, grid, r3, COLS);
+		let inputs: [array; MAX_COLUMNS][array; 8]f32x4;
+		const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
+			const if COLS == 0 {
+				if columns > column { inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .IQ4_XS); }
+			} else const if column < COLS {
+				inputs[column] = activation_strip(x, x_base + column * x_stride, unit, .IQ4_XS);
+			}
+		}
+		r0 = eval_iq4_xs_row(weights, inputs, (rows.x + block_off) >> 2, sub, columns, grid, r0, COLS);
+		r1 = eval_iq4_xs_row(weights, inputs, (rows.y + block_off) >> 2, sub, columns, grid, r1, COLS);
+		r2 = eval_iq4_xs_row(weights, inputs, (rows.z + block_off) >> 2, sub, columns, grid, r2, COLS);
+		r3 = eval_iq4_xs_row(weights, inputs, (rows.w + block_off) >> 2, sub, columns, grid, r3, COLS);
 	}
 	return MultiCols {
 		.c0 = f32x4 { r0.c0, r1.c0, r2.c0, r3.c0 },
@@ -1334,6 +1331,21 @@ fn dot_grid_rows(pairs: [array; 4]quant_decode::Pair4, left: f32x4, right: f32x4
 	return dots;
 }
 
+fn load_grid_inputs(
+	inputs: [array; MAX_COLUMNS][array; 8]f32x4, x: &storage [array; _]f32x4, base: u32, x_stride: u32,
+	const FMT: quant_decode::Format, const COLS: u32, const FROM: u32, const TO: u32,
+) -> [array; MAX_COLUMNS][array; 8]f32x4 {
+	let result = inputs;
+	const for let column: u32 = 0; column < COLS; column += 1 {
+		const for let fragment: u32 = FROM; fragment < TO; fragment += 1 {
+			let at = quant_decode::fragment_offsets(fragment, FMT);
+			result[column][fragment] = x[base + column * x_stride + at.x];
+			result[column][fragment + 4] = x[base + column * x_stride + at.y];
+		}
+	}
+	return result;
+}
+
 export fn strip_multi_grid(
 	weights: &storage [array; _]u32, x: &storage [array; _]f32x4,
 	rows: u32x4, x_base: u32, x_stride: u32, columns: u32,
@@ -1358,7 +1370,15 @@ export fn strip_multi_grid(
 		const for let column: u32 = 0; column < MAX_COLUMNS; column += 1 {
 			dots[column] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		}
+		let inputs: [array; MAX_COLUMNS][array; 8]f32x4;
 		const for let fragment: u32 = 0; fragment < 4; fragment += 1 {
+			const if FMT == .Q4_0 || FMT == .Q4_1 || FMT == .Q5_0 || FMT == .Q5_1 || FMT == .IQ4_NL || FMT == .F16 || FMT == .Q2_0 {
+				const if fragment == 0 {
+					inputs = load_grid_inputs(inputs, x, x_base + unit * 8, x_stride, FMT, COLS, 0, 4);
+				}
+			} else const if (fragment & 1) == 0 {
+				inputs = load_grid_inputs(inputs, x, x_base + unit * 8, x_stride, FMT, COLS, fragment, fragment + 2);
+			}
 			let pairs: [array; 4]quant_decode::Pair4;
 			pairs[0] = quant_decode::decode_grid_fragment(weights, h0, sub, grid, fragment, FMT);
 			pairs[1] = quant_decode::decode_grid_fragment(weights, h1, sub, grid, fragment, FMT);
@@ -1374,7 +1394,7 @@ export fn strip_multi_grid(
 						dots[column] += dot_grid_rows(pairs, x[offset], x[offset + gap]);
 					}
 				} else const if column < COLS {
-					dots[column] += dot_grid_rows(pairs, x[offset], x[offset + gap]);
+					dots[column] += dot_grid_rows(pairs, inputs[column][fragment], inputs[column][fragment + 4]);
 				}
 			}
 			const if fragment == 3 || (fragment == 1 && (FMT == .IQ2_XS || FMT == .IQ2_S || FMT == .IQ1_M || FMT == .Q3_K)) {

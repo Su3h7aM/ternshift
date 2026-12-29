@@ -33,7 +33,7 @@ gemv_lds_test_weights :: proc(t: ^testing.T, dtype: tensor.DType, rows, cols, sk
 }
 
 // The LDS-staged GEMV-M kernels (16 rows per workgroup, K in 256-value
-// blocks) match the CPU decode for every format and width, including a
+// blocks) and the 4-row ones match the CPU decode for every format and width, including a
 // partial last workgroup and more than one K block.
 @(test)
 gemv_lds_matches_cpu :: proc(t: ^testing.T) {
@@ -80,9 +80,11 @@ gemv_lds_matches_cpu :: proc(t: ^testing.T) {
 		name := strings.to_lower(tensor.dtype_name(dtype))
 		defer delete(name)
 		for tokens in 2 ..= MAX_TOKENS {
-			params := Gemv_Params{n = ROWS, k = COLS, reserved = {u32(tokens), 0}}
-			matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s_lds_m%d.spv", name, tokens), &weights, &input,
-				&params, size_of(params), (ROWS+15)/16, products[:tokens*ROWS])
+			params := Gemv_Params{n = ROWS, k = COLS, lanes_per_row_log2 = 4, reserved = {u32(tokens), 0}}
+			for layout in ([2]string{"_lds", ""}) {
+				matrix_test_dispatch(t, &ctx, fmt.tprintf("gemv_%s%s_m%d.spv", name, layout, tokens), &weights, &input,
+					&params, size_of(params), (ROWS+15)/16, products[:tokens*ROWS])
+			}
 		}
 	}
 

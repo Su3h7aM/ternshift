@@ -52,6 +52,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the gap between two submissions falls from 42 to 12 us, but Qwen4 does not gain; the reason is not known.
 - Retry if: the reason is found, or the default can depend on the model.
 
+### Fold a whole Q8_0 block in each step of the multi-column GEMV (`strip_fixed_q8_0`)
+- 2026-12, benchmark, RX 580, 12288x2048, M=2 / 3 / 4: the form in use, one step for each half (M=2) or quarter of a block, 145 / 138 / 165 us. All activations of the block first 160 / 174 / 220 us. Quarters in one step, with the bits of the old result, 216 / 353 / 435 us. Activations staged in LDS 180 / 213 / 278 us.
+- Why: a block needs 144 to 252 registers, thus one wave runs on each SIMD. The first form, one word of all columns at a time (M=3 553 us), also read each cache line up to four times.
+- Retry if: the device has more registers or a larger L1 cache.
+
 ## Inkling2 decode
 
 ### Record the next chain while the GPU runs the present one (`inkling2_vk_moe.odin`, `ink_vk_decode_layers`)
