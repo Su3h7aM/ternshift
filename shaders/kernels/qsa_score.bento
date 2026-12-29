@@ -34,6 +34,13 @@ struct Params {
 	scale:       f32,
 	token_base:  u32,
 	slice_rows:  u32,
+	rope_delta:  u32,
+	rope_base:   u32,
+	rope_h:      u32,
+	rope_w:      u32,
+	rope_t:      u32,
+	rope_sections: u32,
+	score_row:   u32,
 }
 
 struct Bindings {
@@ -91,7 +98,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			}
 			let visible = (cs.pc.pos_offset + token + 1) / cs.pc.kpool;
 			thread if pool < pools {
-				cs.scores[token * pools + pool] = pool < visible ? std::float_bits_to_uint(finite_relu(score)) : 0xff800000;
+				cs.scores[(token - cs.pc.score_row) * pools + pool] = pool < visible ? std::float_bits_to_uint(finite_relu(score)) : 0xff800000;
 			}
 		}
 	}

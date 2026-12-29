@@ -628,9 +628,13 @@ Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
 	// IMROPE time limit (3 * sections[0]) and the section total.
 	rope_t:      u32,
 	rope_sections: u32,
+	// The scores hold rows from `score_row` on. The tiled selection sorts behind
+	// the first `score_rows` rows; zero means the whole batch.
+	score_row:   u32,
+	score_rows:  u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 100)
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 108)
 
 @(private)
 Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
@@ -904,6 +908,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	sparse_slabs:      []vk.Sparse_Buffer,
 	vram_follow:       Qwen4_Vram_Follow,
 	resident_tokens:   int,
+	// batch_tokens is the present size of the batch workspace. Decode keeps a
+	// small one, so the experts get the rest.
+	batch_tokens:      int,
 	// Trunk KV cache formats, never `.Auto`.
 	cache_type_k:      quant.KV_Cache_Type,
 	cache_type_v:      quant.KV_Cache_Type,
@@ -3144,6 +3151,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, pos+1, pos); grow_err != .None {
 		return nil, grow_err
 	}
+	qwen4_vk_hybrid_batch_resize(executor, 1) or_return
 	trunk_submitted := false
 	defer if err != .None && trunk_submitted {
 		executor.trunk_bind.poisoned = true
@@ -4288,6 +4296,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	}
 	executor.plan_budget_bytes = plan_budget
 	executor.resident_tokens = qwen4_vk_hybrid_resident_chunk(executor)
+	executor.batch_tokens = executor.resident_tokens
 	executor.slab_limit_pinned = options.slab_limit > 0
 	executor.kv_paged = options.dynamic_vram && executor.ctx.caps.sparse_buffers
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when

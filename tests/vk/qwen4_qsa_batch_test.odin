@@ -38,9 +38,11 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	rope_w:      u32,
 	rope_t:      u32,
 	rope_sections: u32,
+	score_row:   u32,
+	score_rows:  u32,
 }
 
-#assert(size_of(Qwen4_QSA_Batch_Params) == 100)
+#assert(size_of(Qwen4_QSA_Batch_Params) == 108)
 
 qwen4_qsa_batch_params :: proc(
 	operation: u32,
@@ -262,7 +264,7 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 		}
 		defer qwen4_pipeline_destroy(&ctx, &pipeline)
 		err: Vk_Error
-		scores[index], err = create_buffer(&ctx, TOKENS*POOLS*size_of(f32), .Readback)
+		scores[index], err = create_buffer(&ctx, ROWS*POOLS*size_of(f32), .Readback)
 		if !testing.expect_value(t, err, Vk_Error.None) || !testing.expect_value(t, zero_buffer(&ctx, &scores[index]), Vk_Error.None) {
 			return
 		}
@@ -272,7 +274,7 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 		}
 		buffers[7], buffers[12] = &inputs[0], &scores[index]
 		params := qwen4_qsa_batch_params(0x20000000|2, SEQ, SEQ-TOKENS, TOKENS)
-		params.token_base, params.slice_rows = BASE, ROWS
+		params.token_base, params.slice_rows, params.score_row = BASE, ROWS, BASE
 		command, command_err := cmd_begin(&ctx)
 		if !testing.expect_value(t, command_err, Vk_Error.None) {
 			return
@@ -293,8 +295,8 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 			return
 		}
 	}
-	want := ([^]f32)(scores[0].mapped)[:TOKENS*POOLS]
-	got := ([^]f32)(scores[1].mapped)[:TOKENS*POOLS]
+	want := ([^]f32)(scores[0].mapped)[:ROWS*POOLS]
+	got := ([^]f32)(scores[1].mapped)[:ROWS*POOLS]
 	hidden, positive := 0, 0
 	for value, index in want {
 		if math.is_inf(value) {

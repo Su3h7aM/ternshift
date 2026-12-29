@@ -102,7 +102,7 @@ qwen4_kv_add_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, end: int) -> Qwen
 @(private)
 qwen4_kv_plan_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, capacity: int) -> u64 {
 	_, state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
-	tokens := qwen4_vk_hybrid_resident_chunk(executor)
+	tokens := qwen4_vk_hybrid_batch_rows(executor)
 	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
 	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
 	extra_words := max(scores+list-initial_scores-initial_list, 0)

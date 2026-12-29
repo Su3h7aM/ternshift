@@ -102,6 +102,38 @@ qwen4_vk_hybrid_resident_chunk :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> i
 	return qwen4_vk_hybrid_batch_chunk_tokens(executor.plan_budget_bytes)
 }
 
+// qwen4_vk_hybrid_batch_rows is how many rows the batch workspace holds now.
+@(private)
+qwen4_vk_hybrid_batch_rows :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> int {
+	return executor.batch_tokens if executor.batch_tokens > 0 else qwen4_vk_hybrid_resident_chunk(executor)
+}
+
+// qwen4_vk_hybrid_batch_resize sizes the batch workspace for a forward of
+// `tokens` rows. A long prompt needs the full one, about 500 MiB more than the
+// small one, which holds a verify window or a short turn of an agent. The experts
+// get the difference during decode, where long contexts leave them little VRAM.
+@(private)
+qwen4_vk_hybrid_batch_resize :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> Qwen4_Vk_Hybrid_Error {
+	full := qwen4_vk_hybrid_resident_chunk(executor)
+	rows := full if tokens > QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS else min(full, QWEN4_VK_HYBRID_BATCH_TIGHT_TOKENS)
+	before := qwen4_vk_hybrid_batch_rows(executor)
+	if rows == before || len(executor.sparse_slabs) == 0 || executor.slab_limit_pinned || !executor.trunk_bind.bound {
+		return .None
+	}
+	qwen4_vk_hybrid_wait_pending(executor) or_return
+	qwen4_vk_hybrid_drain_promotions(executor) or_return
+	if executor.batch != nil {
+		qwen4_vk_hybrid_batch_wait_pending(executor) or_return
+		qwen4_vk_hybrid_batch_destroy(executor)
+	}
+	manager := &executor.residency
+	planned := qwen4_vk_hybrid_batch_device_bytes_at(executor, before)
+	executor.batch_tokens = rows
+	manager.dense_bytes = manager.dense_bytes - min(manager.dense_bytes, planned) + qwen4_vk_hybrid_batch_device_bytes_at(executor, rows)
+	manager.kv_ssm_bytes = qwen4_kv_plan_bytes(executor, executor.trunk_bind.max_seq)
+	return qwen4_vram_fit(executor)
+}
+
 // The work of the first prefill chunk. At low priority the chunk starts small
 // and grows while the submissions stay below their target.
 @(private)
@@ -1349,9 +1381,20 @@ Qwen4_Vk_Hybrid_Buffer_Spec :: struct {
 	elems:  int,
 }
 
+// QWEN4_VK_QSA_SCORE_WORDS bounds the pool scores of a prefill slice (48 MiB): 300
+// rows at 160K tokens, more than one submission takes. The scores of a whole
+// 2048-row chunk would use 312 MiB there.
+@(private)
+QWEN4_VK_QSA_SCORE_WORDS :: 12 << 20
+@(private)
+QWEN4_VK_QSA_MIN_SCORE_ROWS :: 2*QWEN4_VK_QSA_SINGLE_RANK_ROWS
+
 @(private)
 qwen4_vk_hybrid_batch_qsa_words :: proc(cfg: ^Qwen4_Config, capacity, tokens: int) -> (scores, list: int) {
 	scores, list = qwen4_vk_qsa_scratch_words(cfg, capacity, tokens)
+	// Prefill scores one slice of rows at a time and selects from it at once.
+	pools := max(qwen4_state_pool_count(cfg, capacity), 1)
+	scores = min(scores, max(QWEN4_VK_QSA_SCORE_WORDS, QWEN4_VK_QSA_MIN_SCORE_ROWS*(pools+QWEN4_VK_HYBRID_QSA_RANK_TILE+2)))
 	splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
 	scores = max(scores, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * splits * cfg.head_count * (cfg.key_length + 2))
 	return
@@ -1641,7 +1684,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	vk.mem_use(.Compute)
 	cfg := &executor.weights.cfg
-	max_tok := executor.borrow_windows.tokens if batch.borrowed else qwen4_vk_hybrid_resident_chunk(executor)
+	max_tok := executor.borrow_windows.tokens if batch.borrowed else qwen4_vk_hybrid_batch_rows(executor)
 	batch.max_tokens = max_tok
 	batch.has_ple = len(cfg.ple.layers) > 0
 	width := cfg.embedding_length
@@ -3715,8 +3758,12 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	// Selection and attention grow with position. Slice them along tokens,
 	// one submission per slice, so no submission grows with context length.
 	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
+	score_words := batch.score_b.size/size_of(u32)
+	score_rows := min(tokens, int(score_words)/max(pool_total, 1))
+	// The tiled selection only runs for short slices, and sorts behind them.
+	tiled_rows := min(score_rows, QWEN4_VK_QSA_SINGLE_RANK_ROWS)
 	max_tiled_rows := qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(
-		rank_tiles, tokens, pool_total, batch.score_b.size/size_of(u32),
+		rank_tiles, tiled_rows, pool_total, score_words,
 		executor.ctx.caps.max_compute_workgroup_count[0],
 		executor.ctx.caps.max_compute_workgroup_count[1],
 	)
@@ -3730,12 +3777,17 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			slice_rows = min(slice_rows, QWEN4_QSA_FALLBACK_RANK_MAX_ROWS)
 		}
 	}
+	if sparse_needed {
+		slice_rows = min(slice_rows, score_rows)
+	}
 	split_qsa_stages := split_dense && sparse_needed && pool_total >= QWEN4_QSA_PROACTIVE_SPLIT_POOLS
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 	for base := 0; base < tokens; base += slice_rows {
 		rows := min(slice_rows, tokens-base)
 		params.token_base = u32(base)
 		params.slice_rows = u32(rows)
+		params.score_row = u32(base)
+		params.score_rows = u32(tiled_rows)
 		if base > 0 {
 			qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 		}
@@ -6995,6 +7047,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, start_pos+len(tokens), start_pos); grow_err != .None {
 		return nil, grow_err
 	}
+	qwen4_vk_hybrid_batch_resize(executor, len(tokens)) or_return
 	use_mtp := qwen4_vk_hybrid_mtp_aligned(executor.mtp_prefill, state)
 	if use_mtp {
 		if mtp_needed := start_pos + len(tokens) - 1; mtp_needed > 0 {
@@ -7280,6 +7333,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if grow_err := qwen4_vk_hybrid_ensure_capacity(executor, base_pos+count, base_pos); grow_err != .None {
 		return {}, grow_err
 	}
+	qwen4_vk_hybrid_batch_resize(executor, count) or_return
 	if ensure_err := qwen4_vk_hybrid_batch_ensure(executor, state); ensure_err != .None {
 		return {}, ensure_err
 	}
