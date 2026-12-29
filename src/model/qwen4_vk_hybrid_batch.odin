@@ -4036,7 +4036,8 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		if use_split_attn {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(attn_split_op, idx_dim)
 			qwen4_trace_qsa(executor, command, attn_split_op, attn_groups_x, pos, tokens, base, rows, max_splits)
-			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows), u32(max_splits))
+			split_pipeline := &executor.pipelines.qsa_split if attn_split_op == QWEN4_VK_HYBRID_QSA_SPLIT_OP else pipeline
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, split_pipeline, batch.qsa_set[layer], &params, attn_groups_x, u32(rows), u32(max_splits))
 			vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(14, idx_dim)
 			qwen4_trace_qsa(executor, command, 14, 0, pos, tokens, base, rows, max_splits)

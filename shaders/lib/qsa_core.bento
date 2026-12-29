@@ -45,6 +45,8 @@ export const QSA_OP_MASK: u32 = 0x1fffffff;
 export const QSA_KV_F16_BIT: u32 = 0x80000000;
 export const QSA_INTERLEAVED_BIT: u32 = 0x40000000;
 export const QSA_INDEX_F16_BIT: u32 = 0x20000000;
+// The keys of one partition of the split decode attention.
+export const QSA_SPLIT: u32 = 64;
 export const LN2: f32 = 0.6931471805599453;
 
 export fn sigmoid(x: f32) -> f32 {
@@ -89,4 +91,10 @@ export fn pool_score_key(bits: u32) -> u32 {
 		return 0x80000000;
 	}
 	return (bits & 0x80000000) != 0 ? ~bits : (bits | 0x80000000);
+}
+
+// decode_partial_base is the place of the partial output, peak and mass of one
+// partition in the scratch buffer.
+export fn decode_partial_base(token: u32, head: u32, split: u32, max_splits: u32, n_head: u32, head_dim: u32) -> u32 {
+	return ((token * max_splits + split) * n_head + head) * (head_dim + 2);
 }

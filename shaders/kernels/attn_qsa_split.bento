@@ -1,0 +1,160 @@
+import std;
+import subgroups;
+import attn_core;
+import qsa_core;
+
+// One Flash-Decoding partition of QSA_SPLIT keys for eight query heads of 256 values
+// that share a KV head. attn_qsa operation 14 merges the partitions.
+//
+// attn_qsa operation 11 gives each lane two pairs of dimensions, thus each key needs
+// one subgroup reduction for each head, and these are most of its work. Here a lane
+// scores one key alone, for all heads. The weights go to shared memory, and then a
+// lane sums 4 dimensions of V over the keys. No subgroup operation is necessary.
+//
+// RX 580, 2051 keys, with the merge, 1/2/3/4 rows, reductions to this kernel:
+// Q8_0 97/182/267/320 to 85/93/119/146 us, F16 97/174/210/270 to 75/117/179/283.
+
+struct Bindings {
+	[[immediate(0)]] pc:          qsa_core::Params,
+	[[storage(0)]]   query_data:  [array; _]f32,
+	[[storage(5)]]   k_cache:     [array; _]u32,
+	[[storage(6)]]   v_cache:     [array; _]u32,
+	[[storage(12)]]  qsa_scratch: [array; _]u32,
+	[[storage(13)]]  token_list:  [array; _]u32,
+}
+
+const KEYS: u32 = qsa_core::QSA_SPLIT;
+const DIM: u32 = 256;
+const GROUPS: u32 = 2;
+// The loads that wait together: 4-value chunks of K, and keys of V. 8 of
+// each needs too many registers; 8 chunks are faster only for 3 rows or more in F16.
+const KCHUNKS: u32 = 4;
+const VKEYS: u32 = 4;
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let key_weights: workgroup [array; 128]f32x4;
+	let tree: workgroup [array; 128]f32x4;
+	let lane = wg.thread.id.x;
+	let token = cs.pc.token_base + wg.id.y;
+	let head_base = wg.id.x * 4 * GROUPS;
+	workgroup if token >= cs.pc.token_count || head_base + 4 * GROUPS > cs.pc.n_head {
+		return;
+	}
+	let visible = cs.pc.pos_offset + token + 1;
+	let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
+	let list_base = token * (cs.pc.top_k + cs.pc.kpool);
+	let sparse = visible > cs.pc.top_k;
+	let count = sparse ? std::min(cs.token_list[list_base], max_count) : visible;
+	let first = wg.id.z * KEYS;
+	let end = std::min(count, first + KEYS);
+	workgroup if first >= end {
+		return;
+	}
+	let kv_head = (head_base * cs.pc.n_head_kv) / cs.pc.n_head;
+	let k_layout = attn_core::kv_layout(attn_core::KvSpec.Key, 0, cs.pc.n_head_kv, kv_head, DIM);
+	let v_layout = attn_core::kv_layout(attn_core::KvSpec.Value, 0, cs.pc.n_head_kv, kv_head, DIM);
+	let q_stride = (cs.pc.operation & qsa_core::QSA_INTERLEAVED_BIT) != 0 ? 2 * DIM : DIM;
+	let q_base = (token * cs.pc.n_head + head_base) * q_stride;
+	let neg_inf = std::uint_bits_to_float(0xff800000);
+	let zero4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+
+	let own = std::min(first + lane, end - 1);
+	let key_word = attn_core::kv_head_word(k_layout, sparse ? cs.token_list[list_base + 1 + own] : own);
+	// Phase 1: the scores of the key of this lane.
+	let score: [array; 2]f32x4;
+	const for let g: u32 = 0; g < GROUPS; g += 1 {
+		score[g] = zero4;
+	}
+	workgroup for let d: u32 = 0; d < DIM; d += 4 * KCHUNKS {
+		let k: [array; KCHUNKS]f32x4;
+		const for let c: u32 = 0; c < KCHUNKS; c += 1 {
+			k[c] = attn_core::load_kv4(attn_core::KvSpec.Key, &cs.k_cache, key_word, d + 4 * c, k_layout.kind);
+		}
+		const for let c: u32 = 0; c < KCHUNKS; c += 1 {
+			const for let g: u32 = 0; g < GROUPS; g += 1 {
+				const for let h: u32 = 0; h < 4; h += 1 {
+					let q = q_base + (g * 4 + h) * q_stride + d + 4 * c;
+					let s = score[g][h];
+					s = std::fma(cs.query_data[q], k[c].x, s);
+					s = std::fma(cs.query_data[q + 1], k[c].y, s);
+					s = std::fma(cs.query_data[q + 2], k[c].z, s);
+					s = std::fma(cs.query_data[q + 3], k[c].w, s);
+					score[g][h] = s;
+				}
+			}
+		}
+	}
+	let live = first + lane < end;
+	const for let g: u32 = 0; g < GROUPS; g += 1 {
+		let s = attn_core::sanitize_score4(score[g] * (cs.pc.scale * attn_core::LOG2E));
+		score[g] = live ? s : f32x4 { neg_inf, neg_inf, neg_inf, neg_inf };
+		tree[g * KEYS + lane] = score[g];
+	}
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 6; shift += 1 {
+		let step: u32 = 32 >> shift;
+		thread if lane < step {
+			const for let g: u32 = 0; g < GROUPS; g += 1 {
+				tree[g * KEYS + lane] = std::max(tree[g * KEYS + lane], tree[g * KEYS + lane + step]);
+			}
+		}
+		subgroups::wg_barrier();
+	}
+	let peak: [array; 2]f32x4;
+	const for let g: u32 = 0; g < GROUPS; g += 1 {
+		peak[g] = tree[g * KEYS];
+	}
+	subgroups::wg_barrier();
+	const for let g: u32 = 0; g < GROUPS; g += 1 {
+		let w = zero4;
+		const for let h: u32 = 0; h < 4; h += 1 {
+			w[h] = score[g][h] > neg_inf ? qsa_core::safe_exp2(score[g][h] - peak[g][h]) : 0.0;
+		}
+		key_weights[g * KEYS + lane] = w;
+		tree[g * KEYS + lane] = w;
+	}
+	subgroups::wg_barrier();
+	const for let shift: u32 = 0; shift < 6; shift += 1 {
+		let step: u32 = 32 >> shift;
+		thread if lane < step {
+			const for let g: u32 = 0; g < GROUPS; g += 1 {
+				tree[g * KEYS + lane] += tree[g * KEYS + lane + step];
+			}
+		}
+		subgroups::wg_barrier();
+	}
+
+	// Phase 2: the weighted sum of V.
+	let acc: [array; 8]f32x4;
+	const for let h: u32 = 0; h < 4 * GROUPS; h += 1 {
+		acc[h] = zero4;
+	}
+	workgroup for let item: u32 = 0; item < end - first; item += VKEYS {
+		let v: [array; VKEYS]f32x4;
+		const for let u: u32 = 0; u < VKEYS; u += 1 {
+			let index = std::min(first + item + u, end - 1);
+			let row = sparse ? cs.token_list[list_base + 1 + index] : index;
+			v[u] = attn_core::load_kv4(attn_core::KvSpec.Value, &cs.v_cache, attn_core::kv_head_word(v_layout, row), lane * 4, v_layout.kind);
+		}
+		const for let u: u32 = 0; u < VKEYS; u += 1 {
+			const for let g: u32 = 0; g < GROUPS; g += 1 {
+				let w = key_weights[g * KEYS + item + u];
+				const for let h: u32 = 0; h < 4; h += 1 {
+					acc[g * 4 + h] = std::fma(v[u], f32x4 { w[h], w[h], w[h], w[h] }, acc[g * 4 + h]);
+				}
+			}
+		}
+	}
+	let max_splits = (max_count + KEYS - 1) / KEYS;
+	const for let h: u32 = 0; h < 4 * GROUPS; h += 1 {
+		let base = qsa_core::decode_partial_base(token, head_base + h, wg.id.z, max_splits, cs.pc.n_head, DIM);
+		const for let c: u32 = 0; c < 4; c += 1 {
+			cs.qsa_scratch[base + lane * 4 + c] = std::float_bits_to_uint(acc[h][c]);
+		}
+		thread if lane == 0 {
+			cs.qsa_scratch[base + DIM] = std::float_bits_to_uint(peak[h >> 2][h & 3] * qsa_core::LN2);
+			cs.qsa_scratch[base + DIM + 1] = std::float_bits_to_uint(tree[(h >> 2) * KEYS][h & 3]);
+		}
+	}
+}

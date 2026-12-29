@@ -237,7 +237,9 @@ QWEN4_VK_HYBRID_QSA_KV_F16_FLAG :: u32(1) << 31
 // path records no per-head de-interleave copies.
 QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG :: u32(1) << 30
 QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG :: u32(1) << 29
-QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 32
+QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 64
+// The operation number of attn_qsa_split.bento, which has a pipeline of its own.
+QWEN4_VK_HYBRID_QSA_SPLIT_OP :: u32(13)
 QWEN4_VK_HYBRID_QSA_FLAGS :: QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG |
 	(u32(0) when QWEN4_VK_F32_KV else QWEN4_VK_HYBRID_QSA_KV_F16_FLAG)
 
@@ -378,6 +380,7 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	gdn_decode:  vk.Compute_Pipeline,
 	qsa:                vk.Compute_Pipeline,
 	qsa_prefill:        vk.Compute_Pipeline,
+	qsa_split:          vk.Compute_Pipeline,
 	qsa_score:          vk.Compute_Pipeline,
 	qsa_score_prefill:  vk.Compute_Pipeline,
 	qsa_select: vk.Compute_Pipeline,
@@ -1466,6 +1469,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn_decode)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_prefill)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_split)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score_prefill)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_select)
@@ -4811,6 +4815,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.gdn_decode, "gdn_decode.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params))},
 		{&executor.pipelines.qsa, "attn_qsa.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_prefill, "attn_qsa_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.qsa_split, "attn_qsa_split.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_score, "qsa_score.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_score_prefill, "qsa_score_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_select, "qsa_select.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
@@ -4822,7 +4827,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 	}
 	for entry in trunk_pipelines {
 		features: []vk.Bento_Feature
-		if (entry.pipeline == &executor.pipelines.qsa || entry.pipeline == &executor.pipelines.qsa_prefill) && (executor.cache_type_k != .F16 || executor.cache_type_v != .F16) {
+		if (entry.pipeline == &executor.pipelines.qsa || entry.pipeline == &executor.pipelines.qsa_prefill || entry.pipeline == &executor.pipelines.qsa_split) && (executor.cache_type_k != .F16 || executor.cache_type_v != .F16) {
 			features = {
 				{feature = "attn_core::KvSpec", field = "Key", value = lfm3_vk_kv_feature_name(executor.cache_type_k)},
 				{feature = "attn_core::KvSpec", field = "Value", value = lfm3_vk_kv_feature_name(executor.cache_type_v)},
@@ -8427,7 +8432,7 @@ qwen4_vk_hybrid_qsa_decode_splits :: proc(attention_count: int) -> int {
 qwen4_vk_qsa_dispatch_shape :: proc(cfg: ^Qwen4_Config, key_length: int, decode := true) -> (groups_x, full_op, split_op: u32) {
 	if !QWEN4_VK_F32_KV && key_length == 256 && cfg.head_count_kv > 0 {
 		if decode && cfg.head_count % (8*cfg.head_count_kv) == 0 {
-			return u32(cfg.head_count/8), 12, 13
+			return u32(cfg.head_count/8), 12, QWEN4_VK_HYBRID_QSA_SPLIT_OP
 		}
 		if cfg.head_count % (4*cfg.head_count_kv) == 0 {
 			return u32(cfg.head_count/4), 10, 11
@@ -8607,6 +8612,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		switch grid.operation {
 		case 2: pipeline = score_pipeline
 		case 3: pipeline = &executor.pipelines.qsa_select
+		case QWEN4_VK_HYBRID_QSA_SPLIT_OP: pipeline = &executor.pipelines.qsa_split
 		case: pipeline = &executor.pipelines.qsa
 		}
 		if pipeline != bound {

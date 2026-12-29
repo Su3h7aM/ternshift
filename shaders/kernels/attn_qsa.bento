@@ -40,7 +40,6 @@ struct Bindings {
 	[[storage(15)]]  gate_or_index_projection: [array; _]f32,
 }
 
-const QSA_DECODE_SPLIT_SIZE: u32 = 32;
 const QSA_OP2_QUERY_FLOATS: u32 = 2048;
 const ATOMIC_NONE: u32 = 0;
 
@@ -52,10 +51,6 @@ fn qsa_safe_inv_rms(sq: f32, dim: u32, eps: f32) -> f32 {
 fn qsa_finite_or_zero(value: f32) -> f32 {
 	let mag = std::float_bits_to_uint(value) & 0x7fffffff;
 	return mag < 0x7f800000 ? value : 0.0;
-}
-
-fn decode_partial_base(token: u32, head: u32, split: u32, max_splits: u32, n_head: u32, head_dim: u32) -> u32 {
-	return ((token * max_splits + split) * n_head + head) * (head_dim + 2);
 }
 
 struct ScanResult {
@@ -581,21 +576,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 
-	workgroup if op >= 10 && op <= 13 {
-		let split = (op & 1) != 0;
-		let groups: u32 = op >= 12 ? 2 : 1;
+	workgroup if op >= 10 && op <= 12 {
+		let split = op == 11;
+		let groups: u32 = op == 12 ? 2 : 1;
 		let head_base = wg.id.x * (4 * groups);
 		workgroup if head_base + 4 * groups > cs.pc.n_head || visible == 0 || !kv_f16 {
 			return;
 		}
 		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
-		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_splits = (max_count + qsa_core::QSA_SPLIT - 1) / qsa_core::QSA_SPLIT;
 		let kv_head = (head_base * cs.pc.n_head_kv) / cs.pc.n_head;
 		let list_base = token * (cs.pc.top_k + cs.pc.kpool);
 		let sparse = visible > cs.pc.top_k;
 		let attention_count = sparse ? std::min(cs.token_list[list_base], max_count) : visible;
-		let first = split ? wg.id.z * QSA_DECODE_SPLIT_SIZE : 0;
-		let end = split ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
+		let first = split ? wg.id.z * qsa_core::QSA_SPLIT : 0;
+		let end = split ? std::min(attention_count, first + qsa_core::QSA_SPLIT) : attention_count;
 		workgroup if first >= end {
 			workgroup if !split {
 				let dim = lane * 2;
@@ -639,7 +634,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				const for let head: u32 = 0; head < 4; head += 1 {
 					let slot = head_base + group * 4 + head;
 					workgroup if split {
-						let base = decode_partial_base(token, slot, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
+						let base = qsa_core::decode_partial_base(token, slot, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
 						cs.qsa_scratch[base + dim] = std::float_bits_to_uint(partial.lo[head]);
 						cs.qsa_scratch[base + dim + 1] = std::float_bits_to_uint(partial.hi[head]);
 						cs.qsa_scratch[base + dim + 128] = std::float_bits_to_uint(partial.lo_next[head]);
@@ -679,13 +674,13 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
 		let raw_count = visible > cs.pc.top_k ? cs.token_list[list_base] : visible;
 		let count = std::min(raw_count, max_count);
-		let splits = (count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
-		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let splits = (count + qsa_core::QSA_SPLIT - 1) / qsa_core::QSA_SPLIT;
+		let max_splits = (max_count + qsa_core::QSA_SPLIT - 1) / qsa_core::QSA_SPLIT;
 		let peak = std::uint_bits_to_float(0xff800000);
 		let mass = 0.0;
 		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		for let split = part; split < splits; split += 4 {
-			let base = decode_partial_base(token, head, split, max_splits, cs.pc.n_head, cs.pc.head_dim);
+			let base = qsa_core::decode_partial_base(token, head, split, max_splits, cs.pc.n_head, cs.pc.head_dim);
 			let split_peak = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim]);
 			let split_mass = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim + 1]);
 			let value = f32x4 {
@@ -735,7 +730,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			return;
 		}
 		let max_count = std::min(cs.pc.seq_len, cs.pc.top_k + (cs.pc.kpool > 0 ? cs.pc.kpool - 1 : 0));
-		let max_splits = (max_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+		let max_splits = (max_count + qsa_core::QSA_SPLIT - 1) / qsa_core::QSA_SPLIT;
 		let kv_head = (head * cs.pc.n_head_kv) / cs.pc.n_head;
 		let cache_head_base = kv_head * cs.pc.head_dim;
 		let query_base = token * q_count + head * cs.pc.head_dim;
@@ -756,9 +751,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			let rsum: f32 = 0.0;
 
 			workgroup if op == 6 {
-				let splits = (attention_count + QSA_DECODE_SPLIT_SIZE - 1) / QSA_DECODE_SPLIT_SIZE;
+				let splits = (attention_count + qsa_core::QSA_SPLIT - 1) / qsa_core::QSA_SPLIT;
 				for let sp: u32 = 0; sp < splits; sp += 1 {
-					let base = decode_partial_base(token, head, sp, max_splits, cs.pc.n_head, cs.pc.head_dim);
+					let base = qsa_core::decode_partial_base(token, head, sp, max_splits, cs.pc.n_head, cs.pc.head_dim);
 					let sp_max = std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim]);
 					let weights = attn_core::softmax_weights(rmax, sp_max);
 					rsum = attn_core::merge_mass(rsum, std::uint_bits_to_float(cs.qsa_scratch[base + cs.pc.head_dim + 1]), weights);
@@ -769,8 +764,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					rmax = weights.peak;
 				}
 			} else {
-				let first: u32 = op == 5 ? (wg.id.z * QSA_DECODE_SPLIT_SIZE) : 0;
-				let end: u32 = op == 5 ? std::min(attention_count, first + QSA_DECODE_SPLIT_SIZE) : attention_count;
+				let first: u32 = op == 5 ? (wg.id.z * qsa_core::QSA_SPLIT) : 0;
+				let end: u32 = op == 5 ? std::min(attention_count, first + qsa_core::QSA_SPLIT) : attention_count;
 				workgroup if op == 5 && first >= end {
 					return;
 				}
@@ -824,7 +819,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 					rmax = new_max;
 				}
 				workgroup if op == 5 {
-					let base = decode_partial_base(token, head, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
+					let base = qsa_core::decode_partial_base(token, head, wg.id.z, max_splits, cs.pc.n_head, cs.pc.head_dim);
 					cs.qsa_scratch[base + d0] = std::float_bits_to_uint(acc0.x);
 					cs.qsa_scratch[base + d0 + 1] = std::float_bits_to_uint(acc0.y);
 					cs.qsa_scratch[base + d1] = std::float_bits_to_uint(acc1.x);

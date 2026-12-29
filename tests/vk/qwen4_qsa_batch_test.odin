@@ -71,7 +71,7 @@ qwen4_qsa_batch_params :: proc(
 // Every KV cache format must store V like the CPU quantizer, whose half-float
 // rounding may differ in the last bit, and give
 // the attention of the F16 cache up to the format's rounding, through each of
-// the decode paths: serial, split and grouped.
+// the decode paths: serial, split, grouped and one key for each lane.
 @(test)
 qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -84,7 +84,7 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 	KV_F16 :: u32(1) << 31
 	KV_DIM :: QWEN4_QSA_N_HEAD_KV*QWEN4_QSA_HEAD_DIM
 	Q_DIM :: QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM
-	SPLITS :: (TOKENS+31)/32
+	SPLITS :: (TOKENS+63)/64
 	Format :: struct { dtype: quant.KV_Cache_Type, name: string, tolerance: f32 }
 	formats := [?]Format{{.F16, "F16", 0}, {.F32, "F32", 0.002}, {.Q8_0, "Q8_0", 0.02}, {.Q4_0, "Q4_0", 0.25}}
 	Path :: struct { name: string, ops: [2]u32, groups: [2][2]u32 }
@@ -94,6 +94,7 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 		{"grouped 4", {10, 0}, {{4, 1}, {}}},
 		{"grouped 8", {12, 0}, {{2, 1}, {}}},
 		{"grouped split", {11, 14}, {{4, SPLITS}, {16, QWEN4_QSA_HEAD_DIM/64}}},
+		{"lane split", {13, 14}, {{2, SPLITS}, {16, QWEN4_QSA_HEAD_DIM/64}}},
 	}
 	queries := make([]f32, TOKENS*Q_DIM)
 	keys := make([]f32, TOKENS*KV_DIM)
@@ -117,6 +118,11 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 			return
 		}
 		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		split: Qwen4_Test_Pipeline
+		if split, ok = qwen4_pipeline_create(t, &ctx, "attn_qsa_split.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)), features[:]); !ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &split)
 		uploads: [5]Buffer
 		defer for &buffer in uploads { destroy_buffer(&ctx, &buffer) }
 		for source, index in ([5][]f32{queries, keys, values, norm, gates}) {
@@ -165,8 +171,13 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 					if op == 0 {
 						continue
 					}
+					used := &split if op == 13 else &pipeline
+					cmd_bind_pipeline(&command, &used.pipeline)
+					if !testing.expect_value(t, cmd_bind_buffers(&command, used.set, buffers[:]), Vk_Error.None) {
+						return
+					}
 					params := qwen4_qsa_batch_params(KV_F16|op, TOKENS, 0, TOKENS)
-					cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+					cmd_push_constants(&command, &used.pipeline, &params, u32(size_of(params)))
 					cmd_dispatch(&command, path.groups[step][0], TOKENS, path.groups[step][1])
 					cmd_barrier_compute(&command)
 				}
@@ -309,7 +320,7 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
 }
 
-// The prefill kernel must match grouped op 10 for rows with different sparse
+// The prefill kernel and the split decode kernel must match grouped op 10 for rows with different sparse
 // token lists and a non-zero pool tail in both F16 and Q8_0.
 @(test)
 qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
@@ -367,7 +378,12 @@ qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
 	}
 
 	out_bytes := u64(ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM*size_of(f32))
-	out_bufs: [2]Buffer
+	partials, p_ok := qwen4_buffer_create(t, &ctx, ROWS*QWEN4_QSA_N_HEAD*((LIST_STRIDE+63)/64)*(QWEN4_QSA_HEAD_DIM+2)*size_of(f32), .Device_Local)
+	if !p_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &partials)
+	out_bufs: [3]Buffer
 	defer for &b in out_bufs { destroy_buffer(&ctx, &b) }
 	for &b in out_bufs {
 		ok: bool
@@ -425,9 +441,14 @@ qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
 		buffers := [16]^Buffer{
 			&query_buf, &dummy, &dummy, &dummy, &dummy,
 			&k_buf, &v_buf, &dummy, &dummy, &dummy, &dummy, &dummy,
-			&dummy, &list_buf, &out_bufs[0], &dummy,
+			&partials, &list_buf, &out_bufs[0], &dummy,
 		}
-		shaders := [2]string{"attn_qsa.spv", "attn_qsa_prefill.spv"}
+		shaders := [3]string{"attn_qsa.spv", "attn_qsa_prefill.spv", "attn_qsa_split.spv"}
+		merge, merge_ok := qwen4_pipeline_create(t, &ctx, "attn_qsa.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)), features[:])
+		if !merge_ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &merge)
 		for shader, index in shaders {
 			buffers[14] = &out_bufs[index]
 			pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)), features[:])
@@ -449,23 +470,37 @@ qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
 				return
 			}
 			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-			cmd_dispatch(&command, QWEN4_QSA_N_HEAD/4, ROWS)
+			if index < 2 {
+				cmd_dispatch(&command, QWEN4_QSA_N_HEAD/4, ROWS)
+			} else {
+				cmd_dispatch(&command, QWEN4_QSA_N_HEAD/8, ROWS, (LIST_STRIDE+62)/64)
+				cmd_barrier_compute(&command)
+				cmd_bind_pipeline(&command, &merge.pipeline)
+				if !testing.expect_value(t, cmd_bind_buffers(&command, merge.set, buffers[:]), Vk_Error.None) {
+					return
+				}
+				params.operation += 4
+				cmd_push_constants(&command, &merge.pipeline, &params, u32(size_of(params)))
+				cmd_dispatch(&command, QWEN4_QSA_N_HEAD, ROWS, QWEN4_QSA_HEAD_DIM/64)
+			}
 			cmd_barrier_host_read(&command)
 			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
 				return
 			}
 		}
 		want := ([^]f32)(out_bufs[0].mapped)[:ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM]
-		got := ([^]f32)(out_bufs[1].mapped)[:ROWS*QWEN4_QSA_N_HEAD*QWEN4_QSA_HEAD_DIM]
-		max_err, peak: f32
-		for value, i in got {
-			if math.is_nan(value) {
-				max_err = math.INF_F32
+		for name, index in ([2]string{"prefill", "split"}) {
+			got := ([^]f32)(out_bufs[index+1].mapped)[:len(want)]
+			max_err, peak: f32
+			for value, i in got {
+				if math.is_nan(value) {
+					max_err = math.INF_F32
+				}
+				max_err = max(max_err, abs(value-want[i]))
+				peak = max(peak, abs(want[i]))
 			}
-			max_err = max(max_err, abs(value-want[i]))
-			peak = max(peak, abs(want[i]))
+			testing.expectf(t, peak > 0.01 && max_err <= 1e-5*peak, "%s %s error %f of peak %f", format.name, name, max_err, peak)
 		}
-		testing.expectf(t, peak > 0.01 && max_err <= 1e-5*peak, "%s prefill error %f of peak %f", format.name, max_err, peak)
 	}
 }
 

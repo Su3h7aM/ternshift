@@ -918,7 +918,7 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 		sizes, planned := qwen4_vk_hybrid_state_sizes(&weights, int(slots), 256)
 		pools := slots/16
 		list_words := u64(1) if slots == 512 else 2048+16
-		splits := u64(16) if slots == 512 else 65
+		splits := u64(8) if slots == 512 else 33
 		scratch_bytes := splits*16*(256+2)*4
 		expected := [Qwen4_Vk_State_Buffer]u64{
 			.Recurrent   = 30*32*128*128*4,
