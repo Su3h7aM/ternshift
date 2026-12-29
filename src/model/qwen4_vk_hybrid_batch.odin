@@ -368,9 +368,10 @@ QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES :: u64(24) << 20
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS :: 8
 
 // Multi-slot device-local offload scratch enables SDMA to stream the next
-// expert(s) into VRAM while compute executes the current scratch slot(s).
+// expert(s) into VRAM while compute executes the current scratch slot(s). A wave
+// takes half of the slots: one or two experts do not fill the GPU.
 QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_BYTES :: u64(24) << 20
-QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS :: 8
+QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS :: 16
 
 @(private)
 QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_STAGING :: 2
@@ -380,6 +381,8 @@ QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS :: 12
 QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS :: 256
 @(private)
 QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS :: 64
+@(private)
+QWEN4_VK_HYBRID_BATCH_GEMM_SMALL_TOKENS :: 16
 @(private)
 QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW :: 8
 @(private)
@@ -508,6 +511,8 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// `grouped_tiles` holds one tile table region per expert submit slot and
 	// projection; `grouped_sets[chunk][projection][slot]` binds them.
 	grouped_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
+	// Tiles of at most 16 rows for the last rows of a bucket, with the same sets.
+	grouped16_pipes: [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
 	grouped_tiles: vk.Buffer,
 	grouped_sets:  [][3][2]vulkan.DescriptorSet,
 	// Keeps the per-bucket expert GEMMs (tests compare the two paths).
@@ -988,6 +993,9 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		for &pipeline in batch.gemm_gate_up_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
+		for &pipeline in batch.grouped16_pipes {
+			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
 		for &pipeline in batch.grouped_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -1104,6 +1112,9 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	for &pipeline in scratch.gemm_gate_up_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
+	for &pipeline in scratch.grouped16_pipes {
+		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+	}
 	for &pipeline in scratch.grouped_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
@@ -1209,6 +1220,9 @@ qwen4_vk_hybrid_batch_load_pipelines :: proc(
 			}
 			if executor.ctx.caps.max_compute_shared_memory_size >= 16*64*16+grid_bytes {
 				_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.gemm16_pipes[index], qwen4_matrix_shader("gemm16", kernel), 3, size_of(vk.Gemm_Params))
+				if batch.grouped_pipes[index].pipeline != 0 {
+					_ = qwen4_vk_hybrid_create_pipeline(executor, &batch.grouped16_pipes[index], qwen4_matrix_shader("gemm_grouped16", kernel), 5, size_of(vk.Gemm_Params))
+				}
 			}
 		}
 		executor.ctx.last_result = last_result
@@ -1905,7 +1919,7 @@ Qwen4_Vk_Hybrid_Batch_Expert_Sets :: struct {
 QWEN4_VK_HYBRID_GROUPED_MAX_TILES :: 8192
 
 // QWEN4_VK_HYBRID_GROUPED_TILE_BYTES stores a 128-row tile descriptor.
-// Each descriptor feeds two 64-row workgroups in `gemm.bento`.
+// Each descriptor feeds two workgroups of 64 matrix rows in `gemm.bento`.
 @(private)
 QWEN4_VK_HYBRID_GROUPED_TILE_BYTES :: 32
 
@@ -5272,11 +5286,24 @@ qwen4_vk_hybrid_batch_grouped_done :: proc(
 	return qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped, false, batched_resident, resident_gemm_min, wave_cap)
 }
 
+// qwen4_vk_hybrid_batch_grouped_token_tiles splits a bucket of `count` rows into
+// tiles of 64 rows and tiles of 16. One or two tiles of 16 are faster for the last
+// rows than a tile of 64 that is mostly empty.
+@(private)
+qwen4_vk_hybrid_batch_grouped_token_tiles :: proc(count: int) -> (wide, small: int) {
+	tail := count%QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+	if tail > 0 && tail <= 2*QWEN4_VK_HYBRID_BATCH_GEMM_SMALL_TOKENS {
+		return count/QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS, qwen4_vk_hybrid_batch_ceil(tail, QWEN4_VK_HYBRID_BATCH_GEMM_SMALL_TOKENS)
+	}
+	return qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS), 0
+}
+
 // qwen4_vk_hybrid_batch_grouped_bucket_tiles is the number of tiles one
 // bucket of `count` rows adds to the gate, up and down tables.
 @(private)
 qwen4_vk_hybrid_batch_grouped_bucket_tiles :: proc(count, ff, width: int) -> (gate_up, down: int) {
-	token_tiles := qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)
+	wide, small := qwen4_vk_hybrid_batch_grouped_token_tiles(count)
+	token_tiles := wide+small
 	return token_tiles*qwen4_vk_hybrid_batch_ceil(ff, 128), token_tiles*qwen4_vk_hybrid_batch_ceil(width, 128)
 }
 
@@ -5318,12 +5345,15 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 		wave_rows += int(entry.bucket.count)
 	}
 
-	// Tile tables, ordered by slab chunk so each chunk's dispatch reads one range.
+	// Tile tables, ordered by slab chunk and then by tile size, so each dispatch reads
+	// one range: `2*chunk` holds tiles of 64 rows and `2*chunk+1` tiles of 16.
 	chunks := len(sets)
 	projection_offsets := [3]u64{0, layout.up_offset, layout.down_offset}
 	projection_rows := [3]int{ff, ff, width}
+	projection_cols := [3]int{width, width, ff}
+	projection_kernels := [3]Qwen4_Vk_Hybrid_Gemv{kernels.gate, kernels.up, kernels.down}
 	chunk_ranges: [3][]int
-	single_chunk: [3][2]int
+	single_chunk: [3][3]int
 	starts: [3][dynamic]int
 	defer for &list in starts {
 		delete(list)
@@ -5338,20 +5368,36 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 		if chunks == 1 {
 			chunk_ranges[projection] = single_chunk[projection][:]
 		} else {
-			resize(&starts[projection], chunks+1)
+			resize(&starts[projection], 2*chunks+1)
 			chunk_ranges[projection] = starts[projection][:]
 		}
-		for chunk in 0 ..< chunks {
-			chunk_ranges[projection][chunk] = tile
+		small_ok := batch.grouped16_pipes[int(projection_kernels[projection])].pipeline != 0 && projection_cols[projection]%256 == 0
+		for part in 0 ..< 2*chunks {
+			chunk_ranges[projection][part] = tile
+			small := part%2 == 1
+			if small && !small_ok {
+				continue
+			}
 			row := 0
 			for entry in wave {
 				count := int(entry.bucket.count)
-				if entry.chunk == chunk {
+				if entry.chunk == part/2 {
 					weight_base := u32(entry.offset + projection_offsets[projection])
 					out_offset := projection == 2 ? u32(entry.gpu_offset - row) : 0
 					// u32 wrapping: row_ids[row_base + token] is the bucket's entry.
 					row_base := projection == 2 ? u32(batch.row_ids_identity) : u32(int(entry.bucket.offset)) - u32(row)
-					for token := row; token < row+count; token += QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS {
+					first, end, step := row, row+count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+					if wide, small_tiles := qwen4_vk_hybrid_batch_grouped_token_tiles(count); small_ok && small_tiles > 0 {
+						split := row+wide*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+						if small {
+							first, step = split, QWEN4_VK_HYBRID_BATCH_GEMM_SMALL_TOKENS
+						} else {
+							end = split
+						}
+					} else if small {
+						first = end
+					}
+					for token := first; token < end; token += step {
 						for row_tile in 0 ..< row_tiles {
 							if tile >= QWEN4_VK_HYBRID_GROUPED_MAX_TILES {
 								return .Invalid_Argument
@@ -5360,7 +5406,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 							words[0] = weight_base
 							words[1] = u32(row_tile)
 							words[2] = u32(token)
-							words[3] = u32(row+count)
+							words[3] = u32(end)
 							words[4] = out_offset
 							words[5] = row_base
 							words[6] = 0
@@ -5372,7 +5418,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 				row += count
 			}
 		}
-		chunk_ranges[projection][chunks] = tile
+		chunk_ranges[projection][2*chunks] = tile
 	}
 
 	dispatch :: proc(
@@ -5380,15 +5426,16 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 		slot, projection: int, kernel: Qwen4_Vk_Hybrid_Gemv, rows, cols: int, starts: []int,
 		sets: [][3][2]vulkan.DescriptorSet, wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
 	) {
-		pipeline := &batch.grouped_pipes[int(kernel)]
-		vk.cmd_bind_pipeline(command, pipeline)
-		for chunk in 0 ..< len(starts)-1 {
-			count := starts[chunk+1]-starts[chunk]
+		for part in 0 ..< len(starts)-1 {
+			chunk := part/2
+			count := starts[part+1]-starts[part]
 			if count == 0 {
 				continue
 			}
+			pipeline := &batch.grouped_pipes[int(kernel)] if part%2 == 0 else &batch.grouped16_pipes[int(kernel)]
+			vk.cmd_bind_pipeline(command, pipeline)
 			qwen4_vk_hybrid_bind_set(command, pipeline, sets[chunk][projection][slot])
-			params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(starts[chunk])}
+			params := vk.Gemm_Params{rows = u32(rows), cols = u32(cols), tokens = u32(starts[part])}
 			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 			when tracy.ENABLED {
 				experts := 0
@@ -5434,7 +5481,7 @@ qwen4_vk_hybrid_batch_offload_wave :: proc(
 	for count < limit {
 		bucket := buckets[first+count]
 		size := int(bucket.count)
-		if size <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || rows+size > min(max_tokens, QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS) {
+		if size <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || rows+size > max_tokens {
 			break
 		}
 		gate, down := qwen4_vk_hybrid_batch_grouped_bucket_tiles(size, ff, width)
@@ -5765,13 +5812,14 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		wave_count, wave_rows := 0, 0
 		if group_offloads {
 			wave_count, wave_rows = qwen4_vk_hybrid_batch_offload_wave(
-				wave[:], offload_buckets, idx, gpu_offset, scratch_slots, wave_cap, cfg.expert_ff_len, width, executor.slab_stride, max_tiles,
+				wave[:], offload_buckets, idx, gpu_offset, scratch_slots,
+				low_priority ? min(wave_cap, QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS) : wave_cap, cfg.expert_ff_len, width, executor.slab_stride, max_tiles,
 			)
 		}
 		max_n := min(group_sz, len(offload_buckets)-idx)
-		batch_n := wave_count >= 2 ? wave_count : 0
+		batch_n := wave_count
 		work := 0
-		for batch_n < max_n {
+		for wave_count == 0 && batch_n < max_n {
 			cur := offload_buckets[idx+batch_n]
 			bucket_work := low_priority ? qwen4_vk_hybrid_batch_ceil(int(cur.count), QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS) : int(cur.count)
 			if batch_n > 0 && work+bucket_work > work_limit {
@@ -5796,13 +5844,13 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		command := qwen4_vk_hybrid_batch_wait_and_begin_expert(executor, slot, layer) or_return
 		defer vk.cmd_abandon_reuse(&command)
 		qwen4_vk_hybrid_barrier_all(&command)
-		if wave_count >= 2 {
+		if wave_count > 0 {
 			qwen4_vk_hybrid_batch_record_grouped_wave(
 				executor, batch, &executor.scratch_layout, &command, layer, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
 			) or_return
 			gpu_offset += wave_rows
 		}
-		individual_count := wave_count >= 2 ? 0 : batch_n
+		individual_count := wave_count > 0 ? 0 : batch_n
 		for k in 0 ..< individual_count {
 			bucket := offload_buckets[idx+k]
 			s := (idx+k)%scratch_slots

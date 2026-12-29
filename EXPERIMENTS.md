@@ -56,6 +56,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## Prefill, `gemm`
 
+### Other tiles for the routed experts (`gemm.bento`, `Grouped` and `main_grouped16`)
+- 2026-12, benchmark of one MoE layer, five formats. Tile of 128 matrix rows in place of 64: resident waves 3% to 10% faster in K-quants and q2_0, but up to 11% slower in iq2_s, and no gain with the tiles of 16 tokens. Tile of 16 tokens with 128 matrix rows: resident waves 5% to 39% slower than with 64. Tiles of 8 tokens for at most 16 last rows, in place of 16 tokens for at most 32: 1% faster to 16% slower.
+- Why: few workgroups, and 64 accumulators for each lane. The reasons were not traced.
+- Retry if: a layer has many more rows for each expert, or one tile size must serve all row counts.
+
 ### Multiply only the live rows of a small row tile (`gemm_core.bento`, `accumulate`)
 - 2026-12, 3 runs, Qwen4: pp512 equal, pp2048 400 to 391 tok/s.
 - Why, not traced: the 4-row and the 256-row dispatch of the HC mixer run at the same time, so the longer one sets the time.

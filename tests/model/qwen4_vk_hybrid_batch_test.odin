@@ -236,7 +236,7 @@ test_qwen4_offload_wave_wrap_and_limits :: proc(t: ^testing.T) {
 	}
 	buckets[0].count = 192
 	buckets[1].count = 64
-	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 512, 512, 2048, 4096)
+	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 256, 512, 2048, 4096)
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, rows, 256)
 	buckets[1].count = QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
@@ -1327,13 +1327,13 @@ qwen4_vk_hybrid_batch_expect_offload_policy :: proc(
 // smaller misses stay on the CPU.
 @(test)
 test_qwen4_vk_hybrid_batch_sdma_offload_and_fallback :: proc(t: ^testing.T) {
-	// 12 experts with top_k=12: every token visits every expert, so each bucket
+	// 24 experts with top_k=24: every token visits every expert, so each bucket
 	// holds as many rows as the prompt. The experts outnumber the staging cap
-	// (`offload_slots` is at most 8), and both policies wrap the staging ring
-	// within each layer.
+	// (`offload_slots` is at most 8) and the 16 scratch slots, so both policies wrap
+	// their rings within each layer.
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
-	shape.experts = 12
-	shape.top_k = 12
+	shape.experts = 24
+	shape.top_k = 24
 	fx: Qwen4_Vk_Hybrid_Fixture
 	if !testing.expect(t, qwen4_vk_hybrid_batch_fixture_init(&fx, shape), "batch fixture must build") {
 		return

@@ -113,7 +113,7 @@ fn main_small16(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 16, 2, false, &tile_x, &grid,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, false, false, u32x4 { 0, 0, 0, 0 }, &tile_x, &grid,
 	);
 }
 
@@ -125,7 +125,7 @@ fn main_small8(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		cs.pc.rows, cs.pc.cols, wg.id.x * 64,
 		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 8, 2, false, &tile_x, &grid,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, false, false, u32x4 { 0, 0, 0, 0 }, &tile_x, &grid,
 	);
 }
 
@@ -137,7 +137,7 @@ fn main_small16_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std:
 		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
 		wg.id.y * 16, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 16, 2, true, &tile_x, &grid,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, true, false, u32x4 { 0, 0, 0, 0 }, &tile_x, &grid,
 	);
 }
 
@@ -149,7 +149,7 @@ fn main_small8_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup, simd: std::
 		cs.pc.rows, cs.pc.cols, wg.id.x * 32,
 		wg.id.y * 8, cs.pc.tokens, 0, cs.pc.output_offset,
 		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
-		FORMAT, FORMAT_BYTES, 256, 8, 2, true, &tile_x, &grid,
+		FORMAT, FORMAT_BYTES, 256, 8, 2, true, false, u32x4 { 0, 0, 0, 0 }, &tile_x, &grid,
 	);
 }
 
@@ -166,5 +166,27 @@ fn main_gate_up(cs: GateUpBindings) with (wg: std::WorkGroup) {
 		0, cs.pc.output_offset,
 		&cs.gate_weights, &cs.up_weights, &cs.activations, &cs.output_data,
 		&grid, FORMAT, FORMAT_BYTES, &tile_w_gate, &tile_w_up,
+	);
+}
+
+// The tile table of Grouped, but each entry covers at most 16 tokens. For the few
+// last rows of an expert it needs no weight tile in shared memory.
+[[stage(.Compute), workgroup_size(256)]]
+fn main_grouped16(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let tile_x: workgroup [array; 16 * 64]f32x4;
+	let grid: workgroup [array; FORMAT_GRID]u32;
+	let entry = 8 * (cs.pc.tokens + (wg.id.x >> 1));
+	let token = cs.metadata[entry + 2];
+	let token_end = cs.metadata[entry + 3];
+	let row_ids = cs.metadata[entry + 5];
+	let x_rows = u32x4 { 0, 0, 0, 0 };
+	const for let part: u32 = 0; part < 16 / 4; part += 1 {
+		x_rows[part] = cs.row_ids[row_ids + std::min(token + (wg.thread.id.x >> 6) + part * 4, token_end - 1)];
+	}
+	gemm_core::run_gemm_small_m(
+		cs.pc.rows, cs.pc.cols, cs.metadata[entry + 1] * gemm_core::TILE_ROWS + (wg.id.x & 1) * gemm_core::EXPERT_TILE_ROWS,
+		token, token_end, cs.metadata[entry], cs.metadata[entry + 4],
+		&cs.weights, &cs.weights, &cs.activations, &cs.output_data,
+		FORMAT, FORMAT_BYTES, 256, 16, 2, false, true, x_rows, &tile_x, &grid,
 	);
 }

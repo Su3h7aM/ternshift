@@ -994,6 +994,8 @@ fn small_m_decode_iq_half(
 // - End-of-kernel reduction uses subgroup shuffle XOR at masks 1, 2, 4 in
 //   `Native`/`Subgroup` modes (zero extra barriers), with a `tile_x` LDS
 //   fallback in `Portable` mode.
+// - With `INDEXED`, `x_rows` holds the activation rows of the columns that this
+//   thread stages: `tid / 64 + 4 * part`.
 // Requires `cols` to be a multiple of 256 and `SMALL_TOKENS` to be 8 or 16.
 export fn run_gemm_small_m(
 	rows: u32, cols: u32, row_base: u32,
@@ -1009,6 +1011,8 @@ export fn run_gemm_small_m(
 	const SMALL_TOKENS: u32,
 	const ROWS_PER_GROUP: u32,
 	const FUSED_GATE_UP: b32,
+	const INDEXED: b32,
+	x_rows: u32x4,
 	tile_x: &workgroup [array; const TILE_X_LEN]f32x4,
 	grid: &workgroup [array; const GRID_LEN]u32,
 ) with (wg: std::WorkGroup, simd: std::SimdGroup)
@@ -1016,6 +1020,7 @@ export fn run_gemm_small_m(
 	         (SMALL_TOKENS == 8 || SMALL_TOKENS == 16) &&
 	         (ROWS_PER_GROUP == 1 || ROWS_PER_GROUP == 2 || ROWS_PER_GROUP == 4) &&
 	         (!FUSED_GATE_UP || ROWS_PER_GROUP == 2) &&
+	         (!INDEXED || SMALL_THREADS == 256) &&
 	         TILE_X_LEN == SMALL_TOKENS * 64
 {
 	[[assume((cols & 255) == 0)]];
@@ -1071,8 +1076,20 @@ export fn run_gemm_small_m(
 	workgroup for let block = first_block; block < end_block; block += 1 {
 		// Stage activations for this 256-element K-block into swizzled LDS.
 		let blk_x = x_load_base + block * 64;
-		quant_decode::stage_activations(tile_x, activations, blk_x, x_stride, tid, remaining,
-			FMT, SMALL_TOKENS, SMALL_THREADS, true);
+		const if INDEXED {
+			const for let part: u32 = 0; part < SMALL_TOKENS / 4; part += 1 {
+				let column = (tid >> 6) + part * 4;
+				let k4 = tid & 63;
+				let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+				if column < remaining {
+					value = activations[x_rows[part] * x_stride + block * 64 + k4];
+				}
+				tile_x[column * 64 + quant_decode::swizzle_k4(k4, FMT)] = value;
+			}
+		} else {
+			quant_decode::stage_activations(tile_x, activations, blk_x, x_stride, tid, remaining,
+				FMT, SMALL_TOKENS, SMALL_THREADS, true);
+		}
 
 		// Issue all quantized weight loads for this block BEFORE the barrier
 		// and before any scale decoding so DRAM latency overlaps across rows
