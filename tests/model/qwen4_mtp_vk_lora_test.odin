@@ -544,6 +544,8 @@ qwen4_mtp_vk_lora_test_state_init :: proc(
 	options := Qwen4_Mtp_Vk_Options{
 		ctx = ctx,
 		shortlist_capacity = 8,
+		initial_capacity = 8,
+		kv_paged = ctx.caps.sparse_buffers,
 		gpu = gpu,
 	}
 	err := qwen4_mtp_vk_init(state, &fx.weights, max_seq, pool, options)
@@ -616,7 +618,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		active_experts   = fx.cfg.expert_used_count,
 	}
 	base_state, adapted_state: Qwen4_Mtp_Vk_State
-	if !qwen4_mtp_vk_lora_test_state_init(t, &base_state, &fx, &ctx, &pool, gpu_opts) {
+	if !qwen4_mtp_vk_lora_test_state_init(t, &base_state, &fx, &ctx, &pool, gpu_opts, 8192) {
 		return
 	}
 	defer qwen4_mtp_vk_destroy(&base_state)
@@ -676,6 +678,35 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		t, qwen4_mtp_lora_test_max_diff(base_h, adapter_h) > 1.0e-4,
 		"MTP LoRA must change the draft residual",
 	)
+
+	if ctx.caps.sparse_buffers {
+		testing.expect(t, base_state.kv_paged)
+		before := base_state.bufs
+		used := base_state.vram_device_bytes
+		_, first_err := qwen4_mtp_vk_step(&base_state, &pool, hidden, embedding, logits_out = base_logits)
+		testing.expect_value(t, first_err, Qwen4_Mtp_Vk_Error.None)
+		testing.expect(t, qwen4_mtp_vk_rewind(&base_state, 1))
+		owner := Qwen4_Vk_Hybrid_Executor{ctx = ctx, kv_paged = true, slab_limit_pinned = true}
+		base_state.owner_executor = &owner
+		defer base_state.owner_executor = nil
+		if !testing.expect_value(t, qwen4_mtp_vk_ensure_capacity(&base_state, 9), Qwen4_Mtp_Vk_Error.None) {
+			return
+		}
+		testing.expect_value(t, base_state.capacity, 4096)
+		testing.expect_value(t, base_state.bufs.k_cache.handle, before.k_cache.handle)
+		testing.expect_value(t, base_state.bufs.v_cache.handle, before.v_cache.handle)
+		testing.expect_value(t, base_state.bufs.index_keys.handle, before.index_keys.handle)
+		testing.expect_value(t, base_state.bufs.pool_keys.handle, before.pool_keys.handle)
+		delta := qwen4_mtp_vk_cache_bytes_for(dims, 4096, true) - qwen4_mtp_vk_cache_bytes_for(dims, 8, true)
+		testing.expect_value(t, base_state.vram_device_bytes, used+delta)
+		testing.expect_value(t, owner.mtp_kv_growth_bytes, delta)
+		testing.expect_value(t, owner.residency.kv_ssm_bytes, delta)
+		replay := make([]f32, dims.vocab)
+		defer delete(replay)
+		_, replay_err := qwen4_mtp_vk_step(&base_state, &pool, hidden, embedding, logits_out = replay)
+		testing.expect_value(t, replay_err, Qwen4_Mtp_Vk_Error.None)
+		testing.expect_value(t, qwen4_mtp_lora_test_max_diff(base_logits, replay), f32(0))
+	}
 
 	// Shortlist head deltas gather exactly the selected vocabulary rows.
 	qwen4_mtp_vk_reset(&adapted_state)
@@ -744,7 +775,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	}
 	testing.expect_value(t, base_state.pos, len(prefill_tokens))
 	testing.expect_value(t, adapted_state.pos, len(prefill_tokens))
-	k_bytes := len(prefill_tokens)*dims.kv_dim*size_of(f32)
+	k_bytes := len(prefill_tokens)*dims.kv_dim*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT
 	v_bytes := k_bytes
 	idx_bytes := len(prefill_tokens)*dims.idx_dim*size_of(f32)
 	base_k, base_k_ok := qwen4_mtp_vk_lora_test_download_prefix(t, &ctx, &base_state.bufs.k_cache, k_bytes)
@@ -777,10 +808,22 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 		return
 	}
 	defer delete(adapted_idx)
-	base_k_f32 := slice.reinterpret([]f32, base_k)
-	adapted_k_f32 := slice.reinterpret([]f32, adapted_k)
-	base_v_f32 := slice.reinterpret([]f32, base_v)
-	adapted_v_f32 := slice.reinterpret([]f32, adapted_v)
+	kv_values :: proc(data: []u8) -> []f32 {
+		when QWEN4_VK_F32_KV {
+			return slice.reinterpret([]f32, data)
+		} else {
+			packed := slice.reinterpret([]f16, data)
+			values := make([]f32, len(packed), context.temp_allocator)
+			for value, index in packed {
+				values[index] = f32(value)
+			}
+			return values
+		}
+	}
+	base_k_f32 := kv_values(base_k)
+	adapted_k_f32 := kv_values(adapted_k)
+	base_v_f32 := kv_values(base_v)
+	adapted_v_f32 := kv_values(adapted_v)
 	base_idx_f32 := slice.reinterpret([]f32, base_idx)
 	adapted_idx_f32 := slice.reinterpret([]f32, adapted_idx)
 	testing.expectf(
@@ -819,7 +862,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	testing.expectf(
 		t,
 		qwen4_mtp_lora_test_max_diff(
-			slice.reinterpret([]f32, token_k), adapted_k_f32,
+			kv_values(token_k), adapted_k_f32,
 		) < 1.0e-2,
 		"batched and per-token MTP prefill must agree",
 	)
@@ -848,7 +891,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	testing.expectf(
 		t,
 		qwen4_mtp_lora_test_max_diff(
-			slice.reinterpret([]f32, append_k), slice.reinterpret([]f32, token_k),
+			kv_values(append_k), kv_values(token_k),
 		) < 1.0e-4,
 		"host append and per-token prefill must agree",
 	)
@@ -908,7 +951,7 @@ test_qwen4_vk_lora_mtp_draft_state_decode_prefill_verify :: proc(t: ^testing.T) 
 	testing.expectf(
 		t,
 		qwen4_mtp_lora_test_max_diff(
-			slice.reinterpret([]f32, adapter_b_k), adapted_k_f32,
+			kv_values(adapter_b_k), adapted_k_f32,
 		) > 1.0e-4,
 		"adapter B prefill cache must differ from adapter A",
 	)

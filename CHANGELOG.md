@@ -12,6 +12,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- The Qwen4 MTP drafter on Vulkan stores keys and values in F16. On devices with sparse buffers, its caches grow in place in steps of 4096 positions.
 - The KV cache of Qwen4 on Vulkan grows in place, 4096 positions at a time. Before, each growth kept the old and the new cache in VRAM and moved most experts out: above 131072 tokens of context this occurred each 4096 tokens. A new conversation gives the memory of a long one back to the experts.
 - Qwen4 on Vulkan scores the index pools of its sparse attention with a new kernel, and selects them with one workgroup for each row in prefill. On an RX 580 with 138000 tokens of context, a layer takes 0.23 ms and not 1.2 ms for the scores of a round of `--mtp 3`, and prefill takes 1.6 ns and not 7.6 ns for each pool and token.
 - Qwen4 on Vulkan no longer keeps a copy of the KV cache in RAM. With `--ctx 256000` this copy used about 6 GB of RAM or swap.

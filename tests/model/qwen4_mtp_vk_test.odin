@@ -1252,9 +1252,18 @@ qwen4_mtp_vk_batched_kv_prefill_matches_per_token :: proc(t: ^testing.T) {
 			return
 		}
 		for cache, index in caches {
-			values := make([]f32, int(cache.size)/size_of(f32))
-			testing.expect_value(t, vk.download_bytes(&gpu.ctx, cache, slice.to_bytes(values)), vk.Vk_Error.None)
-			results[pass][index] = values[:lengths[index]]
+			values := make([]f32, lengths[index])
+			if index < 2 && !QWEN4_VK_F32_KV {
+				packed := make([]f16, len(values))
+				defer delete(packed)
+				testing.expect_value(t, vk.download_bytes(&gpu.ctx, cache, slice.to_bytes(packed)), vk.Vk_Error.None)
+				for value, at in packed {
+					values[at] = f32(value)
+				}
+			} else {
+				testing.expect_value(t, vk.download_bytes(&gpu.ctx, cache, slice.to_bytes(values)), vk.Vk_Error.None)
+			}
+			results[pass][index] = values
 		}
 	}
 	names := [4]string{"k_cache", "v_cache", "index_keys", "pool_keys"}
@@ -1303,10 +1312,8 @@ test_qwen4_mtp_vk_ensure_capacity_accounts_peak_and_decrements_vram :: proc(t: ^
 	}
 	state.arena = arena
 	pool_cap := max(1, state.capacity/dims.kpool)
-	mtp_alloc(&state, &state.bufs.k_cache, u64(state.capacity*dims.kv_dim*size_of(f32)), .Device_Local)
-	mtp_alloc(&state, &state.bufs.v_cache, u64(state.capacity*dims.kv_dim*size_of(f32)), .Device_Local)
-	mtp_alloc(&state, &state.bufs.index_keys, u64(state.capacity*dims.idx_dim*size_of(f32)), .Device_Local)
-	mtp_alloc(&state, &state.bufs.pool_keys, u64(pool_cap*dims.idx_dim*size_of(f32)), .Device_Local)
+	testing.expect_value(t, mtp_allocate_caches(&state), Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, state.bufs.k_cache.size, u64(16*64*QWEN4_VK_HYBRID_KV_BYTES_PER_ELEMENT))
 	mtp_alloc(&state, &state.bufs.pool_scores, u64(pool_cap*size_of(f32)), .Device_Local)
 	mtp_alloc(&state, &state.bufs.token_list, u64(qwen4_vk_qsa_list_words(state.capacity, dims.kpool)*size_of(u32)), .Device_Local)
 	if !testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None) {

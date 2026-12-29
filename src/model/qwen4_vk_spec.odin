@@ -754,6 +754,7 @@ qwen4_vk_spec_init :: proc(
 		mtp_options := Qwen4_Mtp_Vk_Options {
 			ctx              = &executor.ctx,
 			initial_capacity = executor.kv_initial_rows,
+			kv_paged         = executor.kv_paged,
 			vram_budget      = executor.plan_budget_bytes,
 			vram_reserve     = batch_reserve,
 			router_mode      = executor.router_mode,
@@ -821,9 +822,11 @@ qwen4_vk_spec_init :: proc(
 
 	built.ready = true
 	spec^ = built
-	if spec.mtp_ready && spec.mtp.gpu.active > 0 {
+	if spec.mtp_ready {
 		spec.mtp.owner_executor = executor
-		executor.mtp_prefill = &spec.mtp
+		if spec.mtp.gpu.active > 0 {
+			executor.mtp_prefill = &spec.mtp
+		}
 	}
 	return .None
 }
