@@ -334,10 +334,15 @@ ink_vk_attention :: proc(engine: ^Inkling2_Vk_Engine, layer: ^Inkling2_Layer, sl
 		transmute(u32)cfg.qk_clip, transmute(u32)cfg.rel_clip, transmute(u32)cfg.epsilon, transmute(u32)cfg.alpha, transmute(u32)f32(cfg.floor), mask}
 	ink_vk_dispatch(engine, engine.prep, buffers, params, engine.tokens*(2*layer.heads+layer.kv_heads)) or_return
 	queries := engine.tokens*layer.heads
-	groups, tiles := lfm3_vk_gemm_groups(layer.rel_bias.rows, queries)
 	ink_vk_describe(&engine.command, layer.rel_bias, layer.rel_bias.rows, queries)
-	ink_vk_dispatch(engine, engine.gemm[.F32], {ink_vk_weight(engine, layer.rel_bias), engine.relative, engine.rel_table},
-		{u32(layer.rel_bias.rows), u32((cfg.relative+31)&~31), u32(queries), 0, 0}, int(groups), int(tiles)) or_return
+	if queries <= 64 && cfg.relative == 16 && (cfg.relative+31)&~31 == 32 && layer.rel_bias.cols == 16 {
+		ink_vk_dispatch(engine, "attn_rel_bias16.spv", {ink_vk_weight(engine, layer.rel_bias), engine.relative, engine.rel_table},
+			{u32(layer.rel_bias.rows), 32, u32(queries), 0}, (layer.rel_bias.rows+31)/32) or_return
+	} else {
+		groups, tiles := lfm3_vk_gemm_groups(layer.rel_bias.rows, queries)
+		ink_vk_dispatch(engine, engine.gemm[.F32], {ink_vk_weight(engine, layer.rel_bias), engine.relative, engine.rel_table},
+			{u32(layer.rel_bias.rows), u32((cfg.relative+31)&~31), u32(queries), 0, 0}, int(groups), int(tiles)) or_return
+	}
 	attn := Lfm3_Vk_Attn_Params{
 		n_tokens = u32(engine.tokens), n_head = u32(layer.heads), n_head_kv = u32(layer.kv_heads), head_dim = u32(layer.dim),
 		start_pos = u32(engine.host.position), swa_window = u32(window), has_gate = 1, kv_ring_mask = mask,

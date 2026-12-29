@@ -151,3 +151,54 @@ fn ring_row(pos: u32, capacity: u32, mask: u32) -> u32 {
 	return mask != 0 ? pos & mask : pos % capacity;
 }
 
+[[layout(.Std430)]]
+struct BiasParams {
+	rows:          u32,
+	cols:          u32,
+	queries:       u32,
+	output_offset: u32,
+}
+
+struct BiasBindings {
+	[[immediate(0)]] pc:        BiasParams,
+	[[storage(0)]]   weights:   [array; _]f32x4,
+	[[storage(1)]]   relative:  [array; _]f32x4,
+	[[storage(2)]]   out_table: [array; _]f32,
+}
+
+// Fast decode relative-bias table projection for rel_width == 16 (cols == 32)
+// and queries <= 64. Dispatches ceil(rows / 32) workgroups of 64 threads so
+// small tables (e.g. 1024x16, 24 heads) fill the GPU instead of 8 GEMM tiles.
+[[stage(.Compute), workgroup_size(64)]]
+fn bias16(cs: BiasBindings) with (wg: std::WorkGroup) {
+	let shared_q: workgroup [array; 256]f32x4;
+	let tid = wg.thread.id.x;
+	let queries = cs.pc.queries;
+	let q_vecs = queries * 4;
+	for let i: u32 = tid; i < q_vecs; i += 64 {
+		let q = i >> 2;
+		let d = i & 3;
+		shared_q[i] = cs.relative[q * 8 + d];
+	}
+	subgroups::wg_barrier();
+
+	let row = wg.id.x * 32 + (tid >> 1);
+	if row >= cs.pc.rows {
+		return;
+	}
+	let half = tid & 1;
+	let w_base = row * 8;
+	let w0 = cs.weights[w_base];
+	let w1 = cs.weights[w_base + 1];
+	let w2 = cs.weights[w_base + 2];
+	let w3 = cs.weights[w_base + 3];
+	for let q: u32 = half; q < queries; q += 2 {
+		let q_base = q * 4;
+		let sum = std::dot(w0, shared_q[q_base]) +
+		          std::dot(w1, shared_q[q_base + 1]) +
+		          std::dot(w2, shared_q[q_base + 2]) +
+		          std::dot(w3, shared_q[q_base + 3]);
+		cs.out_table[(cs.pc.output_offset + q) * cs.pc.rows + row] = sum;
+	}
+}
+
