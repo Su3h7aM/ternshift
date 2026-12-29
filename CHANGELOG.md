@@ -50,6 +50,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- `serve` keeps the tokens of its last answer when the client sends the same text back and the tokenizer splits it in another way. Before, it read the prompt again from the last saved state before the first different token, up to 20257 tokens (55 s) in one agent session.
 - Avoids an intermittent NaN during Qwen4 speculative verify on Vulkan (RX 580) in the multi-column Q8_0 GEMV by processing full 8-word Q8_0 blocks instead of 2-word or 4-word parts. The cause of the NaN is not known.
 - With `--mtp` or `--draft`, `serve` with Qwen4 on Vulkan reuses the answer that it generated. Before, it read each answer again as part of the next prompt. When the client sends the answer back with some different tokens, `serve` continues from the last saved state before the difference.
 - Qwen4 on Vulkan sees when the kernel moved its VRAM to system memory on systems that report no eviction (`amd-evicted-vram: 0`), and makes the expert cache smaller. Before, some GiB stayed behind the PCIe bus in long sessions.

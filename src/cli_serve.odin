@@ -2308,9 +2308,14 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 // state, and failing both the engine starts over.
 @(private)
 serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, reused: int, err: string) {
-	prompt := job.prompt
 	tracy.zone("serve.prefill")
 	session := state.session
+	// The answer comes back as text: keep the tokens that the engine holds for it.
+	if aligned := tokenizer.align(&session.tokenizer, job.prompt, state.cached[:], job.allocator); len(aligned) < session.ctx {
+		job.prompt = aligned
+		job.max_tokens = min(job.max_tokens, session.ctx-len(aligned))
+	}
+	prompt := job.prompt
 	common := 0
 	for common < min(len(prompt), len(state.cached)) && prompt[common] == state.cached[common] {
 		common += 1

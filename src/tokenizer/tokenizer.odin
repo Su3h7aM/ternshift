@@ -523,3 +523,65 @@ decode :: proc(t: ^Tokenizer, ids: []i32, allocator := context.allocator) -> (st
 	return string(out[:]), .None
 }
 
+// align returns `ids` with the tokens of `held` in each part, from the start, where
+// both spell the same text. A model can write a text with other tokens than `encode`
+// does, thus an answer that comes back as text differs from the tokens that the KV
+// cache holds, but not in its text. A token that is not plain text is only equal to
+// itself. The result is `ids` when nothing changes, else a new slice.
+align :: proc(t: ^Tokenizer, ids, held: []i32, allocator := context.allocator) -> []i32 {
+	// The text since the last position where a token ends in both lists.
+	text, held_text: [dynamic]u8
+	text.allocator, held_text.allocator = allocator, allocator
+	defer delete(text)
+	defer delete(held_text)
+	i, j, same, held_same := 0, 0, 0, 0
+	changed := false
+	for {
+		if len(text) == len(held_text) {
+			changed ||= len(text) > 0
+			same, held_same = i, j
+			clear(&text)
+			clear(&held_text)
+			if i == len(ids) || j == len(held) {
+				break
+			}
+			if ids[i] == held[j] {
+				i += 1
+				j += 1
+				continue
+			}
+		}
+		compared := min(len(text), len(held_text))
+		if len(text) <= len(held_text) {
+			if i == len(ids) || !align_append(t, ids[i], &text) {
+				break
+			}
+			i += 1
+		} else {
+			if j == len(held) || !align_append(t, held[j], &held_text) {
+				break
+			}
+			j += 1
+		}
+		end := min(len(text), len(held_text))
+		if string(text[compared:end]) != string(held_text[compared:end]) {
+			break
+		}
+	}
+	if !changed {
+		return ids
+	}
+	result := make([]i32, held_same+len(ids)-same, allocator)
+	copy(result, held[:held_same])
+	copy(result[held_same:], ids[same:])
+	return result
+}
+
+@(private)
+align_append :: proc(t: ^Tokenizer, id: i32, text: ^[dynamic]u8) -> bool {
+	if id < 0 || int(id) >= len(t.config.tokens) || t.config.tokens[id] in t.special_ids {
+		return false
+	}
+	before := len(text)
+	return decode_token_into(t, id, text) == .None && len(text) > before
+}

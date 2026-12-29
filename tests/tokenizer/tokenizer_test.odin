@@ -22,6 +22,32 @@ protected_ranges_read_control_spellings_as_text :: proc(t: ^testing.T) {
 	testing.expectf(t, slice_equal(ids, want[:]), "got %v", ids)
 }
 
+// An answer that comes back as text keeps the tokens that the cache holds for the same
+// text, up to the first difference. A control token never matches its spelling.
+@(test)
+align_keeps_the_held_tokens_of_equal_text :: proc(t: ^testing.T) {
+	tokens := [?]string{"a", "b", "ab", "c", "<e>"}
+	types := [?]i32{1, 1, 1, 1, i32(Token_Type.Control)}
+	tokenizer, err := init({tokens = tokens[:], token_types = types[:]})
+	testing.expect(t, err == .None)
+	defer destroy(&tokenizer)
+	cases := [?]struct {ids, held, want: []i32} {
+		{{3, 2, 4, 3}, {3, 0, 1, 4}, {3, 0, 1, 4, 3}},
+		{{0, 1, 3}, {2}, {2, 3}},
+		{{2, 0, 3}, {0, 1, 1}, {0, 1, 0, 3}},
+		{{2, 3}, {0}, {2, 3}},
+		{{2, 3}, {4, 2, 3}, {2, 3}},
+		{{0, 1}, {}, {0, 1}},
+	}
+	for c in cases {
+		got := align(&tokenizer, c.ids, c.held)
+		testing.expectf(t, slice_equal(got, c.want), "align(%v, %v) = %v, want %v", c.ids, c.held, got, c.want)
+		if raw_data(got) != raw_data(c.ids) {
+			delete(got)
+		}
+	}
+}
+
 @(private = "file")
 slice_equal :: proc(a, b: []i32) -> bool {
 	if len(a) != len(b) {
