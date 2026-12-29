@@ -242,7 +242,8 @@ qwen4_mtp_vk_max_abs_diff :: proc(a, b: []f32) -> f64 {
 @(private)
 qwen4_mtp_vk_cache_bytes :: proc(state: ^Qwen4_Mtp_Vk_State) -> u64 {
 	b := &state.bufs
-	return b.k_cache.size + b.v_cache.size + b.index_keys.size + b.pool_keys.size + b.pool_scores.size + b.token_list.size
+	index_keys := b.index_keys.kind == .Device_Local ? b.index_keys.size : 0
+	return b.k_cache.size + b.v_cache.size + index_keys + b.pool_keys.size + b.pool_scores.size + b.token_list.size
 }
 
 @(private)
@@ -1418,8 +1419,8 @@ test_qwen4_mtp_shared_reserve_tight_budget :: proc(t: ^testing.T) {
 	b.ffn_up_exps.info = &exp_info
 	b.ffn_down_exps.info = &exp_info
 
-	full_reserve, full_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(8192) << 20)
-	tight_reserve, tight_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(3328) << 20)
+	full_reserve, _, full_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(8192) << 20)
+	tight_reserve, _, tight_err := qwen4_mtp_vk_shared_reserve_bytes(&weights, 8192, 64, u64(3328) << 20)
 	testing.expect_value(t, full_err, Qwen4_Mtp_Vk_Error.None)
 	testing.expect_value(t, tight_err, Qwen4_Mtp_Vk_Error.None)
 	testing.expect(t, tight_reserve < full_reserve)

@@ -79,10 +79,33 @@ create_sparse_handle :: proc(ctx: ^Compute_Context, size: u64) -> (handle: vulka
 // SPARSE_MAX_ALIGNMENT is the largest page that `create_unbacked_buffer` accepts.
 SPARSE_MAX_ALIGNMENT :: u64(64) << 10
 
+// device_gtt_supported reports whether storage buffers, and sparse ones when the
+// device has them, can have system memory of the kind Device_GTT. The memory
+// types of a buffer depend only on its flags and usage, so one probe is enough.
+device_gtt_supported :: proc(ctx: ^Compute_Context) -> bool {
+	probe, err := create_buffer(ctx, SPARSE_MAX_ALIGNMENT, .Device_GTT)
+	if err != .None {
+		return false
+	}
+	destroy_buffer(ctx, &probe)
+	if !ctx.caps.sparse_buffers {
+		return true
+	}
+	handle, requirements, sparse_err := create_sparse_handle(ctx, SPARSE_MAX_ALIGNMENT)
+	if sparse_err != .None {
+		return false
+	}
+	vulkan.DestroyBuffer(ctx.device, handle, nil)
+	_, found := select_memory_type(&ctx.memory_properties, requirements.memoryTypeBits, SPARSE_MAX_ALIGNMENT, .Device_GTT)
+	return found
+}
+
 // create_unbacked_buffer makes a device buffer with a fixed address range and no
-// memory. `back_ranges` puts memory behind parts of it; offsets and sizes must be
+// memory. `back_ranges` puts memory of `kind`, which is Device_Local or
+// Device_GTT, behind parts of it; offsets and sizes must be
 // multiples of SPARSE_MAX_ALIGNMENT. Free it with `destroy_buffer`.
-create_unbacked_buffer :: proc(ctx: ^Compute_Context, size: u64) -> (buffer: Buffer, err: Vk_Error) {
+create_unbacked_buffer :: proc(ctx: ^Compute_Context, size: u64, kind := Buffer_Kind.Device_Local) -> (buffer: Buffer, err: Vk_Error) {
+	ensure(kind == .Device_Local || kind == .Device_GTT, "an unbacked buffer cannot be mapped")
 	if size == 0 || size%SPARSE_MAX_ALIGNMENT != 0 {
 		return {}, .Invalid_Buffer_Size
 	}
@@ -96,7 +119,7 @@ create_unbacked_buffer :: proc(ctx: ^Compute_Context, size: u64) -> (buffer: Buf
 		return {}, .Device_Unsupported
 	}
 	buffer.size = size
-	buffer.kind = .Device_Local
+	buffer.kind = kind
 	return buffer, .None
 }
 
@@ -106,11 +129,12 @@ Backed_Range :: struct {
 }
 
 // back_ranges allocates one block of memory and puts it behind `ranges`, in
-// order. One block for many ranges keeps the number of allocations low, because
+// order. All their buffers must have the same kind. One block for many ranges keeps the number of allocations low, because
 // the kernel visits each of them at each submission.
 back_ranges :: proc(ctx: ^Compute_Context, ranges: []Backed_Range) -> (block: Buffer, err: Vk_Error) {
 	total: u64
 	for range in ranges {
+		ensure(range.buffer.kind == ranges[0].buffer.kind, "one block has one kind of memory")
 		total += range.size
 	}
 	if total == 0 {
@@ -119,7 +143,7 @@ back_ranges :: proc(ctx: ^Compute_Context, ranges: []Backed_Range) -> (block: Bu
 	submission_status(ctx) or_return
 	requirements: vulkan.MemoryRequirements
 	vulkan.GetBufferMemoryRequirements(ctx.device, ranges[0].buffer.handle, &requirements)
-	memory_type, found := select_memory_type(&ctx.memory_properties, requirements.memoryTypeBits, total, .Device_Local)
+	memory_type, found := select_memory_type(&ctx.memory_properties, requirements.memoryTypeBits, total, ranges[0].buffer.kind)
 	if !found {
 		return {}, .Device_Unsupported
 	}
@@ -136,6 +160,7 @@ back_ranges :: proc(ctx: ^Compute_Context, ranges: []Backed_Range) -> (block: Bu
 		return {}, .Memory_Allocate_Failed
 	}
 	block.size = total
+	block.kind = ranges[0].buffer.kind
 	if err = bind_ranges(ctx, ranges, block.memory); err != .None {
 		// free_backing keeps the memory when a page may still point at it.
 		free_backing(ctx, &block)

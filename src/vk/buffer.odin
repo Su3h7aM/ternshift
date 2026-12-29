@@ -95,6 +95,9 @@ Buffer_Kind :: enum u8 {
 	// memory. Writers must record `cmd_barrier_host_read` before the host reads.
 	Readback,
 	Staging_GTT,
+	// System memory that only the device uses: no VRAM, and never mapped, so
+	// transfers work as for Device_Local. Requires `device_gtt_supported`.
+	Device_GTT,
 	// Small host-written tables the device reads often: prefers memory that
 	// is both device-local and host-visible (the BAR heap), so the GPU reads
 	// VRAM and the host writes without a copy. Falls back to any host-visible
@@ -103,7 +106,7 @@ Buffer_Kind :: enum u8 {
 }
 
 // A Vulkan buffer plus its bound memory. `mapped` is non-nil exactly when the
-// memory is persistently mapped, which is true for every kind except Device_Local.
+// memory is persistently mapped, which is true for every kind except Device_Local and Device_GTT.
 Buffer :: struct {
 	base:   u64,
 	handle: vulkan.Buffer,
@@ -204,7 +207,7 @@ create_buffer :: proc(
 		return {}, .Memory_Allocate_Failed
 	}
 
-	if kind != .Device_Local {
+	if kind != .Device_Local && kind != .Device_GTT {
 		result = vulkan.MapMemory(ctx.device, buffer.memory, 0, vulkan.DeviceSize(vulkan.WHOLE_SIZE), {}, &buffer.mapped)
 		ctx.last_result = result
 		if result != .SUCCESS {
@@ -481,7 +484,7 @@ select_memory_type :: proc(
 		flags := candidate.propertyFlags
 		heap_size := u64(memory.memoryHeaps[candidate.heapIndex].size)
 		if !(required <= flags) || size > heap_size ||
-		   (kind == .Staging_GTT && .DEVICE_LOCAL in flags) {
+		   ((kind == .Staging_GTT || kind == .Device_GTT) && .DEVICE_LOCAL in flags) {
 			continue
 		}
 		score := 0
@@ -490,6 +493,9 @@ select_memory_type :: proc(
 			score = int(.HOST_VISIBLE not_in flags)
 		case .Host_Visible, .Staging, .Staging_GTT:
 			score = int(.DEVICE_LOCAL not_in flags)
+		case .Device_GTT:
+			// The device reads cached host memory slower: it must snoop.
+			score = int(.HOST_CACHED not_in flags)
 		case .Readback:
 			score = 2 * int(.HOST_CACHED in flags) + int(.DEVICE_LOCAL not_in flags)
 		case .Device_Mapped:

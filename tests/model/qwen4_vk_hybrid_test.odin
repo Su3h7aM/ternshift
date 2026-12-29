@@ -1441,9 +1441,10 @@ test_qwen4_vk_hybrid_ensure_capacity_destroys_batch_and_accounts_peak :: proc(t:
 
 	target := min(shape.seq, initial*2)
 	old_sizes, _ := qwen4_vk_hybrid_state_sizes(executor.weights, initial, executor.alignment)
-	old_kv := old_sizes[.K].bytes + old_sizes[.V].bytes + old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
-	new_sizes, new_state := qwen4_vk_hybrid_state_sizes(executor.weights, target, executor.alignment)
-	new_kv := new_sizes[.K].bytes + new_sizes[.V].bytes + new_sizes[.Index_Raw].bytes + new_sizes[.Index_Pool].bytes
+	raw_in_vram := u64(executor.kv_kinds[.Index_Raw] == .Device_Local)
+	old_kv := old_sizes[.K].bytes + old_sizes[.V].bytes + raw_in_vram*old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
+	new_sizes, new_state := qwen4_vk_hybrid_state_sizes(executor.weights, target, executor.alignment, kinds = executor.kv_kinds)
+	new_kv := new_sizes[.K].bytes + new_sizes[.V].bytes + raw_in_vram*new_sizes[.Index_Raw].bytes + new_sizes[.Index_Pool].bytes
 	qsa_delta: u64
 	if executor.trunk_bind.qsa_scratch.handle != 0 && new_sizes[.Qsa_Scratch].bytes > executor.trunk_bind.qsa_scratch.size {
 		qsa_delta += new_sizes[.Qsa_Scratch].bytes - executor.trunk_bind.qsa_scratch.size

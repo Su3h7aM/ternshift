@@ -718,7 +718,7 @@ open_session :: proc(
 		}
 		positions := clamp_positions(max_seq, session.qwen4.cfg.context_length)
 		session.ctx = positions
-		mtp_reserve: u64
+		mtp_reserve, mtp_index_raw: u64
 		if qwen4_mtp || qwen4_mtp_reserve {
 			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg)
 			if mtp_err != .None {
@@ -726,12 +726,12 @@ open_session :: proc(
 				return nil, false
 			}
 			resident := qwen4_mtp_resident > 0 ? qwen4_mtp_resident : model.QWEN4_MTP_GPU_DEFAULT_RESIDENT
-			reserve, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident, qwen4_vk_vram_budget_for(resources))
+			reserve, index_raw, reserve_err := model.qwen4_mtp_vk_shared_reserve_bytes(&mtp_weights, positions, resident, qwen4_vk_vram_budget_for(resources))
 			if reserve_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot size the drafter: %s", model.qwen4_mtp_vk_error_string(reserve_err))
 				return nil, false
 			}
-			mtp_reserve = reserve
+			mtp_reserve, mtp_index_raw = reserve, index_raw
 		}
 
 		when tracy.ENABLED {
@@ -750,6 +750,7 @@ open_session :: proc(
 			resources.ram_budget_bytes,
 			resources.gpu.low_priority,
 			mtp_reserve,
+			mtp_index_raw,
 			qwen4_slab_limit,
 			options.serve_mode,
 		); failure != "" {
@@ -1099,7 +1100,7 @@ open_qwen4_vk_engine :: proc(
 	vram_budget_bytes: u64,
 	ram_budget_bytes: u64,
 	low_priority: bool,
-	mtp_reserve: u64,
+	mtp_reserve, mtp_index_raw: u64,
 	slab_limit: int,
 	serve_mode: bool,
 ) -> (failure: string) {
@@ -1139,6 +1140,7 @@ open_qwen4_vk_engine :: proc(
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, low_priority, cli_accuracy)
 	options.max_seq = state.max_seq
 	options.reserved_vram_bytes = mtp_reserve
+	options.reserved_index_raw_bytes = mtp_index_raw
 	options.slab_limit = slab_limit
 	options.dynamic_vram = true
 	options.cache_type_k = session.cache_type_k

@@ -99,7 +99,8 @@
 //     table adds a class bias to skip unused indices in partial chunks.
 //     Uniform layouts share one pool and copy the host table directly.
 //   - `qwen4_kv_pages.odin`: the Qwen4 Vulkan KV and indexer caches, which grow
-//     in place in buffers with the address range of the whole context.
+//     in place in buffers with the address range of the whole context. The raw
+//     indexer keys are in system memory, the other caches in VRAM.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
 //     residency shared with the verify graph. The unpredicated schedule streams
 //     missing routed experts to the GPU; with promotions enabled the transfer

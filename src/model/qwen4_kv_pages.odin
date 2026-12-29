@@ -8,14 +8,31 @@ import vk "../vk"
 // layers. Strides and descriptors never change and nothing is copied: the old
 // caches do not stay in VRAM beside new ones, which on a long context would
 // push all the experts out at each growth.
+//
+// Each cache has a memory kind. The raw indexer keys are in system memory: the
+// GPU writes each row once and reads it again only to make its pool key.
 
 @(private)
 QWEN4_KV_PAGED :: bit_set[Qwen4_Vk_State_Buffer]{.K, .V, .Index_Raw, .Index_Pool}
 
 @(private)
+QWEN4_KV_KINDS :: [2]vk.Buffer_Kind{.Device_Local, .Device_GTT}
+
+// Qwen4_Kv_Page has one block of memory for each of QWEN4_KV_KINDS.
+@(private)
 Qwen4_Kv_Page :: struct {
 	first, end: int,
-	memory:     vk.Buffer,
+	memory:     [2]vk.Buffer,
+}
+
+// qwen4_kv_cache_kinds selects the memory of each KV and indexer cache. All of
+// them are in VRAM when the device cannot use system memory for them.
+@(private)
+qwen4_kv_cache_kinds :: proc(ctx: ^vk.Compute_Context) -> (kinds: [Qwen4_Vk_State_Buffer]vk.Buffer_Kind) {
+	if vk.device_gtt_supported(ctx) {
+		kinds[.Index_Raw] = .Device_GTT
+	}
+	return
 }
 
 // qwen4_kv_page_sizes gives the paged buffers the size and stride of the whole
@@ -40,9 +57,9 @@ qwen4_kv_page_sizes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sizes: ^[Qwen4_
 }
 
 // qwen4_kv_page_ranges lists the memory that positions `first ..< end` need and
-// that positions before `first` did not bring.
+// that positions before `first` did not bring, in the caches of memory `memory_kind`.
 @(private)
-qwen4_kv_page_ranges :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, first, end: int) -> []vk.Backed_Range {
+qwen4_kv_page_ranges :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, first, end: int, memory_kind: vk.Buffer_Kind) -> []vk.Backed_Range {
 	bind := &executor.trunk_bind
 	before: [Qwen4_Vk_State_Buffer]Qwen4_Vk_State_Size
 	if first > 0 {
@@ -55,6 +72,9 @@ qwen4_kv_page_ranges :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, first, end: in
 	strides[.K], strides[.V], strides[.Index_Raw], strides[.Index_Pool] = bind.k_stride, bind.v_stride, bind.idx_raw_stride, bind.idx_pool_stride
 	ranges := make([dynamic]vk.Backed_Range, context.temp_allocator)
 	for kind in QWEN4_KV_PAGED {
+		if buffers[kind].kind != memory_kind {
+			continue
+		}
 		from := qwen4_vk_hybrid_align_up(before[kind].layer_bytes, vk.SPARSE_MAX_ALIGNMENT)
 		to := qwen4_vk_hybrid_align_up(after[kind].layer_bytes, vk.SPARSE_MAX_ALIGNMENT)
 		if to <= from {
@@ -74,26 +94,52 @@ qwen4_kv_add_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, end: int) -> Qwen
 	vk.mem_use(.Kv)
 	bind := &executor.trunk_bind
 	page := Qwen4_Kv_Page{first = bind.max_seq, end = end}
-	if ranges := qwen4_kv_page_ranges(executor, page.first, page.end); len(ranges) > 0 {
-		err: vk.Vk_Error
-		page.memory, err = vk.back_ranges(&executor.ctx, ranges)
-		if err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, err)
+	if err := qwen4_kv_back_page(executor, &page); err != .None {
+		if qwen4_kv_unback_page(executor, &page) != .None {
+			// The buffers still point at the page: it lives until they do not.
+			append(&bind.pages, page)
+			bind.poisoned = true
 		}
-		for range in ranges {
-			if err = vk.zero_buffer(&executor.ctx, range.buffer, range.offset, range.size); err != .None {
-				if vk.unback_ranges(&executor.ctx, ranges, &page.memory) != .None {
-					// The buffers still point at the page: it lives until they do not.
-					append(&bind.pages, page)
-					bind.poisoned = true
-				}
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
-		}
+		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	append(&bind.pages, page)
-	executor.vram_accounted_bytes = saturating_add(executor.vram_accounted_bytes, page.memory.size)
 	bind.max_seq = end
+	return .None
+}
+
+// qwen4_kv_back_page gives zeroed memory to `page`. After an error the page can
+// hold some of its blocks.
+@(private)
+qwen4_kv_back_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, page: ^Qwen4_Kv_Page) -> vk.Vk_Error {
+	for kind, at in QWEN4_KV_KINDS {
+		ranges := qwen4_kv_page_ranges(executor, page.first, page.end, kind)
+		if len(ranges) == 0 {
+			continue
+		}
+		page.memory[at] = vk.back_ranges(&executor.ctx, ranges) or_return
+		if kind == .Device_Local {
+			executor.vram_accounted_bytes = saturating_add(executor.vram_accounted_bytes, page.memory[at].size)
+		}
+		for range in ranges {
+			vk.zero_buffer(&executor.ctx, range.buffer, range.offset, range.size) or_return
+		}
+	}
+	return .None
+}
+
+// qwen4_kv_unback_page frees the blocks that `page` holds.
+@(private)
+qwen4_kv_unback_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, page: ^Qwen4_Kv_Page) -> vk.Vk_Error {
+	for kind, at in QWEN4_KV_KINDS {
+		size := page.memory[at].size
+		if size == 0 {
+			continue
+		}
+		vk.unback_ranges(&executor.ctx, qwen4_kv_page_ranges(executor, page.first, page.end, kind), &page.memory[at]) or_return
+		if kind == .Device_Local {
+			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, size)
+		}
+	}
 	return .None
 }
 
@@ -101,7 +147,7 @@ qwen4_kv_add_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, end: int) -> Qwen
 // positions, with the prefill scratch that grows with it and the drafter's caches.
 @(private)
 qwen4_kv_plan_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, capacity: int) -> u64 {
-	_, state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
+	_, state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v, executor.kv_kinds)
 	tokens := qwen4_vk_hybrid_batch_rows(executor)
 	initial_scores, initial_list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, executor.kv_initial_rows, tokens)
 	scores, list := qwen4_vk_hybrid_batch_qsa_words(&executor.weights.cfg, capacity, tokens)
@@ -202,13 +248,12 @@ qwen4_kv_release_pages :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_
 	}
 	for len(bind.pages) > 1 {
 		page := &bind.pages[len(bind.pages)-1]
-		size := page.memory.size
-		if size > 0 {
-			if err := vk.unback_ranges(&executor.ctx, qwen4_kv_page_ranges(executor, page.first, page.end), &page.memory); err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
-			}
+		if err := qwen4_kv_unback_page(executor, page); err != .None {
+			// Some caches can be without memory: only a new sequence, which
+			// tries this again, can use them.
+			bind.poisoned = true
+			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
-		executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, size)
 		bind.max_seq = page.first
 		pop(&bind.pages)
 	}

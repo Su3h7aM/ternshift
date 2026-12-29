@@ -8,7 +8,9 @@ import vk "../vk"
 
 // The pool loses most of its memory in the middle of a generation and gets it
 // back later, and the KV cache grows in place. The output must not change, and the
-// experts kept must be the ones worth the most. A new sequence starts from an
+// experts kept must be the ones worth the most. The raw indexer keys, in system
+// memory for the second run only, must give the same pool keys after growth and
+// after a rewind into the middle of a pool. A new sequence starts from an
 // empty cache of the first size.
 @(test)
 test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
@@ -22,6 +24,8 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, worst <= 1e-2*scale, "token %d differs by %v of %v", token, worst, scale)
 	}
+	POOL_VALUES :: 4*QWEN4_VK_HYBRID_BATCH_SHAPE.indexer_key
+	expected_pools: [POOL_VALUES]f32
 	expected: [TOKENS][]f32
 	defer for row in expected {
 		delete(row)
@@ -42,6 +46,9 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 			return
 		}
 		defer qwen4_vk_hybrid_destroy(&executor)
+		if !resize {
+			executor.kv_kinds = {}
+		}
 		manager := &executor.residency
 		if resize && len(executor.sparse_slabs) == 0 {
 			fmt.println("skipping: this device cannot follow free VRAM")
@@ -71,7 +78,7 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 				}
 				executor.counters.gpu_experts = 0
 			}
-			logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, i32(index%5+1), index)
+			logits, err := qwen4_vk_hybrid_forward_token(&fx.weights, &fx.state, &fx.scratch, &fx.pool, &executor, i32(index%5+1), index < 16 ? index : index-2)
 			if !testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None) {
 				return
 			}
@@ -84,11 +91,31 @@ test_qwen4_vram_pool_follows_budget :: proc(t: ^testing.T) {
 			}
 			expect_close(t, logits, expected[index], index)
 		}
+		packed: [POOL_VALUES]f16
+		pools: [POOL_VALUES]f32
+		testing.expect_value(t, vk.download_bytes(&executor.ctx, &executor.trunk_bind.idx_pool, slice.to_bytes(packed[:])), vk.Vk_Error.None)
+		for value, at in packed {
+			pools[at] = f32(value)
+		}
+		if resize {
+			expect_close(t, pools[:], expected_pools[:], TOKENS)
+		} else {
+			expected_pools = pools
+		}
 		if resize {
 			testing.expect_value(t, executor.slab_pool[0].handle, handle)
-			testing.expect(t, executor.trunk_bind.paged && len(executor.trunk_bind.pages) == 2 && executor.trunk_bind.pages[1].memory.size > 0)
+			testing.expect(t, executor.trunk_bind.paged && len(executor.trunk_bind.pages) == 2 && executor.trunk_bind.pages[1].memory[0].size > 0)
+			if executor.kv_kinds[.Index_Raw] == .Device_GTT {
+				raw := executor.trunk_bind.pages[1].memory[1]
+				testing.expect(t, raw.size > 0 && raw.vram_bytes == 0)
+				planned := qwen4_kv_plan_bytes(&executor, 4096)
+				kinds := executor.kv_kinds
+				executor.kv_kinds = {}
+				testing.expect_value(t, qwen4_kv_plan_bytes(&executor, 4096)-planned, u64(4096*shape.indexer_key*size_of(f16)))
+				executor.kv_kinds = kinds
+			}
 			held := executor.ctx.vram_allocated_bytes
-			grown := executor.trunk_bind.pages[1].memory.size
+			grown := executor.trunk_bind.pages[1].memory[0].size
 			backed := qwen4_vram_backed_bytes(&executor)
 			qwen4_state_reset(&fx.state)
 			executor.vram_follow.checked = time.tick_now()

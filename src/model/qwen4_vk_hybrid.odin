@@ -298,6 +298,9 @@ Qwen4_Vk_Hybrid_Error :: enum {
 Qwen4_Vk_Hybrid_Options :: struct {
 	vram_total_bytes:    u64,
 	reserved_vram_bytes: u64,
+	// reserved_index_raw_bytes is the part of `reserved_vram_bytes` for the raw
+	// indexer keys of the drafter, which are in system memory if the device can.
+	reserved_index_raw_bytes: u64,
 	max_seq:             int,
 	kv_initial_rows:     int,
 	slab_limit:          int,
@@ -992,6 +995,9 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	kv_initial_rows:   int,
 	// kv_paged asks for KV caches that grow in place.
 	kv_paged:          bool,
+	// kv_kinds is the memory of each state buffer. Only KV and indexer caches
+	// can be out of VRAM.
+	kv_kinds:          [Qwen4_Vk_State_Buffer]vk.Buffer_Kind,
 	// plan_budget_bytes is the VRAM budget the layout was planned against; KV
 	// growth shrinks the slab pool to this budget minus the new cache size.
 	plan_budget_bytes: u64,
@@ -3841,6 +3847,8 @@ Qwen4_Vk_State_Size :: struct {
 	bytes:       u64,
 }
 
+// qwen4_vk_hybrid_state_sizes gives the size of each state buffer. `total` counts
+// those that `kinds` puts in VRAM, which is all of them by default.
 @(private)
 qwen4_vk_hybrid_state_sizes :: proc(
 	weights: ^Qwen4_Weights,
@@ -3848,6 +3856,7 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	alignment: u64,
 	cache_type_k: quant.KV_Cache_Type = .F16,
 	cache_type_v: quant.KV_Cache_Type = .F16,
+	kinds: [Qwen4_Vk_State_Buffer]vk.Buffer_Kind = {},
 ) -> (sizes: [Qwen4_Vk_State_Buffer]Qwen4_Vk_State_Size, total: u64) {
 	cfg := &weights.cfg
 	buffer_alignment := max(alignment, QWEN4_VK_HYBRID_ALIGNMENT_FLOOR)
@@ -3904,8 +3913,10 @@ qwen4_vk_hybrid_state_sizes :: proc(
 		sizes[.Ple_Conv].bytes = hidden*u64((cfg.ple.conv_kernel-1)*cfg.ple.ngram_size)*size_of(f32)
 		sizes[.Ple_Weight].bytes = hidden*u64(cfg.ple.conv_kernel)*size_of(f32)
 	}
-	for size in sizes {
-		total = saturating_add(total, size.bytes)
+	for size, kind in sizes {
+		if kinds[kind] == .Device_Local {
+			total = saturating_add(total, size.bytes)
+		}
 	}
 	return
 }
@@ -3981,14 +3992,25 @@ qwen4_vk_kv_types_ok :: proc(cfg: ^Qwen4_Config, key_type, value_type: quant.KV_
 	return true
 }
 
-// qwen4_vk_hybrid_kv_row_bytes is the per-position footprint of the growing
+// qwen4_vk_hybrid_kv_row_bytes is the per-position VRAM footprint of the growing
 // caches (K + V + indexer raw + indexer pool) across every full-attention layer.
 @(private)
 qwen4_vk_hybrid_kv_row_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
 	cfg := &executor.weights.cfg
 	idx_bytes := u64(cfg.indexer_key_length)*qwen4_vk_hybrid_qsa_index_bytes(cfg.indexer_key_length)
 	kpool := u64(max(qwen4_state_compress_ratio(cfg), 1))
-	per_layer := qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k) + qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v) + idx_bytes + (idx_bytes + kpool - 1)/kpool
+	rows := #partial [Qwen4_Vk_State_Buffer]u64{
+		.K          = qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_k),
+		.V          = qwen4_vk_hybrid_kv_row_size(cfg, executor.cache_type_v),
+		.Index_Raw  = idx_bytes,
+		.Index_Pool = (idx_bytes + kpool - 1)/kpool,
+	}
+	per_layer: u64
+	for kind in QWEN4_KV_PAGED {
+		if executor.kv_kinds[kind] == .Device_Local {
+			per_layer += rows[kind]
+		}
+	}
 	attn_layers: u64
 	for &block in executor.weights.blocks {
 		if block.kind != .Recurrent {
@@ -4299,12 +4321,16 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	executor.batch_tokens = executor.resident_tokens
 	executor.slab_limit_pinned = options.slab_limit > 0
 	executor.kv_paged = options.dynamic_vram && executor.ctx.caps.sparse_buffers
+	executor.kv_kinds = qwen4_kv_cache_kinds(&executor.ctx)
 	// The layout reserves the MoE dense weights, the whole GPU trunk (when
 	// enabled) and the caller's own reservation as dense VRAM, and the
 	// recurrent/KV state at its initial physical capacity as KV/SSM space;
 	// whatever budget remains becomes hot L1 slabs. KV growth later shrinks
 	// the slab pool back into this same budget.
 	reserved := saturating_add(saturating_add(dense_bytes, executor.trunk_dense_bytes), options.reserved_vram_bytes)
+	if executor.kv_kinds[.Index_Raw] != .Device_Local {
+		reserved -= min(reserved, options.reserved_index_raw_bytes)
+	}
 	// Keep room for the decode graph's transient slab buffer when streaming is
 	// possible. Its staging ring lives in GTT, so only the device-local scratch
 	// slabs come out of VRAM. Predicated-only schedules do not allocate it.
@@ -4319,7 +4345,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	state_bytes: u64
 	if executor.trunk_enabled {
 		executor.kv_initial_rows = qwen4_vk_hybrid_kv_initial_rows(executor.max_seq, options.kv_initial_rows, plan_budget)
-		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment, options.cache_type_k, options.cache_type_v)
+		sizes, initial_bytes := qwen4_vk_hybrid_state_sizes(weights, executor.kv_initial_rows, alignment, options.cache_type_k, options.cache_type_v, executor.kv_kinds)
 		state_bytes = initial_bytes
 		reserved = saturating_add(reserved, qwen4_vk_hybrid_batch_device_bytes_at(executor, qwen4_vk_hybrid_resident_chunk(executor)))
 		snapshot := sizes[.Recurrent].bytes + 2*sizes[.Conv].bytes + sizes[.Ple_Conv].bytes
@@ -6478,7 +6504,9 @@ qwen4_vk_hybrid_create_buffer :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	dst^ = buffer
-	executor.vram_accounted_bytes = saturating_add(executor.vram_accounted_bytes, size)
+	if kind != .Device_GTT {
+		executor.vram_accounted_bytes = saturating_add(executor.vram_accounted_bytes, size)
+	}
 	return .None
 }
 
@@ -6651,7 +6679,9 @@ qwen4_vk_hybrid_destroy_bind_buffers :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		vk.destroy_buffer(&executor.ctx, buffer)
 	}
 	for &page in bind.pages {
-		vk.free_backing(&executor.ctx, &page.memory)
+		for &memory in page.memory {
+			vk.free_backing(&executor.ctx, &memory)
+		}
 	}
 	delete(bind.pages)
 	bind^ = {}
@@ -7364,7 +7394,7 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	}
 	old_capacity := bind.max_seq
 	old_k_stride, old_v_stride, old_idx_stride, old_pool_stride := bind.k_stride, bind.v_stride, bind.idx_raw_stride, bind.idx_pool_stride
-	old_sizes, old_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v)
+	old_sizes, old_state_bytes := qwen4_vk_hybrid_state_sizes(executor.weights, old_capacity, executor.alignment, executor.cache_type_k, executor.cache_type_v, executor.kv_kinds)
 	free_bytes, known := qwen4_vk_hybrid_vram_free(executor)
 	if !executor.slab_limit_pinned && executor.plan_budget_bytes > 0 {
 		// On RADV, VK_EXT_memory_budget reports usage = 0, and on drivers that
@@ -7387,7 +7417,12 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	// `prev_kv_ssm_bytes` on failure).
 	grow_qsa_scratch := bind.qsa_scratch.handle != 0 && new_sizes[.Qsa_Scratch].bytes > bind.qsa_scratch.size
 	grow_token_list := bind.token_list.handle != 0 && new_sizes[.Token_List].bytes > bind.token_list.size
-	previous_bytes := old_sizes[.K].bytes + old_sizes[.V].bytes + old_sizes[.Index_Raw].bytes + old_sizes[.Index_Pool].bytes
+	previous_bytes: u64
+	for kind in QWEN4_KV_PAGED {
+		if executor.kv_kinds[kind] == .Device_Local {
+			previous_bytes += old_sizes[kind].bytes
+		}
+	}
 	if grow_qsa_scratch {
 		previous_bytes = saturating_add(previous_bytes, bind.qsa_scratch.size)
 	}
@@ -7420,27 +7455,27 @@ qwen4_vk_hybrid_ensure_capacity :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, nee
 	new_k, new_v, new_idx, new_pool, new_qsa_scratch, new_token_list: vk.Buffer
 	discard_new :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, buffers: ..^vk.Buffer) {
 		for buffer in buffers {
-			size := buffer.size
+			size := buffer.kind == .Device_GTT ? 0 : buffer.size
 			vk.destroy_buffer(&executor.ctx, buffer)
 			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, size)
 		}
 	}
 	usage := vulkan.BufferUsageFlags{.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &new_k, new_sizes[.K].bytes, .Device_Local, usage); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &new_k, new_sizes[.K].bytes, executor.kv_kinds[.K], usage); err != .None {
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &new_v, new_sizes[.V].bytes, .Device_Local, usage); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &new_v, new_sizes[.V].bytes, executor.kv_kinds[.V], usage); err != .None {
 		discard_new(executor, &new_k)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &new_idx, new_sizes[.Index_Raw].bytes, .Device_Local, usage); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &new_idx, new_sizes[.Index_Raw].bytes, executor.kv_kinds[.Index_Raw], usage); err != .None {
 		discard_new(executor, &new_k, &new_v)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &new_pool, new_sizes[.Index_Pool].bytes, .Device_Local, usage); err != .None {
+	if err := qwen4_vk_hybrid_create_buffer(executor, &new_pool, new_sizes[.Index_Pool].bytes, executor.kv_kinds[.Index_Pool], usage); err != .None {
 		discard_new(executor, &new_k, &new_v, &new_idx)
 		restore_on_fail(executor, shrunk, prev_kv_ssm_bytes)
 		return err
@@ -7733,7 +7768,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		}
 		if paged && kind in QWEN4_KV_PAGED {
 			vk_err: vk.Vk_Error
-			buffer^, vk_err = vk.create_unbacked_buffer(&executor.ctx, sizes[kind].bytes)
+			buffer^, vk_err = vk.create_unbacked_buffer(&executor.ctx, sizes[kind].bytes, executor.kv_kinds[kind])
 			if vk_err != .None {
 				qwen4_vk_hybrid_destroy_bind_buffers(executor)
 				return qwen4_vk_hybrid_vk_failure(executor, vk_err)
@@ -7744,7 +7779,7 @@ qwen4_vk_hybrid_bind_trunk :: proc(
 		if kind == .Ple_Weight {
 			usage -= {.TRANSFER_SRC}
 		}
-		if err := qwen4_vk_hybrid_create_buffer(executor, buffer, sizes[kind].bytes, .Device_Local, usage); err != .None {
+		if err := qwen4_vk_hybrid_create_buffer(executor, buffer, sizes[kind].bytes, executor.kv_kinds[kind], usage); err != .None {
 			qwen4_vk_hybrid_destroy_bind_buffers(executor)
 			return err
 		}

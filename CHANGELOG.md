@@ -18,6 +18,8 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Qwen4 on Vulkan keeps a small workspace during decode and gives the memory of the prefill workspace to the experts, about 700 MiB at 160000 tokens of context. A prompt part of more than 512 tokens takes it back.
 - Qwen4 on Vulkan no longer keeps a copy of the KV cache in RAM. With `--ctx 256000` this copy used about 6 GB of RAM or swap.
 
+- Qwen4 on Vulkan keeps the raw index keys of its sparse attention in system memory and gives their VRAM to the experts: 2.5 KiB for each token of context, and 0.5 KiB more with `--mtp`. At 155000 tokens this is about 380 MiB, or 450 MiB with `--mtp`. A GPU that shares its memory with the CPU can keep them where they were.
+
 ### Fixed
 
 - With `--mtp` or `--draft`, `serve` with Qwen4 on Vulkan reuses the answer that it generated. Before, it read each answer again as part of the next prompt. When the client sends the answer back with some different tokens, `serve` continues from the last saved state before the difference.
