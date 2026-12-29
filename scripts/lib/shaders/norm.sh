@@ -29,10 +29,27 @@ link_spv_variants hc_rows "$SBC_DIR/hc_rows.sbc" "${NORM_LIBS[@]}"
 
 for format in F32 BF16 Q8_0; do
   lower="${format,,}"
-  compile_quant_kernel hc_premix_down "$format"
-  compile_quant_kernel hc_premix_up "$format"
-  link_spv_variants "hc_premix_down_${lower}" "$SBC_DIR/hc_premix_down_${lower}.sbc" \
-    "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "${NORM_LIBS[@]}"
-  link_spv_variants "hc_premix_up_${lower}" "$SBC_DIR/hc_premix_up_${lower}.sbc" \
-    "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc" "$SBC_DIR/norm_core.sbc"
+  bytes="${format}_BLOCK_BYTES"
+  [[ $format == F32 || $format == BF16 ]] && bytes="${format}_SLICE_BYTES"
+  for m in 1 2 3 4; do
+    suffix=""
+    [[ $m -gt 1 ]] && suffix="_m${m}"
+    for pass in down up; do
+      base="$SBC_DIR/hc_premix_${pass}_${lower}${suffix}"
+      {
+        cat "shaders/kernels/hc_premix_${pass}.bento"
+        printf 'const FORMAT: quant_decode::Format = .%s;\n' "$format"
+        printf 'const FORMAT_BYTES: u32 = quant_decode::%s;\n' "$bytes"
+        printf 'const FORMAT_GRID: u32 = 1;\n'
+        printf 'const TOKENS: u32 = %s;\n' "$m"
+      } > "$base.bento"
+      "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$base.sbc" "$base.bento"
+    done
+    link_spv_variants "hc_premix_down_${lower}${suffix}" \
+      "$SBC_DIR/hc_premix_down_${lower}${suffix}.sbc" \
+      "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "${NORM_LIBS[@]}"
+    link_spv_variants "hc_premix_up_${lower}${suffix}" \
+      "$SBC_DIR/hc_premix_up_${lower}${suffix}.sbc" \
+      "$SBC_DIR/matvec_core.sbc" "$QUANT_SBC" "$SBC_DIR/subgroups.sbc" "$SBC_DIR/norm_core.sbc"
+  done
 done

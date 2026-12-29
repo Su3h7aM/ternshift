@@ -252,6 +252,63 @@ export fn strip_shared(
 	return sums;
 }
 
+// Multi-token four-row strip reading activations from workgroup memory.
+// Each weight block is loaded and unpacked once and dotted across all TOKENS.
+export fn strip_shared_m(
+	weights: &storage [array; _]u32, x: &workgroup [array; const X_LEN]f32x4,
+	rows: [array; 4]u32, start: u32, limit: u32, step: u32,
+	const X_STRIDE: u32, const TOKENS: u32,
+	const FMT: quant_decode::Format, const BLOCK_BYTES: u32,
+) -> [array; TOKENS]f32x4 {
+	[[assume(step > 0)]];
+	let accum: [array; TOKENS][array; 4]f32x4;
+	const for let m: u32 = 0; m < TOKENS; m += 1 {
+		const for let row: u32 = 0; row < 4; row += 1 {
+			accum[m][row] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		}
+	}
+	for let unit: u32 = start; unit < limit; unit += step {
+		const for let row: u32 = 0; row < 4; row += 1 {
+			const if FMT == .F32 {
+				let w = quant_decode::load_f32x4(weights, (rows[row] >> 2) + unit * 4);
+				const for let m: u32 = 0; m < TOKENS; m += 1 {
+					accum[m][row] = std::fma(w, x[m * X_STRIDE + unit], accum[m][row]);
+				}
+			} else const if FMT == .BF16 {
+				let pair = quant_decode::unpack_bf16x8(quant_decode::load_u32x4(weights, (rows[row] >> 2) + unit * 4));
+				const for let m: u32 = 0; m < TOKENS; m += 1 {
+					let base = m * X_STRIDE + unit * 2;
+					accum[m][row] = std::fma(pair.v1, x[base + 1], std::fma(pair.v0, x[base], accum[m][row]));
+				}
+			} else {
+				let raw = load_q8_raw_strip(weights, rows[row], unit);
+				let bdot: [array; TOKENS]f32;
+				const for let m: u32 = 0; m < TOKENS; m += 1 {
+					bdot[m] = 0.0;
+				}
+				const for let word: u32 = 0; word < 8; word += 1 {
+					let w = quant_decode::unpack_i8x4(raw.q[word]);
+					const for let m: u32 = 0; m < TOKENS; m += 1 {
+						bdot[m] += std::dot(w, x[m * X_STRIDE + unit * 8 + word]);
+					}
+				}
+				const for let m: u32 = 0; m < TOKENS; m += 1 {
+					accum[m][row].x = std::fma(raw.scale, bdot[m], accum[m][row].x);
+				}
+			}
+		}
+	}
+	let sums: [array; TOKENS]f32x4;
+	const for let m: u32 = 0; m < TOKENS; m += 1 {
+		let s: f32x4;
+		const for let row: u32 = 0; row < 4; row += 1 {
+			s[row] = accum[m][row].x + accum[m][row].y + accum[m][row].z + accum[m][row].w;
+		}
+		sums[m] = s;
+	}
+	return sums;
+}
+
 export const MAX_COLUMNS: u32 = 5;
 
 export struct MultiCols {

@@ -33,14 +33,14 @@ struct Bindings {
 	// (one for each stream) of each group of four rows.
 	[[storage(2)]]   partials:     [array; _]f32x4,
 	[[storage(3)]]   weights:      [array; _]u32,
-	// The inject logits of the previous pre-mix follow the low-rank rows.
+	// M=1: inject logits follow the low-rank rows. M>1: [M][4]f32.
 	[[storage(4)]]   projection:   [array; _]f32,
 	[[storage(5)]]   inject_input: [array; _]f32x4,
 }
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	let input: workgroup [array; WIDTH4]f32x4;
+	let input: workgroup [array; TOKENS * WIDTH4]f32x4;
 	let square_scratch: workgroup [array; 256]f32;
 	let scratch: workgroup [array; 256]f32x4;
 	let tid = wg.thread.id.x;
@@ -51,25 +51,36 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 	let inject = cs.pc.inject != 0;
-	let injection: f32 = 0.0;
-	if inject {
-		injection = 2.0 * norm_core::sigmoid(cs.projection[cs.pc.low_rank + stream]);
-	}
-	let squares: f32 = 0.0;
-	for let i: u32 = tid; i < width4; i += 256 {
-		let value = cs.residual[stream * width4 + i];
+	let part_stride = 6 + cs.pc.low_rank;
+	let injection: [array; TOKENS]f32;
+	let squares: [array; TOKENS]f32;
+	const for let m: u32 = 0; m < TOKENS; m += 1 {
+		injection[m] = 0.0;
+		squares[m] = 0.0;
 		if inject {
-			value = value + cs.inject_input[i] * injection;
+			const if TOKENS == 1 {
+				injection[m] = 2.0 * norm_core::sigmoid(cs.projection[cs.pc.low_rank + stream]);
+			} else {
+				injection[m] = 2.0 * norm_core::sigmoid(cs.projection[m * 4 + stream]);
+			}
 		}
-		squares += std::dot(value, value);
-		input[i] = value * cs.norm_scaled[stream * width4 + i];
+		for let i: u32 = tid; i < width4; i += 256 {
+			let value = cs.residual[(m * 4 + stream) * width4 + i];
+			if inject {
+				value = value + cs.inject_input[m * width4 + i] * injection[m];
+			}
+			squares[m] += std::dot(value, value);
+			input[m * WIDTH4 + i] = value * cs.norm_scaled[stream * width4 + i];
+		}
 	}
 	subgroups::wg_barrier();
 	workgroup if wg.id.y == 0 {
-		let total = reduce::sum_256(squares, tid, &square_scratch);
-		thread if tid == 0 {
-			cs.partials[0][stream] = total;
-			cs.partials[1][stream] = injection;
+		const for let m: u32 = 0; m < TOKENS; m += 1 {
+			let total = reduce::sum_256(squares[m], tid, &square_scratch);
+			thread if tid == 0 {
+				cs.partials[m * part_stride][stream] = total;
+				cs.partials[m * part_stride + 1][stream] = injection[m];
+			}
 		}
 	}
 
@@ -92,12 +103,28 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	thread if group_row * 4 >= rows {
 		limit = 0;
 	}
-	let part = matvec_core::strip_shared(
-		&cs.weights, &input, bases, lane_unit, limit, lanes, &grid,
-		FORMAT, FORMAT_BYTES,
-	);
-	let sums = subgroups::reduce_vec4_subrow(part, tid, lanes, &scratch);
-	thread if lane_unit == 0 && group_row * 4 < rows {
-		cs.partials[2 + group_row * 4 + stream] = sums;
+	const if TOKENS == 1 {
+		let part = matvec_core::strip_shared(
+			&cs.weights, &input, bases, lane_unit, limit, lanes, &grid,
+			FORMAT, FORMAT_BYTES,
+		);
+		let sums = subgroups::reduce_vec4_subrow(part, tid, lanes, &scratch);
+		thread if lane_unit == 0 && group_row * 4 < rows {
+			cs.partials[2 + group_row * 4 + stream] = sums;
+		}
+	} else {
+		let parts = matvec_core::strip_shared_m(
+			&cs.weights, &input, bases, lane_unit, limit, lanes,
+			WIDTH4, TOKENS, FORMAT, FORMAT_BYTES,
+		);
+		const for let m: u32 = 0; m < TOKENS; m += 1 {
+			let sums = subgroups::reduce_vec4_subrow(parts[m], tid, lanes, &scratch);
+			thread if lane_unit == 0 && group_row * 4 < rows {
+				cs.partials[m * part_stride + 2 + group_row * 4 + stream] = sums;
+			}
+			const if m + 1 < TOKENS {
+				subgroups::subrow_reuse_barrier(lanes);
+			}
+		}
 	}
 }

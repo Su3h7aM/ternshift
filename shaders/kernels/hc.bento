@@ -383,21 +383,25 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	if cs.pc.mode == 1 {
+		let inj: [array; 4]f32;
 		for let s: u32 = 0; s < streams; s += 1 {
-			let inj = 2.0 * norm_core::sigmoid(cs.hc_state[token * streams + s]);
-			let base = flat_base + s * width;
-			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
-				cs.residual[base + ch] = std::fma(cs.input_data[token * width + ch], inj, cs.residual[base + ch]);
+			inj[s] = 2.0 * norm_core::sigmoid(cs.hc_state[token * streams + s]);
+		}
+		for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
+			let inp = cs.input_data[token * width + ch];
+			for let s: u32 = 0; s < streams; s += 1 {
+				let idx = flat_base + s * width + ch;
+				cs.residual[idx] = std::fma(inp, inj[s], cs.residual[idx]);
 			}
 		}
 		return;
 	}
 
 	if cs.pc.mode == 2 {
-		for let s: u32 = 0; s < streams; s += 1 {
-			let base = flat_base + s * width;
-			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
-				cs.residual[base + ch] = cs.input_data[token * width + ch];
+		for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
+			let inp = cs.input_data[token * width + ch];
+			for let s: u32 = 0; s < streams; s += 1 {
+				cs.residual[flat_base + s * width + ch] = inp;
 			}
 		}
 		return;

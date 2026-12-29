@@ -33,13 +33,14 @@ struct Bindings {
 	// Written by the down pass, see `hc_premix_down.bento`.
 	[[storage(2)]]   partials:   [array; _]f32x4,
 	[[storage(3)]]   weights:    [array; _]u32,
+	// M=1: inject logits follow the low-rank rows. M>1: [M]f32x4.
 	[[storage(4)]]   projection: [array; _]f32x4,
 	[[storage(5)]]   mixed_out:  [array; _]f32,
 	[[storage(6)]]   inject_input: [array; _]f32,
 }
 
-fn merge(partials: &storage [array; _]f32x4, group_row: u32, inv: f32x4) -> f32x4 {
-	let base = 2 + group_row * 4;
+fn merge(partials: &storage [array; _]f32x4, pbase: u32, group_row: u32, inv: f32x4) -> f32x4 {
+	let base = pbase + 2 + group_row * 4;
 	return partials[base] * inv.x + partials[base + 1] * inv.y + partials[base + 2] * inv.z + partials[base + 3] * inv.w;
 }
 
@@ -52,6 +53,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		return;
 	}
 	let low_rank = cs.pc.low_rank;
+	let part_stride = 6 + low_rank;
 	let log2: u32 = 6;
 	const if FORMAT != .F32 {
 		log2 = cs.pc.lanes_log2 & 31;
@@ -72,45 +74,86 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	};
 	let grid: workgroup [array; FORMAT_GRID]u32;
 	matvec_core::init_grid(&grid, lane, 64, FORMAT);
-	let squares = cs.partials[0];
-	let inv: f32x4;
-	const for let stream: u32 = 0; stream < 4; stream += 1 {
-		inv[stream] = norm_core::rms_scale(squares[stream], width, cs.pc.eps);
-	}
-	let projected: workgroup [array; LOW_RANK4]f32x4;
-	for let i: u32 = lane; i < low_rank >> 2; i += 64 {
-		let value = merge(&cs.partials, i, inv);
-		const for let j: u32 = 0; j < 4; j += 1 {
-			value[j] = norm_core::silu(value[j]);
+	let inv: [array; TOKENS]f32x4;
+	let projected: workgroup [array; TOKENS * LOW_RANK4]f32x4;
+	const for let m: u32 = 0; m < TOKENS; m += 1 {
+		let pbase = m * part_stride;
+		let squares = cs.partials[pbase];
+		let inv_m: f32x4;
+		const for let stream: u32 = 0; stream < 4; stream += 1 {
+			inv_m[stream] = norm_core::rms_scale(squares[stream], width, cs.pc.eps);
 		}
-		projected[i] = value;
+		inv[m] = inv_m;
+		for let i: u32 = lane; i < low_rank >> 2; i += 64 {
+			let value = merge(&cs.partials, pbase, i, inv_m);
+			const for let j: u32 = 0; j < 4; j += 1 {
+				value[j] = norm_core::silu(value[j]);
+			}
+			projected[m * LOW_RANK4 + i] = value;
+		}
 	}
 	subgroups::wg_barrier();
-	let sum = matvec_core::strip_shared(
-		&cs.weights, &projected, bases, lane_unit, limit, lanes, &grid,
-		FORMAT, FORMAT_BYTES,
-	);
-	let total = subgroups::reduce_vec4_subrow(sum, lane, lanes, &scratch);
-	thread if lane_unit == 0 && row_group < width {
-		let injection = cs.partials[1];
-		let added: f32 = 0.0;
-		if cs.pc.inject != 0 {
-			added = cs.inject_input[channel];
-		}
-		let acc: f32 = 0.0;
-		const for let stream: u32 = 0; stream < 4; stream += 1 {
-			let index = stream * width + channel;
-			let value = cs.residual[index];
+	const if TOKENS == 1 {
+		let sum = matvec_core::strip_shared(
+			&cs.weights, &projected, bases, lane_unit, limit, lanes, &grid,
+			FORMAT, FORMAT_BYTES,
+		);
+		let total = subgroups::reduce_vec4_subrow(sum, lane, lanes, &scratch);
+		thread if lane_unit == 0 && row_group < width {
+			let injection = cs.partials[1];
+			let added: f32 = 0.0;
 			if cs.pc.inject != 0 {
-				value = value + added * injection[stream];
-				cs.residual[index] = value;
+				added = cs.inject_input[channel];
 			}
-			let normed = inv[stream] > 0.0 ? (value * inv[stream]) * cs.norm[index] : 0.0;
-			acc = std::fma(normed, norm_core::sigmoid(total[stream]), acc);
+			let acc: f32 = 0.0;
+			const for let stream: u32 = 0; stream < 4; stream += 1 {
+				let index = stream * width + channel;
+				let value = cs.residual[index];
+				if cs.pc.inject != 0 {
+					value = value + added * injection[stream];
+					cs.residual[index] = value;
+				}
+				let normed = inv[0][stream] > 0.0 ? (value * inv[0][stream]) * cs.norm[index] : 0.0;
+				acc = std::fma(normed, norm_core::sigmoid(total[stream]), acc);
+			}
+			cs.mixed_out[channel] = acc / 4.0;
 		}
-		cs.mixed_out[channel] = acc / 4.0;
-	}
-	thread if cs.pc.logits != 0 && wg.id.x == 0 && lane == 0 {
-		cs.projection[low_rank >> 2] = merge(&cs.partials, low_rank >> 2, inv);
+		thread if cs.pc.logits != 0 && wg.id.x == 0 && lane == 0 {
+			cs.projection[low_rank >> 2] = merge(&cs.partials, 0, low_rank >> 2, inv[0]);
+		}
+	} else {
+		let sums = matvec_core::strip_shared_m(
+			&cs.weights, &projected, bases, lane_unit, limit, lanes,
+			LOW_RANK4, TOKENS, FORMAT, FORMAT_BYTES,
+		);
+		const for let m: u32 = 0; m < TOKENS; m += 1 {
+			let pbase = m * part_stride;
+			let total = subgroups::reduce_vec4_subrow(sums[m], lane, lanes, &scratch);
+			thread if lane_unit == 0 && row_group < width {
+				let injection = cs.partials[pbase + 1];
+				let added: f32 = 0.0;
+				if cs.pc.inject != 0 {
+					added = cs.inject_input[m * width + channel];
+				}
+				let acc: f32 = 0.0;
+				const for let stream: u32 = 0; stream < 4; stream += 1 {
+					let index = (m * 4 + stream) * width + channel;
+					let value = cs.residual[index];
+					if cs.pc.inject != 0 {
+						value = value + added * injection[stream];
+						cs.residual[index] = value;
+					}
+					let normed = inv[m][stream] > 0.0 ? (value * inv[m][stream]) * cs.norm[stream * width + channel] : 0.0;
+					acc = std::fma(normed, norm_core::sigmoid(total[stream]), acc);
+				}
+				cs.mixed_out[m * width + channel] = acc / 4.0;
+			}
+			thread if cs.pc.logits != 0 && wg.id.x == 0 && lane == 0 {
+				cs.projection[m] = merge(&cs.partials, pbase, low_rank >> 2, inv[m]);
+			}
+			const if m + 1 < TOKENS {
+				subgroups::subrow_reuse_barrier(lanes);
+			}
+		}
 	}
 }

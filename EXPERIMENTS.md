@@ -23,6 +23,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: each wave read the residual, norm and input again, and long unrolled code costs instruction fetch.
 - Retry if: a model uses bf16 for most of these weights (four streams in one wave: 32 against 43 us).
 
+### Word-outer Q8_0 loop in multi-row fused HC pre-mix (`matvec_core.bento`, `strip_shared_m`)
+- 2026-12, microbenchmark, RX 580, q8_0, 4x2048=8192, low_rank=256: row-outer `load_q8_raw_strip` takes 24.48 us down and 29.44 us up at M=2 (34.24/38.08 at M=3); word-outer took 28.16/30.72 at M=2 (35.36/40.32 at M=3).
+- Why: holding 4 rows of `bdot[M]`, scales, word bases and 4 unpacked words uses more registers and splits each row's 32-byte burst across loop iterations.
+- Retry if: a GPU has more registers for each wave or a much slower LDS relative to global memory.
+
 ### Queue the next layer ahead, one layer, predicated (`qwen4_vk_decode_graph.odin`)
 - 2026-12, estimate from a trace, not built: -0.7% to -3.6% with 46% of the layers free of expert misses, +3% with 99%.
 - Why: the next submission is already queued in 97% of the layers with no miss, but the compute queue still needs 42 to 55 us between two submissions (12 us on the graphics queue, microbenchmark).

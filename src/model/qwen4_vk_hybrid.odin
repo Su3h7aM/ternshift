@@ -393,8 +393,10 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	hc_fused:  vk.Compute_Pipeline,
 	// Fused HC pre-mix passes: normalized down projection, then up projection
 	// plus stream mix, instantiated per stored weight format.
-	hc_premix_down: [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
-	hc_premix_up:   [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	hc_premix_down:   [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	hc_premix_up:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	hc_premix_down_m: [3][Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
+	hc_premix_up_m:   [3][Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	// argmax is shared with the batch verifier and produces one
 	// candidate per 1024 logits for the greedy decode fast path.
 	argmax:    vk.Compute_Pipeline,
@@ -1482,6 +1484,16 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		for &pipeline in executor.pipelines.hc_premix_up {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+		}
+		for &row in executor.pipelines.hc_premix_down_m {
+			for &pipeline in row {
+				vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+			}
+		}
+		for &row in executor.pipelines.hc_premix_up_m {
+			for &pipeline in row {
+				vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
+			}
 		}
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.argmax)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hadamard)
@@ -4839,22 +4851,40 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		down:   string,
 		up:     string,
 	}{
-		{.F32, "hc_premix_down_f32.spv", "hc_premix_up_f32.spv"},
-		{.BF16, "hc_premix_down_bf16.spv", "hc_premix_up_bf16.spv"},
-		{.Q8_0, "hc_premix_down_q8_0.spv", "hc_premix_up_q8_0.spv"},
+		{.F32, "hc_premix_down_f32", "hc_premix_up_f32"},
+		{.BF16, "hc_premix_down_bf16", "hc_premix_up_bf16"},
+		{.Q8_0, "hc_premix_down_q8_0", "hc_premix_up_q8_0"},
 	}
 	for entry in premix {
 		if err := qwen4_vk_hybrid_create_pipeline(
-			executor, &executor.pipelines.hc_premix_down[entry.kernel], entry.down,
+			executor, &executor.pipelines.hc_premix_down[entry.kernel],
+			fmt.tprintf("%s.spv", entry.down),
 			6, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params)),
 		); err != .None {
 			return err
 		}
 		if err := qwen4_vk_hybrid_create_pipeline(
-			executor, &executor.pipelines.hc_premix_up[entry.kernel], entry.up,
+			executor, &executor.pipelines.hc_premix_up[entry.kernel],
+			fmt.tprintf("%s.spv", entry.up),
 			7, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params)),
 		); err != .None {
 			return err
+		}
+		for m in 2 ..= 4 {
+			if err := qwen4_vk_hybrid_create_pipeline(
+				executor, &executor.pipelines.hc_premix_down_m[m-2][entry.kernel],
+				fmt.tprintf("%s_m%d.spv", entry.down, m),
+				6, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Down_Params)),
+			); err != .None {
+				return err
+			}
+			if err := qwen4_vk_hybrid_create_pipeline(
+				executor, &executor.pipelines.hc_premix_up_m[m-2][entry.kernel],
+				fmt.tprintf("%s_m%d.spv", entry.up, m),
+				7, u32(size_of(Qwen4_Vk_Hybrid_Hc_Premix_Up_Params)),
+			); err != .None {
+				return err
+			}
 		}
 	}
 	return .None
