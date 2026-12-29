@@ -73,11 +73,11 @@ serve_lfm3_submission_failure_is_not_fatal :: proc(t: ^testing.T) {
 	state := Serve_State{session = &session}
 	defer delete(state.cached)
 	expected := model.lfm3_vk_error_string(.Submit_Failed)
-	prompt := []i32{1, 2}
-	_, _, reset_failure := serve_prefill(&state, prompt)
+	job := Serve_Job{prompt = {1, 2}}
+	_, _, reset_failure := serve_prefill(&state, &job)
 	testing.expect_value(t, reset_failure, expected)
-	append(&state.cached, prompt[0])
-	_, reused, prefill_failure := serve_prefill(&state, prompt)
+	append(&state.cached, job.prompt[0])
+	_, reused, prefill_failure := serve_prefill(&state, &job)
 	testing.expect_value(t, reused, 1)
 	testing.expect_value(t, prefill_failure, expected)
 	testing.expect_value(t, len(state.cached), 0)

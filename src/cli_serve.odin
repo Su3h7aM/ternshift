@@ -169,10 +169,15 @@ Serve_State :: struct {
 	cond:       sync.Cond,
 	queue:      [dynamic]^Serve_Job,
 	stopping:   bool,
-	// cached holds the tokens whose state the engine holds now, from
-	// position 0. A prompt that extends it only runs the new tokens.
+	// cached holds the tokens whose KV rows the engine holds now, from
+	// position 0.
 	cached:     [dynamic]i32,
+	// cached_ahead is set when the engine ran past the end of `cached`. Its
+	// recurrent state is then useless, but the KV rows of `cached` are valid.
+	// Without it, a prompt that extends `cached` only runs the new tokens.
+	cached_ahead: bool,
 	checkpoint: Serve_Checkpoint,
+	marks:      Serve_Marks,
 	stop_ids:   [dynamic]i32,
 	// tag_text maps the control tokens that carry chat syntax to their
 	// spelling. Qwen4 marks `</think>` and `<tool_call>` as control tokens,
@@ -421,8 +426,8 @@ command_serve :: proc(args: []string) {
 	if err := http.server_shutdown_on_interrupt(&state.server); err != nil {
 		fail(fmt.tprintf("cannot watch for SIGINT: %v", err))
 	}
-	fmt.eprintfln(
-		"ternshift: serving %s at http://%s:%d/v1 (%s, %s priority, ctx %d)",
+	log_line(
+		"serving %s at http://%s:%d/v1 (%s, %s priority, ctx %d)",
 		state.config.model_name, host, port, session_device_name(session), session_prio_name(session), session.ctx,
 	)
 	handler := http.Handler {
@@ -430,7 +435,7 @@ command_serve :: proc(args: []string) {
 		handle    = serve_handle,
 	}
 	if err := http.serve(&state.server, handler); err != nil {
-		fmt.eprintfln("ternshift: server stopped: %v", err)
+		log_line("server stopped: %v", err)
 	}
 }
 
@@ -558,6 +563,9 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 		}
 	}
 	serve_checkpoint_init(&state.checkpoint, session)
+	for &slot in state.marks.slots {
+		slot.res_hc = make([dynamic]f32)
+	}
 	serve_lora_update_info(state)
 	return true
 }
@@ -565,6 +573,7 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 @(private)
 serve_state_teardown :: proc(state: ^Serve_State) {
 	serve_checkpoint_destroy(&state.checkpoint)
+	serve_marks_destroy(&state.marks)
 	delete(state.tag_text)
 	delete(state.stop_ids)
 	delete(state.lora_path, runtime.heap_allocator())
@@ -1358,8 +1367,7 @@ serve_image_prefill :: proc(
 	if room <= 0 {
 		return nil, decode_seconds, encode_seconds, 0, .Bad_Request, "the image prompt leaves no context for generation; raise --ctx"
 	}
-	clear(&state.cached)
-	state.checkpoint.valid = false
+	serve_forget(state)
 	if reset_failure := serve_reset(session); reset_failure != "" {
 		return nil, decode_seconds, encode_seconds, 0, .Internal_Server_Error, reset_failure
 	}
@@ -1471,8 +1479,7 @@ serve_decision_forward_borrow :: proc(
 @(private)
 serve_run_speech :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	session := state.session
-	clear(&state.cached)
-	state.checkpoint.valid = false
+	serve_forget(state)
 	result, failure := speak_run(
 		session,
 		job.prompt,
@@ -1569,7 +1576,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	} else {
 		started := time.tick_now()
 		prefill_err: string
-		logits, reused, prefill_err = serve_prefill(state, job.prompt)
+		logits, reused, prefill_err = serve_prefill(state, job)
 		if prefill_err != "" {
 			serve_forward_failure(state, job, "prefill", len(job.prompt), prefill_err)
 			return
@@ -1635,16 +1642,12 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	spec_queue: [max(model.QWEN4_VK_SPEC_MAX_DRAFT + 1, model.DFLASH2_MAX_BLOCK)]i32
 	spec_queue_len, spec_queue_head := 0, 0
 	spec_begun := false
-	// A speculative round feeds a whole window of tokens to the engine
-	// before the loop consumes them one by one. `spec_fed` is the engine
-	// head minus `position`: while it is nonzero the engine holds tokens
-	// `cached` does not record yet.
-	spec_fed := 0
 	position := len(job.prompt)
 	pending: i32 = -1
 	generated := 0
 	finish := Serve_Finish.Length
 	decode_started := time.tick_now()
+	progress := log_progress_begin(SERVE_PROGRESS_INTERVAL)
 	for generated < job.max_tokens {
 		next := pending
 		if next < 0 {
@@ -1676,18 +1679,13 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			finish = .Length
 			break
 		}
+		if !multimodal && spec_queue_head >= spec_queue_len {
+			serve_marks_note(&state.marks, session, position)
+		}
 		if spec_armed {
 			if spec_queue_head < spec_queue_len {
 				pending = spec_queue[spec_queue_head]
 				spec_queue_head += 1
-				// A queued draft was fed by its round; stepping it into
-				// `position` at the bottom of this iteration brings the
-				// consumer one closer to the engine head. The bonus token
-				// (last in the queue) was not fed, and consuming it runs a
-				// new round below instead.
-				if spec_queue_head < spec_queue_len {
-					spec_fed = serve_spec_head_consume(spec_fed)
-				}
 			} else {
 				if !spec_begun {
 					spec_begun = true
@@ -1723,10 +1721,6 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 						spec_queue_len = written
 						spec_queue_head = 1
 						pending = spec_queue[0]
-						// The round committed `written` tokens into the
-						// engine; the one now pending will be consumed by
-						// the next iteration, the rest stay ahead.
-						spec_fed = serve_spec_head_commit(spec_fed, written)
 						session_trace_kv(position + written)
 					}
 				}
@@ -1772,16 +1766,15 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 			append(&state.cached, next)
 		}
 		position += 1
+		if mean, recent, due := log_progress_due(&progress, generated, time.tick_now()); due {
+			log_line("[%s] %s %s: generated %d tok, %.1f tok/s now, %.1f mean, context %d/%d",
+				state.config.model_name, job.id, serve_kind_name(job.kind), generated, recent, mean, position, session.ctx)
+		}
 		free_all(context.temp_allocator)
 	}
 	decode_seconds := time.duration_seconds(time.tick_since(decode_started))
-	// A speculative round feeds several tokens before the consumer asks for
-	// them. If this job ended (stop, cancel or length) while the engine was
-	// still ahead of the consumer, it holds tokens `cached` does not, and
-	// the next job's prefix reuse would silently diverge. Drop the cached
-	// sequence. The prompt snapshot predates all speculative writes.
-	if !multimodal && (serve_spec_head_ahead(spec_fed) || session.lfm_dflash2 != nil) {
-		clear(&state.cached)
+	if !multimodal {
+		serve_settle_prefix(state, spec_queue_len-spec_queue_head, spec_begun)
 	}
 	serve_stops_flush(&stops, &output)
 	if job.kind == .Chat {
@@ -1814,26 +1807,25 @@ serve_spec_armed :: proc(session: ^Session, multimodal: bool) -> bool {
 	return (session.spec != nil || session.lfm_spec != nil || session.lfm_dflash2 != nil) && !multimodal
 }
 
-// serve_spec_head_commit folds a successful round into the consumer's lead
-// over the prefix cache: the round committed `written` tokens, all but the
-// bonus token (the queue's last entry) were fed to the engine.
+// serve_settle_prefix records, at the end of an answer, whether the next prompt
+// can continue from the engine as it is. A round feeds its tokens to the engine
+// before the consumer takes them from the queue. All but the last one, which no
+// round fed, put the engine `ahead`; the queue holds one token more than the
+// consumer has stepped, so the tokens left in it are the ones ahead.
 @(private)
-serve_spec_head_commit :: proc(spec_fed, written: int) -> int {
-	return spec_fed + max(written - 1, 0)
-}
-
-// serve_spec_head_consume records one fed draft token leaving the queue for
-// the consumer. The count never drops below the pending bonus token.
-@(private)
-serve_spec_head_consume :: proc(spec_fed: int) -> int {
-	return max(spec_fed - 1, 0)
-}
-
-// serve_spec_head_ahead reports whether the engine still holds tokens the
-// prefix cache does not record.
-@(private)
-serve_spec_head_ahead :: proc(spec_fed: int) -> bool {
-	return spec_fed > 0
+serve_settle_prefix :: proc(state: ^Serve_State, ahead: int, speculated: bool) {
+	session := state.session
+	engine, qwen4 := session.engine.(^Qwen4_Vk_Engine)
+	if !qwen4 {
+		// These engines have no marks, and the state after their last round is
+		// not guaranteed to be at the end of the consumed tokens.
+		if ahead > 0 || speculated || session.lfm_dflash2 != nil {
+			clear(&state.cached)
+		}
+		return
+	}
+	state.cached_ahead = ahead > 0 || engine.state.pos != len(state.cached) ||
+		!model.qwen4_vk_spec_settle(session.spec)
 }
 
 // serve_spec_begin seeds the armed drafter with the prompt and the first
@@ -1891,7 +1883,7 @@ serve_spec_round :: proc(
 		}
 		count, err := model.qwen4_vk_spec_round(session.spec, &engine.scratch, &engine.pool, current, out, stop_ids, sampler, history)
 		if err != .None || count <= 0 {
-			fmt.eprintfln("ternshift: Qwen4 speculative round at %d returned %d tokens, error=%v hybrid=%v mtp=%v vk=%v result=%v",
+			log_line("Qwen4 speculative round at %d returned %d tokens, error=%v hybrid=%v mtp=%v vk=%v result=%v",
 				position, count, err, session.spec.last_hybrid_err, session.spec.last_mtp_err,
 				model.qwen4_vk_hybrid_last_vk_error(&engine.exec), engine.exec.ctx.last_result)
 		}
@@ -1934,7 +1926,7 @@ serve_spec_round :: proc(
 serve_spec_recover :: proc(session: ^Session, history: []i32) -> (err: string) {
 	position := len(history)
 	started := time.tick_now()
-	defer fmt.eprintfln("ternshift: speculative round failed, replay prefix=%d elapsed=%.1f ms result=%v", position, seconds_since(started)*1000, err)
+	defer log_line("speculative round failed, replay prefix=%d elapsed=%.1f ms result=%v", position, seconds_since(started)*1000, err)
 	if failure := session_submission_failure(session); failure != "" {
 		if session.spec != nil {
 			model.qwen4_vk_spec_reset(session.spec)
@@ -2037,8 +2029,7 @@ serve_lora_apply :: proc(state: ^Serve_State, path: string, scale: f32) -> (fail
 		return failure
 	}
 	serve_lora_update_info(state)
-	state.checkpoint.valid = false
-	clear(&state.cached)
+	serve_forget(state)
 	state.session_serial += 1
 	return ""
 }
@@ -2051,7 +2042,7 @@ serve_run_lora :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		delete(failure, runtime.heap_allocator())
 		return
 	}
-	fmt.eprintfln("ternshift: [%s] LoRA adapter %s", state.config.model_name, job.lora_path == "" ? "unloaded" : job.lora_path)
+	log_line("[%s] LoRA adapter %s", state.config.model_name, job.lora_path == "" ? "unloaded" : job.lora_path)
 	serve_finish(job, .OK, serve_lora_adapters_json(state, job.allocator))
 }
 
@@ -2089,14 +2080,26 @@ serve_kind_name :: proc(kind: Serve_Kind) -> string {
 	return ""
 }
 
+// serve_log_prefill tells when a long prompt is ready. The last line of the
+// request has the time of a short one.
+@(private)
+serve_log_prefill :: proc(job: ^Serve_Job, reused: int, seconds: f64) {
+	if seconds < 2 {
+		return
+	}
+	read := len(job.prompt) - reused
+	log_line("%s %s: prompt ready, read %d tok in %.1f s = %.1f tok/s, generating",
+		job.id, serve_kind_name(job.kind), read, seconds, f64(read)/seconds)
+}
+
 // serve_log_usage writes one line per finished request to stderr: how much of
 // the prompt ran or came from the cache and how fast, and the generation speed.
 @(private)
 serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Finish, usage: Serve_Usage) {
 	processed := usage.prompt_tokens - usage.cached_tokens
 	if usage.image_count + usage.audio_count > 0 {
-		fmt.eprintfln(
-			"ternshift: [%s] %s %s: media %d clip (decode %.0f ms, encode %.0f ms) | prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
+		log_line(
+			"[%s] %s %s: media %d clip (decode %.0f ms, encode %.0f ms) | prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
 			state.config.model_name,
 			job.id,
 			serve_kind_name(job.kind),
@@ -2114,8 +2117,8 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 		)
 		return
 	}
-	fmt.eprintfln(
-		"ternshift: [%s] %s %s: prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
+	log_line(
+		"[%s] %s %s: prompt %d tok (%d cached) in %.0f ms = %.1f tok/s | generated %d tok in %.0f ms = %.1f tok/s | %s",
 		state.config.model_name,
 		job.id,
 		serve_kind_name(job.kind),
@@ -2133,14 +2136,22 @@ serve_log_usage :: proc(state: ^Serve_State, job: ^Serve_Job, finish: Serve_Fini
 @(private)
 serve_forward_failure :: proc(state: ^Serve_State, job: ^Serve_Job, stage: string, position: int, err: string) {
 	serve_discard_prefix(state)
-	fmt.eprintfln("ternshift: %s failed at token %d (%v), discarded prefix", stage, position, err)
+	log_line("%s failed at token %d (%v), discarded prefix", stage, position, err)
 	serve_finish(job, .Internal_Server_Error, fmt.tprintf("%s failed (%v)", stage, err))
+}
+
+// serve_forget drops every record of what the engine holds.
+@(private)
+serve_forget :: proc(state: ^Serve_State) {
+	clear(&state.cached)
+	state.cached_ahead = false
+	state.checkpoint.valid = false
+	serve_marks_clear(&state.marks)
 }
 
 @(private)
 serve_discard_prefix :: proc(state: ^Serve_State) {
-	clear(&state.cached)
-	state.checkpoint.valid = false
+	serve_forget(state)
 	if state.session.spec != nil {
 		model.qwen4_vk_spec_reset(state.session.spec)
 	}
@@ -2289,23 +2300,26 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 // prompt checkpoint (on engines that have one) restores the previous prompt's
 // state, and failing both the engine starts over.
 @(private)
-serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reused: int, err: string) {
+serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, reused: int, err: string) {
+	prompt := job.prompt
 	tracy.zone("serve.prefill")
 	session := state.session
 	common := 0
 	for common < min(len(prompt), len(state.cached)) && prompt[common] == state.cached[common] {
 		common += 1
 	}
-	checkpoint := state.checkpoint.ready ? "miss" : "unavailable"
-	defer fmt.eprintfln("ternshift: prefix common=%d reused=%d prompt=%d checkpoint=%s", common, reused, len(prompt), checkpoint)
+	source := "nothing"
+	started := time.tick_now()
+	defer if err == "" {
+		serve_log_prefill(job, reused, time.duration_seconds(time.tick_since(started)))
+	}
 	if session.lfm_dflash2 != nil {
 		engine, on_gpu := session.engine.(^Lfm3_Vk_Engine)
 		if on_gpu {
 			if err = serve_reset(session); err != "" {
 				return
 			}
-			clear(&state.cached)
-			state.checkpoint.valid = false
+			serve_forget(state)
 			prompt_u32 := slice.reinterpret([]u32, prompt)
 			logits_buf, alloc_err := make([]f32, session_vocab_size(session))
 			if alloc_err != nil {
@@ -2320,9 +2334,13 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 		}
 	}
 	start := 0
-	if common > 0 && common == len(state.cached) && common < len(prompt) {
+	mark := serve_marks_find(&state.marks, min(common, len(prompt)-1))
+	if common > 0 && common == len(state.cached) && common < len(prompt) && !state.cached_ahead {
 		start = len(state.cached)
-		checkpoint = "bypassed"
+		source = "the last answer"
+	} else if mark != nil && serve_mark_restore(mark, session) {
+		start = mark.snap.pos
+		source = "a mark in the last answer"
 	} else if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
 		start = min(common, max(0, len(prompt)-1))
 		if start < engine.host.oldest_snapshot {
@@ -2330,15 +2348,15 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 		}
 	} else if serve_checkpoint_usable(&state.checkpoint, prompt) {
 		if serve_checkpoint_restore(&state.checkpoint, session) {
-			checkpoint = "hit"
+			source = "the last prompt"
 			start = len(state.checkpoint.tokens)
 			if start == len(prompt) {
 				clear(&state.cached)
 				append(&state.cached, ..prompt)
+				state.cached_ahead = false
+				serve_marks_clear(&state.marks)
 				return state.checkpoint.logits[:], start, ""
 			}
-		} else {
-			checkpoint = "restore_failed"
 		}
 	}
 	if start == 0 {
@@ -2350,6 +2368,18 @@ serve_prefill :: proc(state: ^Serve_State, prompt: []i32) -> (logits: []f32, reu
 		}
 	}
 	clear(&state.cached)
+	state.cached_ahead = false
+	serve_marks_clear(&state.marks)
+	log_line("[%s] %s %s: prompt %d tok, %d reused from %s, %d to read",
+		state.config.model_name, job.id, serve_kind_name(job.kind), len(prompt), start, source, len(prompt)-start)
+	watch := Serve_Prefill_Watch{job = job, model_name = state.config.model_name, start = start, total = len(prompt)}
+	watch.progress = log_progress_begin(SERVE_PROGRESS_INTERVAL)
+	if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
+		engine.exec.prefill_progress = {serve_prefill_watch, &watch}
+	}
+	defer if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
+		engine.exec.prefill_progress = {}
+	}
 	logits, err = serve_prefill_tokens(session, prompt[start:], start, true)
 	if err != "" {
 		return nil, start, err
@@ -2748,6 +2778,136 @@ serve_dispatch :: proc(job: ^Serve_Job) {
 	}, job.loop)
 }
 
+// SERVE_PROGRESS_INTERVAL is the time between two progress lines of one request.
+@(private)
+SERVE_PROGRESS_INTERVAL :: 10 * time.Second
+
+@(private)
+Serve_Prefill_Watch :: struct {
+	job:          ^Serve_Job,
+	model_name:   string,
+	start, total: int,
+	progress:     Log_Progress,
+}
+
+@(private)
+serve_prefill_watch :: proc(data: rawptr, position: int) {
+	watch := (^Serve_Prefill_Watch)(data)
+	if mean, recent, due := log_progress_due(&watch.progress, position-watch.start, time.tick_now()); due {
+		log_line("[%s] %s %s: read %d/%d tok (%d%%), %.1f tok/s now, %.1f mean",
+			watch.model_name, watch.job.id, serve_kind_name(watch.job.kind),
+			position, watch.total, 100*position/max(watch.total, 1), recent, mean)
+	}
+}
+
+// SERVE_MARKS is how many engine states one answer keeps.
+@(private)
+SERVE_MARKS :: 6
+// SERVE_MARK_TOKENS is the distance between the first marks of an answer. It
+// doubles each time the slots are full.
+@(private)
+SERVE_MARK_TOKENS :: 512
+
+// Serve_Marks keeps engine states from inside the last answer. The client sends
+// the answer back, and the template or the tokenizer can write some of it with
+// other tokens. The KV rows before the first difference are still good, but
+// recurrent layers cannot rewind: the next prompt resumes at the last mark
+// before the difference and reads the rest again. The images live in system
+// memory, thus they take no VRAM from the experts.
+@(private)
+Serve_Marks :: struct {
+	slots:    [SERVE_MARKS]Serve_Mark,
+	count:    int,
+	interval: int,
+	last:     int,
+	failed:   bool,
+}
+
+@(private)
+Serve_Mark :: struct {
+	snap:   model.Qwen4_Vk_Hybrid_Snapshot,
+	res_hc: [dynamic]f32,
+}
+
+@(private)
+serve_marks_clear :: proc(marks: ^Serve_Marks) {
+	marks.count = 0
+	marks.interval = SERVE_MARK_TOKENS
+	marks.last = -1
+}
+
+@(private)
+serve_marks_destroy :: proc(marks: ^Serve_Marks) {
+	for &slot in marks.slots {
+		if slot.snap.ready {
+			_ = model.qwen4_vk_hybrid_snapshot_destroy(&slot.snap)
+		}
+		delete(slot.res_hc)
+	}
+}
+
+// serve_marks_note keeps the engine state at `position` when the last mark is
+// far enough away. The engine must be exactly at `position`.
+@(private)
+serve_marks_note :: proc(marks: ^Serve_Marks, session: ^Session, position: int) {
+	engine, qwen4 := session.engine.(^Qwen4_Vk_Engine)
+	if !qwen4 || marks.failed {
+		return
+	}
+	if marks.last < 0 {
+		marks.last = position
+	}
+	if position-marks.last < marks.interval || engine.state.pos != position || !model.qwen4_vk_spec_settle(session.spec) {
+		return
+	}
+	marks.last = position
+	if marks.count == SERVE_MARKS {
+		serve_marks_thin(marks)
+	}
+	slot := &marks.slots[marks.count]
+	if !slot.snap.ready {
+		if err := model.qwen4_vk_hybrid_snapshot_init(&slot.snap, &engine.exec, &engine.state, runtime.heap_allocator(), in_vram = false); err != .None {
+			log_line("no memory for the marks of an answer (%s)", model.qwen4_vk_hybrid_error_string(err))
+			marks.failed = true
+			return
+		}
+	}
+	if err := model.qwen4_vk_hybrid_snapshot_save(&engine.exec, &engine.state, &slot.snap); err != .None {
+		return
+	}
+	resize(&slot.res_hc, len(engine.state.res_hc))
+	copy(slot.res_hc[:], engine.state.res_hc)
+	marks.count += 1
+}
+
+// serve_marks_thin drops each second mark and doubles the distance, so the marks
+// always cover the whole answer.
+@(private)
+serve_marks_thin :: proc(marks: ^Serve_Marks) {
+	kept := marks.count/2
+	for index in 0 ..< kept {
+		marks.slots[index], marks.slots[2*index+1] = marks.slots[2*index+1], marks.slots[index]
+	}
+	marks.count = kept
+	marks.interval *= 2
+}
+
+// serve_marks_find returns the last mark at or before `position`.
+@(private)
+serve_marks_find :: proc(marks: ^Serve_Marks, position: int) -> ^Serve_Mark {
+	#reverse for &slot in marks.slots[:marks.count] {
+		if slot.snap.pos <= position {
+			return &slot
+		}
+	}
+	return nil
+}
+
+@(private)
+serve_mark_restore :: proc(mark: ^Serve_Mark, session: ^Session) -> bool {
+	return serve_snapshot_restore(&mark.snap, mark.res_hc[:], session)
+}
+
 // Serve_Checkpoint keeps the engine state at the end of the last prompt, so
 // the next request of the same conversation resumes there even when the
 // re-rendered history differs from the generated tokens (Qwen4 trims and
@@ -2824,21 +2984,20 @@ serve_checkpoint_save :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session, 
 // over.
 @(private)
 serve_checkpoint_restore :: proc(checkpoint: ^Serve_Checkpoint, session: ^Session) -> bool {
+	checkpoint.valid = serve_snapshot_restore(&checkpoint.snap, checkpoint.res_hc[:], session)
+	return checkpoint.valid
+}
+
+@(private)
+serve_snapshot_restore :: proc(snap: ^model.Qwen4_Vk_Hybrid_Snapshot, res_hc: []f32, session: ^Session) -> bool {
 	engine := session.engine.(^Qwen4_Vk_Engine)
-	err := model.qwen4_vk_hybrid_commit_or_rollback(
-		&engine.exec, &engine.state, &checkpoint.snap, checkpoint.snap.pos, 0, nil, &engine.scratch, &engine.pool,
-	)
-	if err != .None {
-		checkpoint.valid = false
+	if err := model.qwen4_vk_hybrid_commit_or_rollback(
+		&engine.exec, &engine.state, snap, snap.pos, 0, nil, &engine.scratch, &engine.pool,
+	); err != .None {
 		return false
 	}
-	if len(checkpoint.res_hc) == len(engine.state.res_hc) {
-		copy(engine.state.res_hc, checkpoint.res_hc[:])
+	if len(res_hc) == len(engine.state.res_hc) {
+		copy(engine.state.res_hc, res_hc)
 	}
-	if session.spec != nil &&
-	   !model.qwen4_vk_spec_align_mtp_prefill(session.spec, max(checkpoint.snap.pos-1, 0)) {
-		checkpoint.valid = false
-		return false
-	}
-	return true
+	return session.spec == nil || model.qwen4_vk_spec_align_mtp_prefill(session.spec, max(snap.pos-1, 0))
 }

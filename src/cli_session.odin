@@ -1107,7 +1107,7 @@ open_qwen4_vk_engine :: proc(
 	if allocation_err != nil {
 		return fmt.tprintf("cannot allocate the Qwen4 Vulkan engine: %v", allocation_err)
 	}
-	state, state_err := model.qwen4_state_init(&session.qwen4, budget, model.ple_cold_cache_bytes_for(ram_budget_bytes))
+	state, state_err := model.qwen4_state_init(&session.qwen4, budget, model.ple_cold_cache_bytes_for(ram_budget_bytes), allocate_host_kv = false)
 	if state_err != .None {
 		free(engine)
 		return fmt.tprintf("cannot allocate the Qwen4 inference state: %s", model.qwen4_error_string(state_err))
@@ -1148,6 +1148,11 @@ open_qwen4_vk_engine :: proc(
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
 	options.profile_path = engine.profile_path
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
+	// Only a trunk that runs on the CPU reads the host caches.
+	if exec_err == .None && !engine.exec.trunk_enabled && model.qwen4_state_alloc_host_kv(&engine.state) != .None {
+		model.qwen4_vk_hybrid_destroy(&engine.exec)
+		exec_err = .Out_Of_Memory
+	}
 	if exec_err != .None {
 		failure = model.qwen4_vk_hybrid_error_string(exec_err)
 		if exec_err == .Unsupported_Weights {

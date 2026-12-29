@@ -160,7 +160,7 @@ command_router :: proc(options: ^Options) {
 	if err := http.server_shutdown_on_interrupt(&router.server); err != nil {
 		fail(fmt.tprintf("cannot watch for SIGINT: %v", err))
 	}
-	fmt.eprintfln("ternshift: router at http://%s:%d/v1 with %d models (at most %d loaded)", host, port, len(router.models), router.max_models)
+	log_line("router at http://%s:%d/v1 with %d models (at most %d loaded)", host, port, len(router.models), router.max_models)
 	for model in router.models {
 		if model.load_on_startup {
 			router_load_async(router, model)
@@ -174,7 +174,7 @@ command_router :: proc(options: ^Options) {
 	// finishing its shutdown, so a watcher ends them as soon as it starts.
 	watcher := thread.create_and_start_with_poly_data(router, router_watch_shutdown)
 	if err := http.serve(&router.server, handler); err != nil {
-		fmt.eprintfln("ternshift: router stopped: %v", err)
+		log_line("router stopped: %v", err)
 	}
 	router_unload_all(router)
 	thread.join(watcher)
@@ -423,8 +423,8 @@ router_walk :: proc(root, directory: string, depth: int, found: ^[dynamic]Router
 	case models == 1 && len(tables) == 1:
 		found[first].ngram = strings.clone(tables[0])
 	case models > 0 && len(tables) > 0:
-		fmt.eprintfln(
-			"ternshift: %s holds %d models and %d n-gram tables; set `ngram` for the Qwen4 model in --models-preset",
+		log_line(
+			"%s holds %d models and %d n-gram tables; set `ngram` for the Qwen4 model in --models-preset",
 			directory, models, len(tables),
 		)
 	}
@@ -721,7 +721,7 @@ router_spawn :: proc(router: ^Router, model: ^Router_Model) -> bool {
 		},
 	)
 	if err != nil {
-		fmt.eprintfln("ternshift: cannot start the instance of %s: %v", model.id, err)
+		log_line("cannot start the instance of %s: %v", model.id, err)
 		model.failed = true
 		model.exit_code = 127
 		return false
@@ -741,7 +741,7 @@ router_spawn :: proc(router: ^Router, model: ^Router_Model) -> bool {
 		thread.destroy(model.monitor)
 	}
 	model.monitor = thread.create_and_start_with_poly_data2(model, router, router_monitor)
-	fmt.eprintfln("ternshift: [%s] loading %s on port %d", model.id, model.path, port)
+	log_line("[%s] loading %s on port %d", model.id, model.path, port)
 	router_notify_locked(router, model)
 	return true
 }
@@ -769,7 +769,7 @@ router_monitor :: proc(model: ^Router_Model, router: ^Router) {
 				if model.status == .Loading {
 					model.status = .Loaded
 					model.last_used = time.tick_now()
-					fmt.eprintfln("ternshift: [%s] loaded in %.1f s", model.id, time.duration_seconds(time.tick_since(model.started)))
+					log_line("[%s] loaded in %.1f s", model.id, time.duration_seconds(time.tick_since(model.started)))
 					router_notify_locked(router, model)
 					sync.cond_broadcast(&router.changed)
 				}
@@ -790,9 +790,9 @@ router_monitor :: proc(model: ^Router_Model, router: ^Router) {
 		sync.cond_broadcast(&router.changed)
 		sync.mutex_unlock(&router.mutex)
 		if model.failed {
-			fmt.eprintfln("ternshift: [%s] instance exited with code %d", model.id, model.exit_code)
+			log_line("[%s] instance exited with code %d", model.id, model.exit_code)
 		} else {
-			fmt.eprintfln("ternshift: [%s] unloaded", model.id)
+			log_line("[%s] unloaded", model.id)
 		}
 		return
 	}
@@ -806,7 +806,7 @@ router_request_unload :: proc(model: ^Router_Model) {
 		return
 	}
 	model.unloading = true
-	fmt.eprintfln("ternshift: [%s] unloading", model.id)
+	log_line("[%s] unloading", model.id)
 	model.kill_at = time.tick_add(time.tick_now(), model.stop_timeout)
 	_ = linux.kill(linux.Pid(model.process.pid), .SIGINT)
 }

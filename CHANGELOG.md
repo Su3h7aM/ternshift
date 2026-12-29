@@ -6,6 +6,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+### Added
+
+- The `serve` and router log lines start with the local date and time. A request logs when it starts, with the number of tokens that it reuses, then its progress each 10 seconds while it reads the prompt and while it generates, with the speed now and the mean speed.
+
 ### Changed
 
 - The KV cache of Qwen4 on Vulkan grows in place, 4096 positions at a time. Before, each growth kept the old and the new cache in VRAM and moved most experts out: above 131072 tokens of context this occurred each 4096 tokens. A new conversation gives the memory of a long one back to the experts.
@@ -13,6 +17,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- With `--mtp` or `--draft`, `serve` with Qwen4 on Vulkan reuses the answer that it generated. Before, it read each answer again as part of the next prompt. When the client sends the answer back with some different tokens, `serve` continues from the last saved state before the difference.
 - Qwen4 on Vulkan sees when the kernel moved its VRAM to system memory on systems that report no eviction (`amd-evicted-vram: 0`), and makes the expert cache smaller. Before, some GiB stayed behind the PCIe bus in long sessions.
 
 ## 26.12.28
