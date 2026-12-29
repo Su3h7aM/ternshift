@@ -6,6 +6,8 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+## 26.12.29
+
 ### Added
 
 - The `serve` and router log lines start with the local date and time. A request logs when it starts, with the number of tokens that it reuses, then its progress each 10 seconds while it reads the prompt and while it generates, with the speed now and the mean speed.
