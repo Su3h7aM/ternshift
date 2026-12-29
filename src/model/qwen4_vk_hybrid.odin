@@ -240,10 +240,6 @@ QWEN4_VK_HYBRID_QSA_INDEX_F16_FLAG :: u32(1) << 29
 QWEN4_VK_HYBRID_QSA_SPLIT_SIZE :: 32
 QWEN4_VK_HYBRID_QSA_FLAGS :: QWEN4_VK_HYBRID_QSA_INTERLEAVED_FLAG |
 	(u32(0) when QWEN4_VK_F32_KV else QWEN4_VK_HYBRID_QSA_KV_F16_FLAG)
-QWEN4_VK_HYBRID_QSA_RANK_TILE :: 256
-QWEN4_VK_HYBRID_QSA_RANK_SORT :: 7
-QWEN4_VK_HYBRID_QSA_RANK_CUTOFF :: 8
-QWEN4_VK_HYBRID_QSA_RANK_EMIT :: 9
 
 // QWEN4_VK_HYBRID_GDN_DECODE_COLS_PER_WG and COL_TILES mirror the column
 // tiling of `gdn.bento` (HEAD_DIM = 128 -> 4 tiles of 32
@@ -384,7 +380,7 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	qsa_prefill:        vk.Compute_Pipeline,
 	qsa_score:          vk.Compute_Pipeline,
 	qsa_score_prefill:  vk.Compute_Pipeline,
-	qsa_select_prefill: vk.Compute_Pipeline,
+	qsa_select: vk.Compute_Pipeline,
 	ple:       vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	// hc_norm runs the per-stream RMSNorm ops of `hc` with 256 threads per
@@ -638,13 +634,11 @@ Qwen4_Vk_Hybrid_Qsa_Params :: struct #packed {
 	// IMROPE time limit (3 * sections[0]) and the section total.
 	rope_t:      u32,
 	rope_sections: u32,
-	// The scores hold rows from `score_row` on. The tiled selection sorts behind
-	// the first `score_rows` rows; zero means the whole batch.
+	// The scores hold rows from `score_row` on.
 	score_row:   u32,
-	score_rows:  u32,
 }
 
-#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 108)
+#assert(size_of(Qwen4_Vk_Hybrid_Qsa_Params) == 104)
 
 @(private)
 Qwen4_Vk_Hybrid_Ple_Params :: struct #packed {
@@ -1474,7 +1468,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_prefill)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score_prefill)
-		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_select_prefill)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_select)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_norm)
@@ -3897,10 +3891,6 @@ qwen4_vk_hybrid_state_sizes :: proc(
 	max_attention_count := min(max_seq, cpu.QWEN4_QSA_TOP_K+qwen4_state_compress_ratio(cfg)-1)
 	qsa_splits := qwen4_vk_hybrid_qsa_decode_splits(max_attention_count)
 	qsa_scratch_words := score_words
-	if max_seq > cpu.QWEN4_QSA_TOP_K {
-		rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(score_words)
-		qsa_scratch_words += rank_tiles*QWEN4_VK_HYBRID_QSA_RANK_TILE + 2
-	}
 	if qsa_splits > 1 {
 		qsa_scratch_words = max(qsa_scratch_words, qsa_splits*cfg.head_count*(cfg.key_length+2))
 	}
@@ -4823,7 +4813,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.qsa_prefill, "attn_qsa_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_score, "qsa_score.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_score_prefill, "qsa_score_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
-		{&executor.pipelines.qsa_select_prefill, "qsa_select_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.qsa_select, "qsa_select.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.ple, "ple.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
 		{&executor.pipelines.hc, "hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_norm, "hc_rows.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
@@ -4831,10 +4821,6 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.argmax, "argmax_partial.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
 	for entry in trunk_pipelines {
-		if entry.pipeline == &executor.pipelines.qsa_select_prefill && executor.ctx.caps.max_compute_shared_memory_size < QWEN4_VK_QSA_SELECT_SHARED_BYTES {
-			// attn_qsa operation 3 selects the pools instead.
-			continue
-		}
 		features: []vk.Bento_Feature
 		if (entry.pipeline == &executor.pipelines.qsa || entry.pipeline == &executor.pipelines.qsa_prefill) && (executor.cache_type_k != .F16 || executor.cache_type_v != .F16) {
 			features = {
@@ -8451,11 +8437,6 @@ qwen4_vk_qsa_dispatch_shape :: proc(cfg: ^Qwen4_Config, key_length: int, decode 
 }
 
 @(private)
-qwen4_vk_hybrid_qsa_rank_tiles :: proc(pool_count: int) -> int {
-	return (pool_count+QWEN4_VK_HYBRID_QSA_RANK_TILE-1)/QWEN4_VK_HYBRID_QSA_RANK_TILE
-}
-
-@(private)
 qwen4_vk_hybrid_qsa_index_bytes :: proc(idx_dim: int) -> u64 {
 	return size_of(u16) if idx_dim%2 == 0 else size_of(f32)
 }
@@ -8590,8 +8571,6 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		attention_count = selected_pools*kpool + (pos+1)%kpool
 	}
 	splits := 1 when QWEN4_VK_F32_KV else qwen4_vk_hybrid_qsa_decode_splits(attention_count)
-	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
-	single_rank := sparse && rank_tiles <= 4
 	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length)
 	score_pipeline, score_groups_x := &executor.pipelines.qsa, qwen4_vk_hybrid_qsa_decode_op2_groups(&executor.ctx.caps, pool_total, idx_heads, idx_dim)
 	if qwen4_vk_qsa_lane_score(idx_heads, idx_dim) {
@@ -8605,10 +8584,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		{0, u32(append_groups), 1},
 		{1, u32(idx_heads+new_pools), 1},
 		{2, sparse ? score_groups_x : 0, 1},
-		{3, single_rank ? 1 : 0, 1},
-		{QWEN4_VK_HYBRID_QSA_RANK_SORT, sparse && !single_rank ? u32(rank_tiles) : 0, 1},
-		{QWEN4_VK_HYBRID_QSA_RANK_CUTOFF, sparse && !single_rank ? 1 : 0, 1},
-		{QWEN4_VK_HYBRID_QSA_RANK_EMIT, sparse && !single_rank ? u32(rank_tiles) : 0, 1},
+		{3, sparse ? 1 : 0, 1},
 		{attn_full_op, splits <= 1 ? attn_groups_x : 0, 1},
 		{attn_split_op, splits > 1 ? attn_groups_x : 0, u32(splits)},
 		{14, splits > 1 ? u32(cfg.head_count) : 0, 4},
@@ -8618,9 +8594,6 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		"attn_qsa (index prepare)",
 		"attn_qsa (index score)",
 		"attn_qsa (rank)",
-		"attn_qsa (rank sort)",
-		"attn_qsa (rank cutoff)",
-		"attn_qsa (rank emit)",
 		"attn_qsa (attention)",
 		"attn_qsa (KV partition)",
 		"attn_qsa (merge)",
@@ -8631,7 +8604,11 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		if grid.x == 0 {
 			continue
 		}
-		pipeline = score_pipeline if grid.operation == 2 else &executor.pipelines.qsa
+		switch grid.operation {
+		case 2: pipeline = score_pipeline
+		case 3: pipeline = &executor.pipelines.qsa_select
+		case: pipeline = &executor.pipelines.qsa
+		}
 		if pipeline != bound {
 			vk.cmd_bind_pipeline(command, pipeline)
 			qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)

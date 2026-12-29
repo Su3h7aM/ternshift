@@ -36,7 +36,6 @@ Qwen4_QSA_Params :: struct #packed {
 	rope_t:     u32,
 	rope_sections: u32,
 	score_row:   u32,
-	score_rows:  u32,
 }
 
 Qwen4_GEMV_F32_Params :: struct #packed {
@@ -54,7 +53,7 @@ Qwen4_Moe_Combine_Params :: struct #packed {
 	has_cpu_partial: u32,
 }
 
-#assert(size_of(Qwen4_QSA_Params) == 108)
+#assert(size_of(Qwen4_QSA_Params) == 104)
 #assert(size_of(Qwen4_GEMV_F32_Params) == 24)
 #assert(size_of(Qwen4_Moe_Combine_Params) == 12)
 

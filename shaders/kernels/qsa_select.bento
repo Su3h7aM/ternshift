@@ -2,7 +2,7 @@ import std;
 import subgroups;
 import qsa_core;
 
-// Selection of the top pools of one prefill row, one workgroup for each row. It
+// Selection of the top pools, one workgroup for each row of prefill and decode. It
 // writes the list of attn_qsa operation 3: the pools with the highest scores in
 // rising order, ties to the lowest pool, then the tail.
 //
@@ -28,6 +28,10 @@ const ZERO_KEY: u32 = 0x80000000;
 const SPLIT: u32 = 0;
 const REFINE: u32 = 1;
 const EXACT: u32 = 2;
+const OUTSIDE: u32 = 3;
+// The first histogram has 64 bins for each power of two from 2^-16 to 2^16.
+const WINDOW_SHIFT: u32 = 17;
+const WINDOW_FIRST: u32 = 0xb7800000 >> 17;
 
 fn wg_scan_u32x2(val: u32x2, tid: u32, buf: &workgroup [array; 256]u32x2) -> u32x2 {
 	buf[tid] = val;
@@ -45,6 +49,64 @@ fn wg_scan_u32x2(val: u32x2, tid: u32, buf: &workgroup [array; 256]u32x2) -> u32
 		subgroups::wg_barrier();
 	}
 	return buf[tid];
+}
+
+// A thread loads RUNS runs of RUN consecutive pools before it uses any of them: one
+// load gives a run, and the loads wait together. The 0 to 3 pools after the last
+// whole run come one for each thread.
+const RUN: u32 = 4;
+const RUNS: u32 = 4;
+const BATCH: u32 = 16;
+
+// load_keys gives the keys of the pools `pools` of this thread in batch `batch`. A pool
+// that is 0xffffffff does not exist.
+fn load_keys(
+	scores: &storage [array; _]u32, score_base: u32, count: u32, batch: u32, tid: u32,
+	keys: &thread [array; 16]u32, pools: &thread [array; 16]u32,
+) {
+	let whole = count / RUN;
+	const for let r: u32 = 0; r < RUNS; r += 1 {
+		let run = (batch * RUNS + r) * WG_SIZE + tid;
+		let first = std::min(run, whole - 1) * RUN;
+		const for let i: u32 = 0; i < RUN; i += 1 {
+			keys[r * RUN + i] = scores[score_base + first + i];
+			pools[r * RUN + i] = run < whole ? first + i : 0xffffffff;
+		}
+	}
+	const for let i: u32 = 0; i < BATCH; i += 1 {
+		keys[i] = qsa_core::pool_score_key(keys[i]);
+	}
+}
+
+// count_key adds a key of the present bin to the next histogram. Zeros are too
+// frequent for one atomic each: the caller adds the number that it gets.
+fn count_key(hist: &workgroup [array; 2048]u32, key: u32, prefix: u32, prefix_mask: u32, shift: u32, bmask: u32, window: b32) -> u32 {
+	thread if (key & prefix_mask) == prefix && key != ZERO_KEY {
+		let bin = window ? std::clamp(key >> shift, WINDOW_FIRST, WINDOW_FIRST + HIST_BINS - 1) - WINDOW_FIRST : (key >> shift) & bmask;
+		std::atomic_add(&hist[bin], 1 as u32, .Workgroup, ATOMIC_NONE);
+	}
+	return (key == ZERO_KEY && (key & prefix_mask) == prefix) ? 1 : 0;
+}
+
+// collect_pool keeps a pool that is above the bin of the cutoff or in it.
+fn collect_pool(
+	cand_keys: &workgroup [array; 2048]u32, cand_pools: &workgroup [array; 2048]u32,
+	above_pools: &workgroup [array; 512]u32, meta: &workgroup [array; 10]u32,
+	pool: u32, key: u32, prefix: u32, prefix_mask: u32,
+) {
+	let bin = key & prefix_mask;
+	thread if bin > prefix {
+		let idx = std::atomic_add(&meta[1], 1 as u32, .Workgroup, ATOMIC_NONE);
+		thread if idx < MAX_SELECT {
+			above_pools[idx] = pool;
+		}
+	} else if bin == prefix {
+		let idx = std::atomic_add(&meta[3], 1 as u32, .Workgroup, ATOMIC_NONE);
+		thread if idx < CAND_MAX {
+			cand_keys[idx] = key;
+			cand_pools[idx] = pool;
+		}
+	}
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -84,14 +146,20 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		return;
 	}
 
+	let batches = (pool_count_t / RUN + RUNS * WG_SIZE - 1) / (RUNS * WG_SIZE);
+	let last_pool = (pool_count_t & ~(RUN - 1)) + tid;
+	let keys: [array; 16]u32;
+	let pools: [array; 16]u32;
 	let prefix: u32 = 0;
 	let prefix_mask: u32 = 0;
 	let rem = select_count;
 	let step = SPLIT;
-	workgroup for let level: u32 = 0; level < 3; level += 1 {
-		let shift: u32 = level == 0 ? 21 : (level == 1 ? 10 : 0);
-		let bmask: u32 = level == 2 ? 1023 : 2047;
-		thread if step == SPLIT {
+	workgroup for let level: u32 = 0; level < 4; level += 1 {
+		let shift: u32 = level == 0 ? WINDOW_SHIFT : (level == 1 ? 21 : (level == 2 ? 10 : 0));
+		let bmask: u32 = level == 3 ? 1023 : 2047;
+		// The window gives a finer bin than level 1.
+		let split = step == SPLIT && !(level == 1 && prefix_mask != 0);
+		thread if split {
 			for let i: u32 = tid; i < HIST_BINS; i += WG_SIZE {
 				hist[i] = 0;
 			}
@@ -100,20 +168,21 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			}
 		}
 		subgroups::wg_barrier();
-		thread if step == SPLIT {
+		thread if split {
 			let zeros: u32 = 0;
-			for let p: u32 = tid; p < pool_count_t; p += WG_SIZE {
-				let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
-				thread if (key & prefix_mask) == prefix {
-					thread if key == ZERO_KEY {
-						zeros += 1;
-					} else {
-						std::atomic_add(&hist[(key >> shift) & bmask], 1 as u32, .Workgroup, ATOMIC_NONE);
+			for let batch: u32 = 0; batch < batches; batch += 1 {
+				load_keys(&cs.scores, score_base, pool_count_t, batch, tid, &keys, &pools);
+				const for let i: u32 = 0; i < BATCH; i += 1 {
+					thread if pools[i] != 0xffffffff {
+						zeros += count_key(&hist, keys[i], prefix, prefix_mask, shift, bmask, level == 0);
 					}
 				}
 			}
+			thread if last_pool < pool_count_t {
+				zeros += count_key(&hist, qsa_core::pool_score_key(cs.scores[score_base + last_pool]), prefix, prefix_mask, shift, bmask, level == 0);
+			}
 			thread if zeros != 0 {
-				std::atomic_add(&hist[(ZERO_KEY >> shift) & bmask], zeros, .Workgroup, ATOMIC_NONE);
+				std::atomic_add(&hist[level == 0 ? 0 : (ZERO_KEY >> shift) & bmask], zeros, .Workgroup, ATOMIC_NONE);
 				std::atomic_add(&meta[9], zeros, .Workgroup, ATOMIC_NONE);
 			}
 		}
@@ -121,37 +190,42 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		// Scan the bins from the highest, 8 for each thread.
 		let group_base = (255 - tid) * 8;
 		let group_sum: u32 = 0;
-		thread if step == SPLIT {
+		thread if split {
 			const for let j: u32 = 0; j < 8; j += 1 {
 				group_sum += hist[group_base + j];
 			}
 		}
 		let incl = wg_scan_u32x2(u32x2 { group_sum, 0 }, tid, &scan).x;
 		let cum = incl - group_sum;
-		thread if step == SPLIT && cum < rem && rem <= incl {
+		thread if split && cum < rem && rem <= incl {
 			for let j: u32 = 0; j < 8; j += 1 {
 				let b = group_base + 7 - j;
 				let c = hist[b];
 				if cum + c >= rem {
-					let low_key = prefix | (b << shift);
+					// The end bins of the window hold all keys outside it: use level 1.
+					thread if level == 0 && (b == 0 || b == HIST_BINS - 1) {
+						meta[8] = OUTSIDE;
+						break;
+					}
+					let low_key = level == 0 ? (WINDOW_FIRST + b) << shift : prefix | (b << shift);
 					let left = rem - cum;
 					meta[0] = low_key;
 					meta[2] = left;
 					// Zero is the lowest key of its bin, thus it is the cutoff when
 					// the other keys of the bin are too few.
 					let zero_cut = low_key == ZERO_KEY && c - meta[9] < left;
-					meta[8] = (c <= CAND_MAX && select_count <= MAX_SELECT) ? REFINE : ((zero_cut || level == 2) ? EXACT : SPLIT);
+					meta[8] = (c <= CAND_MAX && select_count <= MAX_SELECT) ? REFINE : ((zero_cut || level == 3) ? EXACT : SPLIT);
 					break;
 				}
 				cum += c;
 			}
 		}
 		subgroups::wg_barrier();
-		thread if step == SPLIT {
+		thread if split && meta[8] != OUTSIDE {
 			prefix = meta[0];
 			rem = meta[2];
 			step = meta[8];
-			prefix_mask |= bmask << shift;
+			prefix_mask |= level == 0 ? ~((1 << shift) - 1) : bmask << shift;
 		}
 		subgroups::wg_barrier();
 	}
@@ -165,21 +239,16 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 
 	// Collect the pools above the bin and the candidates inside it.
 	thread if use_fast {
-		for let p: u32 = tid; p < pool_count_t; p += WG_SIZE {
-			let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
-			let bin = key & prefix_mask;
-			thread if bin > prefix {
-				let idx = std::atomic_add(&meta[1], 1 as u32, .Workgroup, ATOMIC_NONE);
-				thread if idx < MAX_SELECT {
-					above_pools[idx] = p;
-				}
-			} else if bin == prefix {
-				let idx = std::atomic_add(&meta[3], 1 as u32, .Workgroup, ATOMIC_NONE);
-				thread if idx < CAND_MAX {
-					hist[idx] = key;
-					cand_pools[idx] = p;
+		for let batch: u32 = 0; batch < batches; batch += 1 {
+			load_keys(&cs.scores, score_base, pool_count_t, batch, tid, &keys, &pools);
+			const for let i: u32 = 0; i < BATCH; i += 1 {
+				thread if pools[i] != 0xffffffff {
+					collect_pool(&hist, &cand_pools, &above_pools, &meta, pools[i], keys[i], prefix, prefix_mask);
 				}
 			}
+		}
+		thread if last_pool < pool_count_t {
+			collect_pool(&hist, &cand_pools, &above_pools, &meta, last_pool, qsa_core::pool_score_key(cs.scores[score_base + last_pool]), prefix, prefix_mask);
 		}
 	}
 	subgroups::wg_barrier();

@@ -1076,24 +1076,6 @@ test_qwen4_vk_hybrid_batch_qsa_op2_grid_respects_caps :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_qwen4_vk_hybrid_batch_qsa_tiled_rank_rows :: proc(t: ^testing.T) {
-	// Small pool counts keep single-workgroup op=3.
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(4, 16, 1024, 1 << 20), 0)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 0, 2048, 1 << 20), 0)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 16, 0, 1 << 20), 0)
-
-	// 8 tiles -> row_stride = 8*256 + 2 = 2050 words.
-	row_stride := u64(8*QWEN4_VK_HYBRID_QSA_RANK_TILE + 2)
-	scores := u64(64 * 2048)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores), 0)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + row_stride - 1), 0)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + row_stride), 1)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride), 10)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride, max_wg_x = 7), 0)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(8, 64, 2048, scores + 10*row_stride, max_wg_x = 8, max_wg_y = 4), 4)
-}
-
-@(test)
 test_qwen4_vk_hybrid_batch_gsq_verify_matches_decode :: proc(t: ^testing.T) {
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
 	shape.width = 2048
@@ -1561,7 +1543,7 @@ test_qwen4_vk_hybrid_batch_sparse_qsa_over_2048 :: proc(t: ^testing.T) {
 		}
 		qwen4_vk_hybrid_set_freeze_promotions(&executor, true)
 
-		// Prefill across op=3 (2049..4096) and op=7..9 (>4096 with kpool=4 -> rank_tiles > 4).
+		// Prefill with sparse selection (>2048).
 		all_stops := [?]int{3196, 4769, 5461, 6554}
 		half_stops := [?]int{4769, 6554}
 		stops := all_resident ? all_stops[:] : half_stops[:]

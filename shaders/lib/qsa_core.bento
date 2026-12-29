@@ -37,10 +37,8 @@ export struct Params {
 	// IMROPE time limit (3 * sections[0]) and the section total.
 	rope_t:        u32,
 	rope_sections: u32,
-	// The scores hold rows from `score_row` on. The tiled selection sorts behind
-	// the first `score_rows` rows; zero means the whole batch.
+	// The scores hold rows from `score_row` on.
 	score_row:     u32,
-	score_rows:    u32,
 }
 
 export const QSA_OP_MASK: u32 = 0x1fffffff;

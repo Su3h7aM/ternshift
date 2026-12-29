@@ -779,34 +779,6 @@ qwen4_vk_hybrid_qsa_op2_can_cache :: proc(caps: ^vk.Device_Caps, q_floats: int) 
 	       caps.max_compute_workgroup_invocations >= 64 && caps.max_compute_workgroup_size[0] >= 64
 }
 
-// qwen4_vk_hybrid_batch_qsa_tiled_rank_rows returns how many tokens can run
-// concurrently in the multi-workgroup tiled selector (`op=7..9`) inside the
-// free tail of `score_b`, or 0 when single-workgroup `op=3` should be used.
-@(private)
-qwen4_vk_hybrid_batch_qsa_tiled_rank_rows :: proc(
-	rank_tiles, tokens, pool_total: int,
-	score_b_words: u64,
-	max_wg_x: u32 = 0,
-	max_wg_y: u32 = 0,
-) -> int {
-	if rank_tiles <= 4 || tokens <= 0 || pool_total <= 0 {
-		return 0
-	}
-	if max_wg_x > 0 && u32(rank_tiles) > max_wg_x {
-		return 0
-	}
-	scores := u64(tokens) * u64(pool_total)
-	if score_b_words <= scores {
-		return 0
-	}
-	row_stride := u64(rank_tiles*QWEN4_VK_HYBRID_QSA_RANK_TILE + 2)
-	rows := (score_b_words - scores) / row_stride
-	if max_wg_y > 0 {
-		rows = min(rows, u64(max_wg_y))
-	}
-	return int(min(rows, u64(max(int))))
-}
-
 // qwen4_vk_hybrid_batch_qsa_op2_grid picks the `(groups_x, groups_y)` dispatch
 // for attn_qsa operation 2 from device capabilities. When shared
 // memory, workgroup limits, and `token_count >= 4` justify caching per-token
@@ -851,16 +823,6 @@ qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 	}
 	return u32(gx), u32(gy)
 }
-
-// QWEN4_VK_QSA_SINGLE_RANK_ROWS is the number of rows from which one workgroup
-// for each row selects the pools faster than the tiled sort: the rows then fill
-// the GPU. RX 580, 34560 pools, 64 rows: 1.6 ms against 3.3 ms.
-@(private)
-QWEN4_VK_QSA_SINGLE_RANK_ROWS :: 32
-
-// The shared memory of `qsa_select_prefill.bento`.
-@(private)
-QWEN4_VK_QSA_SELECT_SHARED_BYTES :: u32(21544)
 
 // qwen4_vk_qsa_lane_score reports whether `qsa_score.bento` handles the indexer.
 @(private)
@@ -1433,14 +1395,14 @@ Qwen4_Vk_Hybrid_Buffer_Spec :: struct {
 @(private)
 QWEN4_VK_QSA_SCORE_WORDS :: 12 << 20
 @(private)
-QWEN4_VK_QSA_MIN_SCORE_ROWS :: 2*QWEN4_VK_QSA_SINGLE_RANK_ROWS
+QWEN4_VK_QSA_MIN_SCORE_ROWS :: 64
 
 @(private)
 qwen4_vk_hybrid_batch_qsa_words :: proc(cfg: ^Qwen4_Config, capacity, tokens: int) -> (scores, list: int) {
 	scores, list = qwen4_vk_qsa_scratch_words(cfg, capacity, tokens)
 	// Prefill scores one slice of rows at a time and selects from it at once.
 	pools := max(qwen4_state_pool_count(cfg, capacity), 1)
-	scores = min(scores, max(QWEN4_VK_QSA_SCORE_WORDS, QWEN4_VK_QSA_MIN_SCORE_ROWS*(pools+QWEN4_VK_HYBRID_QSA_RANK_TILE+2)))
+	scores = min(scores, max(QWEN4_VK_QSA_SCORE_WORDS, QWEN4_VK_QSA_MIN_SCORE_ROWS*pools))
 	splits := qwen4_vk_hybrid_qsa_decode_splits(min(capacity, cpu.QWEN4_QSA_TOP_K + max(qwen4_state_compress_ratio(cfg), 1)))
 	scores = max(scores, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY * splits * cfg.head_count * (cfg.key_length + 2))
 	return
@@ -4009,23 +3971,14 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length, tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
 	// Selection and attention grow with position. Slice them along tokens,
 	// one submission per slice, so no submission grows with context length.
-	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
-	score_words := batch.score_b.size/size_of(u32)
-	score_rows := min(tokens, int(score_words)/max(pool_total, 1))
-	// The tiled selection only runs for short slices, and sorts behind them.
-	tiled_rows := min(score_rows, QWEN4_VK_QSA_SINGLE_RANK_ROWS)
-	max_tiled_rows := qwen4_vk_hybrid_batch_qsa_tiled_rank_rows(
-		rank_tiles, tiled_rows, pool_total, score_words,
-		executor.ctx.caps.max_compute_workgroup_count[0],
-		executor.ctx.caps.max_compute_workgroup_count[1],
-	)
+	score_rows := min(tokens, int(batch.score_b.size/size_of(u32))/max(pool_total, 1))
 	lane_score := qwen4_vk_qsa_lane_score(idx_heads, idx_dim)
 	slice_rows := tokens
 	if split_dense && !use_split_attn && batch.qsa_slice_work > 0 {
 		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_LOW : QWEN4_QSA_SLICE_WORK_HIGH
 		effective_work := qwen4_vk_hybrid_qsa_effective_slice_work(batch.qsa_slice_work, qsa_seed, pos, tokens)
 		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(effective_work, pos, tokens, kpool, lane_score)
-		if sparse_needed && !lane_score && max_tiled_rows == 0 && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
+		if sparse_needed && !lane_score && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
 			slice_rows = min(slice_rows, QWEN4_QSA_FALLBACK_RANK_MAX_ROWS)
 		}
 	}
@@ -4045,7 +3998,6 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		params.token_base = u32(base)
 		params.slice_rows = u32(rows)
 		params.score_row = u32(base)
-		params.score_rows = u32(tiled_rows)
 		if base > 0 {
 			qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 		}
@@ -4068,39 +4020,13 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		}
 		if sparse_needed {
 			vk.cmd_trace_phase(command, "qsa-select")
-			if max_tiled_rows > 0 && rows < QWEN4_VK_QSA_SINGLE_RANK_ROWS {
-				rank_params := params
-				for sub_base := 0; sub_base < rows; sub_base += max_tiled_rows {
-					if sub_base > 0 && split_qsa_stages {
-						qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
-					}
-					sub_rows := min(max_tiled_rows, rows-sub_base)
-					rank_params.token_base = u32(base + sub_base)
-					rank_params.slice_rows = u32(sub_rows)
-					for grid, index in ([3]u32{u32(rank_tiles), 1, u32(rank_tiles)}) {
-						rank_params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(7+index), idx_dim)
-						qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &rank_params, grid, u32(sub_rows))
-						if index < 2 {
-							vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
-						} else if use_split_attn || base+rows < tokens || sub_base+sub_rows < rows {
-							vk.cmd_barrier_compute_buffers(command, {&batch.score_b, &batch.list_b})
-						} else {
-							vk.cmd_barrier_compute_buffers(command, {&batch.list_b})
-						}
-					}
-				}
+			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(3, idx_dim)
+			vk.cmd_describe_dispatch(command, batch = u32(rows), ctx = u32(trace_round_ctx(pos+tokens, tokens)))
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, &executor.pipelines.qsa_select, batch.qsa_set[layer], &params, 1, u32(rows))
+			if use_split_attn || base+rows < tokens {
+				vk.cmd_barrier_compute_buffers(command, {&batch.score_b, &batch.list_b})
 			} else {
-				select_pipeline := pipeline
-				if tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && executor.pipelines.qsa_select_prefill.pipeline != 0 {
-					select_pipeline = &executor.pipelines.qsa_select_prefill
-				}
-				params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(3, idx_dim)
-				qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, select_pipeline, batch.qsa_set[layer], &params, 1, u32(rows))
-				if use_split_attn || base+rows < tokens {
-					vk.cmd_barrier_compute_buffers(command, {&batch.score_b, &batch.list_b})
-				} else {
-					vk.cmd_barrier_compute_buffers(command, {&batch.list_b})
-				}
+				vk.cmd_barrier_compute_buffers(command, {&batch.list_b})
 			}
 			if split_qsa_stages {
 				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return

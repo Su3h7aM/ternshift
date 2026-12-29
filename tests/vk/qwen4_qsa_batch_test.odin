@@ -39,10 +39,9 @@ Qwen4_QSA_Batch_Params :: struct #packed {
 	rope_t:      u32,
 	rope_sections: u32,
 	score_row:   u32,
-	score_rows:  u32,
 }
 
-#assert(size_of(Qwen4_QSA_Batch_Params) == 108)
+#assert(size_of(Qwen4_QSA_Batch_Params) == 104)
 
 qwen4_qsa_batch_params :: proc(
 	operation: u32,
@@ -552,26 +551,26 @@ qwen4_qsa_score_prefill_matches_lane_score :: proc(t: ^testing.T) {
 	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
 }
 
-// The prefill selection must write the lists of attn_qsa operation 3 for each kind
+// The selection must write the lists of attn_qsa operation 3 for each kind
 // of row: a cutoff bin that fits in shared memory and one that does not, ties across
 // the cutoff, hidden pools, NaN pools, a tail, and rows short enough to be dense.
 @(test)
-qwen4_qsa_select_prefill_matches_op3 :: proc(t: ^testing.T) {
+qwen4_qsa_select_matches_op3 :: proc(t: ^testing.T) {
 	ctx: Compute_Context
 	if err := vk_init(&ctx); err != .None {
-		fmt.printfln("skipping Qwen4 QSA select prefill test: %s", vk_error_string(err))
+		fmt.printfln("skipping Qwen4 QSA select test: %s", vk_error_string(err))
 		return
 	}
 	defer vk_destroy(&ctx)
 	SEQ :: 3000*QWEN4_QSA_KPOOL + 3
-	KINDS :: 8
+	KINDS :: 10
 	BASE :: 2
 	ROWS :: 2*KINDS
 	TOKENS :: BASE + ROWS + 1
 	LIST_STRIDE :: QWEN4_QSA_TOP_K + QWEN4_QSA_KPOOL
 	pipelines: [2]Qwen4_Test_Pipeline
 	defer for &p in pipelines { qwen4_pipeline_destroy(&ctx, &p) }
-	for shader, index in ([2]string{"attn_qsa.spv", "qsa_select_prefill.spv"}) {
+	for shader, index in ([2]string{"attn_qsa.spv", "qsa_select.spv"}) {
 		ok: bool
 		if pipelines[index], ok = qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params))); !ok {
 			return
@@ -602,6 +601,10 @@ qwen4_qsa_select_prefill_matches_op3 :: proc(t: ^testing.T) {
 				score = 1.0 + f32(mixed)*0.00005
 			case 6: // too few valid pools
 				score = f32(mixed) if mixed < 300 else math.nan_f32()
+			case 8: // above and below the window of the first histogram
+				score = 1e6 + f32(mixed)
+			case 9:
+				score = f32(mixed) * 1e-9
 			case 7: // all the ties of the cutoff are selected
 				score = 2.0 if p < QWEN4_QSA_POOL_TOP_K/2 else (1.0 if p >= pools-300 && p < pools-300+QWEN4_QSA_POOL_TOP_K/2 else 0.5)
 			}

@@ -957,11 +957,10 @@ test_qwen4_vk_hybrid_context_allocation_sizes :: proc(t: ^testing.T) {
 	weights.cfg.indexer_key_length = 127
 	for slots in ([2]int{135_168, 135_184}) {
 		pools := slots/16
-		tiles := 33 if slots == 135_168 else 34
 		sizes, _ := qwen4_vk_hybrid_state_sizes(&weights, slots, 256)
 		testing.expect_value(t, sizes[.Index_Raw].layer_bytes, u64(slots*127)*size_of(f32))
 		testing.expect_value(t, sizes[.Index_Pool].layer_bytes, u64(pools*127)*size_of(f32))
-		testing.expect_value(t, sizes[.Qsa_Scratch].layer_bytes, u64(pools+tiles*256+2)*size_of(u32))
+		testing.expect_value(t, sizes[.Qsa_Scratch].layer_bytes, u64(max(pools, qwen4_vk_hybrid_qsa_decode_splits(cpu.QWEN4_QSA_TOP_K+15)*(256+2)))*size_of(u32))
 	}
 }
 
