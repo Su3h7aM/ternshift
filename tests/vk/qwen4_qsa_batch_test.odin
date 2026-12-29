@@ -469,3 +469,184 @@ qwen4_qsa_prefill_matches_grouped_path :: proc(t: ^testing.T) {
 		testing.expectf(t, peak > 0.01 && max_err <= 1e-5*peak, "%s prefill error %f of peak %f", format.name, max_err, peak)
 	}
 }
+
+// The 16-row entry of qsa_score.bento must match the 4-row one, also for a partial
+// tile, a slice that starts after the first row, and hidden pools of future rows.
+@(test)
+qwen4_qsa_score_prefill_matches_lane_score :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA score prefill test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	POOLS :: 131
+	SEQ :: POOLS*QWEN4_QSA_KPOOL
+	TOKENS :: 23
+	BASE :: 2
+	ROWS :: 19
+	query := make([]f32, TOKENS*QWEN4_QSA_IDX_HEADS*QWEN4_QSA_IDX_DIM, context.temp_allocator)
+	values := make([]f32, POOLS*QWEN4_QSA_IDX_DIM, context.temp_allocator)
+	keys := make([]f32, len(values)/2, context.temp_allocator)
+	qwen4_fill_random(query, 0x81a1, 1)
+	qwen4_fill_random(values, 0x81a2, 1)
+	for &key, index in keys {
+		key = transmute(f32)[2]f16{f16(values[2*index]), f16(values[2*index+1])}
+	}
+	inputs: [2]Buffer
+	defer for &b in inputs { destroy_buffer(&ctx, &b) }
+	for source, index in ([2][]f32{query, keys}) {
+		ok: bool
+		if inputs[index], ok = qwen4_upload_f32(t, &ctx, source); !ok {
+			return
+		}
+	}
+	scores: [2]Buffer
+	defer for &b in scores { destroy_buffer(&ctx, &b) }
+	for shader, index in ([2]string{"qsa_score.spv", "qsa_score_prefill.spv"}) {
+		ok: bool
+		if scores[index], ok = qwen4_buffer_create(t, &ctx, u64(ROWS*POOLS*size_of(f32)), .Readback); !ok {
+			return
+		}
+		pipeline, p_ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+		if !p_ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		buffers := [16]^Buffer{
+			&inputs[0], &inputs[0], &inputs[0], &inputs[0], &inputs[0], &inputs[0], &inputs[0],
+			&inputs[0], &inputs[1], &inputs[0], &inputs[0], &inputs[1], &scores[index], &scores[index],
+			&scores[index], &inputs[0],
+		}
+		params := qwen4_qsa_batch_params(2, SEQ, SEQ-TOKENS, TOKENS)
+		params.token_base, params.slice_rows, params.score_row = BASE, ROWS, BASE
+		command, command_err := cmd_begin(&ctx)
+		if !testing.expect_value(t, command_err, Vk_Error.None) {
+			return
+		}
+		defer cmd_cancel(&command)
+		cmd_bind_pipeline(&command, &pipeline.pipeline)
+		if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+			return
+		}
+		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+		gy := u32((ROWS + 3) / 4) if index == 0 else u32((ROWS + 15) / 16)
+		cmd_dispatch(&command, (POOLS+63)/64, gy)
+		cmd_barrier_host_read(&command)
+		if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+			return
+		}
+	}
+	want := ([^]f32)(scores[0].mapped)[:ROWS*POOLS]
+	got := ([^]f32)(scores[1].mapped)[:ROWS*POOLS]
+	hidden, positive := 0, 0
+	for value, index in want {
+		if math.is_inf(value) {
+			hidden += 1
+			testing.expect_value(t, got[index], value)
+			continue
+		}
+		positive += int(value > 0)
+		testing.expectf(t, got[index] == value, "row %d pool %d: %v, want %v", index/POOLS, index%POOLS, got[index], value)
+	}
+	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
+}
+
+// The prefill selection must write the lists of attn_qsa operation 3 for each kind
+// of row: a cutoff bin that fits in shared memory and one that does not, ties across
+// the cutoff, hidden pools, NaN pools, a tail, and rows short enough to be dense.
+@(test)
+qwen4_qsa_select_prefill_matches_op3 :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA select prefill test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	SEQ :: 3000*QWEN4_QSA_KPOOL + 3
+	KINDS :: 8
+	BASE :: 2
+	ROWS :: 2*KINDS
+	TOKENS :: BASE + ROWS + 1
+	LIST_STRIDE :: QWEN4_QSA_TOP_K + QWEN4_QSA_KPOOL
+	pipelines: [2]Qwen4_Test_Pipeline
+	defer for &p in pipelines { qwen4_pipeline_destroy(&ctx, &p) }
+	for shader, index in ([2]string{"attn_qsa.spv", "qsa_select_prefill.spv"}) {
+		ok: bool
+		if pipelines[index], ok = qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params))); !ok {
+			return
+		}
+	}
+	for seq in ([2]int{SEQ, QWEN4_QSA_TOP_K + 11}) {
+		pools := seq / QWEN4_QSA_KPOOL
+		scores := make([]f32, ROWS*pools, context.temp_allocator)
+		for &score, index in scores {
+			row, p := index/pools, index%pools
+			if p >= (seq-TOKENS+BASE+row+1)/QWEN4_QSA_KPOOL {
+				score = math.NEG_INF_F32
+				continue
+			}
+			mixed := (p*7919) % 3001
+			switch row % KINDS {
+			case 0: // different scores
+				score = f32(mixed+1) * 0.01
+			case 1: // ties at the cutoff, small bins
+				score = f32(mixed%100) * 0.1
+			case 2: // fewer positive pools than the list holds
+				score = f32(mixed) if mixed < 200 else 0
+			case 3:
+				score = 0
+			case 4: // more pools above the cutoff bin than below it
+				score = 1.0 if p%6 == 0 else f32(p%7) * 0.05
+			case 5: // different scores, all in one bin
+				score = 1.0 + f32(mixed)*0.00005
+			case 6: // too few valid pools
+				score = f32(mixed) if mixed < 300 else math.nan_f32()
+			case 7: // all the ties of the cutoff are selected
+				score = 2.0 if p < QWEN4_QSA_POOL_TOP_K/2 else (1.0 if p >= pools-300 && p < pools-300+QWEN4_QSA_POOL_TOP_K/2 else 0.5)
+			}
+		}
+		score_buf, s_ok := qwen4_upload_f32(t, &ctx, scores)
+		if !s_ok {
+			return
+		}
+		defer destroy_buffer(&ctx, &score_buf)
+		lists: [2]Buffer
+		defer for &b in lists { destroy_buffer(&ctx, &b) }
+		words: [2][]u32
+		for &pipeline, index in pipelines {
+			ok: bool
+			if lists[index], ok = qwen4_buffer_create(t, &ctx, u64(TOKENS*LIST_STRIDE*size_of(u32)), .Readback); !ok {
+				return
+			}
+			words[index] = ([^]u32)(lists[index].mapped)[:TOKENS*LIST_STRIDE]
+			slice.fill(words[index], 0xabababab)
+			buffers: [16]^Buffer
+			for &buffer in buffers { buffer = &score_buf }
+			buffers[13] = &lists[index]
+			params := qwen4_qsa_batch_params(3, seq, seq-TOKENS, TOKENS)
+			params.token_base, params.slice_rows, params.score_row = BASE, ROWS, BASE
+			command, command_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			cmd_dispatch(&command, 1, ROWS)
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
+		}
+		for want, index in words[0] {
+			if !testing.expectf(t, words[1][index] == want, "seq %d row %d word %d: %d, want %d", seq, index/LIST_STRIDE-BASE, index%LIST_STRIDE, words[1][index], want) {
+				break
+			}
+		}
+		testing.expect(t, words[0][BASE*LIST_STRIDE] == (0xabababab if seq < SEQ else QWEN4_QSA_TOP_K+u32((seq-TOKENS+BASE+1)%QWEN4_QSA_KPOOL)))
+	}
+}

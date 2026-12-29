@@ -5,6 +5,7 @@ compile_kernel attn_gqa
 compile_kernel attn_qsa
 compile_kernel attn_qsa_prefill
 compile_kernel qsa_score
+compile_kernel qsa_select_prefill
 compile_kernel qk_norm_rope
 compile_kernel attn_rel
 
@@ -87,4 +88,6 @@ link_attn_variants qk_norm_rope_tree_typed tree "$SBC_DIR/qk_norm_rope.sbc" "${k
 # and stores K/V for the attn_gqa *_rel variants.
 link_attn_variants attn_rel_prep prep "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
 link_attn_variants attn_rel_prep_typed prep "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"
-link_spv qsa_score.spv --entry=main "$SBC_DIR/qsa_score.sbc"
+link_spv qsa_score.spv --entry=main "$SBC_DIR/qsa_score.sbc" "$SBC_DIR/qsa_core.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv qsa_score_prefill.spv --entry=prefill "$SBC_DIR/qsa_score.sbc" "$SBC_DIR/qsa_core.sbc" "$SBC_DIR/subgroups.sbc"
+link_spv qsa_select_prefill.spv --entry=main "$SBC_DIR/qsa_select_prefill.sbc" --feature=subgroups::SubgroupSpec.Mode=Portable "$SBC_DIR/qsa_core.sbc" "$SBC_DIR/subgroups.sbc"

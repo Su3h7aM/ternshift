@@ -844,16 +844,20 @@ qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 @(private)
 QWEN4_VK_QSA_SINGLE_RANK_ROWS :: 32
 
+// The shared memory of `qsa_select_prefill.bento`.
+@(private)
+QWEN4_VK_QSA_SELECT_SHARED_BYTES :: u32(21544)
+
 // qwen4_vk_qsa_lane_score reports whether `qsa_score.bento` handles the indexer.
 @(private)
 qwen4_vk_qsa_lane_score :: proc(idx_heads, idx_dim: int) -> bool {
 	return idx_heads == 4 && idx_dim == 128
 }
 
-// qwen4_vk_qsa_lane_score_grid is its dispatch: 64 pools and 4 rows in a workgroup.
+// qwen4_vk_qsa_lane_score_grid is its dispatch: 64 pools and `row_tile` rows in a workgroup.
 @(private)
-qwen4_vk_qsa_lane_score_grid :: proc(pool_total, rows: int) -> (groups_x, groups_y: u32) {
-	return u32((pool_total+63)/64), u32((rows+3)/4)
+qwen4_vk_qsa_lane_score_grid :: proc(pool_total, rows: int, row_tile := 4) -> (groups_x, groups_y: u32) {
+	return u32((pool_total+63)/64), u32((rows+row_tile-1)/row_tile)
 }
 
 @(private)
@@ -3822,8 +3826,9 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			score_pipeline := pipeline
 			groups_x, groups_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, rows, idx_heads, idx_dim)
 			if lane_score {
-				score_pipeline = &executor.pipelines.qsa_score
-				groups_x, groups_y = qwen4_vk_qsa_lane_score_grid(pool_total, rows)
+				row_tile := 16 if rows >= 16 else 4
+				score_pipeline = &executor.pipelines.qsa_score_prefill if row_tile == 16 else &executor.pipelines.qsa_score
+				groups_x, groups_y = qwen4_vk_qsa_lane_score_grid(pool_total, rows, row_tile)
 			}
 			vk.cmd_describe_dispatch(command, batch = u32(rows), ctx = u32(trace_round_ctx(pos+tokens, tokens)))
 			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, score_pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
@@ -3855,8 +3860,12 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 					}
 				}
 			} else {
+				select_pipeline := pipeline
+				if tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && executor.pipelines.qsa_select_prefill.pipeline != 0 {
+					select_pipeline = &executor.pipelines.qsa_select_prefill
+				}
 				params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(3, idx_dim)
-				qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, 1, u32(rows))
+				qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, select_pipeline, batch.qsa_set[layer], &params, 1, u32(rows))
 				if use_split_attn || base+rows < tokens {
 					vk.cmd_barrier_compute_buffers(command, {&batch.score_b, &batch.list_b})
 				} else {

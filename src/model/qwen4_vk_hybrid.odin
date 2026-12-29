@@ -380,9 +380,11 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	moe_iq_down:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gdn:         vk.Compute_Pipeline,
 	gdn_decode:  vk.Compute_Pipeline,
-	qsa:         vk.Compute_Pipeline,
-	qsa_prefill: vk.Compute_Pipeline,
-	qsa_score:   vk.Compute_Pipeline,
+	qsa:                vk.Compute_Pipeline,
+	qsa_prefill:        vk.Compute_Pipeline,
+	qsa_score:          vk.Compute_Pipeline,
+	qsa_score_prefill:  vk.Compute_Pipeline,
+	qsa_select_prefill: vk.Compute_Pipeline,
 	ple:       vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	// hc_norm runs the per-stream RMSNorm ops of `hc` with 256 threads per
@@ -1469,6 +1471,8 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_prefill)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score_prefill)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_select_prefill)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_norm)
@@ -4806,6 +4810,8 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.qsa, "attn_qsa.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_prefill, "attn_qsa_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.qsa_score, "qsa_score.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.qsa_score_prefill, "qsa_score_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.qsa_select_prefill, "qsa_select_prefill.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.ple, "ple.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
 		{&executor.pipelines.hc, "hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_norm, "hc_rows.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
@@ -4813,6 +4819,10 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.argmax, "argmax_partial.spv", 2, u32(size_of(Qwen4_Vk_Hybrid_Batch_Argmax_Params))},
 	}
 	for entry in trunk_pipelines {
+		if entry.pipeline == &executor.pipelines.qsa_select_prefill && executor.ctx.caps.max_compute_shared_memory_size < QWEN4_VK_QSA_SELECT_SHARED_BYTES {
+			// attn_qsa operation 3 selects the pools instead.
+			continue
+		}
 		features: []vk.Bento_Feature
 		if (entry.pipeline == &executor.pipelines.qsa || entry.pipeline == &executor.pipelines.qsa_prefill) && (executor.cache_type_k != .F16 || executor.cache_type_v != .F16) {
 			features = {

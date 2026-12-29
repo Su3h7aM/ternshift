@@ -1,0 +1,342 @@
+import std;
+import subgroups;
+import qsa_core;
+
+// Selection of the top pools of one prefill row, one workgroup for each row. It
+// writes the list of attn_qsa operation 3: the pools with the highest scores in
+// rising order, ties to the lowest pool, then the tail.
+//
+// Histograms of the score keys, 11 bits at a time, find the bin of the cutoff.
+// When the bin holds at most CAND_MAX pools, they go to shared memory and all other
+// steps run there. If not, the next histogram splits that bin. More than CAND_MAX
+// equal scores (zeros are frequent after the ReLU) give the cutoff itself, and the
+// emit pass reads the scores again. All ways give the same list.
+
+struct Bindings {
+	[[immediate(0)]] pc:         qsa_core::Params,
+	[[storage(12)]]  scores:     [array; _]u32,
+	[[storage(13)]]  token_list: [array; _]u32,
+}
+
+const WG_SIZE: u32 = 256;
+const HIST_BINS: u32 = 2048;
+const CAND_MAX: u32 = 2048;
+const MAX_SELECT: u32 = 512;
+const ATOMIC_NONE: u32 = 0;
+const ZERO_KEY: u32 = 0x80000000;
+// Steps of the search: split the bin again, refine it in shared memory, cutoff known.
+const SPLIT: u32 = 0;
+const REFINE: u32 = 1;
+const EXACT: u32 = 2;
+
+fn wg_scan_u32x2(val: u32x2, tid: u32, buf: &workgroup [array; 256]u32x2) -> u32x2 {
+	buf[tid] = val;
+	subgroups::wg_barrier();
+	const for let sh: u32 = 0; sh < 8; sh += 1 {
+		let step: u32 = 1 << sh;
+		let add = u32x2 { 0, 0 };
+		thread if tid >= step {
+			add = buf[tid - step];
+		}
+		subgroups::wg_barrier();
+		thread if tid >= step {
+			buf[tid] = buf[tid] + add;
+		}
+		subgroups::wg_barrier();
+	}
+	return buf[tid];
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let hist: workgroup [array; 2048]u32;
+	let cand_pools: workgroup [array; 2048]u32;
+	let above_pools: workgroup [array; 512]u32;
+	let radix: workgroup [array; 256]u32;
+	let scan: workgroup [array; 256]u32x2;
+	let meta: workgroup [array; 10]u32;
+
+	let tid = wg.thread.id.x;
+	let token = cs.pc.token_base + wg.id.y;
+	workgroup if wg.id.x != 0 || token >= cs.pc.token_count || cs.pc.kpool == 0 {
+		return;
+	}
+	let visible = cs.pc.pos_offset + token + 1;
+	workgroup if visible <= cs.pc.top_k {
+		return;
+	}
+	let kpool = cs.pc.kpool;
+	let pool_count_total = cs.pc.seq_len / kpool;
+	let pool_count_t = visible / kpool;
+	let pool_cap = cs.pc.top_k / kpool;
+	let select_count = std::min(std::min(pool_count_t, cs.pc.pool_top_k), pool_cap);
+	let score_base = (token - cs.pc.score_row) * pool_count_total;
+	let list_base = token * (cs.pc.top_k + kpool);
+
+	workgroup if select_count == 0 {
+		let tail = pool_count_t * kpool;
+		for let m: u32 = tid; m < visible - tail; m += WG_SIZE {
+			cs.token_list[list_base + 1 + m] = tail + m;
+		}
+		thread if tid == 0 {
+			cs.token_list[list_base] = visible - tail;
+		}
+		return;
+	}
+
+	let prefix: u32 = 0;
+	let prefix_mask: u32 = 0;
+	let rem = select_count;
+	let step = SPLIT;
+	workgroup for let level: u32 = 0; level < 3; level += 1 {
+		let shift: u32 = level == 0 ? 21 : (level == 1 ? 10 : 0);
+		let bmask: u32 = level == 2 ? 1023 : 2047;
+		thread if step == SPLIT {
+			for let i: u32 = tid; i < HIST_BINS; i += WG_SIZE {
+				hist[i] = 0;
+			}
+			thread if tid == 0 {
+				meta[9] = 0;
+			}
+		}
+		subgroups::wg_barrier();
+		thread if step == SPLIT {
+			let zeros: u32 = 0;
+			for let p: u32 = tid; p < pool_count_t; p += WG_SIZE {
+				let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
+				thread if (key & prefix_mask) == prefix {
+					thread if key == ZERO_KEY {
+						zeros += 1;
+					} else {
+						std::atomic_add(&hist[(key >> shift) & bmask], 1 as u32, .Workgroup, ATOMIC_NONE);
+					}
+				}
+			}
+			thread if zeros != 0 {
+				std::atomic_add(&hist[(ZERO_KEY >> shift) & bmask], zeros, .Workgroup, ATOMIC_NONE);
+				std::atomic_add(&meta[9], zeros, .Workgroup, ATOMIC_NONE);
+			}
+		}
+		subgroups::wg_barrier();
+		// Scan the bins from the highest, 8 for each thread.
+		let group_base = (255 - tid) * 8;
+		let group_sum: u32 = 0;
+		thread if step == SPLIT {
+			const for let j: u32 = 0; j < 8; j += 1 {
+				group_sum += hist[group_base + j];
+			}
+		}
+		let incl = wg_scan_u32x2(u32x2 { group_sum, 0 }, tid, &scan).x;
+		let cum = incl - group_sum;
+		thread if step == SPLIT && cum < rem && rem <= incl {
+			for let j: u32 = 0; j < 8; j += 1 {
+				let b = group_base + 7 - j;
+				let c = hist[b];
+				if cum + c >= rem {
+					let low_key = prefix | (b << shift);
+					let left = rem - cum;
+					meta[0] = low_key;
+					meta[2] = left;
+					// Zero is the lowest key of its bin, thus it is the cutoff when
+					// the other keys of the bin are too few.
+					let zero_cut = low_key == ZERO_KEY && c - meta[9] < left;
+					meta[8] = (c <= CAND_MAX && select_count <= MAX_SELECT) ? REFINE : ((zero_cut || level == 2) ? EXACT : SPLIT);
+					break;
+				}
+				cum += c;
+			}
+		}
+		subgroups::wg_barrier();
+		thread if step == SPLIT {
+			prefix = meta[0];
+			rem = meta[2];
+			step = meta[8];
+			prefix_mask |= bmask << shift;
+		}
+		subgroups::wg_barrier();
+	}
+	let remaining = rem;
+	let use_fast = step == REFINE;
+	thread if tid == 0 {
+		meta[1] = 0;
+		meta[3] = 0;
+	}
+	subgroups::wg_barrier();
+
+	// Collect the pools above the bin and the candidates inside it.
+	thread if use_fast {
+		for let p: u32 = tid; p < pool_count_t; p += WG_SIZE {
+			let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
+			let bin = key & prefix_mask;
+			thread if bin > prefix {
+				let idx = std::atomic_add(&meta[1], 1 as u32, .Workgroup, ATOMIC_NONE);
+				thread if idx < MAX_SELECT {
+					above_pools[idx] = p;
+				}
+			} else if bin == prefix {
+				let idx = std::atomic_add(&meta[3], 1 as u32, .Workgroup, ATOMIC_NONE);
+				thread if idx < CAND_MAX {
+					hist[idx] = key;
+					cand_pools[idx] = p;
+				}
+			}
+		}
+	}
+	subgroups::wg_barrier();
+
+	let cand_cnt = meta[3];
+	let cutoff = prefix;
+	thread if use_fast {
+		cutoff = prefix & 0xffe00000;
+		prefix_mask = 0xffe00000;
+	}
+
+	// Refine the cutoff over the 21 low bits of the candidates (8, 8, 5).
+	workgroup for let pass: u32 = 0; pass < 3; pass += 1 {
+		let shift: u32 = pass == 0 ? 13 : (pass == 1 ? 5 : 0);
+		let bins: u32 = pass == 2 ? 32 : 256;
+		let bmask: u32 = bins - 1;
+		radix[tid] = 0;
+		subgroups::wg_barrier();
+		thread if use_fast {
+			for let i: u32 = tid; i < cand_cnt; i += WG_SIZE {
+				let key = hist[i];
+				thread if (key & prefix_mask) == cutoff {
+					std::atomic_add(&radix[(key >> shift) & bmask], 1 as u32, .Workgroup, ATOMIC_NONE);
+				}
+			}
+		}
+		subgroups::wg_barrier();
+		let c: u32 = tid < bins ? radix[bins - 1 - tid] : 0;
+		let ri = wg_scan_u32x2(u32x2 { c, 0 }, tid, &scan).x;
+		let rp = ri - c;
+		thread if use_fast && tid < bins && rp < rem && rem <= ri {
+			meta[4] = bins - 1 - tid;
+			meta[5] = rem - rp;
+		}
+		subgroups::wg_barrier();
+		thread if use_fast {
+			cutoff |= meta[4] << shift;
+			rem = meta[5];
+			prefix_mask |= bmask << shift;
+		}
+	}
+
+	// Count the candidates above the cutoff and equal to it.
+	let a_local: u32 = 0;
+	let t_local: u32 = 0;
+	thread if use_fast {
+		for let i: u32 = tid; i < cand_cnt; i += WG_SIZE {
+			let key = hist[i];
+			a_local += key > cutoff ? 1 : 0;
+			t_local += (key != 0 && key == cutoff) ? 1 : 0;
+		}
+	}
+	let totals = wg_scan_u32x2(u32x2 { a_local, t_local }, tid, &scan);
+	thread if tid == WG_SIZE - 1 {
+		meta[6] = totals.x;
+		meta[7] = totals.y;
+	}
+	subgroups::wg_barrier();
+	let count_above = meta[6];
+	let bin_tied = meta[7];
+	let ties: u32 = remaining > count_above ? remaining - count_above : 0;
+
+	// Fast emit path: if all tied pools in target_bin are taken, sort in LDS
+	// and write token_list without reading global scores again.
+	let fast_emit_ok = use_fast && bin_tied == ties;
+	thread if fast_emit_ok {
+		for let i: u32 = tid; i < cand_cnt; i += WG_SIZE {
+			let key = hist[i];
+			thread if key > cutoff || (key != 0 && key == cutoff && ties > 0) {
+				let idx = std::atomic_add(&meta[1], 1 as u32, .Workgroup, ATOMIC_NONE);
+				thread if idx < MAX_SELECT {
+					above_pools[idx] = cand_pools[i];
+				}
+			}
+		}
+		for let i: u32 = tid; i < MAX_SELECT; i += WG_SIZE {
+			if i >= select_count {
+				above_pools[i] = 0xffffffff;
+			}
+		}
+	}
+	subgroups::wg_barrier();
+	workgroup for let width: u32 = 2; width <= MAX_SELECT; width = width << 1 {
+		workgroup for let stride: u32 = width >> 1; stride > 0; stride = stride >> 1 {
+			thread if fast_emit_ok {
+				let low = (tid / stride) * 2 * stride + (tid % stride);
+				let high = low + stride;
+				let left = above_pools[low];
+				let right = above_pools[high];
+				let asc = (low & width) == 0;
+				above_pools[low] = asc ? std::min(left, right) : std::max(left, right);
+				above_pools[high] = asc ? std::max(left, right) : std::min(left, right);
+			}
+			subgroups::wg_barrier();
+		}
+	}
+	thread if fast_emit_ok {
+		for let i: u32 = tid; i < select_count; i += WG_SIZE {
+			let first = above_pools[i] * kpool;
+			let out_base = list_base + 1 + i * kpool;
+			for let m: u32 = 0; m < kpool; m += 1 {
+				cs.token_list[out_base + m] = first + m;
+			}
+		}
+		let selected_tokens = select_count * kpool;
+		let tail = pool_count_t * kpool;
+		for let m: u32 = tid; m < visible - tail; m += WG_SIZE {
+			cs.token_list[list_base + 1 + selected_tokens + m] = tail + m;
+		}
+		thread if tid == 0 {
+			cs.token_list[list_base] = selected_tokens + visible - tail;
+		}
+	}
+
+	// Slow path. Each thread owns a range of consecutive pools, so one scan of the
+	// counts of the ranges gives each pool its place in the list.
+	let span = (pool_count_t + WG_SIZE - 1) / WG_SIZE;
+	let first_pool = std::min(tid * span, pool_count_t);
+	let end_pool = std::min(first_pool + span, pool_count_t);
+	let count = u32x2 { 0, 0 };
+	thread if !fast_emit_ok {
+		for let p: u32 = first_pool; p < end_pool; p += 1 {
+			let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
+			count.x += key > cutoff ? 1 : 0;
+			count.y += (key != 0 && key == cutoff) ? 1 : 0;
+		}
+	}
+	let place = wg_scan_u32x2(count, tid, &scan);
+	thread if tid == WG_SIZE - 1 {
+		meta[6] = place.x;
+		meta[7] = place.y;
+	}
+	subgroups::wg_barrier();
+	thread if !fast_emit_ok {
+		let quota: u32 = select_count > meta[6] ? select_count - meta[6] : 0;
+		let above = place.x - count.x;
+		let tied = place.y - count.y;
+		for let p: u32 = first_pool; p < end_pool; p += 1 {
+			let key = qsa_core::pool_score_key(cs.scores[score_base + p]);
+			let is_above = key > cutoff;
+			let is_tied = key != 0 && key == cutoff;
+			thread if is_above || (is_tied && tied < quota) {
+				let out_base = list_base + 1 + (above + std::min(tied, quota)) * kpool;
+				for let m: u32 = 0; m < kpool; m += 1 {
+					cs.token_list[out_base + m] = p * kpool + m;
+				}
+			}
+			above += is_above ? 1 : 0;
+			tied += is_tied ? 1 : 0;
+		}
+		let selected_tokens = (meta[6] + std::min(meta[7], quota)) * kpool;
+		let tail = pool_count_t * kpool;
+		for let m: u32 = tid; m < visible - tail; m += WG_SIZE {
+			cs.token_list[list_base + 1 + selected_tokens + m] = tail + m;
+		}
+		thread if tid == 0 {
+			cs.token_list[list_base] = selected_tokens + visible - tail;
+		}
+	}
+}

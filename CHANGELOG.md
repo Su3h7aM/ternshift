@@ -21,6 +21,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - Qwen4 on Vulkan keeps the raw index keys of its sparse attention in system memory and gives their VRAM to the experts: 2.5 KiB for each token of context, and 0.5 KiB more with `--mtp`. At 155000 tokens this is about 380 MiB, or 450 MiB with `--mtp`. A GPU that shares its memory with the CPU can keep them where they were.
 - Qwen4 on Vulkan runs prefill sparse attention with a new kernel that loads 4 consecutive values per lane and updates the softmax once per 4-key block. On an RX 580 with 155000 positions, the attention phase of a 512-row slice drops from 30 ms to 14 ms in F16 and from 37 ms to 15 ms in q8_0.
+- Qwen4 on Vulkan scores the index pools for 16 tokens at a time in prefill and selects the top pools with a new kernel. On an RX 580 with 155000 positions and 512 rows, scoring drops from 13.7 ms to 6.5 ms and selection from 5.7 ms to between 1.7 ms and 3.8 ms, by the distribution of the scores.
 
 ### Fixed
 
