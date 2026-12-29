@@ -110,3 +110,7 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 ### Token tile of 32 or 16 for dispatches with fewer workgroups than compute units
 - 2026-12, 3 runs: tile 32 gave Qwen4 pp512 equal, pp2048 400 to 398 tok/s, LFM3 no clear change. Tile 16 was slower in a first test.
 - Why: the weights are decoded again for each token tile. Retry if: the decode can be shared between tiles.
+
+### Dynamic `gemv_m_q8_0` for batch 8 in DSpark draft (`dflash_vk.odin`)
+- 2026-12, Tracy trace, RX 580: `gemm_q8_0` 363.9 ms (0.44 ms/call, 825 calls) vs `gemv_m_q8_0` 988.5 ms (1.20 ms/call, 2.7x slower); `dflash.draft` rose 17.63 to 29.20 ms/round.
+- Why: `gemv_m_q8_0` is un-staged (no LDS activation caching) and loops `token += 5` across 8 columns. Retry if: `gemv_q8_0_lds` is extended to dynamic width or 8 columns.

@@ -49,6 +49,7 @@ DFlash_Vk_Engine :: struct {
 	pipes: map[string]vk.Compute_Pipeline,
 	gemv, gemm: [tensor.DType]string,
 	gemv_m: [tensor.DType][DFLASH_VK_GEMV_M_MAX+1]string,
+	gemv_m_var: [tensor.DType]string,
 	gather: string,
 	caches: []DFlash_Vk_Cache,
 	output, zero, stage, masks, mixes, mix_norms, contexts, mixed: ^vk.Buffer,
@@ -98,6 +99,14 @@ dfv_kernels :: proc(engine: ^DFlash_Vk_Engine, dtype: tensor.DType) -> vk.Vk_Err
 	engine.gemm[dtype] = dfv_pipeline(engine, lfm3_vk_shader_name(name[:], "gemm", dtype), 3, 5) or_return
 	if dtype == .F32 {
 		return .None
+	}
+	if shader := VK_GEMV_M_SHADERS[dtype].variable; shader != "" {
+		key, err := dfv_pipeline(engine, shader, 3, 6)
+		if err == .None {
+			engine.gemv_m_var[dtype] = key
+		} else if err != .Shader_Not_Found {
+			return err
+		}
 	}
 	for shader, index in VK_GEMV_M_SHADERS[dtype].fixed {
 		if shader != "" {
@@ -318,7 +327,19 @@ dfv_project :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, dst: ^vk.Bu
 	tokens: int, rows := 0, weight: ^vk.Buffer = nil, barrier := true) -> vk.Vk_Error {
 	rows := rows > 0 ? rows : view.rows
 	buffers := []^vk.Buffer{weight != nil ? weight : dfv_weight(engine, view), src, dst}
-	if tokens > DFLASH_VK_GEMV_M_MAX || (tokens > 1 && engine.gemv_m[view.dtype][tokens] == "") {
+	if tokens > 1 && tokens <= 9 && view.dtype != .F32 {
+		shader := tokens <= DFLASH_VK_GEMV_M_MAX ? engine.gemv_m[view.dtype][tokens] : ""
+		if shader == "" && view.dtype != .Q8_0 {
+			shader = engine.gemv_m_var[view.dtype]
+		}
+		if shader != "" {
+			params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = view.cols})
+			ink_vk_describe(command, view, rows, tokens)
+			return dfv_dispatch(engine, command, shader, buffers,
+				{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, u32(tokens), 0}, int(groups), barrier = barrier)
+		}
+	}
+	if tokens > 1 {
 		groups, tiles := lfm3_vk_gemm_groups(rows, tokens)
 		ink_vk_describe(command, view, rows, tokens)
 		return dfv_dispatch(engine, command, engine.gemm[view.dtype], buffers,
@@ -326,10 +347,6 @@ dfv_project :: proc(engine: ^DFlash_Vk_Engine, command: ^vk.Command, dst: ^vk.Bu
 	}
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = view.cols})
 	ink_vk_describe(command, view, rows, tokens)
-	if tokens > 1 {
-		return dfv_dispatch(engine, command, engine.gemv_m[view.dtype][tokens], buffers,
-			{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, u32(tokens), 0}, int(groups), barrier = barrier)
-	}
 	return dfv_dispatch(engine, command, engine.gemv[view.dtype], buffers,
 		{u32(rows), u32(view.cols), 0, params.lanes_per_row_log2, params.reserved[0], 0}, int(groups), barrier = barrier)
 }
