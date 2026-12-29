@@ -325,12 +325,12 @@ fn run_multi_q8_0(
 			store_dense_cols(output_data, &scratch, sums, n, pc.arg2 + token * n, row_base, rows_per_lane, lane, lane_unit, lanes, live, 0);
 		}
 	} else const if COLS == 2 {
-		let sums = matvec_core::strip_fixed_q8_0(weights, input_data, rows, pc.arg5, x_stride, lane_unit, limit, lanes, COLS, 4);
+		let sums = matvec_core::strip_fixed_q8_0(weights, input_data, rows, pc.arg5, x_stride, lane_unit, limit, lanes, COLS, 8);
 		const for let column: u32 = 0; column < COLS; column += 1 {
 			store_dense_col(output_data, &scratch, sums[column], n, pc.arg2, row_base, 4, lane, lane_unit, lanes, column);
 		}
 	} else {
-		let sums = matvec_core::strip_fixed_q8_0(weights, input_data, rows, pc.arg5, x_stride, lane_unit, limit, lanes, COLS, 2);
+		let sums = matvec_core::strip_fixed_q8_0(weights, input_data, rows, pc.arg5, x_stride, lane_unit, limit, lanes, COLS, 8);
 		const for let column: u32 = 0; column < COLS; column += 1 {
 			store_dense_col(output_data, &scratch, sums[column], n, pc.arg2, row_base, 4, lane, lane_unit, lanes, column);
 		}

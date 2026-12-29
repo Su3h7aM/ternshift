@@ -22,7 +22,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - Qwen4 on Vulkan walks the state of its recurrent layers in prefill with a kernel that needs no barrier for each token. On an RX 580 the walk of one layer drops from 4.4 to 2.6 ms for 2048 tokens and from 0.89 to 0.51 ms for 400. Devices without subgroups of 64 keep the present kernel.
 - Qwen4 on Vulkan keeps a small workspace during decode and gives the memory of the prefill workspace to the experts, about 700 MiB at 160000 tokens of context. A prompt part of more than 512 tokens takes it back.
 - With `--mtp` or n-gram drafts, Qwen4 on Vulkan no longer stops using a draft length for the rest of the answer after one slow round. It takes three samples before it trusts the cost of a length, and tries a rejected length again after 64 rounds when enough drafts are accepted. `mise run trace --report FILE spec` shows what the depth gate expected and chose.
-- Speculative decoding on Vulkan verifies 2 or more drafts much faster with matrices in Q8_0, IQ4_XS, F16, Q2_0, Q2_K, Q3_K, Q4_0 to Q5_1 and the other IQ formats. On an RX 580, a matrix of 12288x2048 with 3 tokens drops from 553 to 139 us in Q8_0 and from 444 to 172 us in IQ4_XS.
+- Speculative decoding on Vulkan verifies 2 or more drafts much faster with matrices in Q8_0, IQ4_XS, F16, Q2_0, Q2_K, Q3_K, Q4_0 to Q5_1 and the other IQ formats. On an RX 580, a matrix of 12288x2048 with 3 tokens drops from 553 to 139 us in Q8_0 (before Q8_0 moved back to full 8-word blocks; not measured again) and from 444 to 172 us in IQ4_XS.
 - Qwen4 on Vulkan no longer keeps a copy of the KV cache in RAM. With `--ctx 256000` this copy used about 6 GB of RAM or swap.
 
 - Qwen4 on Vulkan keeps the raw index keys of its sparse attention in system memory and gives their VRAM to the experts: 2.5 KiB for each token of context, and 0.5 KiB more with `--mtp`. At 155000 tokens this is about 380 MiB, or 450 MiB with `--mtp`. A GPU that shares its memory with the CPU can keep them where they were.
@@ -36,8 +36,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- Avoids an intermittent NaN during Qwen4 speculative verify on Vulkan (RX 580) in the multi-column Q8_0 GEMV by processing full 8-word Q8_0 blocks instead of 2-word or 4-word parts. The cause of the NaN is not known.
 - With `--mtp` or `--draft`, `serve` with Qwen4 on Vulkan reuses the answer that it generated. Before, it read each answer again as part of the next prompt. When the client sends the answer back with some different tokens, `serve` continues from the last saved state before the difference.
 - Qwen4 on Vulkan sees when the kernel moved its VRAM to system memory on systems that report no eviction (`amd-evicted-vram: 0`), and makes the expert cache smaller. Before, some GiB stayed behind the PCIe bus in long sessions.
+- Qwen4 on Vulkan includes `DRAW_INDIRECT` in the source stages of `qwen4_vk_hybrid_barrier_all`, and no longer attaches the trailing fence to the lead submission in the flight recorder (retiring it when the trailing submission completes).
 
 ## 26.12.28
 
