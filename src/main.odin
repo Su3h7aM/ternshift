@@ -18,7 +18,7 @@ import "vk"
 
 // VERSION is the release date, YY.MM.DD, with a letter for a second release on the
 // same day. `mise run version` sets it.
-VERSION :: "26.12.27"
+VERSION :: "26.12.28"
 
 // PREFILL_CHUNK bounds one prompt-processing batch on the CPU. It also caps
 // `cpu.Scratch` rows, which keeps the quantization workspace at a few tens of

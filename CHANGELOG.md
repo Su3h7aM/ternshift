@@ -6,6 +6,8 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+## 26.12.28
+
 ### Added
 
 - A Tracy trace plots `io.read_bytes` and `host.copy_bytes`, the completed file read and host copy bytes since the last sample. `mise run trace --report FILE transfers` prints the total of each and the bytes for each decode token, and reports `fill` with the direction `GPU fill`.
