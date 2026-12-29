@@ -191,6 +191,50 @@ export fn strip(
 			result[row] = sum.x + sum.y + sum.z + sum.w;
 		}
 		return result;
+	} else const if FMT == .IQ2_XS {
+		let accum: [array; ROWS]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			accum[row] = 0.0;
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			let block_off = (unit >> 3) * BLOCK_BYTES;
+			let ib32 = unit & 7;
+			let raw: [array; ROWS]quant_decode::Iq2XsRaw;
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				const if row < SECOND_BUFFER_AT {
+					raw[row] = quant_decode::load_iq2_xs_raw(weights, rows[row] + block_off, ib32);
+				} else {
+					raw[row] = quant_decode::load_iq2_xs_raw(weights2, rows[row] + block_off, ib32);
+				}
+			}
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				accum[row] = quant_decode::dot_iq2_xs_raw(raw[row], grid, rows[row] + block_off, ib32, input, accum[row]);
+			}
+		}
+		return accum;
+	} else const if FMT == .IQ2_XXS {
+		let accum: [array; ROWS]f32;
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			accum[row] = 0.0;
+		}
+		for let unit: u32 = start; unit < limit; unit += step {
+			let input = activation_strip(x, x_base, unit, FMT);
+			let block_off = (unit >> 3) * BLOCK_BYTES;
+			let ib32 = unit & 7;
+			let raw: [array; ROWS]quant_decode::Iq2XxsRaw;
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				const if row < SECOND_BUFFER_AT {
+					raw[row] = quant_decode::load_iq2_xxs_raw(weights, rows[row] + block_off, ib32);
+				} else {
+					raw[row] = quant_decode::load_iq2_xxs_raw(weights2, rows[row] + block_off, ib32);
+				}
+			}
+			const for let row: u32 = 0; row < ROWS; row += 1 {
+				accum[row] = quant_decode::dot_iq2_xxs_raw(raw[row], grid, rows[row] + block_off, ib32, input, accum[row]);
+			}
+		}
+		return accum;
 	} else {
 		let accum: [array; ROWS]f32;
 		const for let row: u32 = 0; row < ROWS; row += 1 {

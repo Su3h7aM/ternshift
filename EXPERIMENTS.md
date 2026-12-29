@@ -60,6 +60,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## Inkling2 decode
 
+### Prefetch raw words across all 4 rows for IQ2_S and IQ3_XXS in `matvec_core::strip`
+- 2026-12, RX 580, Inkling-2-Mini IQ3_XXS decode trace (`tg64`): `gemv_expert_iq2_s_rows.spv` went 0.2049 -> 0.2441 ms/call (+19.1% slower, +36.0 ms); `gemv_expert_iq3_xxs_rows.spv` went 0.1846 -> 0.1826 ms/call (-1.1%, noise). Kept `IQ2_XS` (-7.1%) and `IQ2_XXS` (-5.5%).
+- Why: `Iq2SRaw` holds 6 u32s per row (24 VGPRs for 4 rows) on top of 32 VGPRs for activations, lowering occupancy on Polaris10.
+- Retry if: the device has more VGPRs per SIMD or `strip` loads fewer rows per lane.
+
 ### Record the next chain while the GPU runs the present one (`inkling2_vk_moe.odin`, `ink_vk_decode_layers`)
 - 2026-12, with cached descriptor sets: secondary buffers for each visit, 8 runs, 21.50 to 21.45 tok/s; primary buffers, 3 runs, 22.23 to 21.67.
 - Why: primary buffers raised the GPU wait in a trace from 3.8 to 8.9 ms for each token. Secondary buffers: not traced, and they had no Tracy GPU zones.

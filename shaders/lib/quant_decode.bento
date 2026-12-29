@@ -2207,18 +2207,26 @@ export fn stage_iq2_xxs_words(
 	}
 }
 
+export fn dot_iq2_xxs_raw(
+	raw: Iq2XxsRaw,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let sub = decode_iq2_xxs_raw(raw, bbase, ib32);
+	let sum: f32 = 0.0;
+	const for let l: u32 = 0; l < 4; l += 1 {
+		let p = decode_iq2_xxs_8(sub, iq_grid, l);
+		sum += std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
+	}
+	return std::fma(sub.db, sum, acc);
+}
+
 export fn dot_iq2_xxs_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
 ) -> f32 {
-	let sub = load_iq2_xxs_sub(weights, bbase, ib32);
-	let sum: f32 = 0.0;
-	for let l: u32 = 0; l < 4; l += 1 {
-		let p = decode_iq2_xxs_8(sub, iq_grid, l);
-		sum += std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
-	}
-	return std::fma(sub.db, sum, acc);
+	return dot_iq2_xxs_raw(load_iq2_xxs_raw(weights, bbase, ib32), iq_grid, bbase, ib32, x, acc);
 }
 
 export fn stage_iq2_xxs_32(
@@ -2354,20 +2362,31 @@ fn decode_iq2_xs_code(iq_grid: &workgroup [array; const N]u32, q: u32) -> Pair4 
 	return signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
 }
 
+export fn dot_iq2_xs_raw(
+	raw: Iq2XsRaw,
+	iq_grid: &workgroup [array; const N]u32,
+	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
+) -> f32 {
+	let sub = decode_iq2_xs_raw(raw, bbase, ib32);
+	let s0: f32 = 0.0;
+	let s1: f32 = 0.0;
+	const for let l: u32 = 0; l < 4; l += 1 {
+		let q = (l < 2 ? sub.q0 : sub.q1) >> ((l & 1) * 16);
+		let gi = (q & 511) * 2;
+		let signs = ksigns_from_7bit((q >> 9) & 127);
+		let p = signed_pair_xor(iq_grid[gi], iq_grid[gi + 1], signs);
+		let dp = std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
+		const if l < 2 { s0 += dp; } else { s1 += dp; }
+	}
+	return std::fma(sub.db1, s1, std::fma(sub.db0, s0, acc));
+}
+
 export fn dot_iq2_xs_32(
 	weights: &storage [array; _]u32,
 	iq_grid: &workgroup [array; const N]u32,
 	bbase: u32, ib32: u32, x: [array; 8]f32x4, acc: f32,
 ) -> f32 {
-	let sc = load_iq2_xs_scales(weights, bbase, ib32);
-	let s0: f32 = 0.0;
-	let s1: f32 = 0.0;
-	for let l: u32 = 0; l < 4; l += 1 {
-		let p = decode_iq2_xs_8(weights, iq_grid, bbase, ib32, l);
-		let dp = std::dot(p.v0, x[2 * l]) + std::dot(p.v1, x[2 * l + 1]);
-		if l < 2 { s0 += dp; } else { s1 += dp; }
-	}
-	return std::fma(sc.db1, s1, std::fma(sc.db0, s0, acc));
+	return dot_iq2_xs_raw(load_iq2_xs_raw(weights, bbase, ib32), iq_grid, bbase, ib32, x, acc);
 }
 
 export fn stage_iq2_xs_32(
