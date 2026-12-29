@@ -257,67 +257,70 @@ qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
 	for &key, index in keys {
 		key = transmute(f32)[2]f16{f16(values[2*index]), f16(values[2*index+1])}
 	}
-	inputs: [2]Buffer
+	inputs: [3]Buffer
 	defer for &buffer in inputs { destroy_buffer(&ctx, &buffer) }
-	for source, index in ([2][]f32{query, keys}) {
+	for source, index in ([3][]f32{query, keys, values}) {
 		ok: bool
 		if inputs[index], ok = qwen4_upload_f32(t, &ctx, source); !ok {
 			return
 		}
 	}
-	scores: [2]Buffer
-	defer for &buffer in scores { destroy_buffer(&ctx, &buffer) }
-	for shader, index in ([2]string{"attn_qsa.spv", "qsa_score.spv"}) {
-		pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)))
-		if !ok {
-			return
+	// The drafter keeps its keys in F32.
+	for f32_keys in ([2]bool{false, true}) {
+		scores: [2]Buffer
+		defer for &buffer in scores { destroy_buffer(&ctx, &buffer) }
+		for shader, index in ([2]string{"attn_qsa.spv", f32_keys ? "qsa_score_drafter.spv" : "qsa_score.spv"}) {
+			pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+			if !ok {
+				return
+			}
+			defer qwen4_pipeline_destroy(&ctx, &pipeline)
+			err: Vk_Error
+			scores[index], err = create_buffer(&ctx, ROWS*POOLS*size_of(f32), .Readback)
+			if !testing.expect_value(t, err, Vk_Error.None) || !testing.expect_value(t, zero_buffer(&ctx, &scores[index]), Vk_Error.None) {
+				return
+			}
+			buffers: [16]^Buffer
+			for &buffer in buffers {
+				buffer = &inputs[f32_keys ? 2 : 1]
+			}
+			buffers[7], buffers[12] = &inputs[0], &scores[index]
+			params := qwen4_qsa_batch_params((f32_keys ? 0 : 0x20000000)|2, SEQ, SEQ-TOKENS, TOKENS)
+			params.token_base, params.slice_rows, params.score_row = BASE, ROWS, BASE
+			command, command_err := cmd_begin(&ctx)
+			if !testing.expect_value(t, command_err, Vk_Error.None) {
+				return
+			}
+			defer cmd_cancel(&command)
+			cmd_bind_pipeline(&command, &pipeline.pipeline)
+			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+				return
+			}
+			cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+			if index == 0 {
+				cmd_dispatch(&command, POOLS, ROWS)
+			} else {
+				cmd_dispatch(&command, (POOLS+63)/64, f32_keys ? ROWS : (ROWS+3)/4)
+			}
+			cmd_barrier_host_read(&command)
+			if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+				return
+			}
 		}
-		defer qwen4_pipeline_destroy(&ctx, &pipeline)
-		err: Vk_Error
-		scores[index], err = create_buffer(&ctx, ROWS*POOLS*size_of(f32), .Readback)
-		if !testing.expect_value(t, err, Vk_Error.None) || !testing.expect_value(t, zero_buffer(&ctx, &scores[index]), Vk_Error.None) {
-			return
+		want := ([^]f32)(scores[0].mapped)[:ROWS*POOLS]
+		got := ([^]f32)(scores[1].mapped)[:ROWS*POOLS]
+		hidden, positive := 0, 0
+		for value, index in want {
+			if math.is_inf(value) {
+				hidden += 1
+				testing.expect_value(t, got[index], value)
+				continue
+			}
+			positive += int(value > 0)
+			testing.expectf(t, abs(got[index]-value) <= 1e-5, "row %d pool %d: %v, want %v", index/POOLS, index%POOLS, got[index], value)
 		}
-		buffers: [16]^Buffer
-		for &buffer in buffers {
-			buffer = &inputs[1]
-		}
-		buffers[7], buffers[12] = &inputs[0], &scores[index]
-		params := qwen4_qsa_batch_params(0x20000000|2, SEQ, SEQ-TOKENS, TOKENS)
-		params.token_base, params.slice_rows, params.score_row = BASE, ROWS, BASE
-		command, command_err := cmd_begin(&ctx)
-		if !testing.expect_value(t, command_err, Vk_Error.None) {
-			return
-		}
-		defer cmd_cancel(&command)
-		cmd_bind_pipeline(&command, &pipeline.pipeline)
-		if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
-			return
-		}
-		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
-		if index == 0 {
-			cmd_dispatch(&command, POOLS, ROWS)
-		} else {
-			cmd_dispatch(&command, (POOLS+63)/64, (ROWS+3)/4)
-		}
-		cmd_barrier_host_read(&command)
-		if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
-			return
-		}
+		testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
 	}
-	want := ([^]f32)(scores[0].mapped)[:ROWS*POOLS]
-	got := ([^]f32)(scores[1].mapped)[:ROWS*POOLS]
-	hidden, positive := 0, 0
-	for value, index in want {
-		if math.is_inf(value) {
-			hidden += 1
-			testing.expect_value(t, got[index], value)
-			continue
-		}
-		positive += int(value > 0)
-		testing.expectf(t, abs(got[index]-value) <= 1e-5, "row %d pool %d: %v, want %v", index/POOLS, index%POOLS, got[index], value)
-	}
-	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
 }
 
 // The prefill kernel and the split decode kernel must match grouped op 10 for rows with different sparse
