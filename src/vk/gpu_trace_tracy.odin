@@ -209,6 +209,9 @@ when tracy.ENABLED {
 			return location
 		}
 		limit := key.function == "prefill-experts" ? TRACE_EXPERT_LOCATIONS : TRACE_LOCATIONS
+		if key.function == "prefill-experts" && !tracy.recording() {
+			limit = 0
+		}
 		if len(locations) >= limit && key.shape != {} {
 			key.shape = {lost = true}
 			if location, found := locations[key]; found {
@@ -586,6 +589,12 @@ when tracy.ENABLED {
 	}
 
 	@(private)
+	trace_phase_name :: proc(command: ^Command) -> string {
+		slot := trace_recording(command.ctx, command.buffer)
+		return slot != nil && slot.phase != slot.submission_phase ? slot.phase : ""
+	}
+
+	@(private)
 	trace_dispatches :: proc(command: ^Command) -> u32 {
 		slot := trace_recording(command.ctx, command.buffer)
 		return slot != nil ? u32(slot.dispatches) : 0
@@ -790,7 +799,7 @@ when tracy.ENABLED {
 		if submission_status(ctx) != .None {
 			return
 		}
-		zone := tracy.zone("gpu.trace")
+		tracy.zone("gpu.trace")
 		context.allocator = runtime.heap_allocator()
 		kept, count := 0, 0
 		for other in lane.pending {
@@ -798,7 +807,7 @@ when tracy.ENABLED {
 				break
 			}
 			count += 1
-			if trace_collect(ctx, lane, other, other == slot, retired, zone) {
+			if trace_collect(ctx, lane, other, other == slot, retired) {
 				other.pending = false
 			} else {
 				lane.pending[kept] = other
@@ -815,9 +824,10 @@ when tracy.ENABLED {
 	// changes nothing when the device is lost, or when a result is missing and the
 	// caller is not `sure` that the submission is complete.
 	@(private = "file")
-	trace_collect :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, slot: ^Trace_Slot, sure, retired: bool, zone: tracy.Zone) -> bool {
+	trace_collect :: proc(ctx: ^Compute_Context, lane: ^Trace_Lane, slot: ^Trace_Slot, sure, retired: bool) -> bool {
 		trace := &submission_owner(ctx).trace
-		live := zone.active != 0 && slot.connection == zone.connection_id
+		// The window of the submission can be closed now.
+		live := slot.connection != 0 && tracy.connected() && slot.connection == tracy.connection_id()
 		if live || !sure {
 			resize(&trace.results, int(slot.used))
 			for &result in trace.results {
@@ -852,7 +862,7 @@ when tracy.ENABLED {
 				}
 			}
 			if live {
-				trace_emit(ctx, trace, lane, slot, zone.connection_id, retired)
+				trace_emit(ctx, trace, lane, slot, slot.connection, retired)
 				if submission_status(ctx) != .None {
 					return false
 				}

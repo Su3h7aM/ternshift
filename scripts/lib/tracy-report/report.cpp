@@ -952,6 +952,10 @@ struct Span
     uint64_t tid;
 };
 
+// The zones of `mise run trace --window`.
+bool Window( const std::string& name ) { return name.rfind( "trace.window.", 0 ) == 0; }
+bool PrefillWindow( const std::string& name ) { return Window( name ) && name != "trace.window.decode"; }
+
 void Pool( Reader& r, const Options& o )
 {
     std::vector<Span> dispatches, joins, own, workers;
@@ -961,7 +965,7 @@ void Pool( Reader& r, const Options& o )
         if( z.name == "pool.dispatch" ) dispatches.push_back( span );
         else if( z.name == "pool.join" ) joins.push_back( span );
         else if( z.name == "pool.job" ) ( z.thread->rfind( "pool.worker.", 0 ) == 0 && z.depth == 0 ? workers : own ).push_back( span );
-        else if( z.name == "bench.prefill" ) bench[0].emplace_back( z.rawStart, z.rawEnd );
+        else if( z.name == "bench.prefill" || PrefillWindow( z.name ) ) bench[0].emplace_back( z.rawStart, z.rawEnd );
         else if( z.name == "bench.decode" ) bench[1].emplace_back( z.rawStart, z.rawEnd );
     } );
     // The phase of a time: a timed part of bench, else the token zone of a sample.
@@ -1883,7 +1887,7 @@ std::vector<Message> Messages( tracy::Worker& worker, const std::string& kind )
     return r;
 }
 
-bool InPrefill( const std::string& name ) { return name == "bench.prefill" || name == "serve.prefill"; }
+bool InPrefill( const std::string& name ) { return name == "bench.prefill" || name == "serve.prefill" || PrefillWindow( name ); }
 bool InDecode( const std::string& name ) { return name == "bench.decode" || name == "serve.decode_token"; }
 
 struct Allocation
@@ -2258,7 +2262,7 @@ const char* const STEP_ZONES[] = { "serve.decode_token", "qwen4.vk_token", "inkl
 bool Container( const std::string& name )
 {
     for( const char* zone : STEP_ZONES ) if( name == zone ) return true;
-    return name == "bench.decode" || name == "serve.run" || name == "lfm3.chain" || name == "qwen4.spec_round" || name == "lfm3.spec_round";
+    return Window( name ) || name == "bench.decode" || name == "serve.run" || name == "lfm3.chain" || name == "qwen4.spec_round" || name == "lfm3.spec_round";
 }
 
 // The decode steps in --within, else in bench.decode, else in the whole trace.

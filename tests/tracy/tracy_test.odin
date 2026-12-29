@@ -97,9 +97,30 @@ cut := tracy.Source_Location{"cut", "main", "main.odin", 1, 0}
 
 main :: proc() {
 	when tracy.ENABLED {
+		defer if len(os.args) > 1 && os.args[1] == "windows" {
+			tracy.end(0)
+		}
 		if len(os.args) > 1 && os.args[1] == "latency" {
 			latency()
 			tracy.exit(0)
+		}
+		if len(os.args) > 1 && os.args[1] == "windows" {
+			// Chunks of 100 tokens. The one at 200 is the first after 150 and ends the prompt.
+			for position in ([]int{0, 100, 200}) {
+				tracy.window_chunk(position, 100, position == 200)
+				tracy.zone("chunk", u64(position))
+				tracy.zone_dynamic(fmt.tprintf("chunk.%d", position))
+			}
+			tokens := 0
+			tracy.window_decode(300, &tokens)
+			tracy.zone("decode")
+			tokens = 7
+			{
+				// A chunk in a decode opens and closes nothing.
+				tracy.window_chunk(300, 1, true)
+			}
+			tracy.zone("decode.rest")
+			return
 		}
 		if len(os.args) > 1 && os.args[1] == "mem" {
 			// Synthetic memory and transfer records.
@@ -390,6 +411,9 @@ record :: proc(t: ^testing.T, capture, program, trace: string, argument: ..strin
 	with_port := make([dynamic]string, context.temp_allocator)
 	append(&with_port, ..env)
 	append(&with_port, fmt.tprintf("TRACY_PORT=%s", port), "TRACY_NO_EXIT=1")
+	if len(argument) > 0 && argument[0] == "windows" {
+		append(&with_port, "TERNSHIFT_TRACE_WINDOWS=150,last,decode")
+	}
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, "timeout", "30", program)
 	append(&command, ..argument)
@@ -666,6 +690,19 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(spec_diff, `"tokens":{"before":14,`), "spec diff:\n%s", spec_diff)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello") && strings.contains(messages, "run.info arch=lfm3") && strings.contains(messages, "run.prompt tokens=3 hash=0123456789abcdef"), "messages:\n%s", messages)
+
+	windowed := fmt.tprintf("%s/windows.tracy", dir)
+	if !record(t, capture, program, windowed, "windows") {
+		return
+	}
+	kept, _ := run(t, {report, "zones", windowed})
+	for want in ([]string{"trace.window.150", "trace.window.last", "trace.window.decode", "chunk.200", "decode.rest"}) {
+		testing.expectf(t, strings.contains(kept, want), "no %q in:\n%s", want, kept)
+	}
+	testing.expectf(t, !strings.contains(kept, "chunk.0") && !strings.contains(kept, "chunk.100"), "zones outside the windows:\n%s", kept)
+	// A window that never occurs is an error. This run has no capture.
+	missing, _, missing_text, _ := os.process_exec({command = {"env", "TERNSHIFT_TRACE_WINDOWS=900", program, "windows"}}, context.temp_allocator)
+	testing.expectf(t, missing.exit_code == 1 && strings.contains(string(missing_text), `window "900" never occurred`), "missing window: %v %s", missing, string(missing_text))
 
 	beforeDiff := fmt.tprintf("%s/diff-before.tracy", dir)
 	afterDiff := fmt.tprintf("%s/diff-after.tracy", dir)

@@ -33,6 +33,8 @@ GPU tests need a real GPU with Vulkan 1.2: on the lavapipe software driver many 
 ```sh
 mise run trace -- run MODEL.gguf --prompt "Hello"          # capture, save and summarize
 mise run trace --report FILE.tracy summary --by shape      # or --by phase|layer, --top N, --json
+mise run trace --window 4096,98304,last,decode -- bench MODEL.gguf --pp 107000 --tg 200   # only these parts
+mise run trace --report FILE.tracy summary --by phase --within trace.window.98304
 mise run trace --report FILE.tracy zones --name gemv > zones.tsv   # one row for each piece of a zone
 mise run trace --report FILE.tracy summary --within bench.decode   # only the timed decode of bench
 mise run trace --report FILE.tracy tokens                  # GPU time and plot sums for each token zone
@@ -50,6 +52,9 @@ mise run trace --report FILE.tracy shaders [--top N] [--json]     # GPU time and
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
 
+- `--window LIST` keeps only the CPU and GPU zones of some parts of the run, because a full trace of a long prompt is too large. A number is a prompt position: the first prefill chunk that starts at or after it. `last` is the chunk that ends the prompt, and `decode` the next decode with all its tokens (`--tg`, or `max_tokens` with `serve`). The windows open in the order of the list, each one time, in one trace file. The prefill windows need Qwen4 on Vulkan; `decode` works with `bench` and `serve` and each model.
+- Each window has the CPU zone `trace.window.ITEM`: give it to `--within` of each report. The run prints its position, tokens, wall time and tok/s, and the progress of the prefill between windows. `bench` then does one run and no warm-up, thus the first tokens of `decode` include one-time work. A window that never occurs makes the run fail. Plots, messages and memory events are in the trace for the whole run. A release build has no windows.
+- The GPU phases of Qwen4 are `ple`, `hc-mix`, `gdn`, `qsa-proj`, `qsa-score`, `qsa-select`, `qsa-attn`, `moe-route`, `moe-combine` and `head`; the expert dispatches keep the phase of their submission.
 - `--within NAME` uses only the time inside the CPU zones with that name, and counts a zone once.
 - `busy_ms`: one or more dispatches run. `uncovered_ms`: inside a command buffer, but in no timed dispatch. `idle_ms`: between command buffers.
 - `attr_ms` divides each moment equally between the dispatches that run at that moment, thus its total is `busy_ms`.

@@ -1648,6 +1648,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	finish := Serve_Finish.Length
 	decode_started := time.tick_now()
 	progress := log_progress_begin(SERVE_PROGRESS_INTERVAL)
+	tracy.window_decode(position, &generated)
 	for generated < job.max_tokens {
 		next := pending
 		if next < 0 {

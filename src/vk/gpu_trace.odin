@@ -149,6 +149,16 @@ cmd_trace_phase :: proc(command: ^Command, name: string) {
 	}
 }
 
+// cmd_traced_phase is the name from cmd_trace_phase, for the buffer that continues
+// the work of `command`. Empty: none, or the buffer is not traced.
+cmd_traced_phase :: #force_inline proc(command: ^Command) -> string {
+	when tracy.ENABLED {
+		return trace_phase_name(command)
+	} else {
+		return ""
+	}
+}
+
 // cmd_traced_dispatches is the number of dispatches in the recording of
 // `command` until now. Zero: the buffer is not traced.
 cmd_traced_dispatches :: #force_inline proc(command: ^Command) -> u32 {

@@ -60,6 +60,7 @@ main :: proc() {
 		vk.cmd_dispatch(&command, 1)
 		vk.cmd_barrier_compute(&command)
 	}
+	ensure(vk.cmd_traced_phase(&command) == "named")
 	vk.cmd_trace_phase(&command, "")
 	vk.cmd_trace_layer(&command, 6)
 	if conditional {

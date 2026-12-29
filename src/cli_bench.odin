@@ -229,6 +229,10 @@ command_bench :: proc(args: []string) {
 	if mtp_active < 0 || mtp_active > 8 || mtp_resident < 0 || mtp_resident > 256 {
 		fail("--mtp-active must be 0..8 and --mtp-resident 0..256")
 	}
+	if tracy.windowed() {
+		// The windows are in the first run. More runs, or a warm-up, only take time.
+		reps = 1
+	}
 	if prompt_tokens <= 0 || gen_tokens < 0 || reps <= 0 {
 		fail("--pp and --reps must be positive and --tg must not be negative")
 	}
@@ -409,17 +413,20 @@ command_bench :: proc(args: []string) {
 
 	run_info(session, &options)
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
-	bench_pass_impl(
-		false,
-		session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
-		freeze_after_prefill = freeze_residency_requested(&options),
-		dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
-	)
+	if !tracy.windowed() {
+		bench_pass_impl(
+			false,
+			session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+			freeze_after_prefill = freeze_residency_requested(&options),
+			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
+		)
+	}
 	for rep in 0 ..< reps {
 		drafted, accepted := session.dflash.drafted, session.dflash.accepted
 		run_prompt(prompt)
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
 			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+			freeze_after_prefill = tracy.windowed() && freeze_residency_requested(&options),
 			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
 		)
 
@@ -678,6 +685,8 @@ bench_pass_impl :: proc(
 	experts_before := bench_experts(session)
 	{
 		when timed {
+			window_tokens := gen_tokens
+			tracy.window_decode(decode_start, &window_tokens)
 			tracy.zone("bench.decode")
 		}
 		vk.mem_sample()

@@ -135,6 +135,8 @@ when ENABLED {
 
 	@(init, private)
 	wait_for_capture :: proc "contextless" () {
+		context = runtime.default_context()
+		windows_init()
 		no_exit := libc.getenv("TRACY_NO_EXIT")
 		forever := no_exit != nil && (cast([^]u8)no_exit)[0] == '1'
 		start := time.tick_now()
@@ -189,7 +191,7 @@ zone :: #force_inline proc "contextless" ($name: cstring, value: Maybe(u64) = ni
 		if !zone_site_is(site, loc) {
 			site = zone_site(sites[:], name, loc)
 		}
-		z = ___tracy_emit_zone_begin(&site.location, 1)
+		z = ___tracy_emit_zone_begin(&site.location, i32(!paused))
 		if v, ok := value.?; ok {
 			___tracy_emit_zone_value(z, v)
 		}
@@ -201,19 +203,28 @@ zone :: #force_inline proc "contextless" ($name: cstring, value: Maybe(u64) = ni
 @(deferred_out = zone_end)
 zone_dynamic :: #force_inline proc "contextless" (name: string, value: Maybe(u64) = nil, loc := #caller_location) -> (z: Zone) {
 	when ENABLED {
-		srcloc := ___tracy_alloc_srcloc_name(
-			u32(loc.line),
-			raw_data(loc.file_path), len(loc.file_path),
-			raw_data(loc.procedure), len(loc.procedure),
-			raw_data(name), len(name),
-			0,
-		)
-		z = ___tracy_emit_zone_begin_alloc(srcloc, 1)
+		if paused {
+			return
+		}
+		z = zone_begin(name, loc)
 		if v, ok := value.?; ok {
 			___tracy_emit_zone_value(z, v)
 		}
 	}
 	return
+}
+
+when ENABLED {
+	@(private)
+	zone_begin :: proc "contextless" (name: string, loc: runtime.Source_Code_Location) -> Zone {
+		return ___tracy_emit_zone_begin_alloc(___tracy_alloc_srcloc_name(
+			u32(loc.line),
+			raw_data(loc.file_path), len(loc.file_path),
+			raw_data(loc.procedure), len(loc.procedure),
+			raw_data(name), len(name),
+			0,
+		), 1)
+	}
 }
 
 @(private)
@@ -316,13 +327,22 @@ connection_id :: #force_inline proc "contextless" () -> u64 {
 }
 
 // Marks the end of a run that ended normally. The trace reader calls a trace
-// without this mark incomplete.
+// without this mark incomplete. A window that never occurred ends the process with 1.
 @(disabled = !ENABLED)
 end :: proc "contextless" (code: int) {
 	when ENABLED {
 		context = runtime.default_context()
+		code := code
+		missing := windows.list[windows.next:windows.count]
+		for w in missing {
+			fmt.eprintfln("trace: window %q never occurred", w.name)
+			code = max(code, 1)
+		}
 		text: [32]u8
 		message(fmt.bprintf(text[:], "trace.end code=%d", code))
+		if len(missing) > 0 {
+			libc.exit(i32(code))
+		}
 	}
 }
 
