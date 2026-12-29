@@ -511,10 +511,13 @@ struct PipelineRecord
 std::vector<PipelineRecord> ReadPipelines( tracy::Worker& worker )
 {
     std::vector<PipelineRecord> r;
+    // A run can create the same pipeline many times: one record is sufficient.
+    std::set<std::string> seen;
     for( auto& m : worker.GetMessages() )
     {
         const std::string text = Clean( worker.GetString( m->ref ) );
         if( text.compare( 0, 12, "gpu.pipeline" ) != 0 || ( text.size() > 12 && text[12] != ' ' ) ) continue;
+        if( !seen.insert( text ).second ) continue;
         PipelineRecord p;
         bool named = false;
         size_t pos = 12;

@@ -281,6 +281,7 @@ main :: proc() {
 		tracy.message("gpu.buffer lane=transfer seq=0 batch=1 parent=1 zones=1 untimed=0 missing=0")
 		tracy.message("gpu.pipeline name=a vgprs=64 sgprs=32 spilled_vgprs=0 spilled_sgprs=0 code_bytes=1234")
 		tracy.message("gpu.pipeline name=b vgprs=32 sgprs=16 spilled_vgprs=4 spilled_sgprs=0 code_bytes=567")
+		tracy.message("gpu.pipeline name=b vgprs=32 sgprs=16 spilled_vgprs=4 spilled_sgprs=0 code_bytes=567")
 		// Two dispatches of one submission that overlap on the GPU.
 		@(static) submit := tracy.Source_Location{"submit", "prefill", "gpu", 0, 0}
 		@(static) a := tracy.Source_Location{"a", "prefill", "gpu groups=4x1x1 rows=2 cols=3 batch=1 bytes=10000", 4, 0}
@@ -549,6 +550,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(shaders, want), "no %q in:\n%s", want, shaders)
 	}
+	testing.expect_value(t, strings.count(shaders, "\tb\t567\t"), 1)
 	shaderJson, _ := run(t, {report, "shaders", trace, "--top", "1", "--json"})
 	testing.expectf(t, strings.contains(shaderJson, `"pipelines":[{"name":"b","gpu_ms":0.012000,"count":3,"spill":true,`) &&
 		!strings.contains(shaderJson, `"name":"a"`), "shaders JSON:\n%s", shaderJson)
