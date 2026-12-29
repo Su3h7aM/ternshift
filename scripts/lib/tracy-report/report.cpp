@@ -3274,6 +3274,39 @@ Intervals Minus( const Intervals& a, const Intervals& b )
     return r;
 }
 
+// What the depth gate expected of one draft length, from the spec.gate messages.
+struct SpecChoice
+{
+    size_t decisions = 0, chosen = 0;
+    double tokens = 0, cost = 0, last = 0, gain = 0; // sums, except last; gain: speed against no draft
+};
+
+// The choices of the gate for each kind and draft length.
+std::map<std::string, std::map<int, SpecChoice>> ReadGate( const Reader& r )
+{
+    std::map<std::string, std::map<int, SpecChoice>> kinds;
+    for( auto& m : r.worker.GetMessages() )
+    {
+        const std::string text = Clean( r.worker.GetString( m->ref ) );
+        if( text.rfind( "spec.gate ", 0 ) != 0 || Clip( r.windows, m->time, m->time ).empty() ) continue;
+        const double plain = atof( Field( text, "cost0_ns" ).c_str() );
+        for( int k = 0; plain > 0; k++ )
+        {
+            const auto n = std::to_string( k );
+            const double cost = atof( Field( text, "cost" + n + "_ns" ).c_str() ), tokens = atof( Field( text, "tokens" + n ).c_str() );
+            if( cost <= 0 ) break;
+            auto& c = kinds[Field( text, "kind" )][k];
+            c.decisions++;
+            c.chosen += Field( text, "chosen" ) == n;
+            c.tokens += tokens;
+            c.cost += cost;
+            c.last = cost;
+            c.gain += tokens * plain / cost;
+        }
+    }
+    return kinds;
+}
+
 struct SpecTime
 {
     const char* name;
@@ -3332,6 +3365,7 @@ struct SpecGpu
 void Spec( Reader& r, const std::string& path, const std::string& within, const Options& o )
 {
     const auto rows = ReadSpec( r );
+    auto gate = ReadGate( r );
     // The CPU zones of the parts of a round, by thread.
     std::map<uint64_t, Intervals> zones[3];
     Intervals busy, occupied;
@@ -3526,6 +3560,9 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
                 }
                 putchar( '}' );
             }
+            printf( "],\"gate\":[" );
+            for( auto& [k, c] : gate[kind] )
+                printf( "%s{\"drafts\":%d,\"decisions\":%zu,\"chosen\":%zu,\"expected_tokens\":%.6f,\"expected_ms\":%.6f,\"last_expected_ms\":%.6f,\"expected_gain_percent\":%.3f}", k ? "," : "", k, c.decisions, c.chosen, c.tokens / c.decisions, Ms( c.cost / c.decisions ), Ms( c.last ), 100 * ( c.gain / c.decisions - 1 ) );
             printf( "],\"gpu\":[" );
             for( int i = 0, n = 0; i < 3; i++ ) if( gpu[i].rounds && !occupied.empty() ) printf( "%s{\"part\":\"%s\",\"rounds\":%zu,\"busy_ms\":%.6f,\"uncovered_ms\":%.6f,\"idle_ms\":%.6f}", n++ ? "," : "", partNames[i], gpu[i].rounds, Ms( gpu[i].busy ), Ms( gpu[i].uncovered ), Ms( gpu[i].idle ) );
             printf( "],\"waste\":{\"zero_rounds\":%" PRId64 ",\"zero_ms\":%.6f,\"zero_above_plain_ms\":%s,\"rejected_draft_ms\":%.6f},", zeroCount, Ms( zeroTime ), known ? std::to_string( Ms( zeroTime - P * zeroTokens ) ).c_str() : "null", Ms( rejected ) );
@@ -3570,6 +3607,12 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
                 else printf( "\t-" );
             }
             putchar( '\n' );
+        }
+        if( !gate[kind].empty() )
+        {
+            puts( "\nDepth gate: what it expected of a round, mean of all decisions (gain: speed against no draft)\ndrafts\tchosen\ttokens\tms\tlast_ms\tgain" );
+            for( auto& [k, c] : gate[kind] )
+                printf( "%d\t%zu\t%.2f\t%.3f\t%.3f\t%+.1f%%\n", k, c.chosen, c.tokens / c.decisions, Ms( c.cost / c.decisions ), Ms( c.last ), 100 * ( c.gain / c.decisions - 1 ) );
         }
         if( occupied.empty() ) puts( "\nGPU: the trace has no GPU zone here" );
         else

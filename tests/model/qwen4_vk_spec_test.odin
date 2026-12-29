@@ -103,7 +103,12 @@ qwen4_vk_spec_test_gate_round :: proc(
 test_qwen4_vk_spec_pair_learns_from_plain_steps :: proc(t: ^testing.T) {
 	gate := Qwen4_Vk_Spec_Gate{enabled = true}
 	qwen4_vk_spec_test_gate_warm(&gate, 30.0e6)
-	qwen4_vk_spec_observe_mtp(&gate, 0.9, true, 45.0e6)
+	// One slow first pair must not route the next ones to plain steps.
+	qwen4_vk_spec_observe_mtp(&gate, 0.9, true, 90.0e6)
+	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
+	for _ in 1 ..< QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
+		qwen4_vk_spec_observe_mtp(&gate, 0.9, true, 45.0e6)
+	}
 	testing.expect(t, qwen4_vk_spec_skip_pair(&gate, 0.1))
 	qwen4_vk_spec_observe_mtp(&gate, 0.1, true, 0)
 	testing.expect(t, !qwen4_vk_spec_skip_pair(&gate, 0.1))
@@ -170,6 +175,59 @@ test_qwen4_vk_spec_pair_accounting :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.mtp_proposed_at, [4]int{3, 1, 0, 0})
 	testing.expect_value(t, qwen4_vk_spec_mtp_verified(stats), 2)
 	testing.expect_value(t, stats.core.acceptance_rate, 0.25)
+}
+
+// A slow first sample does not close a depth, a depth that is really a loss
+// costs little, and a closed depth opens again when its cost drops.
+@(test)
+test_qwen4_vk_spec_gate_retries_a_closed_depth :: proc(t: ^testing.T) {
+	// Runs rounds that accept all drafts, but none in one round of 12 (or in
+	// all but one of 4 when `poor`). Returns the rounds of each draft length
+	// and the time for each token.
+	run :: proc(gate: ^Qwen4_Vk_Spec_Gate, max_draft, rounds: int, costs: []f64, first_deep: f64 = 0, poor := false) -> (used: [4]int, per_token: f64) {
+		tokens := 0
+		for round in 0 ..< rounds {
+			accepted := round%12 == 11 ? 0 : 3
+			if poor {
+				accepted = round%4 == 3 ? 3 : 0
+			}
+			costs := [4]f64{costs[0], costs[1], costs[2], costs[3]}
+			if first_deep > 0 && used[2] == 0 {
+				costs[2] = first_deep
+			}
+			k := qwen4_vk_spec_test_gate_round(gate, max_draft, accepted, costs[:])
+			used[k] += 1
+			tokens += 1 + min(accepted, k)
+			per_token += costs[k]
+		}
+		return used, per_token/f64(tokens)
+	}
+	fast := []f64{34.7e6, 48.8e6, 57.0e6, 66.0e6}
+	slow := []f64{34.7e6, 48.8e6, 120.0e6, 180.0e6}
+
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&gate, fast[0])
+	used, _ := run(&gate, 2, 100, fast, 120.0e6)
+	testing.expectf(t, used[2] >= 90, "a slow first sample closed the depth: %v", used)
+
+	loss := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	pair := loss
+	qwen4_vk_spec_test_gate_warm(&loss, slow[0])
+	qwen4_vk_spec_test_gate_warm(&pair, slow[0])
+	run(&loss, 3, 20, slow)
+	run(&pair, 1, 20, slow)
+	deep, per_token := run(&loss, 3, 640, slow)
+	_, pair_per_token := run(&pair, 1, 640, slow)
+	testing.expectf(t, deep[2] + deep[3] >= 1 && deep[2] + deep[3] <= 2*640/QWEN4_VK_SPEC_GATE_RETRY_ROUNDS, "retries %v", deep)
+	testing.expectf(t, per_token < pair_per_token*1.02, "%v ns for each token, %v with one draft", per_token, pair_per_token)
+	used, _ = run(&loss, 2, 200, fast)
+	testing.expectf(t, used[2] >= 200-QWEN4_VK_SPEC_GATE_RETRY_ROUNDS-10, "the depth did not open again: %v", used)
+
+	low := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&low, slow[0])
+	run(&low, 3, 40, slow, poor = true)
+	used, _ = run(&low, 3, 640, slow, poor = true)
+	testing.expectf(t, used[2] + used[3] <= 640/QWEN4_VK_SPEC_GATE_RETRY_ROUNDS, "retries with low acceptance: %v", used)
 }
 
 @(test)

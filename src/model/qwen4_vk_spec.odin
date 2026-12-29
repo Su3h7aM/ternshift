@@ -238,6 +238,17 @@ QWEN4_VK_SPEC_GATE_M1_WARMUP :: 3
 // summary lists.
 QWEN4_VK_SPEC_M1_SAMPLE_LOG :: 6
 
+// The first samples of a verify window include one-time work (expert misses,
+// first use of a pipeline). Until a window has this many, the gate uses their
+// minimum, and never more than the cost it expects without a measurement.
+QWEN4_VK_SPEC_GATE_WINDOW_WARMUP :: 3
+
+// After this many speculative rounds with no sample of a window, its cost is
+// stale: the gate again uses at most the expected cost, and the next sample
+// replaces it. A closed window thus gets at most one round in this many, and
+// only while the acceptance would make it the best at the expected cost.
+QWEN4_VK_SPEC_GATE_RETRY_ROUNDS :: 64
+
 // Weight of each round-cost sample in the per-window cost EMA.
 QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
 
@@ -252,6 +263,9 @@ QWEN4_VK_SPEC_GATE_COLUMN_PRIOR :: 0.35
 // counts of drafts proposed and accepted at each draft position.
 Qwen4_Vk_Spec_Gate_Source :: struct {
 	cost_ns:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]f64,
+	// Samples folded into cost_ns, and speculative rounds since the last one.
+	samples:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
+	age:      [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
 	proposed: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
 	accepted: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
 }
@@ -276,6 +290,7 @@ Qwen4_Vk_Spec_Gate :: struct {
 	enabled:    bool,
 	ema_m1_ns:  f64,
 	mtp_verify_pair_ns: f64,
+	mtp_pair_samples:   int,
 	mtp_pair_trials, mtp_pair_extras: f32,
 	// Decayed match counts per draft position and draft-probability bin: the
 	// calibration of the head's top-1 probability against verification.
@@ -306,8 +321,11 @@ qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, m
 		return
 	}
 	if pair_ns > 0 {
-		if gate.mtp_verify_pair_ns == 0 {
+		gate.mtp_pair_samples += 1
+		if gate.mtp_pair_samples == 1 {
 			gate.mtp_verify_pair_ns = pair_ns
+		} else if gate.mtp_pair_samples <= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
+			gate.mtp_verify_pair_ns = min(gate.mtp_verify_pair_ns, pair_ns)
 		} else {
 			gate.mtp_verify_pair_ns += QWEN4_VK_SPEC_GATE_COST_ALPHA*(pair_ns-gate.mtp_verify_pair_ns)
 		}
@@ -321,7 +339,8 @@ qwen4_vk_spec_observe_mtp :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32, m
 
 @(private)
 qwen4_vk_spec_skip_pair :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32) -> bool {
-	if !gate.enabled || gate.probe || gate.ema_m1_ns <= 0 || gate.mtp_verify_pair_ns <= gate.ema_m1_ns {
+	if !gate.enabled || gate.probe || gate.ema_m1_ns <= 0 ||
+	   gate.mtp_pair_samples < QWEN4_VK_SPEC_GATE_WINDOW_WARMUP || gate.mtp_verify_pair_ns <= gate.ema_m1_ns {
 		return false
 	}
 	if qwen4_vk_spec_confidence_bin(probability) < 0 {
@@ -388,14 +407,16 @@ qwen4_vk_spec_gate_acceptance :: proc(source: ^Qwen4_Vk_Spec_Gate_Source, index:
 
 // qwen4_vk_spec_gate_cost is C[k]: the measured mean round time for
 // window k+1, or a linear extrapolation from the nearest shorter measured
-// window when that window has no samples yet.
+// window when that window has no samples yet. With few or stale samples it is
+// the smaller of the two.
 @(private)
 qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spec_Gate_Source, k: int) -> f64 {
 	if k == 0 {
 		return gate.ema_m1_ns
 	}
-	if cost := source.cost_ns[k+1]; cost > 0 {
-		return cost
+	measured := source.cost_ns[k+1]
+	if source.samples[k+1] >= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP && source.age[k+1] < QWEN4_VK_SPEC_GATE_RETRY_ROUNDS {
+		return measured
 	}
 	base_window, base_cost := 1, gate.ema_m1_ns
 	for window := k; window >= 2; window -= 1 {
@@ -404,7 +425,8 @@ qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spe
 			break
 		}
 	}
-	return base_cost + f64(k+1-base_window)*QWEN4_VK_SPEC_GATE_COLUMN_PRIOR*gate.ema_m1_ns
+	expected := base_cost + f64(k+1-base_window)*QWEN4_VK_SPEC_GATE_COLUMN_PRIOR*gate.ema_m1_ns
+	return min(measured, expected) if measured > 0 else expected
 }
 
 // qwen4_vk_spec_gate_expected is E[k], the expected emitted tokens of a
@@ -432,6 +454,24 @@ qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_S
 		expected = 1 + (gate.mtp_pair_extras + 0.5)/(gate.mtp_pair_trials + 1)
 	}
 	return expected*f32(gate.ema_m1_ns/qwen4_vk_spec_gate_cost(gate, source, k))
+}
+
+// qwen4_vk_spec_gate_trace sends what the gate knew when it chose `chosen`
+// drafts: the cost and the tokens that it expected of each draft length from 0.
+@(private, disabled = !tracy.ENABLED)
+qwen4_vk_spec_gate_trace :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, chosen, max_draft: int) {
+	if !gate.enabled || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP {
+		return
+	}
+	buffer: [320]u8
+	text := strings.builder_from_bytes(buffer[:])
+	fmt.sbprintf(&text, "spec.gate kind=%s chosen=%d", "mtp" if kind == .Mtp else "ngram", chosen)
+	for k in 0 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT) {
+		cost := qwen4_vk_spec_gate_cost(gate, &gate.sources[kind], k)
+		tokens := f64(qwen4_vk_spec_gate_gain(gate, kind, k))*cost/gate.ema_m1_ns
+		fmt.sbprintf(&text, " cost%d_ns=%.0f tokens%d=%.3f", k, cost, k, tokens)
+	}
+	tracy.message(strings.to_string(text))
 }
 
 // qwen4_vk_spec_gate_draft_len picks the draft length in [0, max_draft]
@@ -525,11 +565,18 @@ qwen4_vk_spec_gate_record_round :: proc(
 		gate.mtp_pair_extras = gate.mtp_pair_extras*QWEN4_VK_SPEC_GATE_DECAY + (0 if skipped_pair else f32(accepted))
 	}
 	window := draft_len + 1
-	if source.cost_ns[window] <= 0 {
+	source.samples[window] += 1
+	if source.samples[window] == 1 || source.age[window] >= QWEN4_VK_SPEC_GATE_RETRY_ROUNDS {
 		source.cost_ns[window] = nanoseconds
+	} else if source.samples[window] <= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
+		source.cost_ns[window] = min(source.cost_ns[window], nanoseconds)
 	} else {
 		source.cost_ns[window] += QWEN4_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-source.cost_ns[window])
 	}
+	for &age in source.age {
+		age += 1
+	}
+	source.age[window] = 0
 	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
 		source.proposed[index] *= QWEN4_VK_SPEC_GATE_DECAY
 		source.accepted[index] *= QWEN4_VK_SPEC_GATE_DECAY
@@ -1482,6 +1529,12 @@ qwen4_vk_spec_round :: proc(
 		}
 		mtp_cap := spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
 		when tracy.ENABLED {
+			if spec.enable_ngram {
+				qwen4_vk_spec_gate_trace(&spec.gate, .Ngram, ngram_cap, min(draft_cap, spec.max_draft_ngram))
+			}
+			if spec.enable_mtp && mtp_live && spec.seed_valid {
+				qwen4_vk_spec_gate_trace(&spec.gate, .Mtp, mtp_cap, mtp_limit)
+			}
 			trace_depth = ngram_cap
 			trace_reason = "no_draft"
 			if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || mtp_live && spec.seed_valid) {
