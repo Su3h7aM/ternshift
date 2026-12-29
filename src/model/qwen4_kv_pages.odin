@@ -82,7 +82,11 @@ qwen4_kv_add_page :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, end: int) -> Qwen
 		}
 		for range in ranges {
 			if err = vk.zero_buffer(&executor.ctx, range.buffer, range.offset, range.size); err != .None {
-				_ = vk.unback_ranges(&executor.ctx, ranges, &page.memory)
+				if vk.unback_ranges(&executor.ctx, ranges, &page.memory) != .None {
+					// The buffers still point at the page: it lives until they do not.
+					append(&bind.pages, page)
+					bind.poisoned = true
+				}
 				return qwen4_vk_hybrid_vk_failure(executor, err)
 			}
 		}
@@ -192,7 +196,10 @@ qwen4_kv_release_pages :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_
 		qwen4_vk_hybrid_batch_wait_pending(executor) or_return
 		qwen4_vk_hybrid_batch_destroy(executor)
 	}
-	released: u64
+	defer if !executor.slab_limit_pinned {
+		executor.residency.kv_ssm_bytes = qwen4_kv_plan_bytes(executor, bind.max_seq)
+		qwen4_vk_hybrid_regrow_slab_pool(executor)
+	}
 	for len(bind.pages) > 1 {
 		page := &bind.pages[len(bind.pages)-1]
 		size := page.memory.size
@@ -201,14 +208,9 @@ qwen4_kv_release_pages :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_
 				return qwen4_vk_hybrid_vk_failure(executor, err)
 			}
 		}
-		released += size
+		executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, size)
 		bind.max_seq = page.first
 		pop(&bind.pages)
-	}
-	executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, released)
-	if !executor.slab_limit_pinned {
-		executor.residency.kv_ssm_bytes = qwen4_kv_plan_bytes(executor, bind.max_seq)
-		qwen4_vk_hybrid_regrow_slab_pool(executor)
 	}
 	return .None
 }

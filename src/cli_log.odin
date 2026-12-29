@@ -22,9 +22,9 @@ log_line :: proc(format: string, args: ..any) {
 		context.allocator = runtime.heap_allocator()
 		log_zone, _ = timezone.region_load("local")
 	})
-	buffer: [2048]u8
 	stamp: [32]u8
-	message := fmt.bprintf(buffer[:], format, ..args)
+	message := fmt.aprintf(format, ..args, allocator = runtime.heap_allocator())
+	defer delete(message, runtime.heap_allocator())
 	fmt.eprintf("%s ternshift: %s\n", log_stamp(stamp[:], time.now(), log_zone), message)
 }
 

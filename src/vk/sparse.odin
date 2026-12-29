@@ -137,10 +137,8 @@ back_ranges :: proc(ctx: ^Compute_Context, ranges: []Backed_Range) -> (block: Bu
 	}
 	block.size = total
 	if err = bind_ranges(ctx, ranges, block.memory); err != .None {
-		// Unbound memory is only freed when no page may still point at it.
-		if err != .Device_Lost && err != .Submit_Timed_Out {
-			free_buffer_memory(ctx, &block)
-		}
+		// free_backing keeps the memory when a page may still point at it.
+		free_backing(ctx, &block)
 		return {}, err
 	}
 	return block, .None
