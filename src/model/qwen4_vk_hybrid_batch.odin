@@ -110,7 +110,7 @@ QWEN4_PREFILL_WORK_LOW :: u64(3) << 30
 QWEN4_PREFILL_WORK_HIGH :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
 // Initial row-cost budgets of one sliced QSA prefill submission. The cost of a
-// row at `visible` positions is its attended positions plus twice its index
+// row at `visible` positions is its attended positions plus the cost of its index
 // pools (scoring and selection, see `qwen4_vk_hybrid_qsa_row_cost`). On the
 // RX 580 one unit is about 16 ns, so these start near 24 ms (high priority)
 // and 8 ms (low); measured submission times then scale them per prompt.
@@ -120,20 +120,21 @@ QWEN4_QSA_SLICE_WORK_HIGH :: u64(1_500_000)
 QWEN4_QSA_SLICE_WORK_LOW :: u64(500_000)
 
 // qwen4_vk_hybrid_qsa_row_cost is the relative QSA prefill cost of one row
-// that sees `visible` positions.
+// that sees `visible` positions. With `lane_score`, one pool costs about 1.6 ns
+// on the RX 580: 0.9 for `qsa_score` and 0.7 for the selection.
 @(private)
-qwen4_vk_hybrid_qsa_row_cost :: proc(visible, kpool: int) -> u64 {
+qwen4_vk_hybrid_qsa_row_cost :: proc(visible, kpool: int, lane_score := false) -> u64 {
 	attended := min(visible, cpu.QWEN4_QSA_TOP_K + kpool)
 	pools := visible > cpu.QWEN4_QSA_TOP_K ? visible / max(kpool, 1) : 0
-	return u64(max(attended + 2*pools, 1))
+	return u64(max(attended + (pools/8 if lane_score else 2*pools), 1))
 }
 
 // qwen4_vk_hybrid_qsa_slice_rows splits the position-dependent QSA ops of a
 // chunk into token slices whose cost fits `work`, priced at the chunk's last
 // (most expensive) row. It returns at least one row.
 @(private)
-qwen4_vk_hybrid_qsa_slice_rows :: proc(work: u64, pos, tokens, kpool: int) -> int {
-	cost := qwen4_vk_hybrid_qsa_row_cost(pos+tokens, kpool)
+qwen4_vk_hybrid_qsa_slice_rows :: proc(work: u64, pos, tokens, kpool: int, lane_score := false) -> int {
+	cost := qwen4_vk_hybrid_qsa_row_cost(pos+tokens, kpool, lane_score)
 	return clamp(int(work/cost), 1, max(tokens, 1))
 }
 
@@ -798,6 +799,24 @@ qwen4_vk_hybrid_batch_qsa_op2_grid :: proc(
 		return fallback_x, fallback_y
 	}
 	return u32(gx), u32(gy)
+}
+
+// QWEN4_VK_QSA_SINGLE_RANK_ROWS is the number of rows from which one workgroup
+// for each row selects the pools faster than the tiled sort: the rows then fill
+// the GPU. RX 580, 34560 pools, 64 rows: 1.6 ms against 3.3 ms.
+@(private)
+QWEN4_VK_QSA_SINGLE_RANK_ROWS :: 32
+
+// qwen4_vk_qsa_lane_score reports whether `qsa_score.bento` handles the indexer.
+@(private)
+qwen4_vk_qsa_lane_score :: proc(idx_heads, idx_dim: int) -> bool {
+	return idx_heads == 4 && idx_dim == 128
+}
+
+// qwen4_vk_qsa_lane_score_grid is its dispatch: 64 pools and 4 rows in a workgroup.
+@(private)
+qwen4_vk_qsa_lane_score_grid :: proc(pool_total, rows: int) -> (groups_x, groups_y: u32) {
+	return u32((pool_total+63)/64), u32((rows+3)/4)
 }
 
 @(private)
@@ -3701,12 +3720,13 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		executor.ctx.caps.max_compute_workgroup_count[0],
 		executor.ctx.caps.max_compute_workgroup_count[1],
 	)
+	lane_score := qwen4_vk_qsa_lane_score(idx_heads, idx_dim)
 	slice_rows := tokens
 	if split_dense && !use_split_attn && batch.qsa_slice_work > 0 {
 		qsa_seed := executor.ctx.low_priority ? QWEN4_QSA_SLICE_WORK_LOW : QWEN4_QSA_SLICE_WORK_HIGH
 		effective_work := qwen4_vk_hybrid_qsa_effective_slice_work(batch.qsa_slice_work, qsa_seed, pos, tokens)
-		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(effective_work, pos, tokens, kpool)
-		if sparse_needed && max_tiled_rows == 0 && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
+		slice_rows = qwen4_vk_hybrid_qsa_slice_rows(effective_work, pos, tokens, kpool, lane_score)
+		if sparse_needed && !lane_score && max_tiled_rows == 0 && pool_total >= QWEN4_QSA_FALLBACK_RANK_SPLIT_POOLS {
 			slice_rows = min(slice_rows, QWEN4_QSA_FALLBACK_RANK_MAX_ROWS)
 		}
 	}
@@ -3721,16 +3741,21 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 		}
 		if sparse_needed && pool_total > 0 {
 			params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(2, idx_dim)
+			score_pipeline := pipeline
 			groups_x, groups_y := qwen4_vk_hybrid_batch_qsa_op2_grid(&executor.ctx.caps, pool_total, rows, idx_heads, idx_dim)
+			if lane_score {
+				score_pipeline = &executor.pipelines.qsa_score
+				groups_x, groups_y = qwen4_vk_qsa_lane_score_grid(pool_total, rows)
+			}
 			vk.cmd_describe_dispatch(command, batch = u32(rows), ctx = u32(trace_round_ctx(pos+tokens, tokens)))
-			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
+			qwen4_vk_hybrid_batch_dispatch_qsa_op(executor, command, score_pipeline, batch.qsa_set[layer], &params, groups_x, groups_y)
 			vk.cmd_barrier_compute_buffers(command, {&batch.score_b})
 			if split_qsa_stages {
 				qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 			}
 		}
 		if sparse_needed {
-			if max_tiled_rows > 0 {
+			if max_tiled_rows > 0 && rows < QWEN4_VK_QSA_SINGLE_RANK_ROWS {
 				rank_params := params
 				for sub_base := 0; sub_base < rows; sub_base += max_tiled_rows {
 					if sub_base > 0 && split_qsa_stages {

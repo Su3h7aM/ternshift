@@ -1,0 +1,98 @@
+import std;
+
+// QSA pool scoring for four heads of 128 values with F16 pool keys, the shape of
+// Qwen4. attn_qsa operation 2 scores the other shapes: it spreads one dot product
+// over the subgroup and reduces it, thus most of its time is reductions. Here each
+// lane owns one pool and does its dot products alone. All lanes read the same
+// query value, so the driver can keep it in a scalar register. The scores differ
+// from those of operation 2 only by the rounding of the sum.
+//
+// RX 580, 34560 pools, time of one layer, operation 2 to this kernel: 1 row 459 to
+// 243 us, 2 rows 2287 to 239, 4 rows 1233 to 227, 64 rows 13.3 to 2.0 ms.
+//
+// The parameters are the first ones of attn_qsa, and bindings 7, 11 and 12 are the
+// same buffers, so its descriptor sets work here.
+
+[[layout(.Std430)]]
+struct Params {
+	operation:   u32,
+	seq_len:     u32,
+	pos_offset:  u32,
+	token_count: u32,
+	max_seq:     u32,
+	n_head:      u32,
+	n_head_kv:   u32,
+	head_dim:    u32,
+	idx_heads:   u32,
+	idx_dim:     u32,
+	kpool:       u32,
+	top_k:       u32,
+	pool_top_k:  u32,
+	n_rot:       u32,
+	freq_base:   f32,
+	eps:         f32,
+	scale:       f32,
+	token_base:  u32,
+	slice_rows:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc:          Params,
+	[[storage(7)]]   index_query: [array; _]f32,
+	[[storage(11)]]  pool_keys:   [array; _]u32,
+	[[storage(12)]]  scores:      [array; _]u32,
+}
+
+// The host dispatches one workgroup for each ROWS rows and LANES pools.
+const ROWS: u32 = 4;
+const HEADS: u32 = 4;
+const DIM: u32 = 128;
+const LANES: u32 = 64;
+
+fn finite_relu(value: f32) -> f32 {
+	return (value > 0.0 && value < std::uint_bits_to_float(0x7f800000)) ? value : 0.0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let pool = wg.id.x * LANES + wg.thread.id.x;
+	let pools = cs.pc.seq_len / cs.pc.kpool;
+	let first = cs.pc.token_base + wg.id.y * ROWS;
+	let end = cs.pc.slice_rows == 0 ? cs.pc.token_count : std::min(cs.pc.token_count, cs.pc.token_base + cs.pc.slice_rows);
+	let sums: [array; 16]f32;
+	const for let i: u32 = 0; i < 16; i += 1 {
+		sums[i] = 0.0;
+	}
+	let key_base = std::min(pool, pools - 1) * (DIM / 2);
+	workgroup for let d: u32 = 0; d < DIM; d += 4 {
+		let low = std::unpack_half2x16(cs.pool_keys[key_base + (d >> 1)]);
+		let high = std::unpack_half2x16(cs.pool_keys[key_base + (d >> 1) + 1]);
+		const for let row: u32 = 0; row < ROWS; row += 1 {
+			// A row past the end repeats the last one and is not stored.
+			let base = std::min(first + row, end - 1) * (HEADS * DIM) + d;
+			const for let head: u32 = 0; head < HEADS; head += 1 {
+				let q = base + head * DIM;
+				let sum = sums[row * HEADS + head];
+				sum = std::fma(cs.index_query[q], low.x, sum);
+				sum = std::fma(cs.index_query[q + 1], low.y, sum);
+				sum = std::fma(cs.index_query[q + 2], high.x, sum);
+				sum = std::fma(cs.index_query[q + 3], high.y, sum);
+				sums[row * HEADS + head] = sum;
+			}
+		}
+	}
+	let scale = std::inverse_sqrt(DIM as f32);
+	const for let row: u32 = 0; row < ROWS; row += 1 {
+		let token = first + row;
+		workgroup if token < end {
+			let score: f32 = 0.0;
+			const for let head: u32 = 0; head < HEADS; head += 1 {
+				score += finite_relu(sums[row * HEADS + head] * scale);
+			}
+			let visible = (cs.pc.pos_offset + token + 1) / cs.pc.kpool;
+			thread if pool < pools {
+				cs.scores[token * pools + pool] = pool < visible ? std::float_bits_to_uint(finite_relu(score)) : 0xff800000;
+			}
+		}
+	}
+}

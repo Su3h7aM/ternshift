@@ -376,6 +376,7 @@ Qwen4_Vk_Hybrid_Pipelines :: struct {
 	gdn:         vk.Compute_Pipeline,
 	gdn_decode:  vk.Compute_Pipeline,
 	qsa:         vk.Compute_Pipeline,
+	qsa_score:   vk.Compute_Pipeline,
 	ple:       vk.Compute_Pipeline,
 	hc:        vk.Compute_Pipeline,
 	// hc_norm runs the per-stream RMSNorm ops of `hc` with 256 threads per
@@ -1450,6 +1451,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.gdn_decode)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa)
+		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.qsa_score)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.ple)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc)
 		vk.destroy_compute_pipeline(&executor.ctx, &executor.pipelines.hc_norm)
@@ -4762,6 +4764,7 @@ qwen4_vk_hybrid_load_pipelines :: proc(
 		{&executor.pipelines.gdn, "gdn_verify.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Gdn_Trunk_Params))},
 		{&executor.pipelines.gdn_decode, "gdn_decode.spv", 10, u32(size_of(Qwen4_Vk_Hybrid_Batch_Gdn_Prefill_Params))},
 		{&executor.pipelines.qsa, "attn_qsa.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
+		{&executor.pipelines.qsa_score, "qsa_score.spv", 16, u32(size_of(Qwen4_Vk_Hybrid_Qsa_Params))},
 		{&executor.pipelines.ple, "ple.spv", 13, u32(size_of(Qwen4_Vk_Hybrid_Ple_Params))},
 		{&executor.pipelines.hc, "hc.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
 		{&executor.pipelines.hc_norm, "hc_rows.spv", 9, u32(size_of(Qwen4_Vk_Hybrid_Hc_Params))},
@@ -8500,14 +8503,18 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	rank_tiles := qwen4_vk_hybrid_qsa_rank_tiles(pool_total)
 	single_rank := sparse && rank_tiles <= 4
 	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length)
-	op2_groups_x := qwen4_vk_hybrid_qsa_decode_op2_groups(&executor.ctx.caps, pool_total, idx_heads, idx_dim)
+	score_pipeline, score_groups_x := &executor.pipelines.qsa, qwen4_vk_hybrid_qsa_decode_op2_groups(&executor.ctx.caps, pool_total, idx_heads, idx_dim)
+	if qwen4_vk_qsa_lane_score(idx_heads, idx_dim) {
+		score_pipeline = &executor.pipelines.qsa_score
+		score_groups_x, _ = qwen4_vk_qsa_lane_score_grid(pool_total, 1)
+	}
 	groups := [?]struct {
 		operation: u32,
 		x, z:      u32,
 	}{
 		{0, u32(append_groups), 1},
 		{1, u32(idx_heads+new_pools), 1},
-		{2, sparse ? op2_groups_x : 0, 1},
+		{2, sparse ? score_groups_x : 0, 1},
 		{3, single_rank ? 1 : 0, 1},
 		{QWEN4_VK_HYBRID_QSA_RANK_SORT, sparse && !single_rank ? u32(rank_tiles) : 0, 1},
 		{QWEN4_VK_HYBRID_QSA_RANK_CUTOFF, sparse && !single_rank ? 1 : 0, 1},
@@ -8529,11 +8536,16 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		"attn_qsa (merge)",
 	}
 	pipeline := &executor.pipelines.qsa
-	vk.cmd_bind_pipeline(command, pipeline)
-	qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
+	bound: ^vk.Compute_Pipeline
 	for grid, index in groups {
 		if grid.x == 0 {
 			continue
+		}
+		pipeline = score_pipeline if grid.operation == 2 else &executor.pipelines.qsa
+		if pipeline != bound {
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, layer_data.qsa_set)
+			bound = pipeline
 		}
 		params.operation = grid.operation | flags
 		command.profile_name = profile_names[index]

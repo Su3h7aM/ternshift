@@ -220,3 +220,90 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 		testing.expectf(t, error < 1e-3, "F16 %s differs from serial by %f", paths[path_index].name, error)
 	}
 }
+
+// The lane kernel must score each row and pool as operation 2 does, for a slice
+// that starts inside the batch, a last workgroup that is not full and pools that
+// a row cannot see yet.
+@(test)
+qwen4_qsa_lane_score_matches_operation_2 :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA score test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	POOLS :: 131
+	SEQ :: POOLS*QWEN4_QSA_KPOOL
+	TOKENS :: 11
+	BASE :: 2
+	ROWS :: 7
+	query := make([]f32, TOKENS*QWEN4_QSA_IDX_HEADS*QWEN4_QSA_IDX_DIM, context.temp_allocator)
+	values := make([]f32, POOLS*QWEN4_QSA_IDX_DIM, context.temp_allocator)
+	keys := make([]f32, len(values)/2, context.temp_allocator)
+	qwen4_fill_random(query, 0x61a1, 1)
+	qwen4_fill_random(values, 0x61a2, 1)
+	for &key, index in keys {
+		key = transmute(f32)[2]f16{f16(values[2*index]), f16(values[2*index+1])}
+	}
+	inputs: [2]Buffer
+	defer for &buffer in inputs { destroy_buffer(&ctx, &buffer) }
+	for source, index in ([2][]f32{query, keys}) {
+		ok: bool
+		if inputs[index], ok = qwen4_upload_f32(t, &ctx, source); !ok {
+			return
+		}
+	}
+	scores: [2]Buffer
+	defer for &buffer in scores { destroy_buffer(&ctx, &buffer) }
+	for shader, index in ([2]string{"attn_qsa.spv", "qsa_score.spv"}) {
+		pipeline, ok := qwen4_pipeline_create(t, &ctx, shader, 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+		if !ok {
+			return
+		}
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+		err: Vk_Error
+		scores[index], err = create_buffer(&ctx, TOKENS*POOLS*size_of(f32), .Readback)
+		if !testing.expect_value(t, err, Vk_Error.None) || !testing.expect_value(t, zero_buffer(&ctx, &scores[index]), Vk_Error.None) {
+			return
+		}
+		buffers: [16]^Buffer
+		for &buffer in buffers {
+			buffer = &inputs[1]
+		}
+		buffers[7], buffers[12] = &inputs[0], &scores[index]
+		params := qwen4_qsa_batch_params(0x20000000|2, SEQ, SEQ-TOKENS, TOKENS)
+		params.token_base, params.slice_rows = BASE, ROWS
+		command, command_err := cmd_begin(&ctx)
+		if !testing.expect_value(t, command_err, Vk_Error.None) {
+			return
+		}
+		defer cmd_cancel(&command)
+		cmd_bind_pipeline(&command, &pipeline.pipeline)
+		if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+			return
+		}
+		cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+		if index == 0 {
+			cmd_dispatch(&command, POOLS, ROWS)
+		} else {
+			cmd_dispatch(&command, (POOLS+63)/64, (ROWS+3)/4)
+		}
+		cmd_barrier_host_read(&command)
+		if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+			return
+		}
+	}
+	want := ([^]f32)(scores[0].mapped)[:TOKENS*POOLS]
+	got := ([^]f32)(scores[1].mapped)[:TOKENS*POOLS]
+	hidden, positive := 0, 0
+	for value, index in want {
+		if math.is_inf(value) {
+			hidden += 1
+			testing.expect_value(t, got[index], value)
+			continue
+		}
+		positive += int(value > 0)
+		testing.expectf(t, abs(got[index]-value) <= 1e-5, "row %d pool %d: %v, want %v", index/POOLS, index%POOLS, got[index], value)
+	}
+	testing.expect(t, hidden > 0 && positive > ROWS*POOLS/2)
+}

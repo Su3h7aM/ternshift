@@ -2,6 +2,7 @@ compile_lib attn_core
 compile_lib rope
 compile_kernel attn_gqa
 compile_kernel attn_qsa
+compile_kernel qsa_score
 compile_kernel qk_norm_rope
 compile_kernel attn_rel
 
@@ -83,3 +84,4 @@ link_attn_variants qk_norm_rope_tree_typed tree "$SBC_DIR/qk_norm_rope.sbc" "${k
 # and stores K/V for the attn_gqa *_rel variants.
 link_attn_variants attn_rel_prep prep "$SBC_DIR/attn_rel.sbc" "${kv_f16[@]}"
 link_attn_variants attn_rel_prep_typed prep "$SBC_DIR/attn_rel.sbc" "${kv_runtime[@]}"
+link_spv qsa_score.spv --entry=main "$SBC_DIR/qsa_score.sbc"
