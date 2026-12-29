@@ -9394,7 +9394,7 @@ qwen4_vk_hybrid_barrier_all :: proc(command: ^vk.Command) {
 	}
 	vulkan.CmdPipelineBarrier(
 		command.buffer,
-		{.HOST, .TRANSFER, .COMPUTE_SHADER},
+		{.HOST, .TRANSFER, .COMPUTE_SHADER, .DRAW_INDIRECT},
 		{.DRAW_INDIRECT, .COMPUTE_SHADER},
 		{}, 1, &barrier, 0, nil, 0, nil,
 	)
