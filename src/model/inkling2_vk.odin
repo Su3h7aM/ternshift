@@ -653,6 +653,7 @@ inkling2_vk_init :: proc(engine: ^Inkling2_Vk_Engine, weights: ^Inkling2_Weights
 		{"moe_route_sigmoid_fused.spv", 13, 16}, {"moe_combine_no_shared.spv", 6, 4},
 		{"moe_route_sigmoid_batch.spv", 13, 16}, {"situ.spv", 5, 7}, {"moe_combine_batch_no_shared.spv", 6, 4},
 		{"softcap.spv", 1, 3}, {"norm_rms.spv", 4, 4}, {"argmax_partial.spv", 2, 4}, {"gemm_merge.spv", 3, 5},
+		{"gemv_split_f32_r1.spv", 3, 6},
 	}) {
 		_ = ink_vk_pipeline(engine, spec.name, spec.bindings, spec.words) or_return
 	}

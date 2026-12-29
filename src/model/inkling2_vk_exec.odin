@@ -218,8 +218,14 @@ ink_vk_project :: proc(engine: ^Inkling2_Vk_Engine, dst: ^vk.Buffer, view: Tenso
 	params, groups := lfm3_vk_dense_plan({dtype = view.dtype, rows = rows, cols = max(32, cols)})
 	name := engine.gemv[view.dtype]
 	if engine.tokens == 1 && engine.gemv_split[view.dtype] != "" && lfm3_vk_gemv_wants_split(rows, cols) {
-		params, groups = lfm3_vk_gemv_split_plan(rows, cols)
-		name = engine.gemv_split[view.dtype]
+		if view.dtype == .F32 && rows <= 128 {
+			params = {n = u32(rows), k = u32(cols), lanes_per_row_log2 = 6, reserved = {1, 0}}
+			groups = u32(rows)
+			name = "gemv_split_f32_r1.spv"
+		} else {
+			params, groups = lfm3_vk_gemv_split_plan(rows, cols)
+			name = engine.gemv_split[view.dtype]
+		}
 	}
 	if engine.tokens == 1 {
 		ink_vk_describe(&engine.command, view, rows, 1)
