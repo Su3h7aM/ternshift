@@ -13,28 +13,7 @@ Ternshift is a local LLM inference engine for Linux, written in Odin and Vulkan.
 
 ## How fast is it?
 
-Qwen4 35B on a Radeon RX 580, a card with 8 GB of memory:
-
-| Engine | Reads the prompt | Writes the answer | Full request |
-|---|---:|---:|---:|
-| **Ternshift**, with `--mtp 3` | **397 tok/s** | **45.0 tok/s** | **9.5 s** |
-| **Ternshift** | **403 tok/s** | **35.0 tok/s** | **11.1 s** |
-| [strata-gfx803](https://github.com/vramcalculator/strata-gfx803) 0.6.0, with MTP | 274 tok/s | 27.3 tok/s | 14.8 s |
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) `fd36a77cf` | 266 tok/s | 26.3 tok/s | 15.4 s |
-
-<details>
-<summary>How this was measured</summary>
-
-- Date: 2026-12-27, Ternshift 26.12.27.
-- Model: Qwen4-35B-A3B GSQ-RCO IQ3_XXS, the same file for every engine.
-- Request: 1515 prompt tokens and 256 generated tokens, greedy, with a context of 8192.
-- Each value is the median of 3 requests over HTTP.
-- llama.cpp used `--moe-cache-fit`. With MTP it was slower: 234 and 25.5 tok/s.
-- strata-gfx803 used its performance mode. It cannot run this model without MTP.
-
-To compare with llama.cpp on your machine, run `mise run versus`.
-
-</details>
+[BENCHMARKS.md](BENCHMARKS.md) compares Ternshift with llama.cpp and strata-gfx803 on a Radeon RX 580 with 8 GB of memory.
 
 ## Why Ternshift?
 
