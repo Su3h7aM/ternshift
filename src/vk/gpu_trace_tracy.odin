@@ -618,6 +618,11 @@ when tracy.ENABLED {
 		if slot == nil {
 			return
 		}
+		if tracy.submissions_only() {
+			slot.shape = {}
+			slot.dispatches += 1
+			return
+		}
 		name := command.profile_name
 		shape := slot.shape
 		// A dispatch with `ctx` runs at each position: its grid would make a source

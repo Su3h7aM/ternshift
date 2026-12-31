@@ -312,6 +312,8 @@ qwen4_vk_fitq_init :: proc(
 	allocator: mem.Allocator,
 	loc := #caller_location,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	vk.mem_use(.Weights)
+	vk.copy_scope("copy.weights_upload")
 	ctx := &executor.ctx
 	cfg := &weights.cfg
 	fv, alloc_err := new(Qwen4_Vk_Fitq, allocator, loc)

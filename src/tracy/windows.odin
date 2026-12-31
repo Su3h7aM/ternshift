@@ -40,7 +40,18 @@ when ENABLED {
 	paused: b32
 
 	@(private)
+	no_dispatches: bool
+
+	// submissions_only tells that TERNSHIFT_TRACE_SUBMISSIONS=1 leaves out the zone of
+	// each dispatch. Its timestamps cost GPU time, thus the zones of the command
+	// buffers alone give the true idle time of the GPU.
+	submissions_only :: #force_inline proc "contextless" () -> bool {
+		return no_dispatches
+	}
+
+	@(private)
 	windows_init :: proc() {
+		no_dispatches = libc.getenv("TERNSHIFT_TRACE_SUBMISSIONS") == "1"
 		text := string(libc.getenv("TERNSHIFT_TRACE_WINDOWS"))
 		for name in strings.split_iterator(&text, ",") {
 			if windows.count == len(windows.list) {

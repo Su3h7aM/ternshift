@@ -136,6 +136,8 @@ qwen4_vk_fitq_pool_init :: proc(
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	ctx := &executor.ctx
 	fv := executor.fitq_vk
+	vk.mem_use(.Expert_Slabs)
+	vk.copy_scope("copy.expert_upload")
 	cfg := &weights.cfg
 	n_layers := cfg.trunk_block_count
 	n_experts := cfg.expert_count
@@ -288,6 +290,7 @@ qwen4_vk_fitq_pool_init :: proc(
 		{&p.moe_codes, u64(total_experts * size_of(vk.Fitq_Moe_Plan_Codes)), .Device_Mapped},
 	}
 	for item in scratch {
+		vk.mem_use(.Compute)
 		buffer, buffer_err := vk.create_buffer(ctx, item.bytes, item.kind, {.STORAGE_BUFFER})
 		if buffer_err != .None {
 			qwen4_vk_fitq_pool_destroy(ctx, p, loc)
