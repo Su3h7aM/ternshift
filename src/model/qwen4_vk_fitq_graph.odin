@@ -562,15 +562,64 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	}
 
 	// Shared expert on the GPU in the same command buffer (writes executor.buffers.shared_out).
+	// Share input rotation (+ A8 quantize for Packed) between sh_gate and sh_up.
 	fl := &fv.layers[layer]
 	sh_ff := cfg.shared_ff_len
-	if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); err != .None {
-		vk.cmd_abandon_reuse(&command)
-		return err
-	}
-	if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); err != .None {
-		vk.cmd_abandon_reuse(&command)
-		return err
+	sh_shared := fl.sh_gate.kind == fl.sh_up.kind && fl.sh_gate.rot_in == fl.sh_up.rot_in &&
+		fl.sh_gate.in_signs.offset == fl.sh_up.in_signs.offset && fl.sh_gate.in_signs.size == fl.sh_up.in_signs.size
+	if sh_shared && fl.sh_gate.kind == .Packed {
+		bs := fv.a8_block_size
+		nb := width / bs
+		src_r := qwen4_vk_fitq_buf_range(&tb.ffn_mixed, width, size_of(f32))
+		aq_r := qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
+		as_r := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
+		am_r := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
+		if fl.sh_gate.rot_in > 1 {
+			if err := vk.cmd_fitq_rotate_quantize_a8(&command, &fv.rt, src_r, fl.sh_gate.in_signs, aq_r, as_r, am_r, width, 1); err != .None {
+				vk.cmd_abandon_reuse(&command)
+				return .Vulkan
+			}
+		} else {
+			if err := vk.cmd_fitq_quantize_a8(&command, &fv.rt, src_r, aq_r, as_r, am_r, width, bs); err != .None {
+				vk.cmd_abandon_reuse(&command)
+				return .Vulkan
+			}
+		}
+		qwen4_vk_fitq_barrier_bufs(&command, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf})
+		yg_r := qwen4_vk_fitq_buf_range(&fv.y_buf, fl.sh_gate.n, size_of(f32)) if fl.sh_gate.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32))
+		yu_r := qwen4_vk_fitq_range(&fv.y_buf, u64(fl.sh_gate.n) * size_of(f32), u64(fl.sh_up.n) * size_of(f32)) if fl.sh_up.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32))
+		if err := vk.cmd_fitq_gemv_a8(&command, &fv.rt, fl.sh_gate.code, fl.sh_gate.weights_range, fl.sh_gate.s_row_range, aq_r, as_r, am_r, yg_r, fl.sh_gate.n, width, bs, 0, fl.sh_gate.unit, quant.FITQ_SPECS[fl.sh_gate.code].centre); err != .None {
+			vk.cmd_abandon_reuse(&command)
+			return .Vulkan
+		}
+		if err := vk.cmd_fitq_gemv_a8(&command, &fv.rt, fl.sh_up.code, fl.sh_up.weights_range, fl.sh_up.s_row_range, aq_r, as_r, am_r, yu_r, fl.sh_up.n, width, bs, 0, fl.sh_up.unit, quant.FITQ_SPECS[fl.sh_up.code].centre); err != .None {
+			vk.cmd_abandon_reuse(&command)
+			return .Vulkan
+		}
+		if fl.sh_gate.rot_out > 1 || fl.sh_up.rot_out > 1 {
+			qwen4_vk_fitq_barrier_bufs(&command, {&fv.y_buf})
+		}
+		if fl.sh_gate.rot_out > 1 {
+			if err := vk.cmd_fitq_rotate_out(&command, &fv.rt, yg_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32)), fl.sh_gate.out_signs, fl.sh_gate.n, fl.sh_gate.rot_out); err != .None {
+				vk.cmd_abandon_reuse(&command)
+				return .Vulkan
+			}
+		}
+		if fl.sh_up.rot_out > 1 {
+			if err := vk.cmd_fitq_rotate_out(&command, &fv.rt, yu_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32)), fl.sh_up.out_signs, fl.sh_up.n, fl.sh_up.rot_out); err != .None {
+				vk.cmd_abandon_reuse(&command)
+				return .Vulkan
+			}
+		}
+	} else {
+		if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); err != .None {
+			vk.cmd_abandon_reuse(&command)
+			return err
+		}
+		if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); err != .None {
+			vk.cmd_abandon_reuse(&command)
+			return err
+		}
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(&command, {&executor.buffers.expert_gate, &executor.buffers.expert_up})
 	// Reuse existing swiglu pipeline: reads expert_gate + expert_up -> expert_swiglu.
@@ -654,3 +703,4 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	}
 	return .None
 }
+
