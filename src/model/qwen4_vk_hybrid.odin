@@ -3301,6 +3301,54 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 		next_has_ple := !last && weights.blocks[layer+1].has_ple
 
 		if executor.fitq_vk != nil {
+			if executor.fitq_vk.pool.stream_dev.handle != 0 {
+				if next_has_ple {
+					if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
+						return ple_err
+					}
+				}
+				next_slot := &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]
+				next_slot.layer = last ? layer : layer + 1
+				next_cmd, next_err := vk.cmd_begin_reuse(&executor.ctx, next_slot)
+				if next_err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, next_err)
+				}
+				qwen4_vk_hybrid_host_to_compute(&next_cmd)
+				n_miss, rec_err := qwen4_vk_fitq_graph_moe_record(executor, &next_cmd, state, layer, pos)
+				if rec_err != .None {
+					vk.cmd_abandon_reuse(&next_cmd)
+					return rec_err
+				}
+				_ = n_miss
+				qwen4_vk_hybrid_barrier_compute_buffers(&next_cmd, {&executor.buffers.output, &tb.res_hc, &tb.proj})
+				if last || next_has_ple {
+					qwen4_vk_hybrid_dispatch_hc_fused(executor, &next_cmd, layer_data.hc_ffn.post, 1)
+					vk.cmd_barrier_compute(&next_cmd)
+				}
+				if !last {
+					if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos, !next_has_ple); dense_err != .None {
+						vk.cmd_abandon_reuse(&next_cmd)
+						return dense_err
+					}
+				} else if tail_err := qwen4_vk_hybrid_record_decode_tail(executor, &next_cmd, state.hidden, compute_logits, argmax); tail_err != .None {
+					vk.cmd_abandon_reuse(&next_cmd)
+					return tail_err
+				}
+				vk.cmd_barrier_host_read(&next_cmd)
+				if sub_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &next_cmd, next_slot); sub_err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+				}
+				if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+				}
+				if !last {
+					mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
+					if qwen4_router_on_gpu(executor.router_mode) {
+						qwen4_vk_hybrid_read_gpu_route(executor)
+					}
+				}
+				continue
+			}
 			if moe_err := qwen4_vk_fitq_graph_moe_step(executor, state, pool, layer, pos); moe_err != .None {
 				return moe_err
 			}
