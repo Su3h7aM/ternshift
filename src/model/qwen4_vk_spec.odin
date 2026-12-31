@@ -387,8 +387,10 @@ qwen4_vk_spec_gate_acceptance :: proc(source: ^Qwen4_Vk_Spec_Gate_Source, index:
 
 // qwen4_vk_spec_gate_cost is C[k]: the measured mean round time for
 // window k+1, or a linear extrapolation from the nearest shorter measured
-// window when that window has no samples yet. With few or stale samples it is
-// the smaller of the two.
+// windows when that window has no samples yet. The column step uses the slope
+// of the last two measured windows (clamped >= 0), falling back to
+// QWEN4_VK_SPEC_GATE_COLUMN_PRIOR when fewer than two windows are measured.
+// With few or stale samples it is the smaller of the two.
 @(private)
 qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spec_Gate_Source, k: int) -> f64 {
 	if k == 0 {
@@ -399,13 +401,25 @@ qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spe
 		return measured
 	}
 	base_window, base_cost := 1, gate.ema_m1_ns
+	prev_window, prev_cost := 0, 0.0
 	for window := k; window >= 2; window -= 1 {
 		if source.cost_ns[window] > 0 {
-			base_window, base_cost = window, source.cost_ns[window]
-			break
+			if prev_window == 0 && base_window == 1 {
+				base_window, base_cost = window, source.cost_ns[window]
+			} else {
+				prev_window, prev_cost = window, source.cost_ns[window]
+				break
+			}
 		}
 	}
-	expected := base_cost + f64(k+1-base_window)*QWEN4_VK_SPEC_GATE_COLUMN_PRIOR*gate.ema_m1_ns
+	if base_window >= 2 && prev_window == 0 && gate.ema_m1_ns > 0 {
+		prev_window, prev_cost = 1, gate.ema_m1_ns
+	}
+	column_cost := QWEN4_VK_SPEC_GATE_COLUMN_PRIOR * gate.ema_m1_ns
+	if prev_window > 0 && base_window > prev_window {
+		column_cost = max(0, (base_cost - prev_cost) / f64(base_window - prev_window))
+	}
+	expected := base_cost + f64(k+1-base_window)*column_cost
 	return min(measured, expected) if measured > 0 else expected
 }
 

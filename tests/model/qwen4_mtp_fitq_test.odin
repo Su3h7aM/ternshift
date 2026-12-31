@@ -164,7 +164,7 @@ test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 6), 4)
 
-	// Low acceptance: gate stays small (does not request growth past 4).
+	// Low acceptance: gate stays small and does not retry longer windows.
 	low_gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
 	for _ in 0 ..< QWEN4_VK_SPEC_GATE_M1_WARMUP {
 		qwen4_vk_spec_gate_record_m1(&low_gate, 30_000_000)
@@ -173,4 +173,5 @@ test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
 		qwen4_vk_spec_gate_record_round(&low_gate, .Mtp, 2, 0, 45_000_000)
 	}
 	testing.expect(t, qwen4_vk_spec_gate_draft_len(&low_gate, .Mtp, 4) < 4)
+	testing.expect(t, qwen4_vk_spec_gate_draft_len(&low_gate, .Mtp, 8) < 4)
 }
