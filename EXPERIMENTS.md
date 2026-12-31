@@ -217,6 +217,13 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: `g4` spills VGPRs on Polaris10, and `ROWS=1` launches 4x more workgroups that re-read each activation line 4x.
 - Retry if: a GPU has more VGPRs per SIMD or a larger L1 cache.
 
+## Prefill, expert upload
+
+### Parallel expert staging on the transfer queue (`qwen4_vk_hybrid_batch_prestage_offload_wave`)
+- 2026-12, FITQ2 2.75bpw plain prefill, 4 alternating pairs, mean: pp1355 143.6 to 144.3 tok/s, pp452 127.4 to 127.9; the ranges overlap. Staging used 8 threads, but its wall time went only from 2014 to 1632 ms and its CPU time became 3965 ms.
+- Why: the GPU is the limit. In the trace of the old code only 437 ms of staging ran with no GPU compute; with the new code compute was busy for 8.5 of 9.4 s. A dispatch had a mean of 2.4 experts. `qwen4_vk_fitq_pack_expert` is already four plain copies at 10 GB/s.
+- Retry if: GPU time for each expert falls much, or staging becomes a large part of the time with no GPU compute (`trace --report FILE transfers`, `alone_ms`).
+
 ## Prefill, recurrent layers
 
 ### Walk the GDN state in blocks of tokens (compact WY form, `gdn_walk.bento`)
