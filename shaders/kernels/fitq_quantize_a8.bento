@@ -1,0 +1,83 @@
+module fitq_quantize_a8;
+
+import std;
+
+// Quantizes FP32 activations into FITQ 2.0 block-A8 codes. One 64-lane
+// workgroup handles two blocks: lanes 0..31 own the first block and lanes
+// 32..63 own the second. Within a block each lane packs one or more i8x4
+// words. Dispatch grid: ceil((k / block_size) / 2).
+
+[[layout(.Std430)]]
+struct Params {
+	k: u32,
+	a8_block_size: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] x: [array; _]f32,
+	[[storage(1)]] a_q: [array; _]u32,
+	[[storage(2)]] a_scales: [array; _]f32,
+	[[storage(3)]] a_sums: [array; _]i32,
+}
+
+fn reduce_max_32(v: f32) -> f32 {
+	let r0 = std::max(v, std::simdgroup_shuffle_xor(v, 16));
+	let r1 = std::max(r0, std::simdgroup_shuffle_xor(r0, 8));
+	let r2 = std::max(r1, std::simdgroup_shuffle_xor(r1, 4));
+	let r3 = std::max(r2, std::simdgroup_shuffle_xor(r2, 2));
+	return std::max(r3, std::simdgroup_shuffle_xor(r3, 1));
+}
+
+fn reduce_sum_i32_32(v: i32) -> i32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let half = tid >> 5;
+	let lane = tid & 31;
+	let blk = (wg.id.x << 1) + half;
+	let n_blocks = b.pc.k / b.pc.a8_block_size;
+	let words_per_block = b.pc.a8_block_size >> 2;
+	let active = blk < n_blocks;
+	let block_base = blk * b.pc.a8_block_size;
+	let word_base = blk * words_per_block;
+
+	let local_max: f32 = 1.0e-8;
+	thread if active {
+		for let w: u32 = lane; w < words_per_block; w += 32 {
+			let i = block_base + (w << 2);
+			local_max = std::max(local_max, std::abs(b.x[i + 0]));
+			local_max = std::max(local_max, std::abs(b.x[i + 1]));
+			local_max = std::max(local_max, std::abs(b.x[i + 2]));
+			local_max = std::max(local_max, std::abs(b.x[i + 3]));
+		}
+	}
+	let amax = reduce_max_32(local_max);
+	let s_inv = 127.0 / amax;
+	let scale = amax / 127.0;
+
+	let local_sum: i32 = 0;
+	thread if active {
+		for let w: u32 = lane; w < words_per_block; w += 32 {
+			let i = block_base + (w << 2);
+			let q0 = std::clamp(std::round(b.x[i + 0] * s_inv), -127.0, 127.0) as i32;
+			let q1 = std::clamp(std::round(b.x[i + 1] * s_inv), -127.0, 127.0) as i32;
+			let q2 = std::clamp(std::round(b.x[i + 2] * s_inv), -127.0, 127.0) as i32;
+			let q3 = std::clamp(std::round(b.x[i + 3] * s_inv), -127.0, 127.0) as i32;
+			b.a_q[word_base + w] = ((q0 & 0xFF) as u32) | (((q1 & 0xFF) as u32) << 8) | (((q2 & 0xFF) as u32) << 16) | (((q3 & 0xFF) as u32) << 24);
+			local_sum += q0 + q1 + q2 + q3;
+		}
+	}
+	let total_sum = reduce_sum_i32_32(local_sum);
+	thread if active && lane == 0 {
+		b.a_scales[blk] = scale;
+		b.a_sums[blk] = total_sum;
+	}
+}

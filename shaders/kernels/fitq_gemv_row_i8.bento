@@ -1,0 +1,80 @@
+module fitq_gemv_row_i8;
+
+import std;
+
+// Shared 8-bit row GEMV for FITQ 2.0 `plain8` and `int8row`. Weight bytes hold
+// offset-binary u8: q = u - 128. One 256-lane workgroup covers 8 rows (32
+// lanes per row); dispatch grid: ceil(n / 8). Activations are A16 FP32.
+
+[[layout(.Std430)]]
+struct Params {
+	n:          u32,
+	k:          u32,
+	out_offset: u32,
+	scale_f16:  u32,
+	reserved:   u32,
+	reserved2:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32,
+	[[storage(1)]] row_scales: [array; _]u32,
+	[[storage(2)]] x: [array; _]f32,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
+fn reduce_sum_f32_32(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+fn unpack_u8_centered_f32(w: u32) -> f32x4 {
+	return f32x4 {
+		((w & 0xFF) as f32) - 128.0,
+		(std::bitfield_extract(w, 8, 8) as f32) - 128.0,
+		(std::bitfield_extract(w, 16, 8) as f32) - 128.0,
+		(std::bitfield_extract(w, 24, 8) as f32) - 128.0,
+	};
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let row_local = tid >> 5;
+	let lane = tid & 31;
+	let row = (wg.id.x << 3) + row_local;
+	let valid = row < b.pc.n;
+	let k_words = b.pc.k >> 2;
+	let row_base = row * k_words;
+
+	let acc: f32 = 0.0;
+	thread if valid {
+		for let w: u32 = lane; w < k_words; w += 32 {
+			let wf = unpack_u8_centered_f32(b.weights[row_base + w]);
+			let i = w << 2;
+			acc = std::fma(wf.x, b.x[i + 0], acc);
+			acc = std::fma(wf.y, b.x[i + 1], acc);
+			acc = std::fma(wf.z, b.x[i + 2], acc);
+			acc = std::fma(wf.w, b.x[i + 3], acc);
+		}
+	}
+	let weighted = reduce_sum_f32_32(acc);
+
+	let scale: f32 = 1.0;
+	thread if valid {
+		if b.pc.scale_f16 != 0 {
+			let word = b.row_scales[row >> 1];
+			let half_bits = (word >> ((row & 1) << 4)) & 0xffff;
+			scale = std::unpack_half2x16(half_bits).x;
+		} else {
+			scale = std::uint_bits_to_float(b.row_scales[row]);
+		}
+	}
+	thread if valid && lane == 0 {
+		b.output_data[b.pc.out_offset + row] = scale * weighted;
+	}
+}
