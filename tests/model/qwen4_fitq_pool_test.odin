@@ -145,6 +145,8 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 	inflight: [dynamic]Inflight_Item
 	defer delete(inflight)
 
+	BLOCK_BYTES :: 100*FITQ_ARENA_GRANULE
+	offline: [2][16]bool
 	epoch: u64 = 1
 	alloc_calls := 0
 	alloc_ns: i64 = 0
@@ -152,6 +154,20 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 		if step % 25 == 0 {
 			epoch += 1
+		}
+		if step % 40 == 0 {
+			// The coldest block leaves the pool, or a block comes back.
+			heat := [][]f64{make([]f64, 16, context.temp_allocator), make([]f64, 16, context.temp_allocator)}
+			qwen4_vk_fitq_arena_heat(&p, heat, BLOCK_BYTES)
+			chunk, block := int(next_rng(&rng) % 2), 0
+			for value, at in heat[chunk] {
+				if value < heat[chunk][block] { block = at }
+			}
+			if step % 80 == 0 { block = int(next_rng(&rng) % 16) }
+			if offline[chunk][block] || heat[chunk][block] < max(f64) {
+				offline[chunk][block] = !offline[chunk][block]
+				qwen4_vk_fitq_arena_set_offline(&p, chunk, block, BLOCK_BYTES, offline[chunk][block])
+			}
 		}
 		op := next_rng(&rng) % 10
 		if op < 3 && len(inflight) > 0 {
@@ -187,6 +203,20 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 			}
 		}
 		if !check_arena_invariants(t, &p, chunk_granules[:], total_experts) {
+			break
+		}
+		covered := 0
+		for segs in p.arena_segs {
+			for seg in segs {
+				if seg.owner == FITQ_ARENA_OFFLINE { covered += int(seg.len_g) }
+			}
+		}
+		for blocks in offline {
+			for gone in blocks {
+				if gone { covered -= 100 }
+			}
+		}
+		if !testing.expectf(t, covered == 0, "step %d: an expert is in a block with no memory", step) {
 			break
 		}
 	}

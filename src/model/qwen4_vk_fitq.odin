@@ -544,7 +544,7 @@ qwen4_vk_fitq_init :: proc(
 	}
 	fv.expert_refs = refs
 	if init_pool {
-		if pool_err := qwen4_vk_fitq_pool_init(ctx, fv, weights, options, &staging, allocator, loc); pool_err != .None {
+		if pool_err := qwen4_vk_fitq_pool_init(executor, weights, options, &staging, allocator, loc); pool_err != .None {
 			return pool_err
 		}
 	}
@@ -566,13 +566,7 @@ qwen4_vk_fitq_pool_init_standalone :: proc(
 		return .Vulkan
 	}
 	defer vk.destroy_buffer(ctx, &staging)
-	qwen4_vk_fitq_pool_init(ctx, executor.fitq_vk, weights, options, &staging, allocator, loc) or_return
-	// The offload tier of the batch path stages one expert in each slot.
-	largest: u64
-	for record in executor.fitq_vk.pool.records {
-		largest = max(largest, record.total)
-	}
-	executor.scratch_layout.slab_stride = qwen4_vk_fitq_align_up(largest, executor.fitq_vk.align)
+	qwen4_vk_fitq_pool_init(executor, weights, options, &staging, allocator, loc) or_return
 	// The GPU runs every expert of a prefill: the CPU gets no share.
 	executor.prefill_cpu_permille = 0
 	executor.prefill_cpu_fixed = true

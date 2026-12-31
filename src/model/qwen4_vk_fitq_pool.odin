@@ -39,12 +39,17 @@ Qwen4_Vk_Fitq_Expert_Meta :: struct {
 @(private)
 FITQ_ARENA_GRANULE :: u64(64 * 1024)
 FITQ_ARENA_CHUNK_MAX_BYTES :: u64(1024 * 1024 * 1024)
+// Owners of a segment without an expert: free, or with no memory behind it.
+@(private)
+FITQ_ARENA_HOLE :: i32(-1)
+@(private)
+FITQ_ARENA_OFFLINE :: i32(-2)
 
 @(private)
 Qwen4_Vk_Fitq_Arena_Seg :: struct {
 	start_g:  u32,
 	len_g:    u32,
-	owner:    i32, // flat expert id, or -1 for free hole
+	owner:    i32, // flat expert id, FITQ_ARENA_HOLE or FITQ_ARENA_OFFLINE
 	inflight: bool,
 }
 
@@ -64,6 +69,8 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	expert_signs:    vk.Buffer, // device-local packed u32 sign_in bits (deduplicated)
 	// Global 64 KiB-granule arena (replaces rigid 15-class slot walls).
 	arena_chunks:      []vk.Buffer,
+	// The chunks are the sparse buffers of the executor, which follow the free VRAM.
+	sparse:            bool,
 	arena_segs:        [][dynamic]Qwen4_Vk_Fitq_Arena_Seg,
 	expert_chunk:      []i32,
 	expert_start_g:    []u32,
@@ -122,14 +129,15 @@ Qwen4_Vk_Fitq_Pool :: struct {
 
 @(private)
 qwen4_vk_fitq_pool_init :: proc(
-	ctx: ^vk.Compute_Context,
-	fv: ^Qwen4_Vk_Fitq,
+	executor: ^Qwen4_Vk_Hybrid_Executor,
 	weights: ^Qwen4_Weights,
 	options: Qwen4_Vk_Hybrid_Options,
 	staging: ^vk.Buffer,
 	allocator: mem.Allocator,
 	loc := #caller_location,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	ctx := &executor.ctx
+	fv := executor.fitq_vk
 	cfg := &weights.cfg
 	n_layers := cfg.trunk_block_count
 	n_experts := cfg.expert_count
@@ -282,42 +290,35 @@ qwen4_vk_fitq_pool_init :: proc(
 		return .Vulkan
 	}
 
-	budget := vk.query_memory_budget(ctx)
-	dev_total := budget.device_local_budget_bytes
-	if dev_total == 0 {
-		dev_total = budget.device_local_size_bytes
-	}
-	// VK_EXT_memory_budget already excludes other processes' VRAM. Reserve
-	// modest headroom for KV growth, driver page tables, and the 8-slot
-	// transient stream buffer (~12-16 MiB) so dense weights stay resident
-	// without leaving ~1 GiB of expert pool unused.
-	reserve := options.reserved_vram_bytes
-	if reserve == 0 {
-		reserve = min(u64(384) * 1024 * 1024, dev_total / 16)
-	}
-	max_rec_est: u64 = 0
+	// The plan of the executor has the KV caches, the batch workspace and the other
+	// dense buffers. Add what only FITQ has: its dense weights, the signs, the slots
+	// of the streamed experts, and the slots of the offload tier of a prefill, which
+	// have the size of the largest expert.
+	max_rec: u64
+	address_bytes: u64
 	for rec in records {
-		if rec.total > max_rec_est {
-			max_rec_est = rec.total
-		}
+		max_rec = max(max_rec, rec.total)
+		address_bytes += (rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE * FITQ_ARENA_GRANULE
 	}
-	stream_stride_est := qwen4_vk_fitq_align_up(max_rec_est, align)
-	stream_bytes_est := max_hits * stream_stride_est
-	reserve += stream_bytes_est
-	max_total := dev_total - reserve if dev_total > reserve else 0
-	if options.vram_total_bytes > 0 {
-		max_total = min(max_total, options.vram_total_bytes)
+	executor.scratch_layout.slab_stride = qwen4_vk_fitq_align_up(max_rec, align)
+	slots := max_hits + u64(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride))
+	manager := &executor.residency
+	manager.dense_bytes = saturating_add(manager.dense_bytes, fv.vram_bytes + sign_total + slots * executor.slab_stride)
+	reserved := qwen4_vram_reserved_bytes(manager)
+	follow := &executor.vram_follow
+	p.sparse = follow.total_bytes > 0
+	if p.sparse {
+		used, _, _ := qwen4_vk_hybrid_drm_card(follow.card, ctx)
+		used = saturating_add(used, qwen4_vram_evicted_bytes(follow))
+		executor.plan_budget_bytes = reserved + qwen4_vram_free_target(executor, used, 0)
 	}
-	usage := budget.device_local_usage_bytes
-	fixed_bytes := fv.vram_bytes + sign_total
-	usable_free := max_total - usage if max_total > usage else 0
-	total_budget := fixed_bytes + usable_free
+	target_bytes := executor.plan_budget_bytes - min(executor.plan_budget_bytes, reserved)
 
 	layout := Residency_Layout{
-		dense_vram_bytes  = fixed_bytes,
+		dense_vram_bytes  = 0,
 		kv_ssm_vram_bytes = 0,
 		expert_slab_bytes = 1,
-		vram_budget_bytes = total_budget,
+		vram_budget_bytes = target_bytes,
 	}
 	packing := Qwen4_Slab_Packing{
 		records    = records,
@@ -381,6 +382,11 @@ qwen4_vk_fitq_pool_init :: proc(
 			total_pool_bytes += u64(cls.count) * cls.stride
 		}
 	}
+	if p.sparse {
+		// Each expert that the card can hold has an address. Memory follows.
+		block := max(follow.block_bytes, FITQ_ARENA_GRANULE)
+		total_pool_bytes = (min(address_bytes, follow.total_bytes) + block - 1) / block * block
+	}
 	// Allocate global 64 KiB-granule arena in <= 1 GiB chunks (respects maxStorageBufferRange).
 	n_chunks := int((total_pool_bytes + FITQ_ARENA_CHUNK_MAX_BYTES - 1) / FITQ_ARENA_CHUNK_MAX_BYTES)
 	if total_pool_bytes > 0 && n_chunks > 0 {
@@ -408,6 +414,15 @@ qwen4_vk_fitq_pool_init :: proc(
 		p.expert_len_g = elg
 		p.expert_in_use_pos = eiup
 
+		if p.sparse {
+			sparse, sparse_err := make([]vk.Sparse_Buffer, n_chunks, executor.allocator, loc)
+			if sparse_err != nil {
+				qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+				return .Out_Of_Memory
+			}
+			executor.sparse_slabs = sparse
+		}
+		vk.mem_use(.Expert_Slabs)
 		rem := total_pool_bytes
 		actual_total: u64 = 0
 		for ci in 0 ..< n_chunks {
@@ -416,8 +431,17 @@ qwen4_vk_fitq_pool_init :: proc(
 			if chunk_bytes == 0 {
 				break
 			}
-			buf, b_err := vk.create_buffer(ctx, chunk_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST})
+			buf: vk.Buffer
+			b_err: vk.Vk_Error
+			if p.sparse {
+				executor.sparse_slabs[ci], b_err = vk.create_sparse_buffer(ctx, chunk_bytes, executor.allocator, follow.block_bytes)
+				buf = executor.sparse_slabs[ci].buffer
+				buf.size = chunk_bytes
+			} else {
+				buf, b_err = vk.create_buffer(ctx, chunk_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST})
+			}
 			if b_err != .None {
+				executor.last_vk_error = b_err
 				qwen4_vk_fitq_pool_destroy(ctx, p, loc)
 				return .Vulkan
 			}
@@ -426,21 +450,23 @@ qwen4_vk_fitq_pool_init :: proc(
 			append(&p.arena_segs[ci], Qwen4_Vk_Fitq_Arena_Seg{
 				start_g = 0,
 				len_g   = u32(chunk_bytes / FITQ_ARENA_GRANULE),
-				owner   = -1,
+				owner   = FITQ_ARENA_OFFLINE if p.sparse else FITQ_ARENA_HOLE,
 			})
 			rem -= chunk_bytes
 			actual_total += chunk_bytes
+		}
+		if p.sparse {
+			if fit_err := qwen4_vram_fit(executor); fit_err != .None {
+				qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+				return fit_err
+			}
+			actual_total = qwen4_vram_backed_bytes(executor)
 		}
 		total_pool_bytes = actual_total
 	}
 	p.vram_bytes = sign_total + total_pool_bytes
 
-	pack_cap: u64 = 0
-	for &cls in p.residency.pools {
-		if cls.count > 0 && cls.stride > pack_cap {
-			pack_cap = cls.stride
-		}
-	}
+	pack_cap := executor.slab_stride if total_pool_bytes > 0 else 0
 	if pack_cap > 0 {
 		pack_buf, pk_err := make([]u8, pack_cap, allocator, loc)
 		if pk_err == nil {
@@ -519,7 +545,7 @@ qwen4_vk_fitq_pool_init :: proc(
 			}
 		}
 	}
-	expert_trace_cache(total_pool_bytes, dev_total, reserve, p.resident, total_experts)
+	expert_trace_cache(total_pool_bytes, executor.plan_budget_bytes, reserved, p.resident, total_experts)
 	if pack_cap > 0 && ctx.has_dedicated_transfer && ctx.caps.timeline_semaphore &&
 	   vk.transfer_ring_init(ctx, &p.promo_ring, pack_cap, vk.TRANSFER_RING_MAX_SLOTS) == .None {
 		if t := thread.create_and_start_with_data(rawptr(p), qwen4_vk_fitq_promo_worker); t != nil {
@@ -570,8 +596,10 @@ qwen4_vk_fitq_pool_destroy :: proc(
 		}
 		_ = vk.transfer_ring_destroy(ctx, &p.promo_ring)
 	}
-	for &buf in p.arena_chunks {
-		vk.destroy_buffer(ctx, &buf)
+	if !p.sparse {
+		for &buf in p.arena_chunks {
+			vk.destroy_buffer(ctx, &buf)
+		}
 	}
 	for &segs in p.arena_segs {
 		delete(segs)
@@ -667,7 +695,7 @@ qwen4_vk_fitq_arena_find_free :: proc(p: ^Qwen4_Vk_Fitq_Pool, need_g: u32, owner
 		segs := &p.arena_segs[ci]
 		for si in 0 ..< len(segs^) {
 			seg := segs[si]
-			if seg.owner < 0 && seg.len_g >= need_g {
+			if seg.owner == FITQ_ARENA_HOLE && seg.len_g >= need_g {
 				start := seg.start_g
 				if seg.len_g > need_g {
 					segs[si] = {start_g = start, len_g = need_g, owner = owner}
@@ -707,7 +735,7 @@ qwen4_vk_fitq_arena_alloc :: proc(
 		n := len(segs)
 		for si in 0 ..< n {
 			seg := segs[si]
-			if seg.owner < 0 && !seg.inflight && seg.len_g >= need_g {
+			if seg.owner == FITQ_ARENA_HOLE && !seg.inflight && seg.len_g >= need_g {
 				best_c = ci; best_i = si; best_j = si + 1; best_max_t = 0
 				break
 			}
@@ -729,7 +757,7 @@ qwen4_vk_fitq_arena_alloc :: proc(
 			mx: u64 = 0
 			for k := i; k < j; k += 1 {
 				seg := segs[k]
-				if seg.inflight {
+				if seg.inflight || seg.owner == FITQ_ARENA_OFFLINE {
 					blocked = true
 					break
 				}
@@ -806,6 +834,67 @@ qwen4_vk_fitq_arena_alloc :: proc(
 		p.promotions += 1
 	}
 	return best_c, start, true
+}
+
+// qwen4_vk_fitq_arena_heat gives each sparse block the last use of its hottest
+// expert, so that the least recently used blocks leave first. A block that a
+// promotion writes cannot leave. Caller holds `promo_mu`.
+@(private)
+qwen4_vk_fitq_arena_heat :: proc(p: ^Qwen4_Vk_Fitq_Pool, heat: [][]f64, block_bytes: u64) {
+	per_block := u32(block_bytes / FITQ_ARENA_GRANULE)
+	for segs, chunk in p.arena_segs {
+		for seg in segs {
+			if seg.owner < 0 {
+				continue
+			}
+			value := max(f64) if seg.inflight else f64(p.last_use[seg.owner] + 1)
+			for block in seg.start_g / per_block ..= (seg.start_g + seg.len_g - 1) / per_block {
+				heat[chunk][block] = max(heat[chunk][block], value)
+			}
+		}
+	}
+}
+
+// qwen4_vk_fitq_arena_set_offline takes sparse block `block` out of the arena with
+// the experts that touch it, or puts it back as a free hole. Caller holds
+// `promo_mu`.
+@(private)
+qwen4_vk_fitq_arena_set_offline :: proc(p: ^Qwen4_Vk_Fitq_Pool, chunk, block: int, block_bytes: u64, offline: bool) {
+	push :: proc(segs: ^[dynamic]Qwen4_Vk_Fitq_Arena_Seg, start, end: u32, owner: i32, inflight := false) {
+		if start >= end {
+			return
+		}
+		if last := len(segs) - 1; last >= 0 && owner < 0 && segs[last].owner == owner {
+			segs[last].len_g += end - start
+			return
+		}
+		append(segs, Qwen4_Vk_Fitq_Arena_Seg{start_g = start, len_g = end - start, owner = owner, inflight = inflight})
+	}
+	per_block := u32(block_bytes / FITQ_ARENA_GRANULE)
+	first := u32(block) * per_block
+	old := p.arena_segs[chunk]
+	segs := make([dynamic]Qwen4_Vk_Fitq_Arena_Seg, 0, len(old) + 2, old.allocator)
+	for seg in old {
+		seg_end := seg.start_g + seg.len_g
+		from, to := max(seg.start_g, first), min(seg_end, first + per_block)
+		if from >= to {
+			push(&segs, seg.start_g, seg_end, seg.owner, seg.inflight)
+			continue
+		}
+		owner := seg.owner
+		if owner >= 0 {
+			ensure(!seg.inflight, "a FITQ block left the pool during an upload")
+			p.uploaded[owner] = false
+			p.expert_chunk[owner] = -1
+			p.expert_len_g[owner] = 0
+			owner = FITQ_ARENA_HOLE
+		}
+		push(&segs, seg.start_g, from, owner)
+		push(&segs, from, to, FITQ_ARENA_OFFLINE if offline else FITQ_ARENA_HOLE)
+		push(&segs, to, seg_end, owner)
+	}
+	delete(old)
+	p.arena_segs[chunk] = segs
 }
 
 @(private)

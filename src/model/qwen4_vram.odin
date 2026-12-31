@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import vk "../vk"
 
@@ -112,6 +113,15 @@ qwen4_vram_fit :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hybrid_E
 @(private)
 qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qwen4_Vk_Hybrid_Error {
 	manager := &executor.residency
+	fitq := qwen4_vram_fitq_pool(executor)
+	if fitq != nil {
+		// No promotion can take a block while it leaves.
+		qwen4_vk_fitq_pool_drain(fitq)
+		sync.mutex_lock(&fitq.promo_mu)
+	}
+	defer if fitq != nil {
+		sync.mutex_unlock(&fitq.promo_mu)
+	}
 	heat := make([][]f64, len(executor.sparse_slabs), context.temp_allocator)
 	leaving := make([][dynamic]int, len(executor.sparse_slabs), context.temp_allocator)
 	for sparse, chunk in executor.sparse_slabs {
@@ -147,6 +157,9 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 			}
 		}
 	}
+	if fitq != nil {
+		qwen4_vk_fitq_arena_heat(fitq, heat, executor.sparse_slabs[0].block_bytes)
+	}
 	freed: u64
 	for freed < bytes {
 		best_chunk, best_block := -1, -1
@@ -173,6 +186,11 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 	for chunk_leaving, chunk in leaving {
 		if len(chunk_leaving) == 0 {
 			continue
+		}
+		if fitq != nil {
+			for block in chunk_leaving {
+				qwen4_vk_fitq_arena_set_offline(fitq, chunk, block, executor.sparse_slabs[chunk].block_bytes, true)
+			}
 		}
 		for &slab, index in executor.slabs {
 			if slab.chunk != chunk || manager.offline[index] {
@@ -221,7 +239,11 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 			active_bytes[slab.chunk] = end
 		}
 	}
+	fitq := qwen4_vram_fitq_pool(executor)
 	for sparse, chunk in executor.sparse_slabs {
+		if fitq != nil {
+			active_bytes[chunk] = sparse.size
+		}
 		joining[chunk] = make([dynamic]int, context.temp_allocator)
 		filled[chunk] = sparse.backed_bytes
 	}
@@ -263,6 +285,15 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 		err := vk.sparse_set_backed(&executor.ctx, sparse, chunk_joining[:], true)
 		if err != .None && err != .Memory_Allocate_Failed {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+		if fitq != nil {
+			sync.mutex_lock(&fitq.promo_mu)
+			for block in chunk_joining {
+				if sparse.blocks[block].memory != 0 {
+					qwen4_vk_fitq_arena_set_offline(fitq, chunk, block, sparse.block_bytes, false)
+				}
+			}
+			sync.mutex_unlock(&fitq.promo_mu)
 		}
 		for slab, index in executor.slabs {
 			if slab.chunk != chunk || !manager.offline[index] {
@@ -331,6 +362,43 @@ qwen4_vram_slab_target :: proc(total, reserve, used, backed, pending: u64) -> u6
 	return limit - min(limit, others)
 }
 
+// qwen4_vram_fitq_pool is the FITQ expert pool, which places its experts in the
+// sparse blocks itself, or nil for the formats with slabs.
+@(private)
+qwen4_vram_fitq_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> ^Qwen4_Vk_Fitq_Pool {
+	return &executor.fitq_vk.pool if executor.fitq_vk != nil else nil
+}
+
+// qwen4_vram_pool_full reports that no block without memory can join the pool.
+@(private)
+qwen4_vram_pool_full :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	if executor.fitq_vk == nil {
+		return executor.residency.offline_slabs == 0
+	}
+	for sparse in executor.sparse_slabs {
+		if sparse.backed_bytes < sparse.size {
+			return false
+		}
+	}
+	return true
+}
+
+// qwen4_vram_free_target is qwen4_vram_slab_target for the present use of the card
+// and the limit of the process.
+@(private)
+qwen4_vram_free_target :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, used, backed: u64) -> u64 {
+	follow := &executor.vram_follow
+	reserved := qwen4_vram_reserved_bytes(&executor.residency)
+	ledger := vk.vram_usage()
+	fixed := ledger.vram_allocated_bytes - min(ledger.vram_allocated_bytes, backed)
+	pending := reserved - min(reserved, fixed)
+	target := qwen4_vram_slab_target(follow.total_bytes, follow.reserve_bytes, used, backed, pending)
+	if ledger.vram_hard_limit_bytes > 0 {
+		target = min(target, qwen4_vram_slab_target(ledger.vram_hard_limit_bytes, 0, ledger.vram_allocated_bytes, backed, pending))
+	}
+	return target
+}
+
 // qwen4_vram_rebalance resizes the pool to the card's current use. The GPU must
 // be idle. It does nothing between checks.
 @(private)
@@ -352,16 +420,10 @@ qwen4_vram_rebalance :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> Qwen4_Vk_Hy
 	used = saturating_add(used, evicted)
 	backed := qwen4_vram_backed_bytes(executor)
 	reserved := qwen4_vram_reserved_bytes(&executor.residency)
-	ledger := vk.vram_usage()
-	fixed := ledger.vram_allocated_bytes - min(ledger.vram_allocated_bytes, backed)
-	pending := reserved - min(reserved, fixed)
-	target := qwen4_vram_slab_target(follow.total_bytes, follow.reserve_bytes, used, backed, pending)
-	if ledger.vram_hard_limit_bytes > 0 {
-		target = min(target, qwen4_vram_slab_target(ledger.vram_hard_limit_bytes, 0, ledger.vram_allocated_bytes, backed, pending))
-	}
+	target := qwen4_vram_free_target(executor, used, backed)
 	if target < backed {
 		qwen4_vk_hybrid_drain_promotions(executor) or_return
-	} else if target < backed+2*vk.SPARSE_BLOCK_BYTES || executor.residency.offline_slabs == 0 {
+	} else if target < backed+2*vk.SPARSE_BLOCK_BYTES || qwen4_vram_pool_full(executor) {
 		executor.plan_budget_bytes = reserved+backed
 		return .None
 	} else {
