@@ -1,0 +1,399 @@
+import std;
+import fitq_decode;
+import fitq_fq0p5;
+import fitq_fq0p75;
+import fitq_fq1;
+import fitq_fq1p25;
+import fitq_fq1p5;
+import fitq_fq3p5;
+import fitq_fq4;
+import fitq_fq4p5;
+import subgroups;
+
+enum Code {
+	FQ0P5,
+	FQ0P75,
+	FQ1,
+	FQ1P25,
+	FQ1P5,
+	FQ3P5,
+	FQ4,
+	FQ4P5,
+}
+
+feature FitqMultiSpec {
+	Code: Code,
+}
+
+[[layout(.Std430)]]
+struct Params {
+	n: u32,
+	k: u32,
+	a8_block_size: u32,
+	unit: f32,
+	centre: f32,
+	out_offset: u32,
+	reserved: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+}
+
+struct Low_Geom {
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	off0: u32,
+	off1: u32,
+	phase0: u32,
+	carry: u32,
+	k0a: u32,
+	k1a: u32,
+	k0b: u32,
+	k1b: u32,
+}
+
+struct Mid_Pos {
+	r_local: u32,
+	prev: u32,
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	j3: u32,
+	off: u32,
+	rsh: u32,
+}
+
+fn low_words(const CODE: Code) -> u32 {
+	const if CODE == .FQ0P5 { return fitq_decode::FQ0P5_WORDS; }
+	else const if CODE == .FQ0P75 { return fitq_decode::FQ0P75_WORDS; }
+	else const if CODE == .FQ1 { return fitq_decode::FQ1_WORDS; }
+	else const if CODE == .FQ1P25 { return fitq_decode::FQ1P25_WORDS; }
+	return fitq_decode::FQ1P5_WORDS;
+}
+
+fn low_geom(r_local: u32, const CODE: Code) -> Low_Geom {
+	const if CODE == .FQ0P5 {
+		let g = fitq_fq0p5::row_geom(r_local);
+		return Low_Geom {
+			.j0 = g.j0, .j1 = g.j1, .j2 = 0, .off0 = g.off, .off1 = 0,
+			.phase0 = 0, .carry = 0, .k0a = g.k0, .k1a = 0, .k0b = 0, .k1b = 0,
+		};
+	} else const if CODE == .FQ0P75 {
+		let g = fitq_fq0p75::row_geom(r_local);
+		return Low_Geom {
+			.j0 = g.j0, .j1 = g.j1, .j2 = 0, .off0 = g.off, .off1 = 0,
+			.phase0 = 0, .carry = 0, .k0a = g.k0, .k1a = 0, .k0b = 0, .k1b = 0,
+		};
+	} else const if CODE == .FQ1 {
+		let g = fitq_fq1::row_geom(r_local);
+		return Low_Geom {
+			.j0 = g.j0, .j1 = g.j1, .j2 = 0, .off0 = g.off0, .off1 = g.off1,
+			.phase0 = g.phase0, .carry = 0, .k0a = g.k0a, .k1a = 0, .k0b = g.k0b, .k1b = 0,
+		};
+	} else const if CODE == .FQ1P25 {
+		let g = fitq_fq1p25::row_geom(r_local);
+		return Low_Geom {
+			.j0 = g.j0, .j1 = g.j1, .j2 = g.j2, .off0 = g.off0, .off1 = g.off1,
+			.phase0 = 0, .carry = g.carry, .k0a = g.k0a, .k1a = g.k1a, .k0b = g.k0b, .k1b = g.k1b,
+		};
+	} else {
+		let g = fitq_fq1p5::row_geom(r_local);
+		return Low_Geom {
+			.j0 = g.j0, .j1 = g.j1, .j2 = g.j2, .off0 = g.off0, .off1 = g.off1,
+			.phase0 = 0, .carry = g.carry, .k0a = g.k0a, .k1a = g.k1a, .k0b = g.k0b, .k1b = g.k1b,
+		};
+	}
+}
+
+fn low_decode(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	g: Low_Geom,
+	const CODE: Code,
+) -> u32x4 {
+	const if CODE == .FQ0P5 {
+		return fitq_fq0p5::decode_tile_row(
+			streams, tile_base,
+			fitq_fq0p5::Row_Geom { .j0 = g.j0, .j1 = g.j1, .off = g.off0, .k0 = g.k0a });
+	} else const if CODE == .FQ0P75 {
+		return fitq_fq0p75::decode_tile_row(
+			streams, tile_base,
+			fitq_fq0p75::Row_Geom { .j0 = g.j0, .j1 = g.j1, .off = g.off0, .k0 = g.k0a });
+	} else const if CODE == .FQ1 {
+		return fitq_fq1::decode_tile_row(
+			streams, tile_base,
+			fitq_fq1::Row_Geom {
+				.j0 = g.j0, .j1 = g.j1, .off0 = g.off0, .off1 = g.off1,
+				.phase0 = g.phase0, .k0a = g.k0a, .k0b = g.k0b,
+			});
+	} else const if CODE == .FQ1P25 {
+		return fitq_fq1p25::decode_tile_row(
+			streams, tile_base,
+			fitq_fq1p25::Row_Geom {
+				.j0 = g.j0, .j1 = g.j1, .j2 = g.j2, .off0 = g.off0, .off1 = g.off1,
+				.carry = g.carry, .k0a = g.k0a, .k1a = g.k1a, .k0b = g.k0b, .k1b = g.k1b,
+			});
+	} else {
+		return fitq_fq1p5::decode_tile_row(
+			streams, tile_base,
+			fitq_fq1p5::Row_Geom {
+				.j0 = g.j0, .j1 = g.j1, .j2 = g.j2, .off0 = g.off0, .off1 = g.off1,
+				.carry = g.carry, .k0a = g.k0a, .k1a = g.k1a, .k0b = g.k0b, .k1b = g.k1b,
+			});
+	}
+}
+
+fn mid_words(const CODE: Code) -> u32 {
+	const if CODE == .FQ3P5 { return fitq_fq3p5::WORDS; }
+	else const if CODE == .FQ4 { return fitq_fq4::WORDS; }
+	return fitq_fq4p5::WORDS;
+}
+
+fn mid_pos(r_local: u32, const CODE: Code) -> Mid_Pos {
+	const if CODE == .FQ3P5 {
+		let p = fitq_fq3p5::row_pos(r_local);
+		return Mid_Pos {
+			.r_local = p.r_local, .prev = 0,
+			.j0 = p.j0, .j1 = p.j1, .j2 = p.j2, .j3 = 0, .off = p.off, .rsh = p.rsh,
+		};
+	} else const if CODE == .FQ4 {
+		let p = fitq_fq4::row_pos(r_local);
+		return Mid_Pos {
+			.r_local = p.r_local, .prev = p.prev,
+			.j0 = 0, .j1 = 0, .j2 = 0, .j3 = 0, .off = 0, .rsh = 0,
+		};
+	} else {
+		let p = fitq_fq4p5::row_pos(r_local);
+		return Mid_Pos {
+			.r_local = p.r_local, .prev = 0,
+			.j0 = p.j0, .j1 = p.j1, .j2 = p.j2, .j3 = p.j3, .off = p.off, .rsh = p.rsh,
+		};
+	}
+}
+
+fn mid_decode(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	p: Mid_Pos,
+	const CODE: Code,
+) -> u32x4 {
+	const if CODE == .FQ3P5 {
+		return fitq_fq3p5::decode_tile_row_at(
+			streams, tile_base,
+			fitq_fq3p5::Row_Pos {
+				.r_local = p.r_local, .j0 = p.j0, .j1 = p.j1, .j2 = p.j2,
+				.off = p.off, .rsh = p.rsh,
+			});
+	} else const if CODE == .FQ4 {
+		return fitq_fq4::decode_tile_row_at(
+			streams, tile_base,
+			fitq_fq4::Row_Pos { .r_local = p.r_local, .prev = p.prev });
+	} else {
+		return fitq_fq4p5::decode_tile_row_at(
+			streams, tile_base,
+			fitq_fq4p5::Row_Pos {
+				.r_local = p.r_local, .j0 = p.j0, .j1 = p.j1, .j2 = p.j2, .j3 = p.j3,
+				.off = p.off, .rsh = p.rsh,
+			});
+	}
+}
+
+fn mid_dot(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+	const CODE: Code,
+) -> i32 {
+	const if CODE == .FQ3P5 { return fitq_fq3p5::dot_tile_row_i8(cw, a_q, a_base, acc); }
+	else const if CODE == .FQ4 { return fitq_fq4::dot_tile_row_i8(cw, a_q, a_base, acc); }
+	return fitq_fq4p5::dot_tile_row_i8(cw, a_q, a_base, acc);
+}
+
+fn main_low(
+	pc: Params,
+	streams: &storage [array; _]u32,
+	s_row: &storage [array; _]f32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+	const CODE: Code,
+) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let split: u32 = tid >> 6;
+	let slot: u32 = tid & 63;
+	let tile_slot: u32 = slot >> 4;
+	let r_local: u32 = slot & 15;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row: u32 = n_tile * 16 + r_local;
+	let n_tiles: u32 = pc.n >> 4;
+	let tiles_per_block: u32 = pc.a8_block_size >> 4;
+	let n_blocks: u32 = pc.k / pc.a8_block_size;
+	let words: u32 = low_words(CODE);
+	let tile_stride: u32 = n_tiles * words;
+	let block_tile_step: u32 = tiles_per_block * tile_stride;
+
+	let g = low_geom(r_local, CODE);
+	let weighted_dot: f32 = 0.0;
+	let total_sum_a: f32 = 0.0;
+	let tile_base_blk: u32 = (split * n_tiles + n_tile) * words;
+	let a_blk: u32 = split << 2;
+
+	thread if row < pc.n {
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			let sc = a_scales[blk];
+			let sum_a = a_sums[blk] as f32;
+			let acc0: i32 = 0;
+			let acc1: i32 = 0;
+			if tiles_per_block >= 8 {
+				let cw0 = low_decode(streams, tile_base_blk, g, CODE);
+				acc0 = fitq_decode::dot_row_i8(cw0, a_q, a_blk, acc0);
+				let cw1 = low_decode(streams, tile_base_blk + (tile_stride << 2), g, CODE);
+				acc1 = fitq_decode::dot_row_i8(cw1, a_q, a_blk + 16, acc1);
+				let tb = tile_base_blk + (tile_stride << 3);
+				let ab = a_blk + 32;
+				for let lt: u32 = split + 8; lt < tiles_per_block; lt += 8 {
+					let cw = low_decode(streams, tb, g, CODE);
+					acc0 = fitq_decode::dot_row_i8(cw, a_q, ab, acc0);
+					let cw_next = low_decode(streams, tb + (tile_stride << 2), g, CODE);
+					acc1 = fitq_decode::dot_row_i8(cw_next, a_q, ab + 16, acc1);
+					tb += tile_stride << 3;
+					ab += 32;
+				}
+			} else if split < tiles_per_block {
+				let cw0 = low_decode(streams, tile_base_blk, g, CODE);
+				acc0 = fitq_decode::dot_row_i8(cw0, a_q, a_blk, acc0);
+			}
+			total_sum_a = std::fma(sc, sum_a, total_sum_a);
+			weighted_dot = std::fma(sc, (acc0 + acc1) as f32, weighted_dot);
+			tile_base_blk += block_tile_step;
+			a_blk += tiles_per_block << 2;
+		}
+	}
+
+	s_dot[tid] = weighted_dot;
+	subgroups::wg_barrier();
+
+	thread if split == 0 && row < pc.n {
+		let base = tile_slot * 16 + r_local;
+		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
+		output_data[pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total_dot,
+			total_sum_a,
+			s_row[row],
+			pc.unit,
+			pc.centre,
+		);
+	}
+}
+
+fn main_mid(
+	pc: Params,
+	streams: &storage [array; _]u32,
+	s_row: &storage [array; _]f32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+	const CODE: Code,
+) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let split: u32 = tid >> 6;
+	let slot: u32 = tid & 63;
+	let tile_slot: u32 = slot >> 4;
+	let r_local: u32 = slot & 15;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row: u32 = n_tile * 16 + r_local;
+	let n_tiles: u32 = pc.n >> 4;
+	let tiles_per_block: u32 = pc.a8_block_size >> 4;
+	let n_blocks: u32 = pc.k / pc.a8_block_size;
+	let words: u32 = mid_words(CODE);
+	let tile_stride: u32 = n_tiles * words;
+	let tile_4: u32 = tile_stride << 2;
+	let tile_8: u32 = tile_stride << 3;
+	let tile_blk_step: u32 = tiles_per_block * tile_stride;
+	let a_blk_step: u32 = tiles_per_block << 2;
+
+	let pos = mid_pos(r_local, CODE);
+	let weighted_dot: f32 = 0.0;
+
+	thread if n_tile < n_tiles {
+		let tile_base = n_tile * words + split * tile_stride;
+		let a_base = split << 2;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			let acc0: i32 = 0;
+			let acc1: i32 = 0;
+			if tiles_per_block >= 8 {
+				let cw0 = mid_decode(streams, tile_base, pos, CODE);
+				acc0 = mid_dot(cw0, a_q, a_base, acc0, CODE);
+				let cw1 = mid_decode(streams, tile_base + tile_4, pos, CODE);
+				acc1 = mid_dot(cw1, a_q, a_base + 16, acc1, CODE);
+			} else {
+				for let lt: u32 = split; lt < tiles_per_block; lt += 4 {
+					let off = lt - split;
+					let cw = mid_decode(streams, tile_base + off * tile_stride, pos, CODE);
+					acc0 = mid_dot(cw, a_q, a_base + (off << 2), acc0, CODE);
+				}
+			}
+			let t = tile_base + tile_8;
+			let a = a_base + 32;
+			for let lt: u32 = split + 8; lt < tiles_per_block; lt += 4 {
+				let cw = mid_decode(streams, t, pos, CODE);
+				acc0 = mid_dot(cw, a_q, a, acc0, CODE);
+				t += tile_4;
+				a += 16;
+			}
+			let sc = a_scales[blk];
+			weighted_dot = std::fma(sc, (acc0 + acc1) as f32, weighted_dot);
+			tile_base += tile_blk_step;
+			a_base += a_blk_step;
+		}
+	}
+
+	s_dot[tid] = weighted_dot;
+	subgroups::wg_barrier();
+
+	thread if split == 0 && row < pc.n {
+		let base = tile_slot * 16 + r_local;
+		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
+		let total_sum_a: f32 = 0.0;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			total_sum_a = std::fma(a_scales[blk], a_sums[blk] as f32, total_sum_a);
+		}
+		output_data[pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total_dot,
+			total_sum_a,
+			s_row[row],
+			pc.unit,
+			pc.centre,
+		);
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	const if FitqMultiSpec.Code == .FQ3P5 || FitqMultiSpec.Code == .FQ4 || FitqMultiSpec.Code == .FQ4P5 {
+		main_mid(
+			b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data,
+			FitqMultiSpec.Code,
+		);
+	} else {
+		main_low(
+			b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data,
+			FitqMultiSpec.Code,
+		);
+	}
+}

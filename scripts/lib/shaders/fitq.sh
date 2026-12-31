@@ -12,11 +12,23 @@ for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 f
   compile_lib "fitq_${code}"
 done
 
-for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
-  compile_kernel "fitq_gemv_${code}"
+compile_kernel fitq_gemv
+
+fitq_gemv_sbcs=(
+  "$SBC_DIR/fitq_gemv.sbc" "$SBC_DIR/fitq_decode.sbc"
+  "$SBC_DIR/fitq_fq0p5.sbc" "$SBC_DIR/fitq_fq0p75.sbc" "$SBC_DIR/fitq_fq1.sbc"
+  "$SBC_DIR/fitq_fq1p25.sbc" "$SBC_DIR/fitq_fq1p5.sbc"
+  "$SBC_DIR/fitq_fq3p5.sbc" "$SBC_DIR/fitq_fq4.sbc" "$SBC_DIR/fitq_fq4p5.sbc"
+  "$SBC_DIR/subgroups.sbc"
+)
+for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq3p5 fq4 fq4p5; do
+  enum_code=${code^^}
+  link_spv "fitq_gemv_${code}.spv" --entry=main \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_gemv_sbcs[@]}"
 done
 
-for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
+for code in fq1p75 fq2 fq2p5 fq3 fq5 fq5p5 fq6; do
+  compile_kernel "fitq_gemv_${code}"
   link_spv "fitq_gemv_${code}.spv" --entry=main \
     "$SBC_DIR/fitq_gemv_${code}.sbc" "$SBC_DIR/fitq_${code}.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"
 done
