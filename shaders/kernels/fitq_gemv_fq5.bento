@@ -150,19 +150,23 @@ fn gemv_core(
 			((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * fitq_decode::FQ5_WORDS;
 		let a_base: u32 = (blk_split * tiles_per_block + lt_split) << 2;
 		for let blk: u32 = blk_split; blk < n_blocks; blk += 2 {
-			let acc = i32x2 { 0, 0 };
+			let acc = f32x2 { 0.0, 0.0 };
 			let tb = tile_base;
 			let ab = a_base;
 			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
 				let cw = fitq_fq5::decode_row_pair(streams, tb, pair);
-				acc.x = fitq_fq5::dot_tile_row_i8_biased(cw.r0, a_q, ab, acc.x);
-				acc.y = fitq_fq5::dot_tile_row_i8_biased(cw.r1, a_q, ab, acc.y);
+				let af0 = fitq_decode::unpack_i8x4_f32(a_q[ab]);
+				let af1 = fitq_decode::unpack_i8x4_f32(a_q[ab + 1]);
+				let af2 = fitq_decode::unpack_i8x4_f32(a_q[ab + 2]);
+				let af3 = fitq_decode::unpack_i8x4_f32(a_q[ab + 3]);
+				acc.x = fitq_fq5::dot_tile_row_f32(cw.r0, af0, af1, af2, af3, acc.x);
+				acc.y = fitq_fq5::dot_tile_row_f32(cw.r1, af0, af1, af2, af3, acc.y);
 				tb += lt_step;
 				ab += 8 << 2;
 			}
 			let sc = a_scales[blk];
-			weighted_dot.x = std::fma(sc, acc.x as f32, weighted_dot.x);
-			weighted_dot.y = std::fma(sc, acc.y as f32, weighted_dot.y);
+			weighted_dot.x = std::fma(sc, acc.x, weighted_dot.x);
+			weighted_dot.y = std::fma(sc, acc.y, weighted_dot.y);
 			tile_base += block_step;
 			a_base += a_block_step;
 		}
@@ -192,7 +196,7 @@ fn gemv_core(
 		let row = (n_tile_r << 4) + row_local;
 		thread if row_valid && row < pc.n {
 			output_data[pc.out_offset + out_row] = fitq_decode::factored_centre_epilogue(
-				total, total_sum_a, s_row[row], pc.unit, pc.centre - 128.0);
+				total, total_sum_a, s_row[row], pc.unit, pc.centre);
 		}
 	}
 }

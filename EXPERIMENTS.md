@@ -18,6 +18,10 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### Unroll the FITQ GEMV reductions or add a block-128 loop
+- 2026-12, RX 580, Qwen4 2.75 bpw shapes, one token: unroll the LDS sum and eight centre terms at a time, 8.00–8.03 to 7.93–7.94 ms. Sum the centre in the `fq4p5` dot loop, 2.04 to 2.04 ms.
+- With `fq5` FP32 dots, a separate block-128 loop cuts the head from 1.66 to 1.51 ms but all `fq5` calls only from 2.89 to 2.79–2.87 ms. The shader grows from 409 to 662 instructions.
+
 ### Pack A8 in 64 lanes without LDS (`fitq_rotate_quantize_a8`, `fitq_swiglu_a8`)
 - 2026-12, `fitq_bench --moe`, mixed, one row: rotation 2.08–2.24 to 2.24 us, SwiGLU 2.24–2.40 to 2.24–2.40 us.
 - Two XOR shuffles packed the bytes. The extra reduction steps and packing gave no clear gain. Retry if the GPU can pack four bytes in one step.

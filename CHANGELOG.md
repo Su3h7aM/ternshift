@@ -31,6 +31,8 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- On an RX 580, the FITQ `fq5` output head (248320 × 2048) takes 1.66 ms instead of 2.28 ms in a Vulkan decode microbenchmark. The weights stay in the same format.
+
 - Qwen4-35B-A3B FITQ 2.0 decode on Vulkan uses fewer dispatches and barriers: the hyper-connection mixer removes the output rotation of the layer before it, and makes the rotated 8-bit input of the layer or the experts after it. MTP verify windows of up to 5 tokens use the same stages, and not the prefill projections.
 - LFM3 on Vulkan returns logits from the readback buffer without a second copy in host memory.
 - When the CPU runs the Qwen4 trunk, Vulkan uses cached host memory for the expert output if available.
