@@ -39,8 +39,21 @@ DType :: enum u8 {
 	F8_E4M3,
 	PTQ1_0,
 	PTQ1_S,
+	FQ0P5,
+	FQ0P75,
+	FQ1,
+	FQ1P25,
+	FQ1P5,
+	FQ1P75,
+	FQ2,
 	FQ2P5,
 	FQ3,
+	FQ3P5,
+	FQ4,
+	FQ4P5,
+	FQ5,
+	FQ5P5,
+	FQ6,
 }
 
 // Tier a tensor is resident in.
@@ -81,8 +94,21 @@ DTYPE_BLOCK_LAYOUTS :: [DType]DType_Block {
 	.F8_E4M3 = {1, 1},
 	.PTQ1_0  = {128, size_of(quant.Block_PTQ1_0)},
 	.PTQ1_S  = {128, size_of(quant.Block_PTQ1_S)},
+	.FQ0P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ0P5_TILE_BYTES},
+	.FQ0P75  = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ0P75_TILE_BYTES},
+	.FQ1     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ1_TILE_BYTES},
+	.FQ1P25  = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ1P25_TILE_BYTES},
+	.FQ1P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ1P5_TILE_BYTES},
+	.FQ1P75  = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ1P75_TILE_BYTES},
+	.FQ2     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ2_TILE_BYTES},
 	.FQ2P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ2P5_TILE_BYTES},
 	.FQ3     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ3_TILE_BYTES},
+	.FQ3P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ3P5_TILE_BYTES},
+	.FQ4     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ4_TILE_BYTES},
+	.FQ4P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ4P5_TILE_BYTES},
+	.FQ5     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ5_TILE_BYTES},
+	.FQ5P5   = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ5P5_TILE_BYTES},
+	.FQ6     = {quant.FITQ_TILE_ELEMENTS, quant.FITQ_FQ6_TILE_BYTES},
 	.Q2_K   = {elements = 256, bytes = 84},
 	.Q3_K   = {elements = 256, bytes = 110},
 	.Q4_K   = {elements = 256, bytes = 144},
@@ -197,12 +223,66 @@ dtype_name :: proc(dtype: DType) -> string {
 		return "PTQ1_0"
 	case .PTQ1_S:
 		return "PTQ1_S"
+	case .FQ0P5:
+		return "FQ0P5"
+	case .FQ0P75:
+		return "FQ0P75"
+	case .FQ1:
+		return "FQ1"
+	case .FQ1P25:
+		return "FQ1P25"
+	case .FQ1P5:
+		return "FQ1P5"
+	case .FQ1P75:
+		return "FQ1P75"
+	case .FQ2:
+		return "FQ2"
 	case .FQ2P5:
 		return "FQ2P5"
 	case .FQ3:
 		return "FQ3"
+	case .FQ3P5:
+		return "FQ3P5"
+	case .FQ4:
+		return "FQ4"
+	case .FQ4P5:
+		return "FQ4P5"
+	case .FQ5:
+		return "FQ5"
+	case .FQ5P5:
+		return "FQ5P5"
+	case .FQ6:
+		return "FQ6"
 	}
 	return "unknown"
+}
+
+// dtype_fitq_code maps a FITQ 2.0 DType to its `quant.Fitq_Code`.
+dtype_fitq_code :: proc "contextless" (dtype: DType) -> (quant.Fitq_Code, bool) {
+	#partial switch dtype {
+	case .FQ0P5:  return .FQ0P5, true
+	case .FQ0P75: return .FQ0P75, true
+	case .FQ1:    return .FQ1, true
+	case .FQ1P25: return .FQ1P25, true
+	case .FQ1P5:  return .FQ1P5, true
+	case .FQ1P75: return .FQ1P75, true
+	case .FQ2:    return .FQ2, true
+	case .FQ2P5:  return .FQ2P5, true
+	case .FQ3:    return .FQ3, true
+	case .FQ3P5:  return .FQ3P5, true
+	case .FQ4:    return .FQ4, true
+	case .FQ4P5:  return .FQ4P5, true
+	case .FQ5:    return .FQ5, true
+	case .FQ5P5:  return .FQ5P5, true
+	case .FQ6:    return .FQ6, true
+	}
+	return .FQ0P5, false
+}
+
+// dtype_is_fitq reports whether `dtype` is a FITQ 2.0 packed-tile format.
+dtype_is_fitq :: proc "contextless" (dtype: DType) -> bool {
+	_, ok := dtype_fitq_code(dtype)
+	return ok
 }
 
 // Returns the block layout of `dtype`.

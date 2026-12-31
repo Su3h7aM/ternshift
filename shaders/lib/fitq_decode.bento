@@ -2,13 +2,45 @@ module fitq_decode;
 
 import std;
 
+// Shared FITQ 2.0 Bento standard library: constants, frozen hash keys, ring
+// window helpers, all six coarse decoders, planar fine extractors (1..4 bits),
+// unpack/FMA/signed-i8 dot primitives, and the factored-centre epilogue.
+// Optimizing a primitive here propagates to every FITQ 2.0 kernel.
+
 export const TILE_SIDE: u32 = 16;
+
+export const FQ0P5_WORDS: u32 = 4;
+export const FQ0P5_CENTRE: f32 = 1.5;
+export const FQ0P75_WORDS: u32 = 6;
+export const FQ0P75_CENTRE: f32 = 1.0;
+export const FQ1_WORDS: u32 = 8;
+export const FQ1_CENTRE: f32 = 7.5;
+export const FQ1P25_WORDS: u32 = 10;
+export const FQ1P25_CENTRE: f32 = 15.0;
+export const FQ1P5_WORDS: u32 = 12;
+export const FQ1P5_CENTRE: f32 = 15.0;
+export const FQ1P75_WORDS: u32 = 14;
+export const FQ1P75_CENTRE: f32 = 15.0;
+export const FQ2_WORDS: u32 = 16;
+export const FQ2_CENTRE: f32 = 22.5;
 export const FQ2P5_WORDS: u32 = 20;
 export const FQ2P5_CENTRE: f32 = 22.5;
 export const FQ3_WORDS: u32 = 24;
 export const FQ3_CENTRE: f32 = 19.0;
+export const FQ3P5_WORDS: u32 = 28;
+export const FQ3P5_CENTRE: f32 = 21.0;
+export const FQ4_WORDS: u32 = 32;
+export const FQ4_CENTRE: f32 = 28.5;
+export const FQ4P5_WORDS: u32 = 36;
+export const FQ4P5_CENTRE: f32 = 28.5;
+export const FQ5_WORDS: u32 = 40;
+export const FQ5_CENTRE: f32 = 114.5;
+export const FQ5P5_WORDS: u32 = 44;
+export const FQ5P5_CENTRE: f32 = 97.5;
+export const FQ6_WORDS: u32 = 48;
+export const FQ6_CENTRE: f32 = 120.0;
 
-// Frozen FITQ 2.0 hash multiplier tables.
+// Frozen FITQ 2.0 hash multiplier tables shared by every code.
 export fn k0(phase: u32) -> u32 {
 	let p = phase & 3;
 	thread if p == 0 { return 0xA4B0A0D3; }
@@ -30,8 +62,33 @@ export fn tile_offset(k_tile: u32, n_tile: u32, n_tiles: u32, words_per_tile: u3
 	return (k_tile * n_tiles + n_tile) * words_per_tile;
 }
 
-// Extracts one 32-bit MSB-first circular window from a 20-word (640-bit)
-// fq2p5 coarse ring for step `step` in 0..63 (kS_c = 10, L = 32).
+// Generic L-bit MSB-first circular window from a `coarse_words`-word ring.
+export fn extract_window(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	coarse_words: u32,
+	step: u32,
+	ks_c: u32,
+	l: u32,
+) -> u32 {
+	let total_bits = coarse_words * 32;
+	let s0 = ((step + 1) * ks_c + total_bits - l) % total_bits;
+	let j = s0 >> 5;
+	let off = s0 & 31;
+	let w0 = streams[tile_base + j];
+	let res = w0;
+	thread if off != 0 {
+		let j1 = (j + 1) % coarse_words;
+		let w1 = streams[tile_base + j1];
+		res = (w0 << off) | (w1 >> (32 - off));
+	}
+	thread if l < 32 {
+		res = res & ((1 << l) - 1);
+	}
+	return res;
+}
+
+// Specialized 20-word (640-bit) circular window for fq2p5 / fq4p5 (kS_c=10, L=32).
 export fn window_fq2p5(streams: &storage [array; _]u32, tile_base: u32, step: u32) -> u32 {
 	let s0 = (step * 10 + 618) % 640;
 	let j = s0 >> 5;
@@ -45,24 +102,86 @@ export fn window_fq2p5(streams: &storage [array; _]u32, tile_base: u32, step: u3
 	return (w0 << off) | (w1 >> (32 - off));
 }
 
-// Q2 coarse decode: 4 packed unsigned byte codes (0..30).
+// Coarse decoders: all return 4 packed unsigned byte codes in one u32 word.
 // Uses `a - 15 * hi == lo + hi` so no extra integer multiply is needed.
-export fn decode_q2_word(state: u32, phase: u32) -> u32 {
-	let a = state * k0(phase);
-	return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F);
+
+export fn nibble_sum(x: u32) -> u32 {
+	return (x & 0x0F0F0F0F) + ((x >> 4) & 0x0F0F0F0F);
 }
 
-// Q3 coarse decode: 4 packed unsigned byte codes (0..45).
+// Q2 coarse decode (0..30), using K0 (V=4, or V=8 quad 0).
+export fn decode_q2_word(state: u32, phase: u32) -> u32 {
+	return nibble_sum(state * k0(phase));
+}
+
+// Q2 coarse decode (0..30), using K1 (V=8 quad 1: fq1p25, fq1p5).
+export fn decode_q2_word_k1(state: u32, phase: u32) -> u32 {
+	return nibble_sum(state * k1(phase));
+}
+
+// Q3 coarse decode (0..45): fq2, fq2p5, fq4, fq4p5, fq5, fq5p5.
 export fn decode_q3_word(state: u32, phase: u32) -> u32 {
 	let a = state * k0(phase);
 	let b = state * k1(phase);
-	let q2 = (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F);
-	return q2 + (b & 0x0F0F0F0F);
+	return nibble_sum(a) + (b & 0x0F0F0F0F);
 }
 
-// Planar fine word for one step (f_bits = 1, 8 steps per word, byte lane e).
+// Q4 coarse decode (0..60): fq6.
+export fn decode_q4_word(state: u32, phase: u32) -> u32 {
+	let a = state * k0(phase);
+	let b = state * k1(phase);
+	return nibble_sum(a) + nibble_sum(b);
+}
+
+// U4_V8 coarse decode (0..15): fq1 (quad 0 = low nibbles, quad 1 = high nibbles).
+export fn decode_u4_v8_lo(a: u32) -> u32 {
+	return a & 0x0F0F0F0F;
+}
+
+export fn decode_u4_v8_hi(a: u32) -> u32 {
+	return (a >> 4) & 0x0F0F0F0F;
+}
+
+// V16_LIN coarse decode (0..3): fq0p5 (`a = state * k0(phase)`, `qi` in 0..3).
+export fn decode_v16_lin_quad(a: u32, qi: u32) -> u32 {
+	return (a >> (qi << 1)) & 0x03030303;
+}
+
+// V16_TERN coarse decode (0..2): fq0p75 (`s = v16_tern_state(state, phase)`).
+export fn v16_tern_state(state: u32, phase: u32) -> u32 {
+	let a = state * k0(phase);
+	return a - ((a >> 1) & 0x55555555);
+}
+
+export fn decode_v16_tern_quad(s: u32, qi: u32) -> u32 {
+	return (s >> (qi << 1)) & 0x03030303;
+}
+
+// Planar fine extractors: return 4 packed unsigned byte fine values.
+
 export fn fine_bit_word(word: u32, bit: u32) -> u32 {
 	return (word >> bit) & 0x01010101;
+}
+
+export fn fine_2bit_word(word: u32, step_mod4: u32) -> u32 {
+	return (word >> (step_mod4 << 1)) & 0x03030303;
+}
+
+export fn fine_3bit_word(u0: u32, u1: u32, u2: u32, step_mod8: u32) -> u32 {
+	thread if step_mod8 == 0 { return u0 & 0x07070707; }
+	thread if step_mod8 == 1 { return (u0 >> 3) & 0x07070707; }
+	thread if step_mod8 == 2 { return u1 & 0x07070707; }
+	thread if step_mod8 == 3 { return (u1 >> 3) & 0x07070707; }
+	thread if step_mod8 == 4 { return u2 & 0x07070707; }
+	thread if step_mod8 == 5 { return (u2 >> 3) & 0x07070707; }
+	thread if step_mod8 == 6 {
+		return ((u0 >> 6) & 0x03030303) | ((u1 >> 4) & 0x04040404);
+	}
+	return ((u1 >> 7) & 0x01010101) | ((u2 >> 5) & 0x06060606);
+}
+
+export fn fine_4bit_word(word: u32, step_mod2: u32) -> u32 {
+	return (word >> (step_mod2 << 2)) & 0x0F0F0F0F;
 }
 
 // One FITQ sign bit as f32 (`bit 1 = -1.0`).
@@ -73,9 +192,21 @@ export fn sign_bit_f32(word: u32, index: u32) -> f32 {
 	return 1.0;
 }
 
-// Exact fused FP32 dot-accumulate of 4 packed unsigned bytes `q` (0..45) against
-// pre-unpacked `f32x4` activations. Within a 128-element A8 block the maximum
-// magnitude is 731520, which fits exactly in FP32's 24-bit mantissa.
+// Unpacks 4 packed signed i8 activations into f32x4 using bitfield_extract so
+// RADV/ACO lowers directly to extract_i8 / v_bfe_i32.
+export fn unpack_i8x4_f32(aq: u32) -> f32x4 {
+	let ai = aq as i32;
+	return f32x4 {
+		std::bitfield_extract(ai, 0, 8) as f32,
+		std::bitfield_extract(ai, 8, 8) as f32,
+		std::bitfield_extract(ai, 16, 8) as f32,
+		std::bitfield_extract(ai, 24, 8) as f32,
+	};
+}
+
+// Exact fused FP32 dot-accumulate of 4 packed unsigned bytes `q` (0..255)
+// against pre-unpacked `f32x4` activations. Within a 128-element A8 block the
+// maximum magnitude is 128 * 255 * 127 = 4,145,280 < 2^24 (exact in FP32).
 export fn dot4_u8_f32_fma(cw: u32, af: f32x4, acc: f32) -> f32 {
 	let r = std::fma((cw & 0xFF) as f32, af.x, acc);
 	r = std::fma(std::bitfield_extract(cw, 8, 8) as f32, af.y, r);
@@ -87,18 +218,20 @@ export fn dot4_u8_f32(cw: u32, af: f32x4) -> f32 {
 	return dot4_u8_f32_fma(cw, af, 0.0);
 }
 
-// Exact fused FP32 dot-accumulate of 4 packed unsigned bytes `q` (0..45) and 4
-// packed signed bytes `a_q` (-127..127) into `acc`.
+// Exact fused FP32 dot-accumulate of 4 packed unsigned bytes `q` (0..255) and
+// 4 packed signed bytes `a_q` (-127..127) into `acc`.
 export fn dot4_u8_i8_fma(cw: u32, aq: u32, acc: f32) -> f32 {
-	let ai = aq as i32;
-	let r = std::fma((cw & 0xFF) as f32, std::bitfield_extract(ai, 0, 8) as f32, acc);
-	r = std::fma(std::bitfield_extract(cw, 8, 8) as f32, std::bitfield_extract(ai, 8, 8) as f32, r);
-	r = std::fma(std::bitfield_extract(cw, 16, 8) as f32, std::bitfield_extract(ai, 16, 8) as f32, r);
-	return std::fma((cw >> 24) as f32, std::bitfield_extract(ai, 24, 8) as f32, r);
+	return dot4_u8_f32_fma(cw, unpack_i8x4_f32(aq), acc);
 }
 
 export fn dot4_u8_i8_f32(cw: u32, aq: u32) -> f32 {
 	return dot4_u8_i8_fma(cw, aq, 0.0);
+}
+
+// Signed-i8 dot-accumulate for unsigned codes exceeding 127 (`fq5`, `fq5p5`,
+// `fq6`). Flips bit 7 (`q - 128`); caller passes `centre - 128.0` to epilogue.
+export fn dot4_u8_i8_biased(cw: u32, aq: u32, acc: i32) -> i32 {
+	return std::dot4_add_i8(cw ^ 0x80808080, aq, acc);
 }
 
 // Exact FITQ 2.0 factored-centre epilogue.

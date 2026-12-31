@@ -58,8 +58,11 @@ Matmul_Error :: enum u8 {
 }
 
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
-	switch dtype {
-	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K, .FQ2P5, .FQ3:
+	if tensor.dtype_is_fitq(dtype) {
+		return .None, .None
+	}
+	#partial switch dtype {
+	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		return .None, .None
 	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL, .PTQ1_0, .PTQ1_S:
 		return .Q8_0, .None
@@ -85,8 +88,7 @@ weight_row_bytes :: proc(weight: Mat_Weight) -> int {
 validate_weight :: proc(weight: Mat_Weight) {
 	ensure(weight.rows >= 0, "weight rows must be non-negative")
 	ensure(weight.cols >= 0, "weight cols must be non-negative")
-	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
-		expected_code: quant.Fitq_Code = .FQ2P5 if weight.dtype == .FQ2P5 else .FQ3
+	if expected_code, is_fitq := tensor.dtype_fitq_code(weight.dtype); is_fitq {
 		ensure(weight.fitq != nil, "FITQ weight needs a fitq matrix")
 		ensure(weight.fitq.n == weight.rows && weight.fitq.k == weight.cols, "FITQ weight shape mismatch")
 		ensure(quant.fitq_valid_matrix(weight.fitq) && weight.fitq.code == expected_code, "FITQ matrix metadata is invalid")
@@ -205,7 +207,7 @@ row_dot :: proc(
 	case .PTQ1_S:
 		blocks := slice.reinterpret([]quant.Block_PTQ1_S, data)
 		return quant.vec_dot_ptq1_s_q8_0(blocks, q8_0)
-	case .FQ2P5, .FQ3:
+	case .FQ0P5, .FQ0P75, .FQ1, .FQ1P25, .FQ1P5, .FQ1P75, .FQ2, .FQ2P5, .FQ3, .FQ3P5, .FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6:
 		panic("cpu: use fitq_gemv for FITQ weights")
 	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		when AVX2_KERNELS {
@@ -379,7 +381,7 @@ dot_row_group :: proc(
 			}
 		case .PTQ1_0, .PTQ1_S:
 			unreachable()
-		case .FQ2P5, .FQ3:
+		case .FQ0P5, .FQ0P75, .FQ1, .FQ1P25, .FQ1P5, .FQ1P75, .FQ2, .FQ2P5, .FQ3, .FQ3P5, .FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6:
 			panic("cpu: use fitq_gemv for FITQ weights")
 		case .I32, .U32:
 			panic("cpu: unsupported weight dtype")
@@ -835,7 +837,7 @@ mat_mul :: proc(
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
 		return .None
 	}
-	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
+	if tensor.dtype_is_fitq(weight.dtype) {
 		assert(weight.fitq != nil, "FITQ weight needs a fitq matrix")
 		assert(len(dst) >= n_tokens*weight.rows, "dst is too small")
 		assert(len(x) >= n_tokens*weight.cols, "x is too small")
@@ -955,7 +957,7 @@ mat_mul_prepared :: proc(
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
 		return
 	}
-	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
+	if tensor.dtype_is_fitq(weight.dtype) {
 		assert(weight.fitq != nil, "FITQ weight needs a fitq matrix")
 		block_size := quant.fitq_a8_effective_block_size(weight.cols, weight.fitq.a8_block_size)
 		n_blocks := weight.cols / block_size
@@ -1580,7 +1582,7 @@ embed_row :: proc(
 		decode_blocks(data, dst, quant.dequantize_ptq1_0)
 	case .PTQ1_S:
 		decode_blocks(data, dst, quant.dequantize_ptq1_s)
-	case .FQ2P5, .FQ3:
+	case .FQ0P5, .FQ0P75, .FQ1, .FQ1P25, .FQ1P5, .FQ1P75, .FQ2, .FQ2P5, .FQ3, .FQ3P5, .FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6:
 		panic("cpu: use fitq_decode_row for FITQ weights")
 	case .MXFP4:
 		decode_blocks(data, dst, quant.dequantize_mxfp4)

@@ -5,10 +5,36 @@ import "core:math"
 // Shared FITQ 2.0 constants for the packed 16x16 tile format.
 FITQ_TILE_SIDE             :: 16
 FITQ_TILE_ELEMENTS         :: FITQ_TILE_SIDE * FITQ_TILE_SIDE
+FITQ_FQ0P5_WORDS           :: 4
+FITQ_FQ0P5_TILE_BYTES      :: FITQ_FQ0P5_WORDS * 4
+FITQ_FQ0P75_WORDS          :: 6
+FITQ_FQ0P75_TILE_BYTES     :: FITQ_FQ0P75_WORDS * 4
+FITQ_FQ1_WORDS             :: 8
+FITQ_FQ1_TILE_BYTES        :: FITQ_FQ1_WORDS * 4
+FITQ_FQ1P25_WORDS          :: 10
+FITQ_FQ1P25_TILE_BYTES     :: FITQ_FQ1P25_WORDS * 4
+FITQ_FQ1P5_WORDS           :: 12
+FITQ_FQ1P5_TILE_BYTES      :: FITQ_FQ1P5_WORDS * 4
+FITQ_FQ1P75_WORDS          :: 14
+FITQ_FQ1P75_TILE_BYTES     :: FITQ_FQ1P75_WORDS * 4
+FITQ_FQ2_WORDS             :: 16
+FITQ_FQ2_TILE_BYTES        :: FITQ_FQ2_WORDS * 4
 FITQ_FQ2P5_WORDS           :: 20
 FITQ_FQ2P5_TILE_BYTES      :: FITQ_FQ2P5_WORDS * 4
 FITQ_FQ3_WORDS             :: 24
 FITQ_FQ3_TILE_BYTES        :: FITQ_FQ3_WORDS * 4
+FITQ_FQ3P5_WORDS           :: 28
+FITQ_FQ3P5_TILE_BYTES      :: FITQ_FQ3P5_WORDS * 4
+FITQ_FQ4_WORDS             :: 32
+FITQ_FQ4_TILE_BYTES        :: FITQ_FQ4_WORDS * 4
+FITQ_FQ4P5_WORDS           :: 36
+FITQ_FQ4P5_TILE_BYTES      :: FITQ_FQ4P5_WORDS * 4
+FITQ_FQ5_WORDS             :: 40
+FITQ_FQ5_TILE_BYTES        :: FITQ_FQ5_WORDS * 4
+FITQ_FQ5P5_WORDS           :: 44
+FITQ_FQ5P5_TILE_BYTES      :: FITQ_FQ5P5_WORDS * 4
+FITQ_FQ6_WORDS             :: 48
+FITQ_FQ6_TILE_BYTES        :: FITQ_FQ6_WORDS * 4
 FITQ_A8_DEFAULT_BLOCK_SIZE :: 128
 FITQ_A8_FLOOR              :: f32(1e-8)
 
@@ -21,14 +47,31 @@ FITQ_K1 := [4]u32{0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37}
 
 // Fitq_Family selects the coarse decode formula.
 Fitq_Family :: enum u8 {
+	V16_LIN,
+	V16_TERN,
+	U4_V8,
 	Q2,
 	Q3,
+	Q4,
 }
 
 // Fitq_Code identifies one immutable FITQ 2.0 code definition.
 Fitq_Code :: enum u8 {
+	FQ0P5,
+	FQ0P75,
+	FQ1,
+	FQ1P25,
+	FQ1P5,
+	FQ1P75,
+	FQ2,
 	FQ2P5,
 	FQ3,
+	FQ3P5,
+	FQ4,
+	FQ4P5,
+	FQ5,
+	FQ5P5,
+	FQ6,
 }
 
 // Fitq_Spec holds the fixed properties of one code.
@@ -51,37 +94,80 @@ Fitq_Spec :: struct {
 
 @(rodata)
 FITQ_SPECS := [Fitq_Code]Fitq_Spec {
+	.FQ0P5 = {
+		name = "fq0p5", family = .V16_LIN, v = 16, l = 32, ks_c = 8, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 4, coarse_words = 4, fine_words = 0, q_max = 3, centre = 1.5,
+		default_unit = 0.75292885303497314, // 0x3F40BFF2
+	},
+	.FQ0P75 = {
+		name = "fq0p75", family = .V16_TERN, v = 16, l = 32, ks_c = 12, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 6, coarse_words = 6, fine_words = 0, q_max = 2, centre = 1.0,
+		default_unit = 1.2829744815826416, // 0x3FA43882
+	},
+	.FQ1 = {
+		name = "fq1", family = .U4_V8, v = 8, l = 32, ks_c = 8, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 8, coarse_words = 8, fine_words = 0, q_max = 15, centre = 7.5,
+		default_unit = 0.20955482125282288, // 0x3E56958A
+	},
+	.FQ1P25 = {
+		name = "fq1p25", family = .Q2, v = 8, l = 32, ks_c = 10, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 10, coarse_words = 10, fine_words = 0, q_max = 30, centre = 15.0,
+		default_unit = 0.1490979939699173, // 0x3E18AD25
+	},
+	.FQ1P5 = {
+		name = "fq1p5", family = .Q2, v = 8, l = 32, ks_c = 12, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 12, coarse_words = 12, fine_words = 0, q_max = 30, centre = 15.0,
+		default_unit = 0.15032513439655304, // 0x3E19EED5
+	},
+	.FQ1P75 = {
+		name = "fq1p75", family = .Q2, v = 4, l = 32, ks_c = 7, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 14, coarse_words = 14, fine_words = 0, q_max = 30, centre = 15.0,
+		default_unit = 0.16106264293193817, // 0x3E24ED9B
+	},
+	.FQ2 = {
+		name = "fq2", family = .Q3, v = 4, l = 32, ks_c = 8, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 16, coarse_words = 16, fine_words = 0, q_max = 45, centre = 22.5,
+		default_unit = 0.1252448558807373, // 0x3E004030
+	},
 	.FQ2P5 = {
-		name           = "fq2p5",
-		family         = .Q3,
-		v              = 4,
-		l              = 32,
-		ks_c           = 10,
-		f_bits         = 0,
-		sc             = 1,
-		delta          = 0,
-		words_per_tile = 20,
-		coarse_words   = 20,
-		fine_words     = 0,
-		q_max          = 45,
-		centre         = 22.5,
-		default_unit   = 0.13025465607643127, // IEEE-754 binary32 0x3E05617A
+		name = "fq2p5", family = .Q3, v = 4, l = 32, ks_c = 10, f_bits = 0, sc = 1, delta = 0,
+		words_per_tile = 20, coarse_words = 20, fine_words = 0, q_max = 45, centre = 22.5,
+		default_unit = 0.13025465607643127, // 0x3E05617A
 	},
 	.FQ3 = {
-		name           = "fq3",
-		family         = .Q2,
-		v              = 4,
-		l              = 32,
-		ks_c           = 8,
-		f_bits         = 1,
-		sc             = 1,
-		delta          = 8,
-		words_per_tile = 24,
-		coarse_words   = 16,
-		fine_words     = 8,
-		q_max          = 38,
-		centre         = 19.0,
-		default_unit   = 0.14904826879501343, // IEEE-754 binary32 0x3E18A01C
+		name = "fq3", family = .Q2, v = 4, l = 32, ks_c = 8, f_bits = 1, sc = 1, delta = 8,
+		words_per_tile = 24, coarse_words = 16, fine_words = 8, q_max = 38, centre = 19.0,
+		default_unit = 0.14904826879501343, // 0x3E18A01C
+	},
+	.FQ3P5 = {
+		name = "fq3p5", family = .Q2, v = 4, l = 24, ks_c = 6, f_bits = 2, sc = 1, delta = 4,
+		words_per_tile = 28, coarse_words = 12, fine_words = 16, q_max = 42, centre = 21.0,
+		default_unit = 0.14546477794647217, // 0x3E14F4B8
+	},
+	.FQ4 = {
+		name = "fq4", family = .Q3, v = 4, l = 32, ks_c = 8, f_bits = 2, sc = 1, delta = 4,
+		words_per_tile = 32, coarse_words = 16, fine_words = 16, q_max = 57, centre = 28.5,
+		default_unit = 0.12019883841276169, // 0x3DF62ACF
+	},
+	.FQ4P5 = {
+		name = "fq4p5", family = .Q3, v = 4, l = 32, ks_c = 10, f_bits = 2, sc = 1, delta = 4,
+		words_per_tile = 36, coarse_words = 20, fine_words = 16, q_max = 57, centre = 28.5,
+		default_unit = 0.12347698956727982, // 0x3DFCE181
+	},
+	.FQ5 = {
+		name = "fq5", family = .Q3, v = 4, l = 32, ks_c = 8, f_bits = 3, sc = 4, delta = 7,
+		words_per_tile = 40, coarse_words = 16, fine_words = 24, q_max = 229, centre = 114.5,
+		default_unit = 0.033017490059137344, // 0x3D073D59
+	},
+	.FQ5P5 = {
+		name = "fq5p5", family = .Q3, v = 4, l = 24, ks_c = 6, f_bits = 4, sc = 3, delta = 4,
+		words_per_tile = 44, coarse_words = 12, fine_words = 32, q_max = 195, centre = 97.5,
+		default_unit = 0.038540046662092209, // 0x3D1DDC2B
+	},
+	.FQ6 = {
+		name = "fq6", family = .Q4, v = 4, l = 32, ks_c = 8, f_bits = 4, sc = 3, delta = 4,
+		words_per_tile = 48, coarse_words = 16, fine_words = 32, q_max = 240, centre = 120.0,
+		default_unit = 0.035497754812240601, // 0x3D116618
 	},
 }
 
@@ -179,16 +265,29 @@ fitq_extract_window :: proc "contextless" (words: []u32, step, ks_c, l: int) -> 
 	return res
 }
 
-// fitq_decode_coarse_word decodes one packed 4-lane coarse step.
-fitq_decode_coarse_word :: proc "contextless" (family: Fitq_Family, state: u32, phase: int) -> u32 {
+// fitq_decode_coarse_word decodes one packed 4-lane coarse quad (`qi` in 0..V/4-1).
+fitq_decode_coarse_word :: proc "contextless" (family: Fitq_Family, state: u32, phase: int, qi: int = 0) -> u32 {
 	ph := phase & 3
 	a := state * FITQ_K0[ph]
-	q2 := (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F)
-	if family == .Q2 {
-		return q2
+	switch family {
+	case .V16_LIN:
+		return (a >> uint(2 * qi)) & 0x03030303
+	case .V16_TERN:
+		s := a - ((a >> 1) & 0x55555555)
+		return (s >> uint(2 * qi)) & 0x03030303
+	case .U4_V8:
+		return (a & 0x0F0F0F0F) if qi == 0 else ((a >> 4) & 0x0F0F0F0F)
+	case .Q2:
+		x := a if qi == 0 else state * FITQ_K1[ph]
+		return (x & 0x0F0F0F0F) + ((x >> 4) & 0x0F0F0F0F)
+	case .Q3:
+		b := state * FITQ_K1[ph]
+		return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + (b & 0x0F0F0F0F)
+	case .Q4:
+		b := state * FITQ_K1[ph]
+		return (a & 0x0F0F0F0F) + ((a >> 4) & 0x0F0F0F0F) + (b & 0x0F0F0F0F) + ((b >> 4) & 0x0F0F0F0F)
 	}
-	b := state * FITQ_K1[ph]
-	return q2 + (b & 0x0F0F0F0F)
+	return 0
 }
 
 // fitq_decode_q3_word computes 4 packed unsigned byte codes (0..45) for one
@@ -373,6 +472,97 @@ fitq_matvec_fq2p5_a8_ref :: proc(
 	}
 }
 
+// fitq_decode_tile decodes one 16x16 FITQ 2.0 tile of any code into 256
+// unsigned codes in internal row-major order.
+fitq_decode_tile :: proc(code: Fitq_Code, words: []u32, dst: ^[FITQ_TILE_ELEMENTS]u8) {
+	spec := FITQ_SPECS[code]
+	assert(len(words) >= spec.words_per_tile)
+	coarse := words[:spec.coarse_words]
+	fine := words[spec.coarse_words:spec.words_per_tile]
+	n_steps := FITQ_TILE_ELEMENTS / spec.v
+	nq := spec.v / 4
+	for t in 0 ..< n_steps {
+		state := fitq_extract_window(coarse, t, spec.ks_c, spec.l)
+		fw := fitq_fine_word(fine, t, spec.f_bits) if spec.f_bits > 0 else u32(0)
+		for qi in 0 ..< nq {
+			cw := fitq_decode_coarse_word(spec.family, state, t & 3, qi)
+			base := t * spec.v + qi * 4
+			if spec.f_bits > 0 {
+				for e in 0 ..< 4 {
+					cv := (cw >> uint(8 * e)) & 0xFF
+					fv := (fw >> uint(8 * e)) & 0xFF
+					dst[base + e] = u8(spec.sc * cv + spec.delta * fv)
+				}
+			} else {
+				dst[base + 0] = u8(cw & 0xFF)
+				dst[base + 1] = u8((cw >> 8) & 0xFF)
+				dst[base + 2] = u8((cw >> 16) & 0xFF)
+				dst[base + 3] = u8((cw >> 24) & 0xFF)
+			}
+		}
+	}
+}
+
+// fitq_matvec_generic_a8_ref computes `y = W_tilde * a` for any FITQ 2.0 code
+// using `fitq_decode_tile` and the factored-centre epilogue.
+fitq_matvec_generic_a8_ref :: proc(
+	mat: ^Fitq_Matrix,
+	a_q: []i8,
+	a_blocks: []Fitq_A8_Block,
+	block_size: int,
+	y: []f32,
+) {
+	assert(fitq_valid_matrix(mat))
+	assert(len(a_q) >= mat.k && len(y) >= mat.n)
+	assert(block_size >= FITQ_TILE_SIDE && block_size % FITQ_TILE_SIDE == 0)
+	assert(mat.k % block_size == 0)
+
+	spec := FITQ_SPECS[mat.code]
+	n_tiles := mat.n / FITQ_TILE_SIDE
+	tiles_per_block := block_size / FITQ_TILE_SIDE
+	n_blocks := mat.k / block_size
+	assert(len(a_blocks) >= n_blocks)
+
+	weighted_sum_a: f32
+	for b in 0 ..< n_blocks {
+		weighted_sum_a += a_blocks[b].scale * f32(a_blocks[b].sum)
+	}
+	centre_term := spec.centre * weighted_sum_a
+	unit := mat.unit
+
+	tile_q: [FITQ_TILE_ELEMENTS]u8
+	for n_tile in 0 ..< n_tiles {
+		row_base := n_tile * FITQ_TILE_SIDE
+		weighted_dot: [FITQ_TILE_SIDE]f32
+		for b in 0 ..< n_blocks {
+			acc: [FITQ_TILE_SIDE]i32
+			kt_base := b * tiles_per_block
+			for lt in 0 ..< tiles_per_block {
+				k_tile := kt_base + lt
+				off := fitq_tile_offset(k_tile, n_tile, n_tiles, spec.words_per_tile)
+				fitq_decode_tile(mat.code, mat.streams[off : off + spec.words_per_tile], &tile_q)
+				col := k_tile * FITQ_TILE_SIDE
+				for r_local in 0 ..< FITQ_TILE_SIDE {
+					row_off := r_local * FITQ_TILE_SIDE
+					s: i32
+					for c in 0 ..< FITQ_TILE_SIDE {
+						s += i32(tile_q[row_off + c]) * i32(a_q[col + c])
+					}
+					acc[r_local] += s
+				}
+			}
+			sc := a_blocks[b].scale
+			for r_local in 0 ..< FITQ_TILE_SIDE {
+				weighted_dot[r_local] += sc * f32(acc[r_local])
+			}
+		}
+		for r_local in 0 ..< FITQ_TILE_SIDE {
+			r := row_base + r_local
+			y[r] = mat.s_row[r] * unit * (weighted_dot[r_local] - centre_term)
+		}
+	}
+}
+
 // fitq_matvec_a8_ref dispatches the A8 reference matvec by `mat.code`.
 fitq_matvec_a8_ref :: proc(
 	mat: ^Fitq_Matrix,
@@ -381,11 +571,13 @@ fitq_matvec_a8_ref :: proc(
 	block_size: int,
 	y: []f32,
 ) {
-	switch mat.code {
+	#partial switch mat.code {
 	case .FQ2P5:
 		fitq_matvec_fq2p5_a8_ref(mat, a_q, a_blocks, block_size, y)
 	case .FQ3:
 		fitq_matvec_fq3_a8_ref(mat, a_q, a_blocks, block_size, y)
+	case:
+		fitq_matvec_generic_a8_ref(mat, a_q, a_blocks, block_size, y)
 	}
 }
 

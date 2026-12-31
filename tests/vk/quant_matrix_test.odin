@@ -140,7 +140,7 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 	defer destroy_buffer(&ctx, &input)
 
 	for dtype in tensor.DType {
-		if dtype == .I32 || dtype == .U32 || dtype == .FQ2P5 || dtype == .FQ3 {
+		if dtype == .I32 || dtype == .U32 || tensor.dtype_is_fitq(dtype) {
 			continue
 		}
 		name := strings.to_lower(tensor.dtype_name(dtype))
