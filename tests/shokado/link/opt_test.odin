@@ -286,3 +286,45 @@ test_opt_pow2_strength_reduction :: proc(t: ^testing.T) {
 	testing.expect_value(t, opt_test_count(b.function, .IMUL), 1)
 	opt_test_verify(t, &mod)
 }
+
+@(test)
+test_opt_simplify_trivial_phis :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	word := ir.type_intern(&mod.types, ir.Scalar.U32)
+	boolean := ir.type_intern(&mod.types, ir.Scalar.B32)
+	entry, b := opt_test_function(&mod, word, {word, boolean})
+	params := ir.block_get(b.function, b.block).params
+	x, cond := params[0].value, params[1].value
+	header := ir.builder_block(&b)
+	body := ir.builder_block(&b)
+	then_b := ir.builder_block(&b)
+	else_b := ir.builder_block(&b)
+	merge := ir.builder_block(&b)
+	latch := ir.builder_block(&b)
+	exit := ir.builder_block(&b)
+	ir.builder_terminate(&b, .BR, edges = {{header, {x, x}}})
+	ir.builder_position(&b, header)
+	inv := ir.builder_param(&b, word)
+	same := ir.builder_param(&b, word)
+	ir.builder_loop(&b, {body, {}}, exit, latch)
+	ir.builder_position(&b, body)
+	ir.builder_if(&b, cond, {then_b, {}}, {else_b, {}}, merge)
+	ir.builder_position(&b, then_b)
+	ir.builder_terminate(&b, .CONTINUE, edges = {{latch, {}}})
+	ir.builder_position(&b, else_b)
+	ir.builder_terminate(&b, .BREAK, edges = {{exit, {}}})
+	ir.builder_position(&b, merge)
+	ir.builder_terminate(&b, .BREAK, edges = {{exit, {}}})
+	ir.builder_position(&b, latch)
+	ir.builder_terminate(&b, .BR, edges = {{header, {inv, x}}})
+	ir.builder_position(&b, exit)
+	sum := opt_test_emit(&b, .IADD, word, {inv, same})
+	ir.builder_terminate(&b, .RETURN, {sum})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.DCE}))
+	testing.expect_value(t, len(ir.block_get(b.function, header).params), 0)
+	opt_test_verify(t, &mod)
+}

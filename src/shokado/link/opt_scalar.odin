@@ -1030,6 +1030,65 @@ opt_local_root :: proc(function: ^ir.Function, operand: ir.Operand) -> ir.Value_
 }
 
 @(private)
+opt_simplify_phis :: proc(function: ^ir.Function, cfg: Opt_CFG, scratch: mem.Allocator) -> bool {
+	incoming := make([][dynamic]^ir.Edge, len(function.blocks)+1, scratch)
+	for &block in function.blocks {
+		for &edge in block.edges {
+			if len(edge.arguments) == 0 { continue }
+			incoming[edge.target].allocator = scratch
+			append(&incoming[edge.target], &edge)
+		}
+	}
+	replacements := make([]ir.Operand, len(function.values)+1, scratch)
+	any_changed := false
+	for {
+		round_changed := false
+		for block_id in cfg.order[1:] {
+			block := ir.block_get(function, block_id)
+			if len(block.params) == 0 { continue }
+			edges := incoming[block_id]
+			if len(edges) == 0 { continue }
+			keep := 0
+			for param, slot in block.params {
+				val := param.value
+				unique: ir.Operand
+				trivial := true
+				for edge in edges {
+					arg := opt_resolve(replacements, edge.arguments[slot])
+					if v, is_v := arg.(ir.Value_Id); is_v && v == val { continue }
+					if unique == nil {
+						unique = arg
+					} else if unique != arg {
+						trivial = false
+						break
+					}
+				}
+				if trivial && unique != nil {
+					replacements[val] = unique
+					round_changed = true
+					any_changed = true
+					continue
+				}
+				function.values[val-1].param = keep
+				block.params[keep] = param
+				for edge in edges { edge.arguments[keep] = edge.arguments[slot] }
+				keep += 1
+			}
+			resize(&block.params, keep)
+			for edge in edges { edge.arguments = edge.arguments[:keep] }
+		}
+		if !round_changed { break }
+	}
+	if any_changed {
+		opt_rewrite(function, replacements)
+		for rep, idx in replacements[1:] {
+			if rep != nil { function.values[idx] = {} }
+		}
+	}
+	return any_changed
+}
+
+@(private)
 opt_dce :: proc(function: ^ir.Function, scratch: mem.Allocator) -> []bool {
 	live := make([]bool, len(function.instructions)+1, scratch)
 	values := make([]bool, len(function.values)+1, scratch)

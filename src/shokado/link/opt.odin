@@ -103,6 +103,8 @@ optimize :: proc(mod: ^ir.Module, entry: ir.Func_Id, flags: Opt_Flags = OPT_ALL)
 			}
 		}
 		if .DCE in flags {
+			cfg = opt_cfg(function, scratch)
+			opt_simplify_phis(function, cfg, scratch)
 			live := opt_dce(function, scratch)
 			if id != entry && len(callers[id]) != 0 {
 				dead_args[id] = opt_prune_params(mod, function, live, allocator)

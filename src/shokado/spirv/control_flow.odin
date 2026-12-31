@@ -1079,29 +1079,28 @@ emit_function :: proc(ctx: ^Emit_Context, function_id: u32, funcs: map[ir.Func_I
 		if !(block_id == function.entry) && len(block.params) != 0 {
 			arguments := preds[int(block_id)]
 			if len(arguments) == 0 { return false }
+			phi_words := make([dynamic]u32, 0, 2 + len(arguments) * 2, ctx.writer.allocator)
 			for param, param_index in block.params {
 				result_id := emit_type(ctx.writer, &ctx.module.types, param.type)
 				if result_id == 0 { return false }
 				id := alloc_id(ctx.writer)
-				words := make([dynamic]u32, ctx.writer.allocator)
-				append(&words, result_id, id)
+				clear(&phi_words)
+				append(&phi_words, result_id, id)
 				for pred in arguments {
 					edge := function.blocks[int(pred.from) - 1].edges[pred.edge]
-					if len(edge.arguments) != len(block.params) { delete(words); return false }
+					if len(edge.arguments) != len(block.params) { return false }
 					argument := edge.arguments[param_index]
-					value_word := len(ctx.writer.functions) + len(words) + 1
+					value_word := len(ctx.writer.functions) + len(phi_words) + 1
 					value := operand_id(ctx, argument)
-					append(&words, value, ctx.blocks[pred.from])
+					append(&phi_words, value, ctx.blocks[pred.from])
 					if value == 0 {
 						append(&patches, Phi_Patch{value_word, argument})
 					}
 				}
-				if !emit_op_words(&ctx.writer.functions, 245, words[:]) {
-					delete(words)
+				if !emit_op_words(&ctx.writer.functions, 245, phi_words[:]) {
 					ctx.writer.overflow = true
 					return false
 				}
-				delete(words)
 				ctx.values[param.value] = id
 			}
 		}
