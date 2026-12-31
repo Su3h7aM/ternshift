@@ -6975,8 +6975,8 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 		{&executor.trunk_buffers.ones, dev, low_rank},
 		{&executor.trunk_buffers.embd_buf, host, width},
 		{&executor.trunk_buffers.ple_emb_buf, host, ple_in},
-		{&executor.trunk_buffers.ffn_readback, host, width},
-		{&executor.trunk_buffers.res_readback, host, hidden},
+		{&executor.trunk_buffers.ffn_readback, .Readback, width},
+		{&executor.trunk_buffers.res_readback, .Readback, hidden},
 		{&executor.trunk_buffers.logits_buf, host, cfg.vocab_size},
 	}
 	for spec in specs {

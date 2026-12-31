@@ -423,6 +423,8 @@ qwen4_vk_fitq_pool_init :: proc(
 				p.slot_owner[slab] = i32(flat)
 				p.uploaded[flat] = true
 				p.resident += 1
+				qwen4_vk_fitq_dontneed(pair.gate_up.streams)
+				qwen4_vk_fitq_dontneed(pair.down.streams)
 			}
 		}
 	}

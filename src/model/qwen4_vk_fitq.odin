@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+import "core:sys/linux"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
@@ -136,6 +137,26 @@ qwen4_vk_fitq_upload_signs_f32 :: proc(
 }
 
 @(private)
+qwen4_vk_fitq_dontneed :: proc "contextless" (data: []u8) {
+	when ODIN_OS == .Linux {
+		if len(data) < 4096 {
+			return
+		}
+		start := uintptr(raw_data(data))
+		end := start + uintptr(len(data))
+		page := uintptr(4096)
+		// Round inward so neighboring tensors sharing a page stay resident.
+		aligned_start := (start + page - 1) & ~(page - 1)
+		aligned_end := end & ~(page - 1)
+		if aligned_end <= aligned_start {
+			return
+		}
+		MADV_DONTNEED :: 4
+		linux.syscall(linux.SYS_madvise, aligned_start, aligned_end - aligned_start, MADV_DONTNEED)
+	}
+}
+
+@(private)
 qwen4_vk_fitq_upload_entry :: proc(
 	ctx: ^vk.Compute_Context,
 	fv: ^Qwen4_Vk_Fitq,
@@ -145,6 +166,7 @@ qwen4_vk_fitq_upload_entry :: proc(
 	sign_uploaded: ^map[int]bool,
 	idx: ^Fitq_Index,
 	e: ^Fitq_Entry,
+	reclaim := false,
 ) -> (ref: Qwen4_Vk_Fitq_Ref, err: Qwen4_Vk_Hybrid_Error) {
 	if e == nil {
 		return {}, .None
@@ -155,6 +177,9 @@ qwen4_vk_fitq_upload_entry :: proc(
 		return {}, .Vulkan
 	}
 	w_cur^ = w_off + u64(len(w))
+	if reclaim {
+		qwen4_vk_fitq_dontneed(w)
+	}
 
 	sr_off := qwen4_vk_fitq_align_up(w_cur^, fv.align)
 	if vk_err := qwen4_vk_fitq_stage_copy(ctx, &fv.weight_buf, staging, e.s_row, sr_off); vk_err != .None {
@@ -346,7 +371,8 @@ qwen4_vk_fitq_init :: proc(
 	sign_uploaded := make(map[int]bool, len(builder.sign_offs), context.temp_allocator)
 	idx := &weights.fitq
 
-	fv.output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, weights.fitq_output) or_return
+	reclaim_dense := !init_pool
+	fv.output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, weights.fitq_output, reclaim_dense) or_return
 
 	layers, layers_err := make([]Qwen4_Vk_Fitq_Layer, len(weights.blocks), allocator, loc)
 	if layers_err != nil {
@@ -356,23 +382,23 @@ qwen4_vk_fitq_init :: proc(
 
 	for &block, l in weights.blocks {
 		dst := &fv.layers[l]
-		dst.hc_attn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_down) or_return
-		dst.hc_attn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_up) or_return
-		dst.hc_ffn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_down) or_return
-		dst.hc_ffn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_up) or_return
-		dst.attn_qkv = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_qkv) or_return
-		dst.attn_z = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_z) or_return
-		dst.ssm_out = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ssm_out) or_return
-		dst.attn_q = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_q) or_return
-		dst.attn_k = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_k) or_return
-		dst.attn_v = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_v) or_return
-		dst.attn_output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_output) or_return
-		dst.indexer_qk = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_indexer_qk) or_return
-		dst.ple_key = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_key) or_return
-		dst.ple_value = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_value) or_return
-		dst.sh_gate = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_gate_shexp) or_return
-		dst.sh_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_up_shexp) or_return
-		dst.sh_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_down_shexp) or_return
+		dst.hc_attn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_down, reclaim_dense) or_return
+		dst.hc_attn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_up, reclaim_dense) or_return
+		dst.hc_ffn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_down, reclaim_dense) or_return
+		dst.hc_ffn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_up, reclaim_dense) or_return
+		dst.attn_qkv = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_qkv, reclaim_dense) or_return
+		dst.attn_z = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_z, reclaim_dense) or_return
+		dst.ssm_out = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ssm_out, reclaim_dense) or_return
+		dst.attn_q = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_q, reclaim_dense) or_return
+		dst.attn_k = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_k, reclaim_dense) or_return
+		dst.attn_v = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_v, reclaim_dense) or_return
+		dst.attn_output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_output, reclaim_dense) or_return
+		dst.indexer_qk = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_indexer_qk, reclaim_dense) or_return
+		dst.ple_key = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_key, reclaim_dense) or_return
+		dst.ple_value = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_value, reclaim_dense) or_return
+		dst.sh_gate = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_gate_shexp, reclaim_dense) or_return
+		dst.sh_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_up_shexp, reclaim_dense) or_return
+		dst.sh_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_down_shexp, reclaim_dense) or_return
 	}
 
 	if cmd_err := vk.create_command_resources(ctx, &fv.cmd_res); cmd_err != .None {
