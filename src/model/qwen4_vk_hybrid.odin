@@ -6720,6 +6720,7 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 			layer_data.hc_attn_down_kernel,
 			layer_data.hc_attn_up_kernel,
 			pre_inject = &executor.buffers.output,
+			post_input = &tb.layer_out if executor.weights.is_fitq else nil,
 		)
 		if attn_err != .None {
 			return attn_err

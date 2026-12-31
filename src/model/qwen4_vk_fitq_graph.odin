@@ -173,8 +173,8 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 	low_rank := cfg.hc_low_rank
 
 	if inject {
-		sets := layer_data.hc_attn if kind == .Attn else layer_data.hc_ffn
-		qwen4_vk_hybrid_dispatch_hc(executor, command, sets.norm, QWEN4_VK_HC_INJECT_NORM, u32(low_rank), u32(streams))
+		post_set := executor.layers[layer-1].hc_ffn.post if kind == .Attn else layer_data.hc_attn.post
+		qwen4_vk_hybrid_dispatch_hc_fused(executor, command, post_set, 1)
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.res_hc})
 	}
 
