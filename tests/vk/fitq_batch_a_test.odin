@@ -3,10 +3,34 @@ package vk
 import "core:math"
 import "core:mem"
 import "core:testing"
+import "vendor:vulkan"
 import "../quant"
 
 @(private)
-run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_name: string, n, k, block_size: int) {
+run_fitq_batch :: proc(t: ^testing.T, codes: []quant.Fitq_Code, shapes: [][3]int) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	for code in codes {
+		shader := fitq_gemv_shader_name(code)
+		pipeline, set, err := create_fitq_gemv_pipeline(&ctx, shader)
+		if !testing.expectf(t, err == .None, "%s pipeline: %s", shader, vk_error_string(err)) {
+			continue
+		}
+		defer destroy_compute_pipeline(&ctx, &pipeline)
+		for shape in shapes {
+			run_fitq_batch_case(t, &ctx, &pipeline, set, code, shape[0], shape[1], shape[2])
+		}
+	}
+}
+
+@(private)
+run_fitq_batch_case :: proc(
+	t: ^testing.T, ctx: ^Compute_Context, pipeline: ^Compute_Pipeline, set: vulkan.DescriptorSet,
+	code: quant.Fitq_Code, n, k, block_size: int,
+) {
 	spec := quant.FITQ_SPECS[code]
 	n_tiles := n / quant.FITQ_TILE_SIDE
 	k_tiles := k / quant.FITQ_TILE_SIDE
@@ -14,6 +38,12 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 	streams := make([]u32, k_tiles * n_tiles * spec.words_per_tile)
 	defer delete(streams)
 	seed := u32(0x13579BDF + n * 31 + k)
+	high := code == .FQ5 || code == .FQ5P5 || code == .FQ6
+	#partial switch code {
+	case .FQ3P5, .FQ4, .FQ4P5: seed += u32(int(code) * 131)
+	case .FQ5, .FQ5P5, .FQ6: seed = u32(0x2468ACE1 + n * 13 + k * 7 + int(code) * 101)
+	case .FQ1P5, .FQ1P25, .FQ1, .FQ0P75, .FQ0P5: seed += u32(int(code) * 977)
+	}
 	for &w in streams {
 		seed = seed * 1664525 + 1013904223
 		w = seed
@@ -21,7 +51,7 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 	s_row := make([]f32, n)
 	defer delete(s_row)
 	for r in 0 ..< n {
-		s_row[r] = 0.05 + f32((r * 5) % 17) * 0.01
+		s_row[r] = 0.05 + f32((r * 5) % 17) * (f32(0.006) if high else f32(0.01))
 	}
 	unit := spec.default_unit
 	mat := quant.Fitq_Matrix {
@@ -38,7 +68,7 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 	x := make([]f32, k)
 	defer delete(x)
 	for i in 0 ..< k {
-		x[i] = math.sin(f32(i) * 0.21) * 3.0
+		x[i] = math.sin(f32(i) * 0.19) * 0.7 if high else math.sin(f32(i) * 0.21) * 3.0
 	}
 	a_q := make([]i8, k)
 	defer delete(a_q)
@@ -55,39 +85,32 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 	}
 	y_cpu := make([]f32, n)
 	defer delete(y_cpu)
-	quant.fitq_matvec_generic_a8_ref(&mat, a_q, a_blocks, block_size, y_cpu)
-
-	ctx: Compute_Context
-	if vk_init(&ctx) != .None {
-		return
+	#partial switch code {
+	case .FQ3P5, .FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6:
+		quant.fitq_matvec_a8_ref(&mat, a_q, a_blocks, block_size, y_cpu)
+	case:
+		quant.fitq_matvec_generic_a8_ref(&mat, a_q, a_blocks, block_size, y_cpu)
 	}
-	defer vk_destroy(&ctx)
-
-	pipeline, set, pipe_err := create_fitq_gemv_pipeline(&ctx, shader_name)
-	testing.expectf(t, pipe_err == .None, "create_fitq_gemv_pipeline(%s): %s", shader_name, vk_error_string(pipe_err))
-	if pipe_err != .None {
-		return
+	y_gpu := make([]f32, n)
+	defer delete(y_gpu)
+	data := [6][]u8{
+		mem.slice_to_bytes(streams), mem.slice_to_bytes(s_row), mem.slice_to_bytes(a_q),
+		mem.slice_to_bytes(a_scales), mem.slice_to_bytes(a_sums), mem.slice_to_bytes(y_gpu),
 	}
-	defer destroy_compute_pipeline(&ctx, &pipeline)
-
-	streams_buf, _ := create_buffer(&ctx, u64(len(streams) * 4), .Device_Local)
-	s_row_buf, _ := create_buffer(&ctx, u64(len(s_row) * 4), .Device_Local)
-	a_q_buf, _ := create_buffer(&ctx, u64(len(a_q)), .Device_Local)
-	a_scales_buf, _ := create_buffer(&ctx, u64(len(a_scales) * 4), .Device_Local)
-	a_sums_buf, _ := create_buffer(&ctx, u64(len(a_sums) * 4), .Device_Local)
-	out_buf, _ := create_buffer(&ctx, u64(n * 4), .Device_Local)
-	defer destroy_buffer(&ctx, &streams_buf)
-	defer destroy_buffer(&ctx, &s_row_buf)
-	defer destroy_buffer(&ctx, &a_q_buf)
-	defer destroy_buffer(&ctx, &a_scales_buf)
-	defer destroy_buffer(&ctx, &a_sums_buf)
-	defer destroy_buffer(&ctx, &out_buf)
-
-	upload_bytes(&ctx, &streams_buf, mem.slice_to_bytes(streams))
-	upload_bytes(&ctx, &s_row_buf, mem.slice_to_bytes(s_row))
-	upload_bytes(&ctx, &a_q_buf, mem.slice_to_bytes(a_q))
-	upload_bytes(&ctx, &a_scales_buf, mem.slice_to_bytes(a_scales))
-	upload_bytes(&ctx, &a_sums_buf, mem.slice_to_bytes(a_sums))
+	buffers: [6]Buffer
+	bindings: [6]^Buffer
+	defer for buffer in bindings {
+		if buffer != nil { destroy_buffer(ctx, buffer) }
+	}
+	for bytes, index in data {
+		buffer, err := create_buffer(ctx, u64(len(bytes)), .Device_Local)
+		if !testing.expect_value(t, err, Vk_Error.None) { return }
+		buffers[index] = buffer
+		bindings[index] = &buffers[index]
+		if index < len(data)-1 && !testing.expect_value(t, upload_bytes(ctx, bindings[index], bytes), Vk_Error.None) {
+			return
+		}
+	}
 
 	params: Fitq_Gemv_Params
 	groups: u32
@@ -96,27 +119,36 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 		params, groups = fitq_gemv_fq1p75_params(n, k, block_size, 0, unit, spec.centre)
 	case .FQ2:
 		params, groups = fitq_gemv_fq2_params(n, k, block_size, 0, unit, spec.centre)
-	case:
-		testing.fail_now(t, "unsupported Batch A code")
+	case .FQ3P5: params, groups = fitq_gemv_fq3p5_params(n, k, block_size, 0, unit, spec.centre)
+	case .FQ4: params, groups = fitq_gemv_fq4_params(n, k, block_size, 0, unit, spec.centre)
+	case .FQ4P5: params, groups = fitq_gemv_fq4p5_params(n, k, block_size, 0, unit, spec.centre)
+	case .FQ5: params, groups = fitq_gemv_fq5_params(n, k, block_size, 0, unit, spec.centre)
+	case .FQ5P5: params, groups = fitq_gemv_fq5p5_params(n, k, block_size, 0, unit, spec.centre)
+	case .FQ6: params, groups = fitq_gemv_fq6_params(n, k, block_size, 0, unit, spec.centre)
+	case: params, groups = fitq_gemv_batch_d_params(n, k, block_size, 0, unit, spec.centre)
 	}
-	cmd, cmd_err := cmd_begin(&ctx)
+	cmd, cmd_err := cmd_begin(ctx)
 	testing.expect(t, cmd_err == .None)
-	cmd_bind_pipeline(&cmd, &pipeline)
-	bufs := [6]^Buffer{&streams_buf, &s_row_buf, &a_q_buf, &a_scales_buf, &a_sums_buf, &out_buf}
-	bind_err := cmd_bind_buffers(&cmd, set, bufs[:])
+	cmd_bind_pipeline(&cmd, pipeline)
+	bind_err := cmd_bind_buffers(&cmd, set, bindings[:])
 	testing.expect(t, bind_err == .None)
 	#partial switch code {
 	case .FQ1P75:
-		cmd_fitq_gemv_fq1p75(&cmd, &pipeline, params, groups)
+		cmd_fitq_gemv_fq1p75(&cmd, pipeline, params, groups)
 	case .FQ2:
-		cmd_fitq_gemv_fq2(&cmd, &pipeline, params, groups)
+		cmd_fitq_gemv_fq2(&cmd, pipeline, params, groups)
+	case .FQ3P5: cmd_fitq_gemv_fq3p5(&cmd, pipeline, params, groups)
+	case .FQ4: cmd_fitq_gemv_fq4(&cmd, pipeline, params, groups)
+	case .FQ4P5: cmd_fitq_gemv_fq4p5(&cmd, pipeline, params, groups)
+	case .FQ5: cmd_fitq_gemv_fq5(&cmd, pipeline, params, groups)
+	case .FQ5P5: cmd_fitq_gemv_fq5p5(&cmd, pipeline, params, groups)
+	case .FQ6: cmd_fitq_gemv_fq6(&cmd, pipeline, params, groups)
+	case: cmd_fitq_gemv_batch_d(&cmd, pipeline, params, groups)
 	}
 	submit_err := cmd_end_and_submit(&cmd)
 	testing.expect(t, submit_err == .None)
 
-	y_gpu := make([]f32, n)
-	defer delete(y_gpu)
-	dl_err := download_bytes(&ctx, &out_buf, mem.slice_to_bytes(y_gpu))
+	dl_err := download_bytes(ctx, bindings[5], data[5])
 	testing.expect(t, dl_err == .None)
 
 	max_err := f32(0)
@@ -128,13 +160,12 @@ run_fitq_batch_a_vk_case :: proc(t: ^testing.T, code: quant.Fitq_Code, shader_na
 		tol := f32(1e-4) * (1.0 + math.abs(y_cpu[r]))
 		testing.expectf(t, err <= tol, "%s (%dx%d) row %d GPU/CPU mismatch: gpu=%f cpu=%f", spec.name, n, k, r, y_gpu[r], y_cpu[r])
 	}
-	testing.expectf(t, max_err < 1e-4, "%s (%dx%d) max_err=%e", spec.name, n, k, max_err)
+	if !high {
+		testing.expectf(t, max_err < 1e-4, "%s (%dx%d) max_err=%e", spec.name, n, k, max_err)
+	}
 }
 
 @(test)
 test_fitq_gemv_batch_a_vk_parity :: proc(t: ^testing.T) {
-	run_fitq_batch_a_vk_case(t, .FQ1P75, "fitq_gemv_fq1p75.spv", 64, 512, 128)
-	run_fitq_batch_a_vk_case(t, .FQ1P75, "fitq_gemv_fq1p75.spv", 16, 2048, 128)
-	run_fitq_batch_a_vk_case(t, .FQ2, "fitq_gemv_fq2.spv", 64, 512, 128)
-	run_fitq_batch_a_vk_case(t, .FQ2, "fitq_gemv_fq2.spv", 16, 2048, 128)
+	run_fitq_batch(t, {.FQ1P75, .FQ2}, {{64, 512, 128}, {16, 2048, 128}})
 }

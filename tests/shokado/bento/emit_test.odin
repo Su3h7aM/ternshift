@@ -54,13 +54,13 @@ test_emit_kernel_corpus :: proc(t: ^testing.T) {
 		"argmax", "attn_gqa", "attn_qsa", "dflash", "gather", "gdn", "gdn_verify", "gemm", "gemv", "gemv_split", "hc", "hc_rows",
 		"moe_bucket", "moe_combine", "moe_plan", "moe_route", "norm", "norm_scalar", "ple", "qk_norm_rope",
 	}
+	world: World
+	world_init(&world)
+	defer world_destroy(&world)
 	for name in kernels {
-		world: World
-		world_init(&world)
-		defer world_destroy(&world)
-		if _, ok := load_kernel(t, &world, name); !ok { continue }
-		emit_world(t, &world)
+		if _, ok := load_kernel(t, &world, name); !ok { return }
 	}
+	emit_world(t, &world)
 }
 
 // count_ops counts the instructions of a function that use an opcode.

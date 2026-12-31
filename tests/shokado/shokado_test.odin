@@ -86,10 +86,11 @@ validate_spirv :: proc(t: ^testing.T, bytes: []u8, environment: string) {
 @(test)
 test_sbc_only_imports :: proc(t: ^testing.T) {
 	names := [?]string{
-		"src/shokado/std.bento", "shaders/lib/subgroups.bento", "shaders/lib/quant_decode.bento",
+		"src/shokado/std.bento", "shaders/lib/subgroups.bento",
 		"shaders/lib/norm_core.bento", "shaders/lib/reduce.bento", "shaders/lib/rope.bento",
-		"shaders/lib/attn_core.bento", "shaders/lib/qsa_core.bento", "shaders/lib/matvec_core.bento", "shaders/lib/gemm_core.bento",
-		"shaders/lib/route_plan.bento", "shaders/lib/gdn_core.bento",
+		"shaders/lib/route_plan.bento", "shaders/lib/gdn_core.bento", "shaders/lib/qsa_core.bento",
+		"shaders/lib/quant_decode.bento", "shaders/lib/attn_core.bento",
+		"shaders/lib/matvec_core.bento", "shaders/lib/gemm_core.bento",
 		"shaders/kernels/gdn.bento", "shaders/kernels/hc_rows.bento", "shaders/kernels/moe_plan.bento",
 		"shaders/kernels/norm.bento", "shaders/kernels/attn_qsa.bento",
 	}

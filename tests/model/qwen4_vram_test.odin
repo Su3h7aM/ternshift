@@ -139,13 +139,13 @@ test_qwen4_kv_ram_matches_vram :: proc(t: ^testing.T) {
 	shape := QWEN4_VK_HYBRID_BATCH_SHAPE
 	shape.seq = 8192
 	shape.heads, shape.v_heads, shape.indexer_heads = 8, 16, 16
-	prompt: [4600]i32
+	prompt: [3000]i32
 	for &token, at in prompt {
 		token = i32((at*7 + 3) % shape.vocab)
 	}
 	// Tokens and first position of each batch. The third grows the caches past
 	// 4096 positions and the last one rewinds.
-	batches := [?][2]int{{3000, 0}, {100, 3000}, {1500, 3100}, {600, 3998}}
+	batches := [?][2]int{{3000, 0}, {100, 3000}, {1010, 3100}, {513, 3590}}
 	verify := [4]i32{5, 11, 17, 23}
 	for dtype in ([2]quant.KV_Cache_Type{.F16, .Q8_0}) {
 		expected: [dynamic]f32

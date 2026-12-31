@@ -270,6 +270,17 @@ build_package() {
 
 run_package() {
 	local name=${1//\//_} status=ok limit=300 code=0
+	if (( !models )) && [[ $1 == src/vk || $1 == src/model || $1 == src ]]; then
+		local cache=${XDG_CACHE_HOME:-${HOME:-}/.cache}
+		local -x XDG_CACHE_HOME="$PWD/$out/cache"
+		local -x MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR:-$cache}
+		local dir="$XDG_CACHE_HOME/ternshift"
+		mkdir -p "$dir"
+		rm -f -- "$dir"/vk-pipelines-*.bin
+		if [[ -d $cache/ternshift/shaders && ! -e $dir/shaders ]]; then
+			ln -sfn -- "$cache/ternshift/shaders" "$dir/shaders"
+		fi
+	fi
 	# A package takes seconds, so a longer run is a hang. Real models have no limit.
 	if [ "$models" = 1 ]; then limit=0; fi
 	timeout -k 10 "$limit" "$out/$name.bin" >>"$out/$name.log" 2>&1 || code=$?
