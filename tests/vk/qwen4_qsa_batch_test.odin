@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:math"
 import "core:slice"
 import "core:testing"
+import "vendor:vulkan"
 import "../quant"
 
 Qwen4_QSA_Batch_Params :: struct #packed {
@@ -151,6 +152,13 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 		buffers[3], buffers[4] = &uploads[3], &uploads[3]
 		buffers[5], buffers[6], buffers[12], buffers[14] = &results[0], &results[1], &results[2], &results[3]
 
+		// A set must not change while a command buffer that uses it is recorded.
+		sets := [2]vulkan.DescriptorSet{pipeline.set, split.set}
+		for set in sets {
+			if !testing.expect_value(t, update_descriptor_buffers(&ctx, set, buffers[:]), Vk_Error.None) {
+				return
+			}
+		}
 		for path_index in -1 ..< len(paths) {
 			command, command_err := cmd_begin(&ctx)
 			if !testing.expect_value(t, command_err, Vk_Error.None) {
@@ -158,9 +166,7 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 			}
 			defer cmd_cancel(&command)
 			cmd_bind_pipeline(&command, &pipeline.pipeline)
-			if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
-				return
-			}
+			vulkan.CmdBindDescriptorSets(command.buffer, .COMPUTE, command.layout, 0, 1, &pipeline.set, 0, nil)
 			if path_index < 0 {
 				params := qwen4_qsa_batch_params(KV_F16, TOKENS, 0, TOKENS)
 				cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
@@ -173,9 +179,7 @@ qwen4_qsa_typed_kv_matches_f16 :: proc(t: ^testing.T) {
 					}
 					used := &split if op == 13 else &pipeline
 					cmd_bind_pipeline(&command, &used.pipeline)
-					if !testing.expect_value(t, cmd_bind_buffers(&command, used.set, buffers[:]), Vk_Error.None) {
-						return
-					}
+					vulkan.CmdBindDescriptorSets(command.buffer, .COMPUTE, command.layout, 0, 1, &used.set, 0, nil)
 					params := qwen4_qsa_batch_params(KV_F16|op, TOKENS, 0, TOKENS)
 					cmd_push_constants(&command, &used.pipeline, &params, u32(size_of(params)))
 					cmd_dispatch(&command, path.groups[step][0], TOKENS, path.groups[step][1])
