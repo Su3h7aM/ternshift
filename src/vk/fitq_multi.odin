@@ -466,7 +466,7 @@ FITQ_PLAIN8_MULTI_SHADER :: "fitq_gemm_plain8.spv"
 FITQ_PLAIN8_MULTI_BINDINGS :: 4
 FITQ_ROTATE_M_SHADER :: "fitq_dense_rotate.spv"
 FITQ_ROTATE_M_BINDINGS :: 3
-FITQ_UNROTATE_M_SHADER :: "fitq_unrotate_m.spv"
+FITQ_UNROTATE_M_SHADER :: "fitq_dense_unrotate.spv"
 FITQ_UNROTATE_M_BINDINGS :: 3
 
 // Fitq_Plain8_Multi_Params mirrors `Params` in `fitq_gemm_plain8.bento`.
@@ -493,7 +493,7 @@ Fitq_Rotate_M_Params :: struct #packed {
 
 #assert(size_of(Fitq_Rotate_M_Params) == 24)
 
-// Fitq_Unrotate_M_Params mirrors `Params` in `fitq_unrotate_m.bento`.
+// Fitq_Unrotate_M_Params mirrors `Params` in `fitq_dense_unrotate.bento`.
 Fitq_Unrotate_M_Params :: struct #packed {
 	width:       u32,
 	num_rows:    u32,

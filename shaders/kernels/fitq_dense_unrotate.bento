@@ -3,15 +3,20 @@ module fitq_dense_unrotate;
 import std;
 import fitq_dense_common;
 
+// FITQ 2.0 block-128 Hadamard unrotation for one or more rows, with packed u32 post-signs
+// and optional V-head permutation.
+// Dispatch grid: (ceil((width / 128) / 2), num_rows, 1).
+
 [[layout(.Std430)]]
 struct Params {
-	rows:         u32,
-	scale:        f32,
-	mode:         u32,
-	perm_heads:   u32,
-	perm_stride:  u32,
-	perm_start:   u32,
-	reserved:     u32,
+	width:       u32,
+	num_rows:    u32,
+	scale:       f32,
+	mode:        u32,
+	perm_heads:  u32,
+	perm_stride: u32,
+	perm_start:  u32,
+	reserved:    u32,
 }
 
 struct Bindings {
@@ -26,10 +31,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
 	let block = wg.id.x * 2 + (tid >> 5);
 	let lane = tid & 31;
-	let active: u32 = (block < (b.pc.rows >> 7)) ? 1 : 0;
+	let row = wg.id.y;
+	let active: u32 = (row < b.pc.num_rows && block < (b.pc.width >> 7)) ? 1 : 0;
 	fitq_dense_common::unrotate_block(
 		&b.input_data, &b.signs, &b.output_data,
-		0, b.pc.rows, block, lane, active,
+		row * b.pc.width, b.pc.width, block, lane, active,
 		b.pc.scale, b.pc.mode,
 		b.pc.perm_heads, b.pc.perm_stride, b.pc.perm_start,
 	);

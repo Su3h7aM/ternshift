@@ -2,6 +2,7 @@ module fitq_hc_up;
 
 import std;
 import fitq_dense_common;
+import fitq_plain8;
 
 [[layout(.Std430)]]
 struct Params {
@@ -28,25 +29,6 @@ fn silu4(v: f32x4) -> f32x4 {
 		v.z / (1.0 + std::exp2(-v.z * 1.4426950408889634)),
 		v.w / (1.0 + std::exp2(-v.w * 1.4426950408889634)),
 	};
-}
-
-fn unpack_u8_f32(w: u32) -> f32x4 {
-	return f32x4 {
-		(w & 0xFF) as f32,
-		std::bitfield_extract(w, 8, 8) as f32,
-		std::bitfield_extract(w, 16, 8) as f32,
-		std::bitfield_extract(w, 24, 8) as f32,
-	};
-}
-
-fn dot4(a: f32x4, b: f32x4) -> f32 {
-	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
-}
-
-fn reduce8(v: f32) -> f32 {
-	let r0 = v + std::simdgroup_shuffle_xor(v, 4);
-	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 2);
-	return r1 + std::simdgroup_shuffle_xor(r1, 1);
 }
 
 [[stage(.Compute), workgroup_size(128)]]
@@ -104,16 +86,16 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let x1 = x_up[w + 1];
 		let x2 = x_up[w + 2];
 		let x3 = x_up[w + 3];
-		sx += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
-			x2.x + x2.y + x2.z + x2.w + x3.x + x3.y + x3.z + x3.w;
+		sx += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
+			fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
 		let r = std::min(row, b.pc.hidden - 1);
 		let q = b.up_weights[r * chunks_per_row + chunk];
-		acc += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
-			dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
+		acc += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
+			fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
 	}
-	let total_x = reduce8(sx);
-	let s = reduce8(acc) - 128.0 * total_x;
+	let total_x = fitq_dense_common::reduce_sum_f32_8(sx);
+	let s = fitq_dense_common::reduce_sum_f32_8(acc);
 	thread if lane8 == 0 && row < b.pc.hidden {
-		b.up_raw[row] = b.up_scales[row] * s;
+		b.up_raw[row] = fitq_plain8::finish_dot(s, total_x, b.up_scales[row]);
 	}
 }

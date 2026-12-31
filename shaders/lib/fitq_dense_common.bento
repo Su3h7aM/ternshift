@@ -76,6 +76,13 @@ export fn bf16_at(weights: &storage [array; _]u32, index: u32) -> f32 {
 	return std::uint_bits_to_float(bits);
 }
 
+export fn reduce_sum_f32_16(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 8);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 4);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 2);
+	return r2 + std::simdgroup_shuffle_xor(r2, 1);
+}
+
 export fn reduce_sum_f32_8(v: f32) -> f32 {
 	let r0 = v + std::simdgroup_shuffle_xor(v, 4);
 	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 2);

@@ -26,18 +26,6 @@ Fitq_Dense_Input_Params :: struct #packed {
 
 #assert(size_of(Fitq_Dense_Input_Params) == 24)
 
-Fitq_Dense_Unrotate_Params :: struct #packed {
-	rows:         u32,
-	scale:        f32,
-	mode:         u32,
-	perm_heads:   u32,
-	perm_stride:  u32,
-	perm_start:   u32,
-	reserved:     u32,
-}
-
-#assert(size_of(Fitq_Dense_Unrotate_Params) == 28)
-
 Fitq_Dense_Plain8_Params :: struct #packed {
 	n:          u32,
 	k:          u32,
@@ -453,7 +441,7 @@ fitq_dense_unrotate :: proc(
 		)
 	}
 	pipeline, err := fitq_dense_ensure(
-		rt, .Unrotate, FITQ_DENSE_UNROTATE_SHADER, 3, u32(size_of(Fitq_Dense_Unrotate_Params)),
+		rt, .Unrotate, FITQ_DENSE_UNROTATE_SHADER, 3, u32(size_of(Fitq_Unrotate_M_Params)),
 	)
 	if err != .None {
 		return err
@@ -463,8 +451,9 @@ fitq_dense_unrotate :: proc(
 	if push_err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); push_err != .None {
 		return push_err
 	}
-	params := Fitq_Dense_Unrotate_Params {
-		rows        = u32(rows),
+	params := Fitq_Unrotate_M_Params {
+		width       = u32(rows),
+		num_rows    = 1,
 		scale       = scale,
 		mode        = add ? u32(1) : u32(0),
 		perm_heads  = u32(perm_heads),

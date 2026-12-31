@@ -1,6 +1,8 @@
 module fitq_hc_down;
 
 import std;
+import fitq_dense_common;
+import fitq_plain8;
 
 [[layout(.Std430)]]
 struct Params {
@@ -16,34 +18,6 @@ struct Bindings {
 	[[storage(1)]] down_weights: [array; _]u32x4,
 	[[storage(2)]] down_scales:  [array; _]f32,
 	[[storage(3)]] down_raw:     [array; _]f32,
-}
-
-fn unpack_u8_f32(w: u32) -> f32x4 {
-	return f32x4 {
-		(w & 0xFF) as f32,
-		std::bitfield_extract(w, 8, 8) as f32,
-		std::bitfield_extract(w, 16, 8) as f32,
-		std::bitfield_extract(w, 24, 8) as f32,
-	};
-}
-
-fn dot4(a: f32x4, b: f32x4) -> f32 {
-	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
-}
-
-fn reduce_warp(v: f32) -> f32 {
-	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
-	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
-	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
-	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
-	return r3 + std::simdgroup_shuffle_xor(r3, 1);
-}
-
-fn reduce16(v: f32) -> f32 {
-	let r0 = v + std::simdgroup_shuffle_xor(v, 8);
-	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 4);
-	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 2);
-	return r2 + std::simdgroup_shuffle_xor(r2, 1);
 }
 
 [[stage(.Compute), workgroup_size(512)]]
@@ -66,33 +40,33 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let x1 = b.x_rot[w + 1];
 		let x2 = b.x_rot[w + 2];
 		let x3 = b.x_rot[w + 3];
-		acc[4] += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
-			x2.x + x2.y + x2.z + x2.w + x3.x + x3.y + x3.z + x3.w;
+		acc[4] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
+			fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
 		const for let r: u32 = 0; r < 4; r += 1 {
 			let row = std::min(row_base + r, b.pc.low_rank - 1);
 			let q = b.down_weights[row * chunks + c];
-			acc[r] += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
-				dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
+			acc[r] += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
+				fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
 		}
 	}
 	const for let r: u32 = 0; r < 5; r += 1 {
-		let s = reduce_warp(acc[r]);
+		let s = fitq_dense_common::reduce_sum_f32_32(acc[r]);
 		thread if lane == 0 {
 			scratch[warp * 5 + r] = s;
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 	let w16 = lane & 15;
-	let v0 = reduce16(scratch[w16 * 5 + 0]);
-	let v1 = reduce16(scratch[w16 * 5 + 1]);
-	let v2 = reduce16(scratch[w16 * 5 + 2]);
-	let v3 = reduce16(scratch[w16 * 5 + 3]);
-	let total_x = reduce16(scratch[w16 * 5 + 4]);
+	let v0 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 0]);
+	let v1 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 1]);
+	let v2 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 2]);
+	let v3 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 3]);
+	let total_x = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 4]);
 	thread if warp == 0 && lane == 0 {
 		let row = row_base;
-		if row + 0 < b.pc.low_rank { b.down_raw[row + 0] = b.down_scales[row + 0] * (v0 - 128.0 * total_x); }
-		if row + 1 < b.pc.low_rank { b.down_raw[row + 1] = b.down_scales[row + 1] * (v1 - 128.0 * total_x); }
-		if row + 2 < b.pc.low_rank { b.down_raw[row + 2] = b.down_scales[row + 2] * (v2 - 128.0 * total_x); }
-		if row + 3 < b.pc.low_rank { b.down_raw[row + 3] = b.down_scales[row + 3] * (v3 - 128.0 * total_x); }
+		if row + 0 < b.pc.low_rank { b.down_raw[row + 0] = fitq_plain8::finish_dot(v0, total_x, b.down_scales[row + 0]); }
+		if row + 1 < b.pc.low_rank { b.down_raw[row + 1] = fitq_plain8::finish_dot(v1, total_x, b.down_scales[row + 1]); }
+		if row + 2 < b.pc.low_rank { b.down_raw[row + 2] = fitq_plain8::finish_dot(v2, total_x, b.down_scales[row + 2]); }
+		if row + 3 < b.pc.low_rank { b.down_raw[row + 3] = fitq_plain8::finish_dot(v3, total_x, b.down_scales[row + 3]); }
 	}
 }

@@ -865,8 +865,8 @@ dense_record_rotate :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data
 		vk.cmd_push_constants(command, &state.pipeline, &params, size_of(params))
 		vk.cmd_dispatch(command, u32((state.params.k + 255) / 256), state.params.rows)
 	} else {
-		params := vk.Fitq_Dense_Unrotate_Params {
-			rows = state.params.rows, scale = 1.0,
+		params := vk.Fitq_Unrotate_M_Params {
+			width = state.params.rows, num_rows = 1, scale = 1.0,
 		}
 		vk.cmd_push_constants(command, &state.pipeline, &params, size_of(params))
 		vk.cmd_dispatch(command, u32((state.params.rows + 255) / 256))
@@ -892,7 +892,7 @@ dense_bench_rotate :: proc(
 		return 0, false
 	}
 	defer vk.destroy_shader(&shader)
-	push_size := rotate ? u32(size_of(vk.Fitq_Dense_Input_Params)) : u32(size_of(vk.Fitq_Dense_Unrotate_Params))
+	push_size := rotate ? u32(size_of(vk.Fitq_Dense_Input_Params)) : u32(size_of(vk.Fitq_Unrotate_M_Params))
 	pipeline, pipe_err := vk.create_compute_pipeline(ctx, shader, 3, push_size, push_descriptors = true)
 	if pipe_err != .None || !pipeline.push_descriptors {
 		return 0, false
