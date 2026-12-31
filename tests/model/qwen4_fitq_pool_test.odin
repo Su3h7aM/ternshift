@@ -1,6 +1,8 @@
 package model
 
+import "core:fmt"
 import "core:testing"
+import "core:time"
 
 @(test)
 test_fitq_residency_record_stat_preserves_slots :: proc(t: ^testing.T) {
@@ -15,8 +17,6 @@ test_fitq_residency_record_stat_preserves_slots :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None, "residency_manager_init failed")
 	defer residency_manager_destroy(&manager)
 
-	// Record repeated accesses to experts that are not resident: stats must
-	// update for disk profile persistence, but slot tables must stay untouched.
 	for step in u64(1) ..< 16 {
 		residency_record_stat(&manager, 0, 0, step)
 		residency_record_stat(&manager, 0, 1, step)
@@ -33,22 +33,164 @@ test_fitq_residency_record_stat_preserves_slots :: proc(t: ^testing.T) {
 	}
 }
 
-@(test)
-test_fitq_lru_victim_monotonic_epoch_on_rewind :: proc(t: ^testing.T) {
-	p: Qwen4_Vk_Fitq_Pool
-	append(&p.residency.pools, Qwen4_Slab_Class{first = 0, count = 2, capacity = 2, stride = 1024})
-	defer delete(p.residency.pools)
-	owners := [2]i32{0, 1}
-	inflight := [2]bool{false, false}
-	epochs := [2]u64{100, 100} // used at high pos/epoch earlier
-	last_use := [2]u64{10, 20}
-	p.slot_owner = owners[:]
-	p.slot_in_flight = inflight[:]
-	p.slot_in_use_pos = epochs[:]
-	p.last_use = last_use[:]
+@(private)
+check_arena_invariants :: proc(t: ^testing.T, p: ^Qwen4_Vk_Fitq_Pool, chunk_granules: []u32, total_experts: int) -> bool {
+	seen_count := make([]int, total_experts, context.temp_allocator)
+	for ci in 0 ..< len(p.arena_segs) {
+		segs := p.arena_segs[ci]
+		cursor: u32 = 0
+		for seg in segs {
+			if seg.start_g != cursor || seg.len_g == 0 {
+				testing.expectf(t, false, "chunk %d seg gap/overlap: start=%d len=%d expected=%d", ci, seg.start_g, seg.len_g, cursor)
+				return false
+			}
+			cursor += seg.len_g
+			if seg.owner >= 0 {
+				ow := int(seg.owner)
+				if ow >= total_experts {
+					testing.expectf(t, false, "owner out of range: %d", ow)
+					return false
+				}
+				seen_count[ow] += 1
+				if int(p.expert_chunk[ow]) != ci || p.expert_start_g[ow] != seg.start_g || p.expert_len_g[ow] != seg.len_g {
+					testing.expectf(t, false, "owner %d mismatch: seg=(%d,%d,%d) tbl=(%d,%d,%d)", ow, ci, seg.start_g, seg.len_g, p.expert_chunk[ow], p.expert_start_g[ow], p.expert_len_g[ow])
+					return false
+				}
+				if p.expert_in_flight[ow] != seg.inflight {
+					testing.expectf(t, false, "owner %d inflight mismatch: seg=%v tbl=%v", ow, seg.inflight, p.expert_in_flight[ow])
+					return false
+				}
+			}
+		}
+		if cursor != chunk_granules[ci] {
+			testing.expectf(t, false, "chunk %d total=%d expected=%d", ci, cursor, chunk_granules[ci])
+			return false
+		}
+	}
+	for e in 0 ..< total_experts {
+		if p.uploaded[e] || p.expert_in_flight[e] {
+			if seen_count[e] != 1 {
+				testing.expectf(t, false, "active expert %d seen %d times (up=%v inf=%v)", e, seen_count[e], p.uploaded[e], p.expert_in_flight[e])
+				return false
+			}
+		} else {
+			if seen_count[e] != 0 {
+				testing.expectf(t, false, "inactive expert %d still in arena (%d times)", e, seen_count[e])
+				return false
+			}
+		}
+	}
+	return true
+}
 
-	// If a caller pinned by raw pos and rewound to pos=5, every slot would be
-	// blocked. With monotonic epoch 101 > 100, LRU victim selection still works.
-	testing.expect_value(t, qwen4_vk_fitq_pool_lru_victim(&p, 0, max(u64), 5), -1)
-	testing.expect_value(t, qwen4_vk_fitq_pool_lru_victim(&p, 0, max(u64), 101), 0)
+@(test)
+test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
+	total_experts :: 512
+	chunk_granules := [2]u32{1600, 1600} // ~200 MiB simulated pool in 64 KiB granules
+	p: Qwen4_Vk_Fitq_Pool
+	p.arena_segs = make([][dynamic]Qwen4_Vk_Fitq_Arena_Seg, len(chunk_granules))
+	defer {
+		for &s in p.arena_segs { delete(s) }
+		delete(p.arena_segs)
+		delete(p.expert_chunk)
+		delete(p.expert_start_g)
+		delete(p.expert_len_g)
+		delete(p.expert_in_use_pos)
+		delete(p.uploaded)
+		delete(p.expert_in_flight)
+		delete(p.last_use)
+	}
+	for ci in 0 ..< len(chunk_granules) {
+		p.arena_segs[ci] = make([dynamic]Qwen4_Vk_Fitq_Arena_Seg, 0, 256)
+		append(&p.arena_segs[ci], Qwen4_Vk_Fitq_Arena_Seg{start_g = 0, len_g = chunk_granules[ci], owner = -1})
+	}
+	p.expert_chunk = make([]i32, total_experts)
+	for &v in p.expert_chunk { v = -1 }
+	p.expert_start_g = make([]u32, total_experts)
+	p.expert_len_g = make([]u32, total_experts)
+	p.expert_in_use_pos = make([]u64, total_experts)
+	p.uploaded = make([]bool, total_experts)
+	p.expert_in_flight = make([]bool, total_experts)
+	p.last_use = make([]u64, total_experts)
+	p.lru_tick = 1
+
+	sizes: [total_experts]u32
+	rng: u64 = 0x9e3779b97f4a7c15
+	next_rng :: proc(s: ^u64) -> u64 {
+		x := s^
+		x ~= x << 13
+		x ~= x >> 7
+		x ~= x << 17
+		s^ = x
+		return x
+	}
+	for e in 0 ..< total_experts {
+		sizes[e] = 10 + u32(next_rng(&rng) % 16) // 640..1600 KiB in 64 KiB granules
+	}
+
+	// Preload via find_free.
+	for e in 0 ..< total_experts {
+		ci, start_g, ok := qwen4_vk_fitq_arena_find_free(&p, sizes[e], i32(e))
+		if !ok {
+			break
+		}
+		p.expert_chunk[e] = i32(ci)
+		p.expert_start_g[e] = start_g
+		p.expert_len_g[e] = sizes[e]
+		p.uploaded[e] = true
+	}
+	testing.expect(t, check_arena_invariants(t, &p, chunk_granules[:], total_experts), "initial preload invariants failed")
+
+	Inflight_Item :: struct { chunk: int, start_g: u32, flat: int }
+	inflight: [dynamic]Inflight_Item
+	defer delete(inflight)
+
+	epoch: u64 = 1
+	alloc_calls := 0
+	alloc_ns: i64 = 0
+	for step in 0 ..< 4000 {
+		free_all(context.temp_allocator)
+		if step % 25 == 0 {
+			epoch += 1
+		}
+		op := next_rng(&rng) % 10
+		if op < 3 && len(inflight) > 0 {
+			idx := int(next_rng(&rng) % u64(len(inflight)))
+			item := inflight[idx]
+			unordered_remove(&inflight, idx)
+			ok_done := (next_rng(&rng) % 5) != 0 // 80% success, 20% failure
+			qwen4_vk_fitq_arena_clear_inflight(&p, item.chunk, item.start_g, item.flat, ok_done)
+		} else if op < 6 {
+			e := int(next_rng(&rng) % total_experts)
+			if p.uploaded[e] && !p.expert_in_flight[e] {
+				p.expert_in_use_pos[e] = epoch
+				qwen4_vk_fitq_pool_touch(&p, e)
+			}
+		} else {
+			e := int(next_rng(&rng) % total_experts)
+			if !p.uploaded[e] && !p.expert_in_flight[e] {
+				mark := (next_rng(&rng) % 2) == 0
+				// Snapshot protected experts before alloc.
+				t0 := time.tick_now()
+				ci, start_g, ok := qwen4_vk_fitq_arena_alloc(&p, sizes[e], e, epoch, mark)
+				alloc_ns += i64(time.tick_diff(t0, time.tick_now()))
+				alloc_calls += 1
+				if ok && mark {
+					append(&inflight, Inflight_Item{ci, start_g, e})
+				}
+				// Verify every in-flight item is still present and untouched.
+				for item in inflight {
+					testing.expect(t, p.expert_in_flight[item.flat], "inflight expert evicted")
+					testing.expect_value(t, int(p.expert_chunk[item.flat]), item.chunk)
+					testing.expect_value(t, p.expert_start_g[item.flat], item.start_g)
+				}
+			}
+		}
+		if !check_arena_invariants(t, &p, chunk_granules[:], total_experts) {
+			break
+		}
+	}
+	if alloc_calls > 0 {
+		fmt.eprintfln("fitq-arena test: %d allocs, avg=%.2f us/alloc", alloc_calls, f64(alloc_ns)/f64(alloc_calls)/1000.0)
+	}
 }
