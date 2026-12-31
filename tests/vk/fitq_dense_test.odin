@@ -336,7 +336,7 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 
 	cmd, cmd_err := cmd_begin(&ctx)
 	testing.expect_value(t, cmd_err, .None)
-	err := cmd_fitq_dense_hc(&cmd, &rt, Fitq_Dense_HC_Params {
+	params := Fitq_Dense_HC_Params {
 		streams         = streams,
 		width           = width,
 		low_rank        = low_rank,
@@ -364,7 +364,8 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		a_q             = fd_range(&a_q_buf),
 		a_scales        = fd_range(&a_scales_buf),
 		a_sums          = fd_range(&a_sums_buf),
-	})
+	}
+	err := cmd_fitq_dense_hc(&cmd, &rt, params)
 	testing.expectf(t, err == .None, "cmd_fitq_dense_hc: %s", vk_error_string(err))
 	testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
 	got_mixed := fd_download_f32(t, &ctx, &mixed_buf, width)
@@ -467,6 +468,61 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	}
 	fd_expect_close(t, "hc inject logits", got_logits, want_logits32)
 	fd_expect_close(t, "hc mixed", got_mixed, want_mixed)
+
+	// Each row of a window must be equal to the same row alone.
+	rows :: FITQ_DENSE_MAX_WINDOW
+	sizes := [?]int{hidden, width, streams, hidden, hidden, low_rank, hidden, width, width / 4, width / 128, width / 128}
+	values: [len(sizes)][]f32
+	defer for value in values { delete(value) }
+	for size, index in sizes {
+		values[index] = make([]f32, rows * size)
+		if index < 3 {
+			fd_fill(values[index], u32(40 + index))
+		}
+	}
+	bind :: proc(params: ^Fitq_Dense_HC_Params, buffers: []Buffer) {
+		targets := [?]^Buffer_Range{
+			&params.residual, &params.block_output, &params.inject_logits, &params.normed, &params.x_down_rot,
+			&params.down_partials, &params.up_raw, &params.mixed_out, &params.a_q, &params.a_scales, &params.a_sums,
+		}
+		for target, index in targets {
+			target^ = fd_range(&buffers[index])
+		}
+	}
+	for tokens in 2 ..= rows {
+		window: [len(sizes)]Buffer
+		defer for &buffer in window { destroy_buffer(&ctx, &buffer) }
+		for size, index in sizes {
+			window[index] = fd_upload_f32(&ctx, values[index][:tokens * size])
+		}
+		bind(&params, window[:])
+		params.tokens = tokens
+		cmd, cmd_err = cmd_begin(&ctx)
+		testing.expect_value(t, cmd_err, .None)
+		testing.expect_value(t, cmd_fitq_dense_hc(&cmd, &rt, params), .None)
+		testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
+		for row in 0 ..< tokens {
+			single: [len(sizes)]Buffer
+			defer for &buffer in single { destroy_buffer(&ctx, &buffer) }
+			for size, index in sizes {
+				single[index] = fd_upload_f32(&ctx, values[index][row * size:][:size])
+			}
+			bind(&params, single[:])
+			params.tokens = 1
+			cmd, cmd_err = cmd_begin(&ctx)
+			testing.expect_value(t, cmd_err, .None)
+			testing.expect_value(t, cmd_fitq_dense_hc(&cmd, &rt, params), .None)
+			testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
+			for output in ([?]struct{name: string, index: int}{{"residual", 0}, {"logits", 2}, {"mixed", 7}, {"A8 scales", 9}}) {
+				size := sizes[output.index]
+				got := fd_download_f32(t, &ctx, &window[output.index], tokens * size)
+				defer delete(got)
+				want := fd_download_f32(t, &ctx, &single[output.index], size)
+				defer delete(want)
+				fd_expect_close(t, output.name, got[row * size:][:size], want)
+			}
+		}
+	}
 }
 
 @(test)

@@ -449,11 +449,12 @@ fitq_moe_record_swiglu :: proc(
 
 // cmd_fitq_swiglu_a8 records the stage between the projections of FITQ experts: it
 // removes the output rotation of gate and up, multiplies them (SwiGLU), and rotates
-// and quantizes the result for down. `gate_up` has [rows][experts][splits][gate, up].
+// and quantizes the result for down. `gate_up` has [rows][experts][splits][gate, up]. With
+// `up_offset`, it has all gate rows and, from that value, all up rows.
 cmd_fitq_swiglu_a8 :: proc(
 	command: ^Command, rt: ^Fitq_Runtime,
 	gate_up, gate_up_signs, down_in_signs, a_q, a_scales, a_sums: Buffer_Range,
-	hidden, experts, rows: int, splits := 1,
+	hidden, experts, rows: int, splits := 1, up_offset := 0,
 ) -> Vk_Error {
 	pipeline, err := fitq_runtime_ensure_swiglu(rt)
 	if err != .None {
@@ -470,6 +471,7 @@ cmd_fitq_swiglu_a8 :: proc(
 		hidden      = u32(hidden),
 		experts     = u32(experts),
 		gate_splits = u32(splits),
+		slots       = u32(up_offset),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	cmd_dispatch(command, u32(hidden / FITQ_DENSE_BLOCK), u32(experts), u32(rows))

@@ -185,7 +185,7 @@ export fn unrotate_block(
 	signs: &storage [array; _]u32,
 	output_data: &storage [array; _]f32,
 	row_off: u32,
-	width: u32,
+	out_off: u32,
 	block: u32,
 	lane: u32,
 	active: u32,
@@ -216,7 +216,7 @@ export fn unrotate_block(
 		let o1 = h.y * scale_h * sign_at(signs, i + 1);
 		let o2 = h.z * scale_h * sign_at(signs, i + 2);
 		let o3 = h.w * scale_h * sign_at(signs, i + 3);
-		let out_base = row_off + (dest_block << 7) + (lane << 2);
+		let out_base = out_off + (dest_block << 7) + (lane << 2);
 		if accumulate != 0 {
 			output_data[out_base + 0] = output_data[out_base + 0] + o0;
 			output_data[out_base + 1] = output_data[out_base + 1] + o1;

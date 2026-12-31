@@ -312,6 +312,7 @@ qwen4_vk_fitq_batch_record_gemm :: proc(
 	dst_r: vk.Buffer_Range,
 	rows, first_row, block_size: int,
 	out_offset := 0,
+	input: ^[3]vk.Buffer_Range = nil, // values, scales and sums that are not in the scratch
 ) -> Qwen4_Vk_Hybrid_Error {
 	if rows <= 0 || first_row < 0 || ref.n <= 0 || ref.k <= 0 {
 		return .Invalid_Argument
@@ -323,6 +324,9 @@ qwen4_vk_fitq_batch_record_gemm :: proc(
 	}
 	spec := quant.FITQ_SPECS[ref.code]
 	aq_r, as_r, am_r := qwen4_vk_fitq_batch_a8_ranges(fb, ref.k, rows, first_row, block_size)
+	if input != nil {
+		aq_r, as_r, am_r = input[0], input[1], input[2]
+	}
 	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{ref.weights_range, ref.s_row_range, aq_r, as_r, am_r, dst_r}
 	params: vk.Fitq_Multi_Params
 	plan: vk.Fitq_Multi_Plan
@@ -398,6 +402,7 @@ qwen4_vk_fitq_batch_record_unrotate :: proc(
 	scale: f32 = 1.0,
 	accumulate := false,
 	perm: Qwen4_Vk_Fitq_Perm = {},
+	out_stride := 0,
 ) -> Qwen4_Vk_Hybrid_Error {
 	pipe, p_err := qwen4_vk_fitq_batch_ensure_unrotate(ctx, fb)
 	if p_err != .None {
@@ -405,7 +410,7 @@ qwen4_vk_fitq_batch_record_unrotate :: proc(
 	}
 	if err := vk.cmd_fitq_unrotate_m(
 		command, pipe, src_r, ref.out_signs_packed, dst_r,
-		ref.n, rows, scale, accumulate, perm.heads, perm.stride, perm.start,
+		ref.n, rows, scale, accumulate, perm.heads, perm.stride, perm.start, out_stride,
 	); err != .None {
 		return .Vulkan
 	}
@@ -546,6 +551,10 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 	ensure_buf(&executor.ctx, &fb.gdn_z, u64(max_tokens) * u64(v_dim) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.idx_qk, u64(max_tokens) * u64(idx_q+idx_k) * size_of(f32)) or_return
 
+	// A verify window has the rotated outputs of all projections of a stage at one time.
+	stage_n := max(2*qk_dim + 2*v_dim, 2*q_dim + 2*cfg.head_count_kv*cfg.key_length + idx_q + idx_k, 2*cfg.shared_ff_len, width)
+	ensure_buf(&executor.ctx, &fb.y, u64(min(max_tokens, vk.FITQ_DENSE_MAX_WINDOW) * stage_n) * size_of(f32)) or_return
+
 	ff := cfg.expert_ff_len
 	ensure_buf(&executor.ctx, &fb.moe_aq_all, u64(max_tokens) * u64(width)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_as_all, u64(max_tokens) * u64((width+127)/128) * size_of(f32)) or_return
@@ -583,6 +592,12 @@ qwen4_vk_fitq_batch_project :: proc(
 	fv := executor.fitq_vk
 	if fv == nil || layer < 0 {
 		return
+	}
+	if qwen4_vk_fitq_window(executor, tokens) {
+		done = qwen4_vk_fitq_record_window_project(executor, batch, command, layer, target, act, out, tokens) or_return
+		if done {
+			return
+		}
 	}
 	cfg := &executor.weights.cfg
 	fl := &fv.layers[layer]

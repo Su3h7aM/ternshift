@@ -9,11 +9,21 @@ FITQ_DENSE_UNROTATE_SHADER :: "fitq_dense_unrotate.spv"
 FITQ_DENSE_PLAIN8_SHADER :: "fitq_gemv_plain8.spv"
 FITQ_DENSE_PLAIN8_SMALL_SHADER :: "fitq_gemv_plain8_small.spv"
 FITQ_DENSE_HC_PREP_SHADER :: "fitq_hc_prep.spv"
-FITQ_DENSE_HC_DOWN_SHADER :: "fitq_hc_down.spv"
-FITQ_DENSE_HC_UP_SHADER :: "fitq_hc_up.spv"
 FITQ_DENSE_HC_MIX_SHADER :: "fitq_hc_mix.spv"
 
 FITQ_DENSE_BLOCK :: 128
+// FITQ_DENSE_MAX_WINDOW is the largest number of rows of one mixer. The down and up
+// projections have a shader for each count.
+FITQ_DENSE_MAX_WINDOW :: 5
+
+@(rodata, private)
+fitq_dense_hc_down_shaders := [FITQ_DENSE_MAX_WINDOW]string{
+	"fitq_hc_down.spv", "fitq_hc_down_m2.spv", "fitq_hc_down_m3.spv", "fitq_hc_down_m4.spv", "fitq_hc_down_m5.spv",
+}
+@(rodata, private)
+fitq_dense_hc_up_shaders := [FITQ_DENSE_MAX_WINDOW]string{
+	"fitq_hc_up.spv", "fitq_hc_up_m2.spv", "fitq_hc_up_m3.spv", "fitq_hc_up_m4.spv", "fitq_hc_up_m5.spv",
+}
 
 Fitq_Dense_Input_Params :: struct #packed {
 	k:           u32,
@@ -93,6 +103,7 @@ Fitq_Dense_Projection :: struct {
 }
 
 Fitq_Dense_HC_Params :: struct {
+	tokens:         int, // rows of each activation, one after the other; 0 is 1
 	streams:        int,
 	width:          int,
 	low_rank:       int,
@@ -202,9 +213,17 @@ Fitq_Dense_Slot :: enum {
 	Plain8,
 	Plain8Small,
 	HC_Prep,
-	HC_Down,
-	HC_Up,
 	HC_Mix,
+	HC_Down, // one slot for each window size
+	HC_Down_M2,
+	HC_Down_M3,
+	HC_Down_M4,
+	HC_Down_M5,
+	HC_Up,
+	HC_Up_M2,
+	HC_Up_M3,
+	HC_Up_M4,
+	HC_Up_M5,
 }
 
 Fitq_Dense_Runtime :: struct {
@@ -290,7 +309,7 @@ fitq_dense_barrier_ranges :: proc(command: ^Command, ranges: []Buffer_Range) {
 			srcQueueFamilyIndex = vulkan.QUEUE_FAMILY_IGNORED,
 			dstQueueFamilyIndex = vulkan.QUEUE_FAMILY_IGNORED,
 			buffer              = range.buffer.handle,
-			offset              = vulkan.DeviceSize(range.offset),
+			offset              = vulkan.DeviceSize(range.buffer.base + range.offset),
 			size                = vulkan.DeviceSize(size),
 		}
 		count += 1
@@ -505,6 +524,15 @@ cmd_fitq_dense_unrotate :: proc(command: ^Command, rt: ^Fitq_Dense_Runtime, raw,
 	return fitq_dense_unrotate(command, rt, raw, signs, out, rows, 1, false, 0, 0, 0)
 }
 
+// cmd_fitq_dense_input rotates and quantizes `rows` activations of `k` values. With
+// `perm_heads` it also puts the V heads in the order of the checkpoint.
+cmd_fitq_dense_input :: proc(
+	command: ^Command, rt: ^Fitq_Dense_Runtime, x, signs, a_q, a_scales, a_sums: Buffer_Range,
+	k, rows: int, perm_heads := 0, perm_stride := 0,
+) -> Vk_Error {
+	return fitq_dense_input(command, rt, x, signs, a_q, a_scales, a_sums, k, rows, perm_heads, perm_stride, 0)
+}
+
 cmd_fitq_dense_hc :: proc(
 	command: ^Command,
 	rt: ^Fitq_Dense_Runtime,
@@ -515,6 +543,8 @@ cmd_fitq_dense_hc :: proc(
 		p.low_rank > 0 && p.low_rank % FITQ_DENSE_BLOCK == 0 && p.low_rank <= 1024,
 		"invalid FITQ dense HC shape",
 	)
+	tokens := max(p.tokens, 1)
+	ensure(tokens <= FITQ_DENSE_MAX_WINDOW, "too many rows for the FITQ dense HC mixer")
 	hidden := p.streams * p.width
 	inv_streams := 1.0 / f32(p.streams)
 
@@ -541,12 +571,12 @@ cmd_fitq_dense_hc :: proc(
 		rotated = u32(rotated),
 	}
 	cmd_push_constants(command, prep_pipe, &prep_params, size_of(prep_params))
-	cmd_dispatch(command, u32(p.streams))
+	cmd_dispatch(command, u32(p.streams), u32(tokens))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.normed, p.x_down_rot})
 	if p.stage == 1 { return .None }
 
 	down_pipe, down_err := fitq_dense_ensure(
-		rt, .HC_Down, FITQ_DENSE_HC_DOWN_SHADER, 4, u32(size_of(Fitq_Dense_HC_Down_Params)),
+		rt, Fitq_Dense_Slot(int(Fitq_Dense_Slot.HC_Down) + tokens - 1), fitq_dense_hc_down_shaders[tokens-1], 4, u32(size_of(Fitq_Dense_HC_Down_Params)),
 	)
 	if down_err != .None {
 		return down_err
@@ -566,7 +596,7 @@ cmd_fitq_dense_hc :: proc(
 	if p.stage == 2 { return .None }
 
 	up_pipe, up_err := fitq_dense_ensure(
-		rt, .HC_Up, FITQ_DENSE_HC_UP_SHADER, 6, u32(size_of(Fitq_Dense_HC_Up_Params)),
+		rt, Fitq_Dense_Slot(int(Fitq_Dense_Slot.HC_Up) + tokens - 1), fitq_dense_hc_up_shaders[tokens-1], 6, u32(size_of(Fitq_Dense_HC_Up_Params)),
 	)
 	if up_err != .None {
 		return up_err
@@ -612,7 +642,7 @@ cmd_fitq_dense_hc :: proc(
 		quantize    = u32(quantize),
 	}
 	cmd_push_constants(command, mix_pipe, &mix_params, size_of(mix_params))
-	cmd_dispatch(command, u32(p.width / FITQ_DENSE_BLOCK + p.streams))
+	cmd_dispatch(command, u32(p.width / FITQ_DENSE_BLOCK + p.streams), u32(tokens))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.mixed_out, p.inject_logits, p.a_q, p.a_scales, p.a_sums})
 	if p.stage == 4 { return .None }
 	return .None

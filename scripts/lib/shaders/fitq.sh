@@ -111,9 +111,19 @@ compile_kernel fitq_gemv_plain8_small
 link_spv "fitq_gemv_plain8_small.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8_small.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 compile_kernel fitq_gemm_plain8
 link_spv "fitq_gemm_plain8.spv" --entry=main "$SBC_DIR/fitq_gemm_plain8.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc" "$SBC_DIR/subgroups.sbc"
-for kernel in fitq_dense_input fitq_dense_rotate fitq_dense_unrotate fitq_hc_prep fitq_hc_down fitq_hc_up fitq_hc_mix; do
+for kernel in fitq_dense_input fitq_dense_rotate fitq_dense_unrotate fitq_hc_prep fitq_hc_mix; do
   compile_kernel "$kernel"
   link_spv "${kernel}.spv" --entry=main "$SBC_DIR/${kernel}.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
+done
+# The largest window is FITQ_DENSE_MAX_WINDOW in src/vk/fitq_dense.odin.
+for kernel in fitq_hc_down fitq_hc_up; do
+  for m in 1 2 3 4 5; do
+    name=$kernel
+    [[ $m -gt 1 ]] && name="${kernel}_m${m}"
+    { cat "shaders/kernels/${kernel}.bento"; printf 'const TOKENS: u32 = %s;\n' "$m"; } > "$SBC_DIR/${name}.bento"
+    "$BENTO" --compile-sbc -I "$SBC_DIR" -o "$SBC_DIR/${name}.sbc" "$SBC_DIR/${name}.bento"
+    link_spv "${name}.spv" --entry=main "$SBC_DIR/${name}.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
+  done
 done
 for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
   enum_code=${code^^}

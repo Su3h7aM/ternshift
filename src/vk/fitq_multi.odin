@@ -502,7 +502,7 @@ Fitq_Unrotate_M_Params :: struct #packed {
 	perm_heads:  u32,
 	perm_stride: u32,
 	perm_start:  u32,
-	reserved:    u32,
+	out_stride:  u32,
 }
 
 #assert(size_of(Fitq_Unrotate_M_Params) == 32)
@@ -615,7 +615,8 @@ cmd_fitq_rotate_m :: proc(
 
 // cmd_fitq_unrotate_m records a multi-row block-128 Hadamard unrotation with
 // packed u32 post-signs, optional accumulation (`accumulate`), and optional
-// V-head permutation. It records no barrier.
+// V-head permutation. Output rows are `out_stride` values apart (0: `width`). It records
+// no barrier.
 cmd_fitq_unrotate_m :: proc(
 	command: ^Command,
 	pipeline: ^Compute_Pipeline,
@@ -626,15 +627,16 @@ cmd_fitq_unrotate_m :: proc(
 	perm_heads: u32 = 0,
 	perm_stride: u32 = 0,
 	perm_start: u32 = 0,
+	out_stride := 0,
 ) -> Vk_Error {
-	if width <= 0 || width % 128 != 0 || rows <= 0 {
+	if (out_stride > 0 && out_stride < width) || width <= 0 || width % 128 != 0 || rows <= 0 {
 		return .Invalid_Buffer_Size
 	}
 	ranges := [FITQ_UNROTATE_M_BINDINGS]Buffer_Range{input, signs, out}
 	need := [FITQ_UNROTATE_M_BINDINGS]u64{
 		u64(rows) * u64(width) * size_of(f32),
 		u64((width + 31) / 32) * size_of(u32),
-		u64(rows) * u64(width) * size_of(f32),
+		(u64(rows - 1) * u64(out_stride if out_stride > 0 else width) + u64(width)) * size_of(f32),
 	}
 	for range, i in ranges {
 		size, ok := fitq_range_bytes(range)
@@ -657,6 +659,7 @@ cmd_fitq_unrotate_m :: proc(
 		perm_heads  = perm_heads,
 		perm_stride = perm_stride,
 		perm_start  = perm_start,
+		out_stride  = u32(out_stride),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	blocks := u32(width / 128)

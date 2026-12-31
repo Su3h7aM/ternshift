@@ -4,6 +4,10 @@ import std;
 import fitq_dense_common;
 import fitq_plain8;
 
+// Unrotation, SiLU and rotation of the low-rank row, then the up projection, for a window
+// of TOKENS rows. The build script sets TOKENS.
+// Dispatch grid: (hidden / 16, 1, 1).
+
 [[layout(.Std430)]]
 struct Params {
 	low_rank:    u32,
@@ -37,7 +41,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let group = tid >> 5;
 	let lane = tid & 31;
 	let scale_h = 1.0 / std::sqrt(128.0);
-	let x_up: workgroup [array; 256]f32x4;
+	let x_up: workgroup [array; 256 * TOKENS]f32x4;
 
 	let blocks = b.pc.low_rank >> 7;
 	let passes = (blocks + 7) >> 3;
@@ -45,29 +49,31 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let block = (pass << 3) + group;
 		let active = block < blocks;
 		let wpos = active ? (block << 5) + lane : 0;
-		let base = wpos << 2;
-		let v = f32x4 {
-			b.down_raw[base + 0],
-			b.down_raw[base + 1],
-			b.down_raw[base + 2],
-			b.down_raw[base + 3],
-		};
-		let h = fitq_dense_common::hadamard128_4(v, lane);
-		let sg = fitq_dense_common::signs4(&b.down_out_signs, wpos << 2);
-		let scaled = f32x4 {
-			h.x * scale_h * sg.x * b.pc.inv_streams,
-			h.y * scale_h * sg.y * b.pc.inv_streams,
-			h.z * scale_h * sg.z * b.pc.inv_streams,
-			h.w * scale_h * sg.w * b.pc.inv_streams,
-		};
-		let mid = silu4(scaled);
-		let sg2 = fitq_dense_common::signs4(&b.up_in_signs, wpos << 2);
-		let signed = f32x4 { mid.x * sg2.x, mid.y * sg2.y, mid.z * sg2.z, mid.w * sg2.w };
-		let up = fitq_dense_common::hadamard128_4(signed, lane);
-		thread if active {
-			x_up[wpos] = f32x4 {
-				up.x * scale_h, up.y * scale_h, up.z * scale_h, up.w * scale_h,
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			let base = t * b.pc.low_rank + (wpos << 2);
+			let v = f32x4 {
+				b.down_raw[base + 0],
+				b.down_raw[base + 1],
+				b.down_raw[base + 2],
+				b.down_raw[base + 3],
 			};
+			let h = fitq_dense_common::hadamard128_4(v, lane);
+			let sg = fitq_dense_common::signs4(&b.down_out_signs, wpos << 2);
+			let scaled = f32x4 {
+				h.x * scale_h * sg.x * b.pc.inv_streams,
+				h.y * scale_h * sg.y * b.pc.inv_streams,
+				h.z * scale_h * sg.z * b.pc.inv_streams,
+				h.w * scale_h * sg.w * b.pc.inv_streams,
+			};
+			let mid = silu4(scaled);
+			let sg2 = fitq_dense_common::signs4(&b.up_in_signs, wpos << 2);
+			let signed = f32x4 { mid.x * sg2.x, mid.y * sg2.y, mid.z * sg2.z, mid.w * sg2.w };
+			let up = fitq_dense_common::hadamard128_4(signed, lane);
+			thread if active {
+				x_up[t * 256 + wpos] = f32x4 {
+					up.x * scale_h, up.y * scale_h, up.z * scale_h, up.w * scale_h,
+				};
+			}
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
@@ -77,25 +83,33 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let row = wg.id.x * 16 + subrow;
 	let chunks = b.pc.low_rank >> 7;
 	let chunks_per_row = b.pc.low_rank >> 4;
-	let sx: f32 = 0.0;
-	let acc: f32 = 0.0;
+	let sx: [array; TOKENS]f32;
+	let acc: [array; TOKENS]f32;
+	const for let t: u32 = 0; t < TOKENS; t += 1 {
+		sx[t] = 0.0;
+		acc[t] = 0.0;
+	}
 	for let c: u32 = 0; c < chunks; c += 1 {
 		let chunk = lane8 + (c << 3);
-		let w = chunk << 2;
-		let x0 = x_up[w + 0];
-		let x1 = x_up[w + 1];
-		let x2 = x_up[w + 2];
-		let x3 = x_up[w + 3];
-		sx += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
-			fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
 		let r = std::min(row, b.pc.hidden - 1);
 		let q = b.up_weights[r * chunks_per_row + chunk];
-		acc += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
-			fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			let w = t * 256 + (chunk << 2);
+			let x0 = x_up[w + 0];
+			let x1 = x_up[w + 1];
+			let x2 = x_up[w + 2];
+			let x3 = x_up[w + 3];
+			sx[t] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
+				fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
+			acc[t] += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
+				fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
+		}
 	}
-	let total_x = fitq_dense_common::reduce_sum_f32_8(sx);
-	let s = fitq_dense_common::reduce_sum_f32_8(acc);
-	thread if lane8 == 0 && row < b.pc.hidden {
-		b.up_raw[row] = fitq_plain8::finish_dot(s, total_x, b.up_scales[row]);
+	const for let t: u32 = 0; t < TOKENS; t += 1 {
+		let total_x = fitq_dense_common::reduce_sum_f32_8(sx[t]);
+		let s = fitq_dense_common::reduce_sum_f32_8(acc[t]);
+		thread if lane8 == 0 && row < b.pc.hidden {
+			b.up_raw[t * b.pc.hidden + row] = fitq_plain8::finish_dot(s, total_x, b.up_scales[row]);
+		}
 	}
 }

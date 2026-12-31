@@ -20,6 +20,8 @@ struct Params {
 	hidden: u32,
 	experts: u32,
 	gate_splits: u32,
+	// Planned: the first slot row of the plan. Else the distance from the gate rows to the
+	// up rows, or 0 when each row has its gate and then its up.
 	slots: u32,
 }
 
@@ -55,10 +57,17 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let row_index = token * experts + expert;
 	let scale_h = 1.0 / std::sqrt(128.0);
 	let base = row_index * splits * hidden2;
+	let up_base = base + hidden;
+	const if !PlannedSpec.Planned {
+		if b.pc.slots != 0 {
+			base = row_index * hidden;
+			up_base = b.pc.slots + base;
+		}
+	}
 	let gate_a: f32 = valid ? b.gate_up[base + block_base + tid] : 0.0;
 	let gate_c: f32 = valid ? b.gate_up[base + block_base + tid + 64] : 0.0;
-	let up_a: f32 = valid ? b.gate_up[base + hidden + block_base + tid] : 0.0;
-	let up_c: f32 = valid ? b.gate_up[base + hidden + block_base + tid + 64] : 0.0;
+	let up_a: f32 = valid ? b.gate_up[up_base + block_base + tid] : 0.0;
+	let up_c: f32 = valid ? b.gate_up[up_base + block_base + tid + 64] : 0.0;
 	thread if valid {
 		for let split: u32 = 1; split < splits; split += 1 {
 			let sbase = base + split * hidden2;

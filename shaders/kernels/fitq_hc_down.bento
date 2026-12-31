@@ -4,6 +4,10 @@ import std;
 import fitq_dense_common;
 import fitq_plain8;
 
+// The down projection for a window of TOKENS rows. The build script sets TOKENS: each
+// weight word is read one time for all rows.
+// Dispatch grid: (low_rank / 4, 1, 1).
+
 [[layout(.Std430)]]
 struct Params {
 	hidden:   u32,
@@ -27,46 +31,46 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let lane = tid & 31;
 	let chunks = b.pc.hidden >> 4;
 	let row_base = wg.id.x * 4;
-	let scratch: workgroup [array; 80]f32;
-	let acc: [array; 5]f32;
-	acc[0] = 0.0;
-	acc[1] = 0.0;
-	acc[2] = 0.0;
-	acc[3] = 0.0;
-	acc[4] = 0.0;
+	let scratch: workgroup [array; 80 * TOKENS]f32;
+	let acc: [array; 5 * TOKENS]f32;
+	const for let i: u32 = 0; i < 5 * TOKENS; i += 1 {
+		acc[i] = 0.0;
+	}
 	for let c: u32 = tid; c < chunks; c += 512 {
-		let w = c << 2;
-		let x0 = b.x_rot[w + 0];
-		let x1 = b.x_rot[w + 1];
-		let x2 = b.x_rot[w + 2];
-		let x3 = b.x_rot[w + 3];
-		acc[4] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
-			fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
+		let q: [array; 4]u32x4;
 		const for let r: u32 = 0; r < 4; r += 1 {
-			let row = std::min(row_base + r, b.pc.low_rank - 1);
-			let q = b.down_weights[row * chunks + c];
-			acc[r] += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
-				fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
+			q[r] = b.down_weights[std::min(row_base + r, b.pc.low_rank - 1) * chunks + c];
+		}
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			let w = (t * chunks + c) << 2;
+			let x0 = b.x_rot[w + 0];
+			let x1 = b.x_rot[w + 1];
+			let x2 = b.x_rot[w + 2];
+			let x3 = b.x_rot[w + 3];
+			acc[t * 5 + 4] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
+				fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
+			const for let r: u32 = 0; r < 4; r += 1 {
+				acc[t * 5 + r] += fitq_plain8::dot_word(q[r].x, x0) + fitq_plain8::dot_word(q[r].y, x1) +
+					fitq_plain8::dot_word(q[r].z, x2) + fitq_plain8::dot_word(q[r].w, x3);
+			}
 		}
 	}
-	const for let r: u32 = 0; r < 5; r += 1 {
-		let s = fitq_dense_common::reduce_sum_f32_32(acc[r]);
+	const for let i: u32 = 0; i < 5 * TOKENS; i += 1 {
+		let s = fitq_dense_common::reduce_sum_f32_32(acc[i]);
 		thread if lane == 0 {
-			scratch[warp * 5 + r] = s;
+			scratch[warp * 5 * TOKENS + i] = s;
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	let w16 = lane & 15;
-	let v0 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 0]);
-	let v1 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 1]);
-	let v2 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 2]);
-	let v3 = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 3]);
-	let total_x = fitq_dense_common::reduce_sum_f32_16(scratch[w16 * 5 + 4]);
-	thread if warp == 0 && lane == 0 {
-		let row = row_base;
-		if row + 0 < b.pc.low_rank { b.down_raw[row + 0] = fitq_plain8::finish_dot(v0, total_x, b.down_scales[row + 0]); }
-		if row + 1 < b.pc.low_rank { b.down_raw[row + 1] = fitq_plain8::finish_dot(v1, total_x, b.down_scales[row + 1]); }
-		if row + 2 < b.pc.low_rank { b.down_raw[row + 2] = fitq_plain8::finish_dot(v2, total_x, b.down_scales[row + 2]); }
-		if row + 3 < b.pc.low_rank { b.down_raw[row + 3] = fitq_plain8::finish_dot(v3, total_x, b.down_scales[row + 3]); }
+	let part = (lane & 15) * 5 * TOKENS;
+	const for let t: u32 = 0; t < TOKENS; t += 1 {
+		let total_x = fitq_dense_common::reduce_sum_f32_16(scratch[part + t * 5 + 4]);
+		const for let r: u32 = 0; r < 4; r += 1 {
+			let v = fitq_dense_common::reduce_sum_f32_16(scratch[part + t * 5 + r]);
+			let row = row_base + r;
+			thread if tid == 0 && row < b.pc.low_rank {
+				b.down_raw[t * b.pc.low_rank + row] = fitq_plain8::finish_dot(v, total_x, b.down_scales[row]);
+			}
+		}
 	}
 }

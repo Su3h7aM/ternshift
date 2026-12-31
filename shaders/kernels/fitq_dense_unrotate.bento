@@ -16,7 +16,7 @@ struct Params {
 	perm_heads:  u32,
 	perm_stride: u32,
 	perm_start:  u32,
-	reserved:    u32,
+	out_stride:  u32, // values between output rows; 0: `width`
 }
 
 struct Bindings {
@@ -35,7 +35,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let active: u32 = (row < b.pc.num_rows && block < (b.pc.width >> 7)) ? 1 : 0;
 	fitq_dense_common::unrotate_block(
 		&b.input_data, &b.signs, &b.output_data,
-		row * b.pc.width, b.pc.width, block, lane, active,
+		row * b.pc.width, row * (b.pc.out_stride != 0 ? b.pc.out_stride : b.pc.width), block, lane, active,
 		b.pc.scale, b.pc.mode,
 		b.pc.perm_heads, b.pc.perm_stride, b.pc.perm_start,
 	);

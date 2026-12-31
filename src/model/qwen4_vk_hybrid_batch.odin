@@ -3426,6 +3426,9 @@ qwen4_vk_hybrid_batch_fused_premix_active :: proc(
 	mixer: Qwen4_Vk_Hybrid_Batch_Mixer,
 	tokens: int,
 ) -> bool {
+	if qwen4_vk_fitq_window(executor, tokens) {
+		return mixer.hc_mixer != .Head
+	}
 	if tokens < 2 || tokens > 4 {
 		return false
 	}
@@ -3457,6 +3460,16 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	hidden := streams*width
 	low := cfg.hc_low_rank
 	tb := &executor.trunk_buffers
+	if mixer.hc_mixer != .Head && qwen4_vk_fitq_window(executor, tokens) {
+		fl := &executor.fitq_vk.layers[mixer.lora_layer]
+		down_ref, up_ref := fl.hc_attn_down, fl.hc_attn_up
+		if mixer.hc_mixer == .Ffn {
+			down_ref, up_ref = fl.hc_ffn_down, fl.hc_ffn_up
+		}
+		qwen4_vk_fitq_record_hc_premix(executor, command, mixer.lora_layer, mixer.hc_mixer, down_ref, up_ref, inject, batch, tokens) or_return
+		vk.cmd_barrier_compute(command)
+		return .None
+	}
 	if qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, mixer, tokens) {
 		down_rows := mixer.down_rows
 		down_params, _, down_ok := qwen4_vk_hybrid_gemv_plan(
@@ -3637,19 +3650,20 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 	qk_dim := cfg.head_count*cfg.ssm_state_size
 	v_dim := cfg.ssm_time_step_rank*cfg.ssm_state_size
 	width := cfg.embedding_length
-	if err := qwen4_vk_hybrid_batch_project(
-		executor, batch, command, layer_data.gdn_qkv_kernel,
-		batch.proj_qkv[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
-		&tb.attn_mixed, &tb.gdn_conv_input, &batch.attn_mixed_b, &batch.gdn_conv_in_b,
-		2*qk_dim+2*v_dim, width, tokens, layer, .Attn_Qkv_Gate,
-	); err != .None {
-		return err
-	}
+	// The two projections are independent: the first one needs no barrier after it.
 	if err := qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.gdn_beta_kernel,
 		batch.proj_beta[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		&tb.attn_mixed, &tb.gdn_beta_alpha, &batch.attn_mixed_b, &batch.gdn_beta_b,
 		2*cfg.ssm_time_step_rank, width, tokens, layer, .Ssm_Beta_Alpha,
+	); err != .None {
+		return err
+	}
+	if err := qwen4_vk_hybrid_batch_project(
+		executor, batch, command, layer_data.gdn_qkv_kernel,
+		batch.proj_qkv[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Qkv_Gate)],
+		&tb.attn_mixed, &tb.gdn_conv_input, &batch.attn_mixed_b, &batch.gdn_conv_in_b,
+		2*qk_dim+2*v_dim, width, tokens, layer, .Attn_Qkv_Gate,
 	); err != .None {
 		return err
 	}
@@ -6998,7 +7012,8 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
 		vk.cmd_barrier_compute(command)
-	} else if executor.fitq_vk != nil {
+	} else if executor.fitq_vk != nil && !qwen4_vk_fitq_window(executor, tokens) {
+		// In a window the FFN pre-mix makes this input.
 		qwen4_vk_fitq_batch_record_expert_input(executor, batch, command, layer, tokens) or_return
 	}
 	return .None
