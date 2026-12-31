@@ -2,13 +2,14 @@
 #MISE description="Capture a run of the engine with Tracy and print a summary, or read a saved trace"
 #USAGE flag "-o --out <file>" help="trace file (default: build/traces/<time>.tracy)"
 #USAGE flag "--window <list>" help="trace only these parts, for example 4096,98304,last,decode"
+#USAGE flag "--sample" help="also record CPU samples and hardware counters, for --report FILE samples"
 #USAGE flag "--no-build" help="use build/ternshift-tracy as it is"
-#USAGE flag "--report <file>" help="read a saved trace: [summary|zones|plots|tokens|experts|pool|memory|transfers|spec|requests|shaders|latency|diff] [options], with no new run"
+#USAGE flag "--report <file>" help="read a saved trace: [summary|zones|plots|tokens|experts|pool|memory|transfers|spec|requests|shaders|latency|samples|diff] [options], with no new run"
 #USAGE arg "[args]..." help="after --: the arguments of ternshift"
 set -u
 usage() {
 	cat <<'USAGE'
-usage: mise run trace [-o FILE.tracy] [--no-build] [--window LIST] -- <ternshift arguments>
+usage: mise run trace [-o FILE.tracy] [--no-build] [--sample] [--window LIST] -- <ternshift arguments>
        mise run trace --report FILE.tracy [summary [--top N] [--by kernel|phase|layer|shape] [--json]]
        mise run trace --report FILE.tracy requests [--json]
        mise run trace --report FILE.tracy summary --by shape [--peak GB/s] [--peak-gflops N] [--sort headroom]
@@ -20,6 +21,7 @@ usage: mise run trace [-o FILE.tracy] [--no-build] [--window LIST] -- <ternshift
        mise run trace --report FILE.tracy latency [--within ZONE] [--top N] [--json]
        mise run trace --report BEFORE.tracy diff AFTER.tracy [--within ZONE] [--top N] [--json]
        mise run trace --report FILE.tracy shaders [--top N] [--json]
+       mise run trace --report FILE.tracy samples [--within ZONE] [--name THREAD] [--top N] [--json]
 The first form builds build/ternshift-tracy when its sources changed, runs it under tracy-capture,
 saves the trace and prints the summary on stderr. It exits with the code of ternshift.
 --window keeps only parts of the run in the trace, for a prompt that is too long for a full trace. LIST
@@ -28,6 +30,9 @@ prefill chunk that starts at or after it), last (the chunk that ends the prompt)
 decode, all its tokens: limit it with --tg or max_tokens). The prefill windows need Qwen4 on Vulkan.
 bench then does one run with no warm-up. Each window has the CPU zone trace.window.ITEM for --within.
 It works only in the Tracy build that this command makes, not in a release build.
+--sample records the call stack of each running thread and the CPU counters, with no root. It makes the
+run slower. TRACY_SAMPLING_HZ (default 10000) is the number of call stacks for each second of CPU time.
+samples then gives the hottest threads, functions and source lines.
 latency divides the time of each decode step (plain token, speculative round or LFM3 chain) in
 --within, else in bench.decode. A step lasts to the start of the next one. Each moment goes to the
 first part that fits: gpu_busy (a dispatch runs), expert_load (io.expert_read, io.cold_expert or an
@@ -49,18 +54,20 @@ if [ -n "${MISE_ORIGINAL_CWD:-}" ]; then cd "$MISE_ORIGINAL_CWD" || die "no dire
 out=
 build=true
 window=
+sample=false
 while (($#)); do
 	case "$1" in
 	-o | --out) out=${2:?-o needs a file}; shift 2 ;;
 	--out=*) out=${1#*=}; shift ;;
 	--no-build) build=false; shift ;;
+	--sample) sample=true; shift ;;
 	--window) window=${2:?--window needs a list}; shift 2 ;;
 	--window=*) window=${1#*=}; shift ;;
 	--report | --report=*)
 		if [ "$1" = --report ]; then file=${2:?--report needs a file}; shift 2; else file=${1#*=}; shift; fi
 		if [ "${1:-}" = -- ]; then shift; fi
 		command=summary
-		case "${1:-}" in summary | zones | plots | tokens | requests | experts | pool | memory | transfers | spec | diff | shaders | latency) command=$1; shift ;; esac
+		case "${1:-}" in summary | zones | plots | tokens | requests | experts | pool | memory | transfers | spec | diff | shaders | latency | samples) command=$1; shift ;; esac
 		"$root/scripts/tracy-lib" >&2 || die "cannot build the Tracy tools"
 		exec "$root/build/tracy/bin/tracy-report" "$command" "$file" "$@"
 		;;
@@ -132,8 +139,10 @@ trap 'interrupted=true' INT TERM HUP
 stdbuf -oL "$root/build/tracy/bin/tracy-capture" -f -a 127.0.0.1 -p "$port" -o "$out" \
 	-m "${TRACE_MEMORY_PERCENT:-25}" >"$log" 2>&1 </dev/null &
 capture=$!
+sampling=()
+if $sample; then sampling=(TRACY_NO_SYS_TRACE=0); fi
 # TRACY_NO_EXIT: the engine does not exit before the capture has all events.
-TERNSHIFT_TRACE_WINDOWS=$window TRACY_PORT=$port TRACY_NO_EXIT=1 "$binary" "$@" <&0 &
+env ${sampling[@]+"${sampling[@]}"} TERNSHIFT_TRACE_WINDOWS="$window" TRACY_PORT="$port" TRACY_NO_EXIT=1 "$binary" "$@" <&0 &
 engine=$!
 
 deadline=$((SECONDS + ${TRACE_CONNECT_SECONDS:-15}))

@@ -511,7 +511,7 @@ create_loaded_compute_pipeline :: proc(
 		vulkan.DestroyDescriptorSetLayout(ctx.device, pipeline.descriptor_set_layout, nil)
 		return {}, .Pipeline_Create_Failed
 	}
-	when ODIN_DEBUG {
+	when ODIN_DEBUG && !tracy.ENABLED {
 		if vulkan.SetDebugUtilsObjectNameEXT != nil {
 			name_info := vulkan.DebugUtilsObjectNameInfoEXT {
 				sType        = .DEBUG_UTILS_OBJECT_NAME_INFO_EXT,

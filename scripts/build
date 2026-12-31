@@ -65,7 +65,8 @@ else
 	out=build/ternshift-debug
 fi
 tracy_args=()
-if $tracy; then tracy_args=(-define:TERNSHIFT_TRACY=true); fi
+# The debug information gives the CPU samples their source lines.
+if $tracy; then tracy_args=(-define:TERNSHIFT_TRACY=true -debug); fi
 # shellcheck disable=SC2086
 odin build src -out:"$out" $flags ${tracy_args[@]+"${tracy_args[@]}"} \
 	"-define:TERNSHIFT_RUNTIME_SHADERS=$runtime" \

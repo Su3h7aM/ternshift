@@ -122,6 +122,23 @@ main :: proc() {
 			tracy.zone("decode.rest")
 			return
 		}
+		if len(os.args) > 1 && os.args[1] == "samples" {
+			burn :: #force_no_inline proc(until: time.Duration) -> (x: f64) {
+				x = 1.5
+				for start := time.tick_now(); time.tick_since(start) < until; {
+					for _ in 0 ..< 10000 {
+						x = 1/(x + 1)
+					}
+				}
+				return
+			}
+			sum := burn(50*time.Millisecond)
+			{
+				tracy.zone("work.burn")
+				sum += burn(200*time.Millisecond)
+			}
+			tracy.exit(0 if sum > 0 else 1)
+		}
 		if len(os.args) > 1 && os.args[1] == "mem" {
 			// Synthetic memory and transfer records.
 			{
@@ -130,6 +147,8 @@ main :: proc() {
 				tracy.memory_alloc(0x2000, 1 << 20, "vram")
 				tracy.message("mem.before pool=vram bytes=1048576")
 				tracy.message("mem.use what=weights pool=vram bytes=3145728")
+				tracy.message("expert.cache bytes=4096 budget=8192 reserve=1024 resident=3 experts=9")
+				tracy.plot("mem.vram_evicted_bytes", 2 << 20)
 				tracy.plot("mem.page_faults_major", 7)
 			}
 			tracy.memory_free(0x2000, "vram")
@@ -412,6 +431,9 @@ record :: proc(t: ^testing.T, capture, program, trace: string, argument: ..strin
 	with_port := make([dynamic]string, context.temp_allocator)
 	append(&with_port, ..env)
 	append(&with_port, fmt.tprintf("TRACY_PORT=%s", port), "TRACY_NO_EXIT=1")
+	if len(argument) > 0 && argument[0] == "samples" {
+		append(&with_port, "TRACY_NO_SYS_TRACE=0")
+	}
 	if len(argument) > 0 && argument[0] == "windows" {
 		append(&with_port, "TERNSHIFT_TRACE_WINDOWS=150,last,decode")
 	}
@@ -453,7 +475,7 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	if !testing.expect(t, os.write_entire_file(source, FIXTURE) == nil) {
 		return
 	}
-	build := []string{"odin", "build", source, "-file", "-collection:repo=" + root + "src", "-define:TERNSHIFT_TRACY=true", fmt.tprintf("-out:%s", program)}
+	build := []string{"odin", "build", source, "-file", "-collection:repo=" + root + "src", "-define:TERNSHIFT_TRACY=true", "-debug", fmt.tprintf("-out:%s", program)}
 	if _, built := run(t, build); !built {
 		return
 	}
@@ -471,6 +493,42 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		`"name":"before_first_prefill"`,
 	}) {
 		testing.expectf(t, strings.contains(memory, want), "no %q in:\n%s", want, memory)
+	}
+	memory_text, _ := run(t, {report, "memory", records})
+	for want in ([]string{"expert.cache bytes=4096 budget=8192 reserve=1024 resident=3 experts=9\n", "moved to system memory, largest sample: 2.00 MiB\n"}) {
+		testing.expectf(t, strings.contains(memory_text, want), "no %q in:\n%s", want, memory_text)
+	}
+	sampled := fmt.tprintf("%s/samples.tracy", dir)
+	if !record(t, capture, program, sampled, "samples") {
+		return
+	}
+	Samples :: struct {
+		samples:   int,
+		sample_ms: f64,
+		functions: []struct {
+			name: string,
+			self: int,
+		},
+		lines:     []struct {
+			line, function: string,
+			self:           int,
+		},
+		zones:     []struct {
+			name:        string,
+			self, total: int,
+		},
+	}
+	hot_text, _ := run(t, {report, "samples", sampled, "--within", "work.burn", "--json"})
+	hot: Samples
+	if testing.expectf(t, json.unmarshal_string(hot_text, &hot, allocator = context.temp_allocator) == nil, "samples:\n%s", hot_text) &&
+	   hot.samples > 0 { // The kernel can forbid samples, for example in a container.
+		testing.expectf(t, f64(hot.samples)*hot.sample_ms < 400, "samples outside the zone:\n%s", hot_text)
+		if testing.expect(t, len(hot.functions) > 0 && len(hot.lines) > 0) {
+			first := hot.functions[0]
+			testing.expectf(t, strings.contains(first.name, "burn") && 2*first.self > hot.samples, "samples:\n%s", hot_text)
+			testing.expectf(t, strings.contains(hot.lines[0].line, "main.odin:"), "samples:\n%s", hot_text)
+			testing.expectf(t, len(hot.zones) == 1 && hot.zones[0].name == "work.burn" && hot.zones[0].total == hot.samples, "samples:\n%s", hot_text)
+		}
 	}
 	transfers, _ := run(t, {report, "transfers", records, "--json"})
 	for want in ([]string {

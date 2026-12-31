@@ -48,6 +48,8 @@ mise run trace --report FILE.tracy requests                # one row for each se
 mise run trace --report FILE.tracy latency                 # where the time of each decode token goes
 mise run trace --report BEFORE.tracy diff AFTER.tracy      # totals, kernels, CPU zones, memory and transfers
 mise run trace --report FILE.tracy shaders [--top N] [--json]     # GPU time and driver statistics for each pipeline
+mise run trace --sample -- bench MODEL.gguf --device cpu --pp 128 --tg 32 --reps 1     # also record CPU samples
+mise run trace --report FILE.tracy samples --within bench.decode   # hot threads, functions, source lines and zones
 ```
 
 The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and needs no window. All times are on one clock.
@@ -75,6 +77,10 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - `experts` reads `moe.*` and, when the Qwen4 MTP drafter has a resident expert bank, `drafter.hits` and `drafter.misses` in a separate `drafter` row.
 - `Skipped` counts the dispatches of conditional blocks that did not run, found from the predicate. Their time (1 to 8 us each on an RX 580) and the timestamp writes and barriers between them are real GPU time with no zone, and are in `uncovered_ms`. The `file` field of such a zone starts with `gpu skipped`.
 - `diff` compares two traces and marks `noise` when the mean time for each call changes by less than 3%, or by less than 3 standard errors.
+- `--sample` records the running function of each thread (10 kHz, or `TRACY_SAMPLING_HZ`) and the counters for cycles, instructions, cache and branches. It works with no root when `perf_event_paranoid` is 1. The names of kernel functions, context switches and wait stacks need root, and the trace does not have them. Without `--sample`, the client opens no counter.
+- In `samples`, a function is a symbol of the binary with the code inlined in it, and the times are self times. Odin keeps no frame pointers in an optimized build, thus a sample has no callers: the `CPU zones` table gives the inclusive times.
+- `ipc`, `cache_miss%` and `branch_miss%` are ratios of sample counts. The client gives the two counters of a pair one fixed period, because the default of Tracy (a fixed rate) makes each ratio near 1. The counters have no thread, thus `--name THREAD` hides them.
+- `memory` shows the `expert.cache` message (size, budget and reserve of the expert cache) and the largest `mem.vram_evicted_bytes`. The plots `qwen4.prefill_*` hold the CPU and offload rows and times of each prefill layer.
 - `shaders` gives one row for each compute pipeline: GPU time from the GPU zones of the same name, call count, the driver statistics, sorted by GPU time, and a `spill` mark when a spill statistic is not zero. A capture records one `gpu.pipeline` message for each pipeline when the device has `VK_KHR_pipeline_executable_properties`; the keys come from the driver statistic names.
 - `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR` must not change the compiled machine code, but the Vulkan specification permits it to disable pipeline caching or change pipeline creation time. RADV adds `keep_statistic_info` to the shader cache key, so a Tracy build does not share pipeline cache entries with a normal build. Only Tracy builds set this flag; a normal build is unchanged.
 - A dispatch that hangs has no GPU zone. The `gpu.hang:` lines after a failed wait name it: a Tracy build writes them as messages, and `TERNSHIFT_GPU_TRACE=1` or `TERNSHIFT_TRACE_FILE=FILE` turns them on in a normal build. They need `VK_AMD_buffer_marker`.

@@ -12,9 +12,11 @@ commit=460c346d4ffae20469ce628e102ba13aace947e7 # tag v0.15.1
 # with TRACY_ON_DEMAND (it changes the zone context struct) and with the absence
 # of TRACY_MANUAL_LIFETIME. TRACY_ON_DEMAND keeps memory bounded when no capture
 # is connected. Never define TRACY_NO_EXIT: the program then cannot exit.
+# CPU samples are off until TRACY_NO_SYS_TRACE=0, see tracy-client.cpp. Context
+# switches and vsync need root (tracefs), thus the client does not have them.
 defines=(
 	TRACY_ENABLE TRACY_ON_DEMAND TRACY_ONLY_LOCALHOST TRACY_NO_BROADCAST
-	TRACY_NO_SAMPLING TRACY_NO_SYSTEM_TRACING TRACY_NO_CONTEXT_SWITCH TRACY_NO_CALLSTACK
+	TRACY_NO_CONTEXT_SWITCH TRACY_NO_WAIT_STACKS TRACY_NO_VSYNC_CAPTURE
 	TRACY_NO_CRASH_HANDLER TRACY_NO_CODE_TRANSFER TRACY_NO_FRAME_IMAGE
 )
 root=$PWD/build/tracy

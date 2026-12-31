@@ -274,7 +274,7 @@ vk_init_with_options :: proc(ctx: ^Compute_Context, options: Init_Options) -> Vk
 	ctx.low_priority = options.low_priority
 	ctx.on_submit_timeout = options.on_submit_timeout
 	trace_env, trace_ok := os.lookup_env("TERNSHIFT_GPU_TRACE", context.temp_allocator)
-	ctx.gpu_trace = ODIN_DEBUG || (trace_ok && trace_env == "1")
+	ctx.gpu_trace = ODIN_DEBUG && !tracy.ENABLED || (trace_ok && trace_env == "1")
 	times_env, times_ok := os.lookup_env("TERNSHIFT_GPU_SUBMISSION_TIMES", context.temp_allocator)
 	ctx.submission_log.timed = ODIN_TEST || times_ok && times_env == "1"
 	sync_env, sync_ok := os.lookup_env("TERNSHIFT_GPU_SYNC_SUBMITS", context.temp_allocator)
@@ -538,7 +538,7 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		sType            = .INSTANCE_CREATE_INFO,
 		pApplicationInfo = &app_info,
 	}
-	when ODIN_DEBUG {
+	when ODIN_DEBUG && !tracy.ENABLED {
 		// The validation layer shows the names that this extension gives to objects.
 		debug_utils: cstring = vulkan.EXT_DEBUG_UTILS_EXTENSION_NAME
 		if instance_extension_available(debug_utils) {

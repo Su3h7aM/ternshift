@@ -1,7 +1,47 @@
 // The Tracy client and the functions that its C API does not have. scripts/tracy-lib
 // compiles this file. src/tracy/tracy.odin has the same structs.
+#include <linux/perf_event.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+// CPU samples are opt-in: `mise run trace --sample` sets TRACY_NO_SYS_TRACE=0.
+// Tracy samples by default and reads the variable in its own constructors, which
+// have the priorities 101 to 108. This one is first in the file.
+__attribute__( ( constructor( 101 ) ) ) static void ternshift_no_samples()
+{
+    setenv( "TRACY_NO_SYS_TRACE", "1", 0 );
+}
+
+// Tracy asks the kernel for 5000 samples each second of each hardware counter.
+// Then the kernel changes the period of each counter to get that rate, and the
+// sample counts of two counters do not give their ratio: IPC is always near 1. With
+// one fixed period for the two counters of a pair, the ratio is correct.
+template<typename... Args>
+static long ternshift_syscall( long number, Args... args )
+{
+    return syscall( number, args... );
+}
+static long ternshift_syscall( long number, perf_event_attr* event, pid_t pid, int cpu, int group, unsigned long flags )
+{
+    if( number == SYS_perf_event_open && event->type == PERF_TYPE_HARDWARE )
+    {
+        event->freq = 0;
+        switch( event->config )
+        {
+        case PERF_COUNT_HW_CPU_CYCLES:
+        case PERF_COUNT_HW_INSTRUCTIONS: event->sample_period = 2000003; break;
+        case PERF_COUNT_HW_BRANCH_INSTRUCTIONS:
+        case PERF_COUNT_HW_BRANCH_MISSES: event->sample_period = 200003; break;
+        default: event->sample_period = 50021; break; // cache references and misses
+        }
+    }
+    return syscall( number, event, pid, cpu, group, flags );
+}
+#define syscall ternshift_syscall
 #include "TracyClient.cpp"
+#undef syscall
 
 // The connection that gets the events now.
 extern "C" uint64_t ternshift_tracy_connection_id()

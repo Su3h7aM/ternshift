@@ -19,6 +19,16 @@
 #include "TracyFileRead.hpp"
 #include "TracyWorker.hpp"
 
+// The server gives the hardware samples only by address, and has no list of the
+// addresses. An explicit instantiation can name a private member.
+auto WorkerData( tracy::Worker& worker );
+template<auto Member>
+struct OpenWorker
+{
+    friend auto WorkerData( tracy::Worker& worker ) { return &( worker.*Member ); }
+};
+template struct OpenWorker<&tracy::Worker::m_data>;
+
 namespace {
 
 using tracy::GpuEvent;
@@ -34,6 +44,7 @@ const char* const usage =
     "       tracy-report latency FILE [--within NAME] [--top N] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
     "       tracy-report shaders FILE [--top N] [--json]\n"
+    "       tracy-report samples FILE [--within NAME] [--name THREAD] [--top N] [--json]\n"
     "       tracy-report diff BEFORE AFTER [--within NAME] [--top N] [--json]\n"
     "       tracy-report summary FILE [--top N] [--by kernel|phase|layer|shape] [--json] [--within NAME]...\n"
     "                                [--peak GB/s] [--peak-gflops N] [--sort headroom]    (with --by shape)\n"
@@ -2067,6 +2078,12 @@ void Memory( Reader& r, const Options& o )
     else puts( "pool\tpeak_MiB\tat_ms\tfinal_MiB\tbefore_connection_MiB\tallocs\tfrees" );
     for( auto& [name, p] : pools ) printf( "%s\t%.2f\t%.1f\t%.2f\t%.2f\t%" PRId64 "\t%" PRId64 "\n", name.c_str(), MiB( p.peak ), Ms( p.peakAt ), MiB( p.final ), MiB( p.before ), p.allocs, p.frees );
     if( card > 0 ) printf( "Card (all processes), largest sample: %.2f MiB\n", MiB( card ) );
+    if( double evicted = 0; !plots["mem.vram_evicted_bytes"].empty() )
+    {
+        for( auto& [_, v] : plots["mem.vram_evicted_bytes"] ) evicted = std::max( evicted, v );
+        printf( "VRAM of the process that the kernel moved to system memory, largest sample: %.2f MiB\n", MiB( evicted ) );
+    }
+    for( auto& m : Messages( worker, "expert.cache" ) ) printf( "%s\n", m.text.c_str() );
     puts( "\nUse by purpose, at the largest sum of mem.use (share: of the pool at that time)\npool\tuse\tMiB\tshare%" );
     for( auto& [name, p] : pools )
     {
@@ -3642,14 +3659,220 @@ void Spec( Reader& r, const std::string& path, const std::string& within, const 
 
 }
 
+// "cpu::[matmul.odin]::dot:proc(a:int)" gives "cpu::dot".
+std::string FunctionName( std::string name )
+{
+    if( const auto at = name.find( ":proc" ); at != std::string::npos ) name.resize( at );
+    const auto from = name.find( "[" ), to = name.find( ".odin]::" );
+    if( from != std::string::npos && to != std::string::npos && from < to ) name.erase( from, to + 8 - from );
+    return name;
+}
+
+// The path from src/, or from core/ and base/ of Odin.
+std::string SourcePath( const std::string& path )
+{
+    for( const char* dir : { "/src/", "/core/", "/base/" } )
+    {
+        if( const auto at = path.rfind( dir ); at != std::string::npos ) return path.substr( at + 1 );
+    }
+    return path;
+}
+
+// The CPU samples of `mise run trace --sample`. A function is a symbol of the
+// binary: inlined code counts for the function that holds it, and the source
+// lines show it. Odin keeps no frame pointers in an optimized build, thus the
+// stacks have no callers: the zones give the inclusive times.
+void CpuSamples( Reader& r, const Options& o )
+{
+    enum { Cycles, Retired, CacheRef, CacheMiss, Branches, BranchMiss, Counters };
+    struct Row
+    {
+        size_t self = 0, total = 0, hw[Counters] {};
+        std::string where;
+    };
+    struct Thread
+    {
+        size_t samples = 0;
+        std::map<std::string, size_t> self;
+    };
+    using Rows = std::map<std::string, Row>;
+    auto& worker = r.worker;
+    auto inside = [&]( int64_t t ) { return r.windows.empty() || !Clip( r.windows, t, t ).empty(); };
+    Rows functions, lines, zones;
+    std::map<std::string, Thread> threads;
+    size_t count = 0;
+    // Gives the samples of a thread to its zones. `open` has the names around `v`.
+    // Returns the number of samples in the zones of `v`.
+    auto divide = [&]( auto& self, const tracy::Vector<tracy::short_ptr<ZoneEvent>>& v, const std::vector<int64_t>& times, std::set<std::string>& open ) -> size_t {
+        size_t sum = 0;
+        Each( v, [&]( const ZoneEvent& ev ) {
+            const auto end = ev.IsEndValid() ? ev.End() : worker.GetLastTime();
+            const size_t n = std::lower_bound( times.begin(), times.end(), end ) - std::lower_bound( times.begin(), times.end(), ev.Start() );
+            if( n == 0 ) return;
+            sum += n;
+            const std::string name = Clean( worker.GetZoneName( ev ) );
+            const bool first = open.insert( name ).second;
+            const size_t children = ev.HasChildren() ? self( self, worker.GetZoneChildren( ev.Child() ), times, open ) : 0;
+            if( first ) open.erase( name );
+            auto& z = zones[name];
+            z.self += n - std::min( n, children );
+            if( first ) z.total += n;
+        } );
+        return sum;
+    };
+    for( auto& td : worker.GetThreadData() )
+    {
+        const std::string thread = Clean( worker.GetThreadName( td->id ) );
+        // The threads of the profiler are its overhead, not work of the engine.
+        const bool profiler = thread.rfind( "Tracy ", 0 ) == 0;
+        if( !o.name.empty() && thread.find( o.name ) == std::string::npos ) continue;
+        std::vector<int64_t> times;
+        for( auto& sample : td->samples )
+        {
+            if( !inside( sample.time.Val() ) ) continue;
+            auto& t = threads[thread];
+            t.samples++;
+            if( profiler ) continue;
+            times.push_back( sample.time.Val() );
+            const auto address = worker.GetCallstack( sample.callstack.Val() )[0];
+            std::string name = "[kernel]", where;
+            if( !( worker.GetCanonicalPointer( address ) >> 63 ) )
+            {
+                name = "[unknown]";
+                if( auto frame = worker.GetCallstackFrame( address ) )
+                {
+                    // The inlined functions come first, from the innermost, then the symbol.
+                    auto& symbol = frame->data[frame->size - 1];
+                    name = FunctionName( Clean( worker.GetString( symbol.name ) ) );
+                    auto data = worker.GetSymbolData( symbol.symAddr );
+                    where = data && data->line ? SourcePath( Clean( worker.GetString( data->file ) ) ) + ":" + std::to_string( data->line ) : Clean( worker.GetString( frame->imageName ) );
+                    // The line of the engine is more useful than that of an intrinsic in core.
+                    const tracy::CallstackFrame* line = &frame->data[0];
+                    for( int i = 0; i < frame->size; i++ )
+                    {
+                        if( SourcePath( worker.GetString( frame->data[i].file ) ).rfind( "src/", 0 ) ) continue;
+                        line = &frame->data[i];
+                        break;
+                    }
+                    if( line->line > 0 )
+                    {
+                        auto& l = lines[SourcePath( Clean( worker.GetString( line->file ) ) ) + ":" + std::to_string( line->line )];
+                        l.self++;
+                        l.where = FunctionName( Clean( worker.GetString( line->name ) ) );
+                    }
+                }
+            }
+            auto& f = functions[name];
+            f.where = where;
+            f.self++;
+            t.self[name]++;
+        }
+        count += times.size();
+        std::sort( times.begin(), times.end() );
+        std::set<std::string> open;
+        const size_t named = divide( divide, td->timeline, times, open );
+        if( named < times.size() )
+        {
+            auto& z = zones["(no zone)"];
+            z.self += times.size() - named;
+            z.total += times.size() - named;
+        }
+    }
+    if( threads.empty() )
+    {
+        fprintf( stderr, "tracy-report: no CPU samples here. Record the trace with --sample.\n" );
+        if( o.json ) puts( "{\"samples\":0,\"threads\":[],\"functions\":[],\"lines\":[],\"zones\":[]}" );
+        return;
+    }
+    // A hardware sample has an address and a time, but no thread.
+    Row all;
+    if( o.name.empty() )
+    {
+        for( auto& [address, data] : WorkerData( worker )->hwSamples )
+        {
+            size_t n[Counters] {}, sum = 0;
+            const tracy::SortedVector<tracy::Int48, tracy::Int48Sort>* const lists[Counters] = { &data.cycles, &data.retired, &data.cacheRef, &data.cacheMiss, &data.branchRetired, &data.branchMiss };
+            for( int c = 0; c < Counters; c++ )
+            {
+                for( auto& t : *lists[c] ) if( inside( t.Val() ) ) n[c]++;
+                all.hw[c] += n[c];
+                sum += n[c];
+            }
+            auto symbol = sum ? worker.GetSymbolData( worker.GetSymbolForAddress( address ) ) : nullptr;
+            if( !symbol ) continue;
+            const auto at = functions.find( FunctionName( Clean( worker.GetString( symbol->name ) ) ) );
+            if( at != functions.end() ) for( int c = 0; c < Counters; c++ ) at->second.hw[c] += n[c];
+        }
+    }
+    const double ms = Ms( worker.GetSamplingPeriod() );
+    auto share = [&]( size_t n ) { return count ? 100.0 * n / count : 0; };
+    // IPC, cache miss % and branch miss %. Few samples of the divisor give no rate.
+    auto rates = [&]( const Row& row, const char* separator, const char* none ) {
+        std::string text;
+        const struct { int part, whole; double scale; } list[] = { { Retired, Cycles, 1 }, { CacheMiss, CacheRef, 100 }, { BranchMiss, Branches, 100 } };
+        for( auto& e : list )
+        {
+            char b[32];
+            snprintf( b, sizeof( b ), "%.2f", row.hw[e.whole] ? e.scale * row.hw[e.part] / row.hw[e.whole] : 0 );
+            if( &e != list ) text += separator;
+            text += row.hw[e.whole] < 100 ? none : b;
+        }
+        return text;
+    };
+    auto sorted = [&]( const Rows& rows, bool total ) {
+        std::vector<std::pair<std::string, const Row*>> v;
+        for( auto& [name, row] : rows ) v.emplace_back( name, &row );
+        std::stable_sort( v.begin(), v.end(), [&]( auto& a, auto& b ) { return total ? a.second->total > b.second->total : a.second->self > b.second->self; } );
+        v.resize( std::min( v.size(), o.top ? o.top : 20 ) );
+        return v;
+    };
+    std::vector<std::pair<std::string, const Thread*>> busy;
+    for( auto& [name, t] : threads ) busy.emplace_back( name, &t );
+    std::stable_sort( busy.begin(), busy.end(), []( auto& a, auto& b ) { return a.second->samples > b.second->samples; } );
+    auto hottest = []( const Thread& t ) {
+        auto at = std::max_element( t.self.begin(), t.self.end(), []( auto& a, auto& b ) { return a.second < b.second; } );
+        return at == t.self.end() ? std::make_pair( std::string( "-" ), size_t( 0 ) ) : std::make_pair( at->first, at->second );
+    };
+    if( o.json )
+    {
+        printf( "{\"samples\":%zu,\"sample_ms\":%.6f,\"ipc_cache_branch\":[%s],\"threads\":[", count, ms, rates( all, ",", "null" ).c_str() );
+        size_t n = 0;
+        for( auto& [name, t] : busy ) printf( "%s{\"name\":%s,\"samples\":%zu,\"hottest\":%s}", n++ ? "," : "", Json( name ).c_str(), t->samples, Json( hottest( *t ).first ).c_str() );
+        printf( "],\"functions\":[" );
+        n = 0;
+        for( auto& [name, f] : sorted( functions, false ) ) printf( "%s{\"name\":%s,\"self\":%zu,\"ipc_cache_branch\":[%s],\"where\":%s}", n++ ? "," : "", Json( name ).c_str(), f->self, rates( *f, ",", "null" ).c_str(), Json( f->where ).c_str() );
+        printf( "],\"lines\":[" );
+        n = 0;
+        for( auto& [name, l] : sorted( lines, false ) ) printf( "%s{\"line\":%s,\"self\":%zu,\"function\":%s}", n++ ? "," : "", Json( name ).c_str(), l->self, Json( l->where ).c_str() );
+        printf( "],\"zones\":[" );
+        n = 0;
+        for( auto& [name, z] : sorted( zones, true ) ) printf( "%s{\"name\":%s,\"self\":%zu,\"total\":%zu}", n++ ? "," : "", Json( name ).c_str(), z->self, z->total );
+        printf( "]}\n" );
+        return;
+    }
+    printf( "%zu samples of %.3f ms of CPU time: %.1f ms\nipc\tcache_miss%%\tbranch_miss%%\n%s\n", count, ms, count * ms, rates( all, "\t", "-" ).c_str() );
+    puts( "\nThreads\ncpu_ms\tthread\thottest\tits_share%" );
+    for( auto& [name, t] : busy )
+    {
+        const auto [function, n] = hottest( *t );
+        printf( "%.1f\t%s\t%s\t%.1f\n", t->samples * ms, name.c_str(), function.c_str(), 100.0 * n / t->samples );
+    }
+    puts( "\nFunctions\nself%\tself_ms\tipc\tcache_miss%\tbranch_miss%\tfunction\twhere" );
+    for( auto& [name, f] : sorted( functions, false ) ) printf( "%.1f\t%.1f\t%s\t%s\t%s\n", share( f->self ), f->self * ms, rates( *f, "\t", "-" ).c_str(), name.c_str(), f->where.c_str() );
+    puts( "\nSource lines (function: the innermost of src/, also when it is inlined)\nself%\tself_ms\tline\tfunction" );
+    for( auto& [name, l] : sorted( lines, false ) ) printf( "%.1f\t%.1f\t%s\t%s\n", share( l->self ), l->self * ms, name.c_str(), l->where.c_str() );
+    puts( "\nCPU zones (total: with the zones inside)\ntotal%\ttotal_ms\tself_ms\tzone" );
+    for( auto& [name, z] : sorted( zones, true ) ) printf( "%.1f\t%.1f\t%.1f\t%s\n", share( z->total ), z->total * ms, z->self * ms, name.c_str() );
+}
+
 int main( int argc, char** argv )
 {
     const std::string command = argc < 3 ? "" : argv[1];
     const bool summary = command == "summary";
     const bool diff = command == "diff";
     const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
-    const bool shaders = command == "shaders", latency = command == "latency";
-    const bool report = latency || memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
+    const bool shaders = command == "shaders", latency = command == "latency", samples = command == "samples";
+    const bool report = latency || samples || memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !diff && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -3666,7 +3889,7 @@ int main( int argc, char** argv )
         const std::string a = argv[i];
         if( ( summary || report || diff ) && a == "--json" ) { o.json = true; continue; }
         const char* v = i + 1 < argc ? argv[++i] : nullptr;
-        if( v && !summary && !report && !diff && a == "--name" ) o.name = v;
+        if( v && !summary && ( !report || samples ) && !diff && a == "--name" ) o.name = v;
         else if( v && !summary && !report && !diff && a == "--from" ) o.from = atoll( v );
         else if( v && !summary && !report && !diff && a == "--to" ) o.to = atoll( v );
         else if( v && *v && spec && a == "--plain" ) o.plain = v;
@@ -3674,7 +3897,7 @@ int main( int argc, char** argv )
         else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
         else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
         else if( v && *v && a == "--within" && !memory && !requests && !shaders && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && ( summary || memory || diff || shaders || latency ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && ( summary || memory || diff || shaders || latency || samples ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -3700,8 +3923,8 @@ int main( int argc, char** argv )
             fprintf( stderr, "tracy-report: cannot open %s\n", argv[2] );
             return 1;
         }
-        const bool plots = command == "plots" || command == "tokens" || ( report && !shaders ) || summary;
-        const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) | ( memory ? tracy::EventType::Memory : 0 ) );
+        const bool plots = command == "plots" || command == "tokens" || ( report && !shaders && !samples ) || summary;
+        const auto events = tracy::EventType::Type( tracy::EventType::Messages | ( plots ? tracy::EventType::Plots : 0 ) | ( memory ? tracy::EventType::Memory : 0 ) | ( samples ? tracy::EventType::Samples : 0 ) );
         auto worker = std::make_unique<tracy::Worker>( *file, events, false );
         Reader reader { *worker, {}, {} };
         // One summary for each --within, so that the file is read only once.
@@ -3717,6 +3940,7 @@ int main( int argc, char** argv )
             else if( shaders ) Shaders( reader, o );
             else if( spec ) Spec( reader, argv[2], within, o );
             else if( latency ) Latency( reader, o );
+            else if( samples ) CpuSamples( reader, o );
             else if( requests ) Requests( reader, o );
             else if( command == "zones" ) Zones( reader, o );
             else if( command == "plots" ) PrintPlots( reader, o );
