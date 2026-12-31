@@ -1220,6 +1220,7 @@ qwen4_mtp_vk_run_step :: proc(
 
 	if state.fitq.enabled {
 		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.sh_gate, &b.mixed_ffn, 0, &b.sh_gate_out, 0)
+		mtp_barrier(&cmd)
 		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.sh_up, &b.mixed_ffn, 0, &b.sh_up_out, 0)
 		mtp_barrier(&cmd)
 		mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
