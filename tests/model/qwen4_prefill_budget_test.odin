@@ -32,7 +32,7 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 0, false, &budgets), 2048)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 2048, 65536-2048, false, &budgets), 2048)
 	ctx.low_priority = true
-	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 128)
+	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, false, &budgets), 256)
 	testing.expect_value(t, budgets[0].work, QWEN4_PREFILL_WORK_LOW)
 	testing.expect_value(t, qwen4_vk_hybrid_prefill_rows(&ctx, &cfg, 512, 0, true, &budgets), 2)
 	testing.expect_value(t, budgets[1].work, vk.PREFILL_WORK_LOW)
@@ -46,7 +46,7 @@ test_qwen4_prefill_row_budgets :: proc(t: ^testing.T) {
 		{false, 92, {92}},
 		{false, 505, {505}},
 		{true, 92, {92}},
-		{true, 505, {128, 128, 128, 121}},
+		{true, 505, {256, 249}},
 	}
 	ctx.caps.max_compute_workgroup_count[1] = 0
 	for plan in plans {

@@ -27,6 +27,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - `mise run trace --report FILE experts` counts the expert cache of FITQ 2.0, and `memory` shows the size of the expert cache and the VRAM that the kernel moved to system memory.
 - The `MTP verified` line of `run` and `bench` also gives the number of rounds.
+- Qwen4 on Vulkan reads a prompt in fewer and larger chunks at `--prio low`, the default of `run` and `serve`: the first chunk has 256 tokens, not 128, and a chunk can be two times the one before. On an RX 580, Qwen4-35B-A3B FITQ 2.0 goes from 125 to 146 tok/s with a prompt of 452 tokens and from 140 to 189 tok/s with 1355 tokens; Q3_K_XXS goes from 230 to 258 and from 256 to 357 tok/s.
 - Qwen4-35B-A3B in FITQ 2.0 reads a prompt on Vulkan through the same batch path as the other formats, with overlapped submissions and expert uploads on the transfer queue. On an RX 580, a prompt of 452 tokens goes from 51-74 to 116-128 tok/s and one of 1355 tokens from 62-79 to 143 tok/s (plain decode).
 - The FITQ 2.0 experts of a prefill on Vulkan run in the grouped waves of the other formats. On an RX 580, a prompt of 452 tokens goes from 124-129 to 167-184 tok/s and one of 1355 tokens from 141-145 to 203-210 tok/s (plain decode).
 - The FITQ 2.0 dense hyper-connection mixer on Vulkan uses 512-lane workgroups for the down projection and 128-thread workgroups for the up projection. On an RX 580, one mixer drops from 50.7 to 39 us.

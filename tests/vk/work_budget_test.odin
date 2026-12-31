@@ -40,7 +40,7 @@ test_submit_budget_ladder_and_hysteresis :: proc(t: ^testing.T) {
 		testing.expect_value(t, submit_budget_rows(budget, 32, 0, 16), 4)
 	}
 	submit_budget_observe(&budget, 16, 4, {4_000_000, 1, 4_000_000})
-	testing.expect_value(t, budget.work, 158)
+	testing.expect_value(t, budget.work, 160)
 	testing.expect_value(t, submit_budget_rows(budget, 32, 0, 16), 8)
 	testing.expect_value(t, submit_budget_rows(budget, 9, 0, 16), 9)
 	testing.expect_value(t, submit_budget_rows(budget, 32, 3, 16), 3)

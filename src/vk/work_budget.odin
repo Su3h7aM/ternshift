@@ -66,7 +66,9 @@ Submission_Duration :: struct {
 // and the single slowest submission (`max_gpu_ns`) so a hot expert bucket or
 // dense slice cannot hide behind many tiny submissions. The growth dead band
 // keeps timings near target from pushing the next chunk back up a rung
-// immediately after a reduction.
+// immediately after a reduction. One step can at most double the work, and stays
+// at or below the work at which the slowest submission reaches the target. With no
+// time of the slowest submission, one step adds at most a quarter.
 submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: int, timing: Submission_Duration) {
 	if timing.gpu_ns == 0 || timing.submissions == 0 || rows <= 0 {
 		return
@@ -97,7 +99,7 @@ submit_budget_observe :: proc(budget: ^Submit_Budget, work_per_row: u64, rows: i
 		if max_ns > 0 {
 			estimated = min(estimated, used_work * single_target / max_ns)
 		}
-		growth_limit := u128(budget.work) + u128(max(1, budget.work / 4))
+		growth_limit := u128(budget.work) + u128(max(1, max_ns > 0 ? budget.work : budget.work / 4))
 		budget.work = u64(clamp(estimated, u128(budget.work), min(growth_limit, u128(budget.class_max))))
 	}
 }

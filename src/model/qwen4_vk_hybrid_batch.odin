@@ -135,9 +135,11 @@ qwen4_vk_hybrid_batch_resize :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens
 }
 
 // The work of the first prefill chunk. At low priority the chunk starts small
-// and grows while the submissions stay below their target.
+// and grows while the submissions stay below their target. This work is 256 tokens
+// of Qwen4-35B-A3B: the longest submission takes 3.8 ms (Q3_K_XXS) to 5.1 ms (FITQ2)
+// on an RX 580, against a target of 16 ms.
 @(private)
-QWEN4_PREFILL_WORK_LOW :: u64(3) << 30
+QWEN4_PREFILL_WORK_LOW :: u64(6) << 30
 @(private)
 QWEN4_PREFILL_WORK_HIGH :: (u64(1) << 34) * QWEN4_VK_HYBRID_BATCH_MAX_TOKENS / 512
 
@@ -4126,6 +4128,9 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 	layer: int,
 	tokens: int,
 	snap: ^Qwen4_Vk_Hybrid_Snapshot,
+	split_dense: bool = false,
+	trunk_submitted: ^bool = nil,
+	dense_slot: ^int = nil,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
@@ -4142,6 +4147,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 	); err != .None {
 		return err
 	}
+	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 	if err := qwen4_vk_hybrid_batch_project(
 		executor, batch, command, layer_data.ple_val_kernel,
 		batch.proj_ple_val[layer], ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)],
@@ -4151,6 +4157,7 @@ qwen4_vk_hybrid_batch_record_ple :: proc(
 		return err
 	}
 	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_split_dense(executor, command, split_dense, trunk_submitted, dense_slot, layer) or_return
 	for operation in ([?]u32{5, 2, 3}) {
 		save_prefixes := u32(2) if snap != nil && operation == 2 else u32(0)
 		qwen4_vk_hybrid_batch_dispatch_ple_op(executor, command, batch.ple_set[layer], operation, tokens, save_prefixes)
@@ -6881,8 +6888,10 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	split_outer := should_split
 	split_gdn := should_split
 	if block.has_ple {
+		// The PLE was the longest submission of a chunk, thus it set the chunk size.
+		qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 		vk.cmd_trace_phase(command, "ple")
-		qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
+		qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap, split_outer, trunk_submitted, dense_slot) or_return
 	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	vk.cmd_trace_phase(command, "hc-mix")
