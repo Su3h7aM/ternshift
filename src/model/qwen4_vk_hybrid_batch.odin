@@ -4375,7 +4375,13 @@ qwen4_vk_hybrid_batch_offload_limits :: proc(
 	sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
 	limit = (promote && sdma_active) ? len(batch.routes.offload_storage) : batch.offload_slots
 	if executor.fitq_vk != nil {
-		return 1, promote ? len(batch.routes.offload_storage) : limit
+		if !promote {
+			// Verify has only 2..5 tokens: streaming 1-row misses over PCIe on
+			// the compute queue cost 43 ms/round in mtp_base.tracy. Keep them
+			// on the CPU (overlapped with GPU work) and leave prefill unchanged.
+			return QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES, 0
+		}
+		return 1, len(batch.routes.offload_storage)
 	}
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
@@ -6359,19 +6365,33 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 		cpu_state.scratch.expert_buf = make([]f32, ff, context.temp_allocator)
 		cpu_state.scratch.expert_down = make([]f32, width, context.temp_allocator)
 		tmp := make([]f32, width, context.temp_allocator)
+		// Group all missed experts per token into one call so e049d98e splits
+		// tiles across all CPU threads instead of waking the pool per expert.
+		top_k := cfg.expert_used_count
+		refs := make([]Qwen4_Moe_Cpu_Expert_Ref, len(batch.routes.entries), context.temp_allocator)
+		counts := make([]int, len(job.x)/width, context.temp_allocator)
+		n_tok := len(counts)
 		for bucket in batch.routes.cpu_buckets {
-			eid := int(bucket.expert_id)
 			for entry in batch.routes.entries[int(bucket.offset):][:int(bucket.count)] {
 				tok := int(entry.token_idx)
-				ref := [1]Qwen4_Moe_Cpu_Expert_Ref{{expert_id = eid, weight = entry.weight}}
-				qwen4_moe_cpu_run_decode_fitq(
-					tmp, executor.weights, &cpu_state, block,
-					job.x[tok*width:][:width], ref[:], job.pool,
-				)
-				dst := out[tok*width:][:width]
-				for i in 0 ..< width {
-					dst[i] += tmp[i]
+				if tok < 0 || tok >= n_tok || counts[tok] >= top_k {
+					continue
 				}
+				refs[tok*top_k + counts[tok]] = {expert_id = int(bucket.expert_id), weight = entry.weight}
+				counts[tok] += 1
+			}
+		}
+		for tok in 0 ..< n_tok {
+			if counts[tok] == 0 {
+				continue
+			}
+			qwen4_moe_cpu_run_decode_fitq(
+				tmp, executor.weights, &cpu_state, block,
+				job.x[tok*width:][:width], refs[tok*top_k:][:counts[tok]], job.pool,
+			)
+			dst := out[tok*width:][:width]
+			for i in 0 ..< width {
+				dst[i] += tmp[i]
 			}
 		}
 		job.ok = true

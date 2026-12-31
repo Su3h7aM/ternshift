@@ -240,7 +240,7 @@ qwen4_mtp_vk_fitq_upload_entry :: proc(
 		&state.ctx, fv_tmp, staging,
 		w_cur, s_cur, sp_cur, op_cur,
 		sign_offs, sign_pack_offs, sign_uploaded, sign_pack_uploaded,
-		state.fitq.index, e, reclaim = false,
+		state.fitq.index, e,
 	)
 	if r_err != .None {
 		state.err = .Vulkan
