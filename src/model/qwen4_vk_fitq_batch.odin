@@ -2,10 +2,14 @@ package model
 
 import "core:math"
 import "core:mem"
+import "core:slice"
+import "core:sync"
 import "vendor:vulkan"
 import cpu "../cpu"
 import quant "../quant"
 import vk "../vk"
+
+FITQ_BATCH_STREAM_SLOTS :: 8
 
 // Qwen4_Vk_Fitq_Batch owns the multi-row FITQ 2.0 compute pipelines and
 // device-local scratch buffers used by batched prefill.
@@ -29,6 +33,8 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	rotate_m_ok:   bool,
 	unrotate_m:    vk.Compute_Pipeline,
 	unrotate_m_ok: bool,
+	swiglu:        vk.Compute_Pipeline,
+	swiglu_ok:     bool,
 
 	// Reusable scratch buffers for packed A8 and rotated/unrotated rows.
 	a_q:      vk.Buffer, // [max_rows * max_k] u8
@@ -40,6 +46,21 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	gdn_qkv:  vk.Buffer, // [max_rows * (2*qk_dim + v_dim)] f32
 	gdn_z:    vk.Buffer, // [max_rows * v_dim] f32
 	idx_qk:   vk.Buffer, // [max_rows * (idx_heads*idx_dim + idx_dim)] f32
+	// MoE batch scratch (shared A8 pre-rotation, gate_up raw, per-expert signs, miss stream slots).
+	moe_aq_all:        vk.Buffer, // [max_rows * width] u8
+	moe_as_all:        vk.Buffer, // [max_rows * (width / 128)] f32
+	moe_am_all:        vk.Buffer, // [max_rows * (width / 128)] i32
+	moe_gu_out:        vk.Buffer, // [max_rows * 2 * ff] f32
+	moe_gu_os:         vk.Buffer, // Host_Visible: [n_experts * (2*ff)/8] u8
+	moe_dn_is:         vk.Buffer, // Host_Visible: [n_experts * ff/8] u8
+	moe_dn_os:         vk.Buffer, // Host_Visible: [n_experts * width/8] u8
+	moe_stream_stage:  vk.Buffer, // Host_Visible: [STREAM_SLOTS * moe_stream_stride] u8
+	moe_stream_dev:    vk.Buffer, // Device_Local: [STREAM_SLOTS * moe_stream_stride] u8
+	moe_stream_stride: u64,
+	moe_pack_buf:      []u8,
+	moe_gu_os_stride:  int,
+	moe_dn_is_stride:  int,
+	moe_dn_os_stride:  int,
 }
 
 qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) {
@@ -69,6 +90,9 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	if fb.unrotate_m_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.unrotate_m)
 	}
+	if fb.swiglu_ok {
+		vk.destroy_compute_pipeline(ctx, &fb.swiglu)
+	}
 	vk.destroy_buffer(ctx, &fb.a_q)
 	vk.destroy_buffer(ctx, &fb.a_scales)
 	vk.destroy_buffer(ctx, &fb.a_sums)
@@ -77,7 +101,19 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	vk.destroy_buffer(ctx, &fb.gdn_qkv)
 	vk.destroy_buffer(ctx, &fb.gdn_z)
 	vk.destroy_buffer(ctx, &fb.idx_qk)
+	vk.destroy_buffer(ctx, &fb.moe_aq_all)
+	vk.destroy_buffer(ctx, &fb.moe_as_all)
+	vk.destroy_buffer(ctx, &fb.moe_am_all)
+	vk.destroy_buffer(ctx, &fb.moe_gu_out)
+	vk.destroy_buffer(ctx, &fb.moe_gu_os)
+	vk.destroy_buffer(ctx, &fb.moe_dn_is)
+	vk.destroy_buffer(ctx, &fb.moe_dn_os)
+	vk.destroy_buffer(ctx, &fb.moe_stream_stage)
+	vk.destroy_buffer(ctx, &fb.moe_stream_dev)
 	alloc := fb.allocator
+	if len(fb.moe_pack_buf) > 0 && alloc.procedure != nil {
+		delete(fb.moe_pack_buf, alloc)
+	}
 	fb^ = {}
 	if alloc.procedure != nil {
 		free(fb, alloc)
@@ -504,7 +540,71 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 	ensure_buf(&executor.ctx, &fb.gdn_qkv, u64(max_tokens) * u64(2*qk_dim+v_dim) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.gdn_z, u64(max_tokens) * u64(v_dim) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.idx_qk, u64(max_tokens) * u64(idx_q+idx_k) * size_of(f32)) or_return
+
+	ff := cfg.expert_ff_len
+	n_experts := cfg.expert_count
+	ensure_buf(&executor.ctx, &fb.moe_aq_all, u64(max_tokens) * u64(width)) or_return
+	ensure_buf(&executor.ctx, &fb.moe_as_all, u64(max_tokens) * u64((width+127)/128) * size_of(f32)) or_return
+	ensure_buf(&executor.ctx, &fb.moe_am_all, u64(max_tokens) * u64((width+127)/128) * size_of(i32)) or_return
+	ensure_buf(&executor.ctx, &fb.moe_gu_out, u64(max_tokens) * u64(2*ff) * size_of(f32)) or_return
+
+	ensure_host := proc(ctx: ^vk.Compute_Context, buf: ^vk.Buffer, bytes: u64) -> Qwen4_Vk_Hybrid_Error {
+		if bytes == 0 || (buf.handle != 0 && buf.size >= bytes) {
+			return .None
+		}
+		if buf.handle != 0 {
+			vk.destroy_buffer(ctx, buf)
+		}
+		next, err := vk.create_buffer(ctx, bytes, .Host_Visible)
+		if err != .None {
+			return .Vulkan
+		}
+		buf^ = next
+		return .None
+	}
+	fb.moe_gu_os_stride = (2 * ff + 7) / 8
+	fb.moe_dn_is_stride = (ff + 7) / 8
+	fb.moe_dn_os_stride = (width + 7) / 8
+	ensure_host(&executor.ctx, &fb.moe_gu_os, u64(n_experts * fb.moe_gu_os_stride)) or_return
+	ensure_host(&executor.ctx, &fb.moe_dn_is, u64(n_experts * fb.moe_dn_is_stride)) or_return
+	ensure_host(&executor.ctx, &fb.moe_dn_os, u64(n_experts * fb.moe_dn_os_stride)) or_return
+
+	fp := &executor.fitq_vk.pool
+	max_rec: u64 = 0
+	for &rec in fp.records {
+		if rec.total > max_rec {
+			max_rec = rec.total
+		}
+	}
+	if max_rec > 0 {
+		stride := qwen4_vk_fitq_align_up(max_rec, executor.fitq_vk.align)
+		fb.moe_stream_stride = stride
+		ensure_host(&executor.ctx, &fb.moe_stream_stage, stride * FITQ_BATCH_STREAM_SLOTS) or_return
+		ensure_buf(&executor.ctx, &fb.moe_stream_dev, stride * FITQ_BATCH_STREAM_SLOTS) or_return
+		if u64(len(fb.moe_pack_buf)) < max_rec {
+			if len(fb.moe_pack_buf) > 0 {
+				delete(fb.moe_pack_buf, fb.allocator)
+			}
+			buf, alloc_err := make([]u8, int(max_rec), fb.allocator)
+			if alloc_err != nil {
+				return .Out_Of_Memory
+			}
+			fb.moe_pack_buf = buf
+		}
+	}
 	return .None
+}
+
+@(private)
+qwen4_vk_fitq_batch_ensure_swiglu :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) -> (pipeline: ^vk.Compute_Pipeline, err: vk.Vk_Error) {
+	if !fb.swiglu_ok {
+		shader := vk.load_shader(vk.FITQ_MOE_SWIGLU_SHADER, ctx = ctx) or_return
+		defer vk.destroy_shader(&shader)
+		p := vk.create_compute_pipeline(ctx, shader, vk.FITQ_MOE_SWIGLU_BINDINGS, u32(size_of(vk.Fitq_Swiglu_A8_Params)), push_descriptors = true) or_return
+		fb.swiglu = p
+		fb.swiglu_ok = true
+	}
+	return &fb.swiglu, .None
 }
 
 // qwen4_vk_fitq_batch_record_premix records one multi-row HC pre-mix using the
@@ -907,4 +1007,374 @@ qwen4_vk_fitq_batch_record_qsa :: proc(
 		&executor.ctx, command, &fv.rt, fb, fl.attn_output,
 		attn_out_r, layer_out_r, tokens, bs,
 	)
+}
+
+// qwen4_vk_fitq_batch_record_shared runs the shared expert for `tokens` rows
+// into `batch.combine_shared_b` (unscaled; caller multiplies each row by
+// sigmoid(shared_bias)).
+qwen4_vk_fitq_batch_record_shared :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	fv := executor.fitq_vk
+	fl := &fv.layers[layer]
+	fb := batch.fitq_batch
+	bs := fv.a8_block_size
+	width := cfg.embedding_length
+	ff := cfg.shared_ff_len
+
+	act_r := vk.Buffer_Range{buffer = &batch.ffn_mixed_b, size = u64(tokens * width) * size_of(f32)}
+	sg_r := vk.Buffer_Range{buffer = &batch.sh_gate_b, size = u64(tokens * ff) * size_of(f32)}
+	su_r := vk.Buffer_Range{buffer = &batch.sh_up_b, size = u64(tokens * ff) * size_of(f32)}
+	ss_r := vk.Buffer_Range{buffer = &batch.sh_sw_b, size = u64(tokens * ff) * size_of(f32)}
+	out_r := vk.Buffer_Range{buffer = &batch.combine_shared_b, size = u64(tokens * width) * size_of(f32)}
+
+	same_in := fl.sh_gate.kind == .Packed && fl.sh_up.kind == .Packed &&
+		fl.sh_gate.rot_in == fl.sh_up.rot_in &&
+		fl.sh_gate.in_signs_packed.buffer == fl.sh_up.in_signs_packed.buffer &&
+		fl.sh_gate.in_signs_packed.offset == fl.sh_up.in_signs_packed.offset
+	if same_in {
+		qwen4_vk_fitq_batch_quantize_rows(&executor.ctx, command, &fv.rt, fb, act_r, fl.sh_gate.in_signs_packed, width, tokens, fl.sh_gate.rot_in, bs) or_return
+		qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.sh_gate, sg_r, tokens, bs) or_return
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.sh_up, su_r, tokens, bs) or_return
+	} else {
+		qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fl.sh_gate, act_r, sg_r, tokens, bs) or_return
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fl.sh_up, act_r, su_r, tokens, bs) or_return
+	}
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens * ff)
+	vk.cmd_barrier_compute(command)
+	qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fl.sh_down, ss_r, out_r, tokens, bs) or_return
+	vk.cmd_barrier_compute(command)
+	return .None
+}
+
+// qwen4_vk_fitq_batch_run_moe_layer executes routed + shared experts for one
+// layer of `tokens` rows using `qwen4_vk_fitq_pool_slot` (under `promo_mu` at
+// the chunk's `promo_cur_epoch`), streaming non-resident experts to the GPU in
+// batches of `FITQ_BATCH_STREAM_SLOTS`. Writes combined output to `batch.moe_layer_b`.
+qwen4_vk_fitq_batch_run_moe_layer :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer, tokens: int,
+	route_ids: []i32,
+	route_weights: []f32,
+	ffn_mixed_host: []f32,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	fv := executor.fitq_vk
+	fp := &fv.pool
+	fb := batch.fitq_batch
+	block := &executor.weights.blocks[layer]
+	width := cfg.embedding_length
+	ff := cfg.expert_ff_len
+	top_k := cfg.expert_used_count
+	n_experts := cfg.expert_count
+	bs := fv.a8_block_size
+	nb_w := width / bs
+	nb_h := ff / bs
+
+	// 1. Run shared expert on GPU and scale each row by sigmoid(shared_gate).
+	{
+		cmd, c_err := vk.cmd_begin(&executor.ctx)
+		if c_err != .None {
+			return .Vulkan
+		}
+		qwen4_vk_fitq_batch_record_shared(executor, batch, &cmd, layer, tokens) or_return
+		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+			return .Vulkan
+		}
+	}
+	sh_gate_w := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
+	sh_out := slice.from_ptr((^f32)(batch.combine_shared_b.mapped), tokens * width)
+	for t in 0 ..< tokens {
+		dot: f32 = 0
+		row_x := ffn_mixed_host[t*width : (t+1)*width]
+		for i in 0 ..< width {
+			dot += sh_gate_w[i] * row_x[i]
+		}
+		g := 1.0 / (1.0 + math.exp(-dot))
+		row_s := sh_out[t*width : (t+1)*width]
+		for i in 0 ..< width {
+			row_s[i] *= g
+		}
+	}
+
+	// 2. Bucket routed (token, weight) entries by expert_id.
+	Entry :: struct {
+		token:  u32,
+		weight: f32,
+	}
+	buckets := make([][dynamic]Entry, n_experts, context.temp_allocator)
+	for t in 0 ..< tokens {
+		for k in 0 ..< top_k {
+			eid := int(route_ids[t*top_k + k])
+			w := route_weights[t*top_k + k]
+			if eid >= 0 && eid < n_experts && w != 0 {
+				append(&buckets[eid], Entry{token = u32(t), weight = w})
+			}
+		}
+	}
+
+	// Find layer's shared gate_up in_signs (first valid expert).
+	gu_in_signs: vk.Buffer_Range
+	for eid in 0 ..< n_experts {
+		em := &fp.meta[layer*n_experts + eid]
+		if em.gu_in_signs.buffer != nil && em.gu_in_signs.buffer.handle != 0 {
+			gu_in_signs = em.gu_in_signs
+			break
+		}
+	}
+
+	// 3. Pre-rotate and A8-quantize all `tokens` rows of ffn_mixed_b ONCE.
+	{
+		cmd, c_err := vk.cmd_begin(&executor.ctx)
+		if c_err != .None {
+			return .Vulkan
+		}
+		act_r := vk.Buffer_Range{buffer = &batch.ffn_mixed_b, size = u64(tokens * width) * size_of(f32)}
+		aq_all_r := vk.Buffer_Range{buffer = &fb.moe_aq_all, size = u64(tokens * width)}
+		as_all_r := vk.Buffer_Range{buffer = &fb.moe_as_all, size = u64(tokens * nb_w) * size_of(f32)}
+		am_all_r := vk.Buffer_Range{buffer = &fb.moe_am_all, size = u64(tokens * nb_w) * size_of(i32)}
+		if err := vk.cmd_fitq_rotate_quantize_a8(&cmd, &fv.rt, act_r, gu_in_signs, aq_all_r, as_all_r, am_all_r, width, tokens); err != .None {
+			return .Vulkan
+		}
+		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+			return .Vulkan
+		}
+	}
+
+	// 4. Populate per-expert packed sign buffers once per layer.
+	gu_os_dst := slice.from_ptr((^u8)(fb.moe_gu_os.mapped), n_experts * fb.moe_gu_os_stride)
+	dn_is_dst := slice.from_ptr((^u8)(fb.moe_dn_is.mapped), n_experts * fb.moe_dn_is_stride)
+	dn_os_dst := slice.from_ptr((^u8)(fb.moe_dn_os.mapped), n_experts * fb.moe_dn_os_stride)
+	for eid in 0 ..< n_experts {
+		if len(buckets[eid]) == 0 {
+			continue
+		}
+		em := &fp.meta[layer*n_experts + eid]
+		copy(gu_os_dst[eid*fb.moe_gu_os_stride:][:fb.moe_gu_os_stride], em.gu_out_bits[:fb.moe_gu_os_stride])
+		copy(dn_is_dst[eid*fb.moe_dn_is_stride:][:fb.moe_dn_is_stride], em.dn_in_bits[:fb.moe_dn_is_stride])
+		copy(dn_os_dst[eid*fb.moe_dn_os_stride:][:fb.moe_dn_os_stride], em.dn_out_bits[:fb.moe_dn_os_stride])
+	}
+
+	swiglu_pipe, sw_err := qwen4_vk_fitq_batch_ensure_swiglu(&executor.ctx, fb)
+	if sw_err != .None {
+		return .Vulkan
+	}
+
+	// 5. Execute each non-empty bucket; stream misses into moe_stream_dev slots.
+	combine_routes := slice.from_ptr((^u32)(batch.combine_routes_b.mapped), tokens * top_k * 2)
+	for i in 0 ..< len(combine_routes) {
+		combine_routes[i] = 0
+	}
+
+	gpu_offset := 0
+	stream_slot := 0
+	cmd: vk.Command
+	cmd_open := false
+	flush_cmd :: proc(ctx: ^vk.Compute_Context, cmd: ^vk.Command, open: ^bool, stream_slot: ^int) -> Qwen4_Vk_Hybrid_Error {
+		if !open^ {
+			return .None
+		}
+		err := vk.cmd_end_and_submit(cmd)
+		open^ = false
+		stream_slot^ = 0
+		return .Vulkan if err != .None else .None
+	}
+	defer if cmd_open {
+		_ = vk.cmd_end_and_submit(&cmd)
+	}
+
+	for eid in 0 ..< n_experts {
+		entries := buckets[eid]
+		m := len(entries)
+		if m == 0 {
+			continue
+		}
+
+		// Pin/lookup resident slot strictly via qwen4_vk_fitq_pool_slot under promo_mu.
+		sync.mutex_lock(&fp.promo_mu)
+		buf, slot_off, em, resident := qwen4_vk_fitq_pool_slot(fp, layer, eid)
+		sync.mutex_unlock(&fp.promo_mu)
+
+		if !resident {
+			flat := layer * n_experts + eid
+			rec := &fp.records[flat]
+			if fb.moe_stream_dev.handle == 0 || rec.total > fb.moe_stream_stride {
+				return .Unsupported_Weights
+			}
+			if stream_slot >= FITQ_BATCH_STREAM_SLOTS {
+				flush_cmd(&executor.ctx, &cmd, &cmd_open, &stream_slot) or_return
+			}
+			pair := block.fitq_experts[eid]
+			qwen4_vk_fitq_pack_expert(fb.moe_pack_buf[:rec.total], pair.gate_up, pair.down, em)
+			dst_off := u64(stream_slot) * fb.moe_stream_stride
+			stage_ptr := ([^]u8)(fb.moe_stream_stage.mapped)
+			mem.copy(stage_ptr[dst_off:], raw_data(fb.moe_pack_buf), int(rec.total))
+			if !cmd_open {
+				c_err: vk.Vk_Error
+				cmd, c_err = vk.cmd_begin(&executor.ctx)
+				if c_err != .None {
+					return .Vulkan
+				}
+				cmd_open = true
+			}
+			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &fb.moe_stream_stage, dst_off, &fb.moe_stream_dev, dst_off, rec.total)
+			qwen4_vk_fitq_barrier_bufs(&cmd, {&fb.moe_stream_dev})
+			buf = &fb.moe_stream_dev
+			slot_off = dst_off
+			stream_slot += 1
+		}
+
+		if !cmd_open {
+			c_err: vk.Vk_Error
+			cmd, c_err = vk.cmd_begin(&executor.ctx)
+			if c_err != .None {
+				return .Vulkan
+			}
+			cmd_open = true
+		}
+
+		// Record combine route metadata for this bucket's rows.
+		for entry, r in entries {
+			slot := gpu_offset + r
+			combine_routes[slot*2 + 0] = entry.token
+			combine_routes[slot*2 + 1] = transmute(u32)entry.weight
+		}
+
+		// Gather pre-quantized A8 rows into fb.a_q/a_scales/a_sums.
+		aq_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
+		as_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
+		am_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
+		aq_row := u64(width)
+		as_row := u64(nb_w) * size_of(f32)
+		am_row := u64(nb_w) * size_of(i32)
+		for entry, r in entries {
+			t := u64(entry.token)
+			ur := u64(r)
+			aq_copies[r] = vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(fb.moe_aq_all.base + t*aq_row), dstOffset = vulkan.DeviceSize(fb.a_q.base + ur*aq_row), size = vulkan.DeviceSize(aq_row)}
+			as_copies[r] = vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(fb.moe_as_all.base + t*as_row), dstOffset = vulkan.DeviceSize(fb.a_scales.base + ur*as_row), size = vulkan.DeviceSize(as_row)}
+			am_copies[r] = vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(fb.moe_am_all.base + t*am_row), dstOffset = vulkan.DeviceSize(fb.a_sums.base + ur*am_row), size = vulkan.DeviceSize(am_row)}
+		}
+		vulkan.CmdCopyBuffer(cmd.buffer, fb.moe_aq_all.handle, fb.a_q.handle, u32(m), raw_data(aq_copies))
+		vulkan.CmdCopyBuffer(cmd.buffer, fb.moe_as_all.handle, fb.a_scales.handle, u32(m), raw_data(as_copies))
+		vulkan.CmdCopyBuffer(cmd.buffer, fb.moe_am_all.handle, fb.a_sums.handle, u32(m), raw_data(am_copies))
+		qwen4_vk_fitq_barrier_bufs(&cmd, {&fb.a_q, &fb.a_scales, &fb.a_sums})
+
+		// Gate+Up GEMM (raw rotated output into fb.moe_gu_out).
+		gu_ref := Qwen4_Vk_Fitq_Ref{
+			kind          = .Packed,
+			code          = em.gu_code,
+			n             = 2 * ff,
+			k             = width,
+			unit          = em.gu_unit,
+			rot_in        = 128,
+			rot_out       = 1, // fitq_swiglu_a8 unrotates
+			weights_range = {buffer = buf, offset = slot_off + em.gu_streams_off, size = em.gu_streams_size},
+			s_row_range   = {buffer = buf, offset = slot_off + em.gu_srow_off, size = em.gu_srow_size},
+		}
+		gu_out_r := vk.Buffer_Range{buffer = &fb.moe_gu_out, size = u64(m * 2 * ff) * size_of(f32)}
+		qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, fb, gu_ref, gu_out_r, m, bs) or_return
+		vk.cmd_barrier_compute(&cmd)
+
+		// Fused gate_up unrotate + SwiGLU + down rotate + A8 quantize for all M rows.
+		gu_os_r := vk.Buffer_Range{buffer = &fb.moe_gu_os, offset = u64(eid * fb.moe_gu_os_stride), size = u64(fb.moe_gu_os_stride)}
+		dn_is_r := vk.Buffer_Range{buffer = &fb.moe_dn_is, offset = u64(eid * fb.moe_dn_is_stride), size = u64(fb.moe_dn_is_stride)}
+		aq_h_r := vk.Buffer_Range{buffer = &fb.a_q, size = u64(m * ff)}
+		as_h_r := vk.Buffer_Range{buffer = &fb.a_scales, size = u64(m * nb_h) * size_of(f32)}
+		am_h_r := vk.Buffer_Range{buffer = &fb.a_sums, size = u64(m * nb_h) * size_of(i32)}
+		sw_ranges := [6]vk.Buffer_Range{gu_out_r, gu_os_r, dn_is_r, aq_h_r, as_h_r, am_h_r}
+		vk.cmd_bind_pipeline(&cmd, swiglu_pipe)
+		if push_err := vk.cmd_push_descriptor_ranges(&cmd, swiglu_pipe, sw_ranges[:]); push_err != .None {
+			return .Vulkan
+		}
+		sw_params := vk.Fitq_Swiglu_A8_Params{hidden = u32(ff), experts = 1, gate_splits = 1}
+		vk.cmd_push_constants(&cmd, swiglu_pipe, &sw_params, size_of(sw_params))
+		vk.cmd_dispatch(&cmd, u32(ff / 128), 1, u32(m))
+		vk.cmd_barrier_compute(&cmd)
+
+		// Down GEMM + unrotate into batch.moe_out_b at gpu_offset * width.
+		dn_os_r := vk.Buffer_Range{buffer = &fb.moe_dn_os, offset = u64(eid * fb.moe_dn_os_stride), size = u64(fb.moe_dn_os_stride)}
+		dn_ref := Qwen4_Vk_Fitq_Ref{
+			kind             = .Packed,
+			code             = em.dn_code,
+			n                = width,
+			k                = ff,
+			unit             = em.dn_unit,
+			rot_in           = 128,
+			rot_out          = 128,
+			weights_range    = {buffer = buf, offset = slot_off + em.dn_streams_off, size = em.dn_streams_size},
+			s_row_range      = {buffer = buf, offset = slot_off + em.dn_srow_off, size = em.dn_srow_size},
+			out_signs_packed = dn_os_r,
+		}
+		moe_out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = u64(gpu_offset * width) * size_of(f32), size = u64(m * width) * size_of(f32)}
+		qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, fb, dn_ref, moe_out_r, m, bs) or_return
+		vk.cmd_barrier_compute(&cmd)
+
+		gpu_offset += m
+	}
+
+	flush_cmd(&executor.ctx, &cmd, &cmd_open, &stream_slot) or_return
+
+	// 6. Combine routed (moe_out_b) + shared (combine_shared_b) -> moe_layer_b,
+	//    then apply FFN HC post residual update.
+	{
+		c_err: vk.Vk_Error
+		cmd, c_err = vk.cmd_begin(&executor.ctx)
+		if c_err != .None {
+			return .Vulkan
+		}
+		combine_params := Qwen4_Vk_Hybrid_Batch_Combine_Params{
+			width           = u32(width),
+			tokens          = u32(tokens),
+			top_k           = u32(top_k),
+			has_cpu_partial = 0,
+		}
+		vk.cmd_bind_pipeline(&cmd, &batch.combine_pipe)
+		qwen4_vk_hybrid_bind_set(&cmd, &batch.combine_pipe, batch.combine_set)
+		vk.cmd_push_constants(&cmd, &batch.combine_pipe, &combine_params, u32(size_of(combine_params)))
+		vk.cmd_dispatch(&cmd, u32(qwen4_vk_hybrid_batch_ceil(width, 256)), u32(tokens))
+		vk.cmd_barrier_compute(&cmd)
+		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &cmd, batch.hc_post[layer*2+1], 1, tokens)
+		vk.cmd_barrier_compute(&cmd)
+		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+			return .Vulkan
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_fitq_batch_record_head runs the head HC mixer and FITQ output
+// projection for the last token (or all `tokens` rows when `all_rows` is true).
+qwen4_vk_fitq_batch_record_head :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	tokens: int,
+	all_rows: bool,
+) -> Qwen4_Vk_Hybrid_Error {
+	cfg := &executor.weights.cfg
+	fv := executor.fitq_vk
+	fb := batch.fitq_batch
+	bs := fv.a8_block_size
+	width := cfg.embedding_length
+	head_mixer := qwen4_vk_hybrid_batch_head_mixer(executor, batch)
+	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, head_mixer, tokens) or_return
+	if all_rows {
+		head_r := vk.Buffer_Range{buffer = &batch.head_b, size = u64(tokens * width) * size_of(f32)}
+		out_r := vk.Buffer_Range{buffer = &batch.logits_b, size = u64(tokens * cfg.vocab_size) * size_of(f32)}
+		qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fv.output, head_r, out_r, tokens, bs) or_return
+	} else {
+		head_r := vk.Buffer_Range{buffer = &batch.head_b, offset = u64((tokens-1)*width) * size_of(f32), size = u64(width) * size_of(f32)}
+		out_r := vk.Buffer_Range{buffer = &executor.trunk_buffers.logits_buf, size = u64(cfg.vocab_size) * size_of(f32)}
+		qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fv.output, head_r, out_r, 1, bs) or_return
+	}
+	vk.cmd_barrier_host_read(command)
+	return .None
 }
