@@ -4,8 +4,8 @@ import fitq_dense_common;
 
 // Fused FITQ 2.0 MoE combine. One 576-lane workgroup handles one 128-value
 // block of one token. Nine 64-lane subgroups unrotate and scale one expert
-// each in parallel, then the first subgroup sums them in LDS, adds an optional
-// residual, and writes the result once.
+// each in parallel, then two subgroups sum them in LDS, add an optional
+// residual, and write the result once.
 // Dispatch grid: (width / 128, tokens, 1).
 
 // Planned: the slots of a GPU plan give the row of `down_out_signs`, which then has
@@ -88,20 +88,12 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
-	thread if tid < 64 {
-		let sum0: f32 = 0.0;
-		let sum1: f32 = 0.0;
+	thread if tid < 128 {
+		let sum: f32 = 0.0;
 		const for let e: u32 = 0; e < 9; e += 1 {
-			thread if e < total {
-				sum0 += data[e * 128 + tid];
-				sum1 += data[e * 128 + tid + 64];
-			}
+			sum += data[e * 128 + tid];
 		}
-		let index0 = token * width + block_base + tid;
-		let index1 = token * width + block_base + tid + 64;
-		let out0 = b.pc.residual != 0 ? sum0 + b.residual[index0] : sum0;
-		let out1 = b.pc.residual != 0 ? sum1 + b.residual[index1] : sum1;
-		b.output[index0] = out0;
-		b.output[index1] = out1;
+		let index = token * width + block_base + tid;
+		b.output[index] = b.pc.residual != 0 ? sum + b.residual[index] : sum;
 	}
 }
