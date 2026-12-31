@@ -43,6 +43,30 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 	src_r := qwen4_vk_fitq_range(src, src_off, u64(k) * size_of(f32))
 	dst_r := qwen4_vk_fitq_range(dst, dst_off, u64(n) * size_of(f32))
 
+	// The MTP drafter has no dense runtime here and uses the generic kernels below.
+	if fv.dense_rt.ctx != nil && ref.rot_in == bs && ref.rot_out == bs {
+		params := vk.Fitq_Dense_Attention_Out_Params{
+			input_dim = k,
+			x         = src_r,
+			in_signs  = ref.in_signs_packed,
+			a_q       = qwen4_vk_fitq_buf_range(&fv.a_q_buf, k, 1),
+			a_scales  = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32)),
+			a_sums    = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32)),
+			x_rot     = qwen4_vk_fitq_buf_range(&fv.rot_buf, k, size_of(f32)),
+			proj      = {
+				mat       = qwen4_vk_fitq_dense_matrix(ref),
+				plain8    = ref.kind == .Plain8,
+				weights   = ref.weights_range,
+				scales    = ref.s_row_range,
+				raw       = qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
+				out       = dst_r,
+				out_signs = ref.out_signs_packed,
+				scale     = 1.0,
+			},
+		}
+		return .None if vk.cmd_fitq_dense_attention_out(command, &fv.dense_rt, params) == .None else .Vulkan
+	}
+
 	if ref.kind == .Plain8 {
 		act_r := src_r
 		if ref.rot_in > 1 {
