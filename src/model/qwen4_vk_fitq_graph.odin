@@ -375,6 +375,7 @@ qwen4_vk_fitq_record_qsa_proj :: proc(
 
 	iq_region := vulkan.BufferCopy{srcOffset = 0, dstOffset = 0, size = vulkan.DeviceSize(u64(idx_q) * size_of(f32))}
 	ik_region := vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(u64(idx_q) * size_of(f32)), dstOffset = 0, size = vulkan.DeviceSize(u64(idx_dim) * size_of(f32))}
+	qwen4_vk_fitq_barrier_bufs(command, {&fv.y_rot_buf})
 	vulkan.CmdCopyBuffer(command.buffer, fv.y_rot_buf.handle, tb.idx_q_buf.handle, 1, &iq_region)
 	vulkan.CmdCopyBuffer(command.buffer, fv.y_rot_buf.handle, tb.idx_k_buf.handle, 1, &ik_region)
 	qwen4_vk_fitq_barrier_bufs(command, {&tb.idx_q_buf, &tb.idx_k_buf})
