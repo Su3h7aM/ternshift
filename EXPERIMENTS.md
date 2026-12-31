@@ -22,6 +22,21 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - 2026-12, microbenchmark, RX 580: A16 5.51/8.38/2.29/37.03 us at 256x8192 / 8192x256 / 2048x512 / 2048x4096; A8 integer 7.39/11.01/4.05/38.21 us; A8 FP32-unpacked 7.72/11.15/4.26/38.56 us. A16 also removes the quantizer pass.
 - Why: gfx803 has no `dp4a_s8`; integer `dot4_add_i8` uses quarter-rate multiply, and A8 FP32-unpacked adds the quantizer pass. Retry if: the target has accelerated `dp4a_s8` or activation traffic dominates weight traffic.
 
+### FITQ 2.0 small16: word-outer loop and scale in the single-row path (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, M=8..16, 4096x4096 / 12288x2048: the word-outer loop regressed `fq3` by 10% and pair codes by 35-49%; folding the block scale into staged activations regressed the single-row path by 1-5%.
+- Why: not traced. The word loop expands the tile body and serializes adds on each token accumulator.
+- Retry if: the compiler keeps 4-word weight groups without unrolling the token loop, or the device has more VGPRs.
+
+### FITQ 2.0 small16: unpack pair rows one at a time (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, M=16, 4096x4096 / 12288x2048: unpacking row 0 and row 1 in separate loops regressed pair codes by 1-5%.
+- Why: the kernel still used 2 subgroups/SIMD (100 or more VGPRs) and loaded the staged activations twice.
+- Retry if: a layout lowers VGPRs below 85, or the activations stay in registers across both rows.
+
+### FITQ 2.0 multi-column prefill: packed-word dot (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, 4096x4096: the first packed-word prefill form was about 20% slower than the staged FP32 FMA form.
+- Why: not traced. The packed form repeats byte extraction for each token column.
+- Retry if: the target has accelerated `dp4a_s8` or cooperative matrix INT8.
+
 ### `fq2` and `fq1p75` GEMV: variable-shift funnels and u64 window packing (`fitq_gemv_fq2.bento`, `fitq_gemv_fq1p75.bento`)
 - 2026-12, microbenchmark, 4096x4096 (baseline 256-lane 4-tile WG: `fq1p75` 30.29 us / 121.69 GB/s, `fq2` 34.77 us / 121.09 GB/s): constant-shift `fq1p75` funnels 31.99 us; arithmetic runtime-zero `fq1p75` 32.85 us; u64 window packing 33.02 us (`fq1p75`) and 36.65 us (`fq2`); runtime-zero `fq2` via `reserved` 36.65 us (+24 VALU). The winning `fq1p75` form passes `reserved` (0) as the shift offset.
 - Why: RADV/ACO emits `v_lshlrev_b32` + `v_lshrrev_b32` + `v_or_b32` instead of `v_alignbit_b32` unless the shift count comes from a funnel with a uniform runtime zero; doing that for `fq1p75` removes a VGPR and cuts VALU, while `fq2` already folds constant shifts and the extra add/shift raises VALU. Both kernels are at the RX 580 ALU floor (32 VGPRs, 0 spills, 8 subgroups/SIMD).

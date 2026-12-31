@@ -36,6 +36,7 @@ ROW8_SHAPES := [?]Bench_Shape{
 
 BENCH_WARMUP :: 24
 BENCH_PASSES :: 5
+bench_multi_m := [6]int{2, 3, 4, 8, 16, 67}
 // Theoretical GDDR5 peak for RX 580: 256-bit bus at 8000 MT/s = 256 GB/s.
 PEAK_VRAM_GBS :: 256.0
 
@@ -89,7 +90,7 @@ bench_ggml_gemv :: proc(
 	block_elements: int,
 	unit: int,
 	n, k, iters: int,
-) -> (gbs: f64, ok: bool) {
+) -> (us: f64, ok: bool) {
 	blocks := (n * k) / block_elements
 	weight_bytes := blocks * block_bytes
 	weights := make([]u8, weight_bytes + 16)
@@ -180,15 +181,182 @@ bench_ggml_gemv :: proc(
 		}
 		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
 	}
-	us := median_f64(samples[:])
-	gbs = f64(weight_bytes) / (us * 1000.0)
+	us = median_f64(samples[:])
+	gbs := f64(weight_bytes) / (us * 1000.0)
 	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB)\n",
 		label, us, gbs, 100.0 * gbs / PEAK_VRAM_GBS, f64(n) * f64(k) / (us * 1000.0),
 		f64(weight_bytes) / (1024.0 * 1024.0))
-	return gbs, true
+	return us, true
 }
 
-bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq_Code, shape: Bench_Shape) {
+Q3K_Multi_Times :: struct {
+	per_token: [len(bench_multi_m)]f64,
+	ok:        [len(bench_multi_m)]bool,
+}
+
+bench_multi_iters :: proc(shape: Bench_Shape, m: int) -> int {
+	return max(3, shape.iters / m)
+}
+
+bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (times: Q3K_Multi_Times) {
+	n := shape.n
+	k := shape.k
+	max_tokens := bench_multi_m[len(bench_multi_m) - 1]
+	blocks := (n * k) / quant.QK_K
+	weights := make([]u8, blocks * size_of(quant.Block_Q3_K) + 16)
+	defer delete(weights)
+	seed := u32(0x2468ACE1)
+	for &value in weights {
+		seed = seed * 1664525 + 1013904223
+		value = u8(seed >> 24)
+	}
+	x := make([]f32, max_tokens * k)
+	defer delete(x)
+	for &value, index in x {
+		value = math.sin(f32(index) * 0.017 + f32(index / k) * 0.11) * 2.0
+	}
+
+	w_buf, _ := vk.create_buffer(ctx, u64(len(weights)), .Device_Local)
+	x_buf, _ := vk.create_buffer(ctx, u64(len(x) * size_of(f32)), .Device_Local)
+	out_count := 2 * max_tokens * n
+	y_buf, _ := vk.create_buffer(ctx, u64(out_count * size_of(f32)), .Device_Local)
+	defer vk.destroy_buffer(ctx, &w_buf)
+	defer vk.destroy_buffer(ctx, &x_buf)
+	defer vk.destroy_buffer(ctx, &y_buf)
+	vk.upload_bytes(ctx, &w_buf, weights)
+	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
+
+	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
+	if q_err != .None || !queries.valid {
+		return
+	}
+	defer vk.destroy_timestamp_queries(ctx, &queries)
+
+	for m, mi in bench_multi_m {
+		iters := bench_multi_iters(shape, m)
+		shader_name := "gemm64_q3_k.spv"
+		if m <= 4 {
+			shader_name = fmt.tprintf("gemv_q3_k_m%d.spv", m)
+		} else if m <= 8 {
+			shader_name = "gemm8_q3_k.spv"
+		} else if m <= 16 {
+			shader_name = "gemm16_q3_k.spv"
+		}
+		shader, shader_err := vk.load_shader(shader_name, ctx = ctx)
+		if shader_err != .None {
+			fmt.printf("  Q3_K M=%d load failed: %s\n", m, vk.vk_error_string(shader_err))
+			continue
+		}
+		param_size := m <= 4 ? u32(size_of(QB_Gemv_Params)) : u32(size_of(vk.Gemm_Params))
+		pipeline, pipe_err := vk.create_compute_pipeline(ctx, shader, 3, param_size)
+		vk.destroy_shader(&shader)
+		if pipe_err != .None {
+			fmt.printf("  Q3_K M=%d pipeline failed: %s\n", m, vk.vk_error_string(pipe_err))
+			continue
+		}
+		set, set_err := vk.allocate_descriptor_set(ctx, &pipeline)
+		if set_err != .None {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+			fmt.printf("  Q3_K M=%d descriptor set failed: %s\n", m, vk.vk_error_string(set_err))
+			continue
+		}
+		cmd, cmd_err := vk.cmd_begin(ctx)
+		if cmd_err != .None {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+			continue
+		}
+		vk.cmd_reset_timestamps(&cmd, &queries)
+		vk.cmd_bind_pipeline(&cmd, &pipeline)
+		bufs := [3]^vk.Buffer{&w_buf, &x_buf, &y_buf}
+		_ = vk.cmd_bind_buffers(&cmd, set, bufs[:])
+		params: QB_Gemv_Params
+		plan_groups, lanes_log2 := ggml_gemv_plan(n, k, 32)
+		gemm_x, gemm_y, _ := vk.gemm_small_plan(n, k, m, false)
+		if m > 16 {
+			gemm_x = u32((n + 63) / 64)
+			gemm_y = u32((m + 63) / 64)
+		}
+		dispatch_index := 0
+		for _ in 0 ..< 4 {
+			offset := u32((dispatch_index & 1) * m * n)
+			if m <= 4 {
+				params = QB_Gemv_Params {
+					n                  = u32(n),
+					k                  = u32(k),
+					output_offset      = offset,
+					lanes_per_row_log2 = lanes_log2,
+					single_row         = u32(m),
+				}
+				vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+				vk.cmd_dispatch(&cmd, plan_groups)
+			} else {
+				gp := vk.Gemm_Params {
+					rows = u32(n), cols = u32(k), tokens = u32(m), output_offset = offset,
+				}
+				vk.cmd_push_constants(&cmd, &pipeline, &gp, size_of(gp))
+				vk.cmd_dispatch(&cmd, gemm_x, gemm_y, 1)
+			}
+			dispatch_index += 1
+		}
+		for pass in 0 ..< BENCH_PASSES {
+			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
+			for _ in 0 ..< iters {
+				offset := u32((dispatch_index & 1) * m * n)
+				if m <= 4 {
+					params.output_offset = offset
+					vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+					vk.cmd_dispatch(&cmd, plan_groups)
+				} else {
+					gp := vk.Gemm_Params {
+						rows = u32(n), cols = u32(k), tokens = u32(m), output_offset = offset,
+					}
+					vk.cmd_push_constants(&cmd, &pipeline, &gp, size_of(gp))
+					vk.cmd_dispatch(&cmd, gemm_x, gemm_y, 1)
+				}
+				dispatch_index += 1
+			}
+			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
+		}
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+			continue
+		}
+		samples: [BENCH_PASSES]f64
+		valid := true
+		for pass in 0 ..< BENCH_PASSES {
+			ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
+			if elapsed_err != .None {
+				valid = false
+				break
+			}
+			samples[pass] = (f64(ns) / f64(iters)) / 1000.0 / f64(m)
+		}
+		vk.destroy_compute_pipeline(ctx, &pipeline)
+		if valid {
+			times.per_token[mi] = median_f64(samples[:])
+			times.ok[mi] = true
+			kind := "gemm64"
+			if m <= 4 {
+				kind = "gemv"
+			} else if m <= 8 {
+				kind = "gemm8"
+			} else if m <= 16 {
+				kind = "gemm16"
+			}
+			fmt.printf("  Q3_K-M%-2d %7.2f us/tok  (%s)\n",
+				m, times.per_token[mi], kind)
+		}
+	}
+	return
+}
+
+bench_fitq_code :: proc(
+	ctx: ^vk.Compute_Context,
+	has_vk: bool,
+	code: quant.Fitq_Code,
+	shape: Bench_Shape,
+	q3_ref: Q3K_Multi_Times,
+) {
 	n := shape.n
 	k := shape.k
 	block_size :: 128
@@ -338,18 +506,150 @@ bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq
 	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB, max_err=%.2e)\n",
 		spec.name, fq_us, fq_gbs, 100.0 * fq_gbs / PEAK_VRAM_GBS,
 		f64(n) * f64(k) / (fq_us * 1000.0), weight_bytes / (1024.0 * 1024.0), max_err)
+
+	max_tokens := bench_multi_m[len(bench_multi_m) - 1]
+	multi_a_q := make([]i8, max_tokens * k)
+	defer delete(multi_a_q)
+	multi_a_scales := make([]f32, max_tokens * n_blocks)
+	defer delete(multi_a_scales)
+	multi_a_sums := make([]i32, max_tokens * n_blocks)
+	defer delete(multi_a_sums)
+	copy(multi_a_q[:k], a_q)
+	copy(multi_a_scales[:n_blocks], a_scales)
+	copy(multi_a_sums[:n_blocks], a_sums)
+	for index in k ..< len(multi_a_q) {
+		multi_a_q[index] = i8((index * 37 + 11) % 255 - 127)
+	}
+	for index in n_blocks ..< len(multi_a_scales) {
+		multi_a_scales[index] = 0.01 + f32(index % 7) * 0.003
+		multi_a_sums[index] = i32((index * 13) % 2001 - 1000)
+	}
+
+	multi_aq_buf, _ := vk.create_buffer(ctx, u64(len(multi_a_q)), .Device_Local)
+	multi_scales_buf, _ := vk.create_buffer(ctx, u64(len(multi_a_scales) * 4), .Device_Local)
+	multi_sums_buf, _ := vk.create_buffer(ctx, u64(len(multi_a_sums) * 4), .Device_Local)
+	multi_out_count := 2 * max_tokens * n
+	multi_out_buf, _ := vk.create_buffer(ctx, u64(multi_out_count * size_of(f32)), .Device_Local)
+	defer vk.destroy_buffer(ctx, &multi_aq_buf)
+	defer vk.destroy_buffer(ctx, &multi_scales_buf)
+	defer vk.destroy_buffer(ctx, &multi_sums_buf)
+	defer vk.destroy_buffer(ctx, &multi_out_buf)
+	vk.upload_bytes(ctx, &multi_aq_buf, mem.slice_to_bytes(multi_a_q))
+	vk.upload_bytes(ctx, &multi_scales_buf, mem.slice_to_bytes(multi_a_scales))
+	vk.upload_bytes(ctx, &multi_sums_buf, mem.slice_to_bytes(multi_a_sums))
+
+	small_pipe, small_err := vk.create_fitq_multi_small_pipeline(ctx, code)
+	small16_pipe, small16_err := vk.create_fitq_multi_small16_pipeline(ctx, code)
+	gemm_pipe, gemm_err := vk.create_fitq_multi_pipeline(ctx, code)
+	if small_err != .None || small16_err != .None || gemm_err != .None {
+		fmt.printf("  %-8s multi pipeline failed: small=%s small16=%s gemm=%s\n",
+			spec.name, vk.vk_error_string(small_err),
+			vk.vk_error_string(small16_err), vk.vk_error_string(gemm_err))
+		return
+	}
+	defer vk.destroy_compute_pipeline(ctx, &small_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &small16_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &gemm_pipe)
+	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{
+		{buffer = &streams_buf},
+		{buffer = &s_row_buf},
+		{buffer = &multi_aq_buf},
+		{buffer = &multi_scales_buf},
+		{buffer = &multi_sums_buf},
+		{buffer = &multi_out_buf},
+	}
+	for m, mi in bench_multi_m {
+		iters := bench_multi_iters(shape, m)
+		multi_params: vk.Fitq_Multi_Params
+		plan: vk.Fitq_Multi_Plan
+		if m <= 4 {
+			multi_params, plan = vk.fitq_multi_small_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		} else if m <= 16 {
+			multi_params, plan = vk.fitq_multi_small16_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		} else {
+			multi_params, plan = vk.fitq_multi_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		}
+		cmd, multi_cmd_err := vk.cmd_begin(ctx)
+		if multi_cmd_err != .None {
+			continue
+		}
+		vk.cmd_reset_timestamps(&cmd, &queries)
+		dispatch_index := 0
+		for _ in 0 ..< 4 {
+			multi_params.out_offset = u32((dispatch_index & 1) * m * n)
+			if m <= 4 {
+				_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
+			} else if m <= 16 {
+				_ = vk.cmd_fitq_multi_small16(
+					&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
+			} else {
+				_ = vk.cmd_fitq_multi(&cmd, &gemm_pipe, code, ranges[:], multi_params, plan)
+			}
+			dispatch_index += 1
+		}
+		for pass in 0 ..< BENCH_PASSES {
+			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
+			for _ in 0 ..< iters {
+				multi_params.out_offset = u32((dispatch_index & 1) * m * n)
+				if m <= 4 {
+					_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
+				} else if m <= 16 {
+					_ = vk.cmd_fitq_multi_small16(
+						&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
+				} else {
+					_ = vk.cmd_fitq_multi(&cmd, &gemm_pipe, code, ranges[:], multi_params, plan)
+				}
+				dispatch_index += 1
+			}
+			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
+		}
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			continue
+		}
+		mux_samples: [BENCH_PASSES]f64
+		valid := true
+		for pass in 0 ..< BENCH_PASSES {
+			ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
+			if elapsed_err != .None {
+				valid = false
+				break
+			}
+			mux_samples[pass] = (f64(ns) / f64(iters)) / 1000.0 / f64(m)
+		}
+		if !valid {
+			continue
+		}
+		us_token := median_f64(mux_samples[:])
+		us_dispatch := us_token * f64(m)
+		vs_gemv := (fq_us * f64(m)) / us_dispatch
+		if q3_ref.ok[mi] {
+			vs_q3 := q3_ref.per_token[mi] / us_token
+			fmt.printf("  %-8s M=%-2d %7.2f us/tok  %5.2fx vs MxGEMV  %5.2fx vs Q3_K\n",
+				spec.name, m, us_token, vs_gemv, vs_q3)
+		} else {
+			fmt.printf("  %-8s M=%-2d %7.2f us/tok  %5.2fx vs MxGEMV\n",
+				spec.name, m, us_token, vs_gemv)
+		}
+	}
 }
 
 bench_shape :: proc(ctx: ^vk.Compute_Context, has_vk: bool, shape: Bench_Shape) {
 	fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
+	q3_ref: Q3K_Multi_Times
+	if has_vk {
+		_, _ = bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 256, 32, shape.n, shape.k, shape.iters)
+		q3_ref = bench_q3k_multi_ref(ctx, shape)
+	}
 	for code in quant.Fitq_Code {
-		bench_fitq_code(ctx, has_vk, code, shape)
+		bench_fitq_code(ctx, has_vk, code, shape, q3_ref)
 	}
 	if !has_vk {
 		return
 	}
 	bench_ggml_gemv(ctx, "Q2_K", "gemv_q2_k.spv", size_of(quant.Block_Q2_K), 256, 32, shape.n, shape.k, shape.iters)
-	bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 256, 32, shape.n, shape.k, shape.iters)
 	bench_ggml_gemv(ctx, "Q4_K", "gemv_q4_k.spv", size_of(quant.Block_Q4_K), 256, 32, shape.n, shape.k, shape.iters)
 }
 
