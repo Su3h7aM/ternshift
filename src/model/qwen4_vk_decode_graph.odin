@@ -981,7 +981,7 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return -1, false
 	}
-	slab = residency_decode_free_slab(manager, layer)
+	slab = residency_decode_free_slab_expert(manager, layer, expert)
 	if slab < 0 {
 		floor := residency_decode_floor(manager)
 		victim := -1
@@ -989,7 +989,7 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 		victim_step := max(u64)
 		transient := -1
 		transient_hits := max(u32)
-		first, limit := residency_slab_range(manager, layer)
+		first, limit := residency_slab_range(manager, layer, expert)
 		for index in first ..< limit {
 			slab_data := manager.slabs[index]
 			if !slab_data.occupant {
@@ -1028,7 +1028,8 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 				continue
 			}
 			stat := manager.access[stat_index]
-			value := residency_decode_benefit(manager, victim_layer, f64(residency_decode_hits(stat, step)))
+			value := residency_decode_benefit(manager, victim_layer, f64(residency_decode_hits(stat, step))) /
+				residency_rank_bytes(manager, victim_layer, victim_expert)
 			if value < victim_value || (value == victim_value && stat.last_step < victim_step) {
 				victim = index
 				victim_value = value
@@ -1038,8 +1039,10 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 		if transient >= 0 {
 			victim = transient
 		} else if victim >= 0 && executor.promote_hysteresis_margin > 0 {
-			candidate_value := residency_decode_benefit(manager, layer, f64(incoming_hits))
-			margin_value := residency_decode_benefit(manager, layer, f64(executor.promote_hysteresis_margin))
+			rank_bytes := residency_rank_bytes(manager, layer, expert)
+			candidate_value := residency_decode_benefit(manager, layer, f64(incoming_hits)) / rank_bytes
+			margin_value := residency_decode_benefit(manager, layer, f64(executor.promote_hysteresis_margin)) /
+				rank_bytes
 			if candidate_value < victim_value+max(margin_value, victim_value/4) {
 				return -1, false
 			}
@@ -1325,6 +1328,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 	staging_slots: [vk.TRANSFER_STREAM_MAX_SLOTS]int
 	dst_buffers: [vk.TRANSFER_STREAM_MAX_SLOTS]^vk.Buffer
 	dst_offsets: [vk.TRANSFER_STREAM_MAX_SLOTS]u64
+	copy_bytes: [vk.TRANSFER_STREAM_MAX_SLOTS]u64
 	stage_tasks: [vk.TRANSFER_STREAM_MAX_SLOTS]Qwen4_Vk_Hybrid_Stage_Task
 	placed_slabs: [vk.TRANSFER_STREAM_MAX_SLOTS]int
 	placed_experts: [vk.TRANSFER_STREAM_MAX_SLOTS]int
@@ -1364,6 +1368,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 		}
 		dst_buffer := &graph.stream_scratch
 		dst_offset := u64(slot)*layout.slab_stride
+		bytes := residency_expert_total(&executor.residency, layer, expert)
 		chunk := -1
 		entry_index := graph.stream_chunk*top_k+slot
 		entry := Qwen4_Vk_Hybrid_Batched_Entry{}
@@ -1388,7 +1393,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			promoted_count += 1
 			slots.stream_promoted += 1
 			executor.counters.uploads += 1
-			executor.counters.upload_bytes += layout.slab_stride
+			executor.counters.upload_bytes += bytes
 		}
 		if len(graph.stream_entries) >= miss_count && len(graph.stream_chunks) >= miss_count {
 			graph.stream_entries[slot] = entry
@@ -1400,6 +1405,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			staging_slots[slot] = staging_slot
 			dst_buffers[slot] = dst_buffer
 			dst_offsets[slot] = dst_offset
+			copy_bytes[slot] = bytes
 			stage_tasks[slot] = {
 				layer    = layer,
 				expert   = expert,
@@ -1415,7 +1421,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 				return stage_err
 			}
 			value, submit_err := vk.transfer_stream_submit(
-				&executor.ctx, stream, staging_slot, dst_buffer, dst_offset, layout.slab_stride,
+				&executor.ctx, stream, staging_slot, dst_buffer, dst_offset, bytes,
 				wait_compute_value = stream.compute_submitted, phase = .SDMA, layer = layer,
 			)
 			if submit_err != .None {
@@ -1428,7 +1434,7 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 		qwen4_vk_hybrid_batch_run_stage_tasks(executor, stage_tasks[:miss_count], pool) or_return
 		for slot in 0 ..< miss_count {
 			value, submit_err := vk.transfer_stream_submit(
-				&executor.ctx, stream, staging_slots[slot], dst_buffers[slot], dst_offsets[slot], layout.slab_stride,
+				&executor.ctx, stream, staging_slots[slot], dst_buffers[slot], dst_offsets[slot], copy_bytes[slot],
 				wait_compute_value = stream.compute_submitted, phase = .SDMA, layer = layer,
 			)
 			if submit_err != .None {
@@ -1437,7 +1443,11 @@ qwen4_vk_decode_graph_stream_misses :: proc(
 			last_value = value
 		}
 	}
-	tracy.plot("qwen4.streamed_bytes", f64(u64(miss_count)*u64(layout.slab_stride)))
+	streamed: u64
+	for slot in 0 ..< miss_count {
+		streamed += copy_bytes[slot]
+	}
+	tracy.plot("qwen4.streamed_bytes", f64(streamed))
 	if promoted_count == 0 {
 		qwen4_vk_decode_graph_record_stream_experts(executor, layer) or_return
 		executor.counters.expert_dispatches += 2

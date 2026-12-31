@@ -79,7 +79,7 @@ qwen4_move_offer :: proc(
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return
 	}
-	value := residency_decode_benefit(manager, layer, f64(stat.hits))
+	value := residency_decode_benefit(manager, layer, f64(stat.hits))/residency_rank_bytes(manager, layer, expert)
 	insert := moves.count
 	for insert > 0 && moves.candidates[insert-1].value < value {
 		insert -= 1
@@ -106,7 +106,7 @@ qwen4_move_admit :: proc(
 		if count == len(promotions) {
 			break
 		}
-		bytes := qwen4_layer_slab(executor, candidate.layer).slab_stride
+		bytes := residency_expert_total(manager, candidate.layer, candidate.expert)
 		if f64(moves.bytes+bytes)*budget.ns_per_byte > budget.allowance_ns {
 			continue
 		}

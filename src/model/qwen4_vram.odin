@@ -3,6 +3,7 @@ package model
 import "../tracy"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import vk "../vk"
@@ -115,18 +116,35 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 	leaving := make([][dynamic]int, len(executor.sparse_slabs), context.temp_allocator)
 	for sparse, chunk in executor.sparse_slabs {
 		heat[chunk] = make([]f64, len(sparse.blocks), context.temp_allocator)
+		slice.fill(heat[chunk], f64(0))
 		leaving[chunk] = make([dynamic]int, context.temp_allocator)
 	}
-	for occupant, slab in manager.slabs {
-		if !occupant.occupant {
+	for slab, index in manager.slabs {
+		if index >= len(executor.slabs) || !slab.occupant {
 			continue
 		}
-		layer := int(occupant.layer)
-		hits := residency_decode_hits(manager.access[layer*manager.expert_count+int(occupant.expert)], manager.step)
-		value := residency_decode_benefit(manager, layer, f64(hits)+1)
-		first, last := qwen4_vram_slab_blocks(executor, slab)
+		place := executor.slabs[index]
+		chunk := place.chunk
+		if chunk < 0 || chunk >= len(executor.sparse_slabs) {
+			continue
+		}
+		first, last := qwen4_vram_slab_blocks(executor, index)
+		if residency_slab_upload_pending(manager, slab) {
+			for block in first ..= last {
+				if block >= 0 && block < len(heat[chunk]) {
+					heat[chunk][block] = max(f64)
+				}
+			}
+			continue
+		}
+		layer := int(slab.layer)
+		stat_index := layer*manager.expert_count+int(slab.expert)
+		hits := residency_decode_hits(manager.access[stat_index], manager.step)+1
+		value := residency_decode_benefit(manager, layer, f64(hits))/residency_rank_bytes(manager, layer, int(slab.expert))
 		for block in first ..= last {
-			heat[executor.slabs[slab].chunk][block] += value
+			if block >= 0 && block < len(heat[chunk]) {
+				heat[chunk][block] += value
+			}
 		}
 	}
 	freed: u64
@@ -134,8 +152,12 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 		best_chunk, best_block := -1, -1
 		for &sparse, chunk in executor.sparse_slabs {
 			for block, index in sparse.blocks {
-				if block.memory != 0 && heat[chunk][index] < max(f64) &&
-				   (best_chunk < 0 || heat[chunk][index] < heat[best_chunk][best_block]) {
+				if block.memory == 0 || heat[chunk][index] >= max(f64) {
+					continue
+				}
+				if best_chunk < 0 || heat[chunk][index] < heat[best_chunk][best_block] ||
+				   (heat[chunk][index] == heat[best_chunk][best_block] &&
+				    (chunk < best_chunk || (chunk == best_chunk && index < best_block))) {
 					best_chunk, best_block = chunk, index
 				}
 			}
@@ -162,6 +184,9 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 					continue
 				}
 				if manager.slabs[index].occupant {
+					if residency_slab_upload_pending(manager, manager.slabs[index]) {
+						break
+					}
 					residency_record_refill(manager, manager.slabs[index])
 					residency_evict_slab(manager, index, manager.step, for_borrow = true)
 				}
@@ -185,6 +210,17 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 	joining := make([][dynamic]int, len(executor.sparse_slabs), context.temp_allocator)
 	filled := make([]u64, len(executor.sparse_slabs), context.temp_allocator)
 	cursor := make([]int, len(executor.sparse_slabs), context.temp_allocator)
+	active_bytes := make([]u64, len(executor.sparse_slabs), context.temp_allocator)
+	for slab, index in executor.slabs {
+		if slab.chunk < 0 || slab.chunk >= len(executor.sparse_slabs) ||
+		   !residency_slab_active(manager, index) {
+			continue
+		}
+		end := slab.offset+qwen4_slab_stride(executor, index)
+		if end > active_bytes[slab.chunk] {
+			active_bytes[slab.chunk] = end
+		}
+	}
 	for sparse, chunk in executor.sparse_slabs {
 		joining[chunk] = make([dynamic]int, context.temp_allocator)
 		filled[chunk] = sparse.backed_bytes
@@ -194,11 +230,18 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 		best := -1
 		best_ratio: f64
 		for &sparse, chunk in executor.sparse_slabs {
+			if active_bytes[chunk] == 0 {
+				continue
+			}
 			for cursor[chunk] < len(sparse.blocks) && sparse.blocks[cursor[chunk]].memory != 0 {
 				cursor[chunk] += 1
 			}
-			ratio := f64(filled[chunk])/f64(sparse.size)
-			if cursor[chunk] < len(sparse.blocks) && vk.sparse_block_size(&sparse, cursor[chunk]) <= left &&
+			if cursor[chunk] >= len(sparse.blocks) ||
+			   u64(cursor[chunk])*sparse.block_bytes >= active_bytes[chunk] {
+				continue
+			}
+			ratio := f64(filled[chunk])/f64(max(active_bytes[chunk], 1))
+			if vk.sparse_block_size(&sparse, cursor[chunk]) <= left &&
 			   (best < 0 || ratio < best_ratio) {
 				best, best_ratio = chunk, ratio
 			}
@@ -225,6 +268,9 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 			if slab.chunk != chunk || !manager.offline[index] {
 				continue
 			}
+			if !residency_slab_active(manager, index) {
+				continue
+			}
 			first, last := qwen4_vram_slab_blocks(executor, index)
 			whole := true
 			for block in sparse.blocks[first:last+1] {
@@ -247,7 +293,7 @@ qwen4_vram_attach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 qwen4_vram_slab_blocks :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab: int) -> (first, last: int) {
 	place := executor.slabs[slab]
 	block_bytes := executor.sparse_slabs[place.chunk].block_bytes
-	stride := qwen4_slab_pool(executor, slab).slab_stride
+	stride := qwen4_slab_stride(executor, slab)
 	return int(place.offset/block_bytes), int((place.offset+stride-1)/block_bytes)
 }
 

@@ -189,10 +189,6 @@ qwen4_lookahead_plan :: proc(
 	if layer >= manager.layer_count || vk.transfer_ring_available(&executor.promotion_ring) <= pending {
 		return .None
 	}
-	bytes := qwen4_layer_slab(executor, layer).slab_stride
-	if f64(state.bytes+bytes)*budget.ns_per_byte > budget.allowance_ns {
-		return .None
-	}
 	top_k := executor.weights.cfg.expert_used_count
 	step := executor.decode_tokens
 	for id in state.history[layer*top_k:][:top_k] {
@@ -204,11 +200,17 @@ qwen4_lookahead_plan :: proc(
 		if hits < QWEN4_LOOKAHEAD_MIN_HITS {
 			continue
 		}
-		slab := residency_decode_free_slab(manager, layer)
+		bytes := residency_expert_total(manager, layer, expert)
+		if f64(state.bytes+bytes)*budget.ns_per_byte > budget.allowance_ns {
+			return .None
+		}
+		slab := residency_decode_free_slab_expert(manager, layer, expert)
 		if slab < 0 {
 			// The GPU can read the slabs of the two last submitted layers.
 			// `cold_only` keeps each expert that the last token used.
-			slab = residency_decode_victim(manager, layer, step, hits, 0, nil, cold_only = true, busy = {current-1, current})
+			slab = residency_decode_victim(
+				manager, layer, expert, step, hits, 0, nil, cold_only = true, busy = {current-1, current},
+			)
 		}
 		if slab < 0 || executor.slabs[slab].chunk < 0 || executor.slabs[slab].chunk >= len(executor.slab_pool) {
 			return .None

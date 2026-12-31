@@ -1586,7 +1586,7 @@ qwen4_vk_hybrid_drain_borrow_refill :: proc(
 		if !ok {
 			break
 		}
-		slab := residency_open_slab(manager, int(layer))
+		slab := residency_open_slab(manager, int(layer), int(expert))
 		if slab < 0 {
 			continue
 		}
@@ -2146,9 +2146,9 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		_ = up_ok
 		_ = down_ok
 		for &slab, slab_index in executor.slabs {
-			class := qwen4_slab_pool(executor, slab_index)
+			layout := qwen4_slab_layout_for(&executor.residency, slab_index)
 			slab_sets, slab_sets_err := qwen4_vk_hybrid_batch_make_expert_sets(
-				executor, batch, &class.layout, &executor.slab_pool[slab.chunk], slab.offset,
+				executor, batch, &layout, &executor.slab_pool[slab.chunk], slab.offset,
 				gate_kernel, up_kernel, down_kernel,
 			)
 			if slab_sets_err != .None {
@@ -5182,7 +5182,7 @@ qwen4_vk_hybrid_batch_record_promoted :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	base := u64(slot)*executor.slab_stride
 	staging_buf := qwen4_vk_hybrid_batch_offload_staging_buf(batch)
-	bytes := qwen4_layer_slab(executor, layer).slab_stride
+	bytes := residency_expert_total(&executor.residency, layer, int(bucket.expert_id))
 	if !prestaged {
 		staging := mem.ptr_offset((^u8)(staging_buf.mapped), int(base))
 		qwen4_vk_hybrid_stage_expert(executor, layer, int(bucket.expert_id), staging) or_return
@@ -5272,7 +5272,7 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	}
 	bytes := executor.slab_stride
 	if phase == .Promotion && len(executor.residency.pools) > 0 {
-		bytes = qwen4_layer_slab(executor, layer).slab_stride
+		bytes = residency_expert_total(&executor.residency, layer, expert)
 		qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped) or_return
 		seed.padding_ready[slot] = false
 	} else {

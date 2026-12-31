@@ -519,7 +519,12 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 			break
 		}
 		layer := best/manager.expert_count
-		residency_place_expert(manager, residency_next_slab(manager, layer), layer, best%manager.expert_count)
+		expert := best%manager.expert_count
+		slab := residency_next_slab(manager, layer, expert)
+		if slab < 0 || (len(manager.pools) == 0 && slab >= manager.total_slabs) {
+			break
+		}
+		residency_place_expert(manager, slab, layer, expert)
 		stat := &manager.access[best]
 		if stat.hits == 0 {
 			stat.hits = profile_hits_from_f32(scores[best])
@@ -534,10 +539,6 @@ residency_preload_into_manager :: proc(manager: ^Residency_Manager, scores: []f3
 
 @(private)
 residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) -> int {
-	capacity := min(manager.total_slabs, len(manager.slabs))
-	if len(manager.pools) == 0 && residency_next_slab(manager, 0) >= capacity {
-		return -1
-	}
 	floor := residency_decode_floor(manager)
 	shared_space := residency_shared_space(manager, floor)
 	best := -1
@@ -548,14 +549,14 @@ residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) 
 			continue
 		}
 		layer := index / manager.expert_count
-		if len(manager.pools) > 0 && residency_next_slab(manager, layer) >= capacity {
+		if !residency_has_open_slot(manager, layer, index%manager.expert_count) {
 			continue
 		}
 		below_floor := manager.decode_layers[layer].protected_slabs < floor
 		if !below_floor && !shared_space {
 			continue
 		}
-		value := f64(score)
+		value := f64(score)/residency_rank_bytes(manager, layer, index%manager.expert_count)
 		if (below_floor && !best_below_floor) || (below_floor == best_below_floor && value > best_value) {
 			best = index
 			best_value = value
@@ -563,6 +564,24 @@ residency_preload_candidate :: proc(manager: ^Residency_Manager, scores: []f32) 
 		}
 	}
 	return best
+}
+
+@(private)
+residency_has_open_slot :: proc(manager: ^Residency_Manager, layer, expert: int) -> bool {
+	if len(manager.pools) > 0 {
+		class := residency_expert_class(manager, layer, expert)
+		if class < 0 || class >= len(manager.pools) {
+			return false
+		}
+		pool := manager.pools[class]
+		if pool.count <= 0 {
+			return false
+		}
+		slab := residency_next_slab(manager, layer, expert)
+		return slab >= 0 && slab < pool.first+pool.count
+	}
+	capacity := min(manager.total_slabs, len(manager.slabs))
+	return residency_next_slab(manager, layer, expert) < capacity
 }
 
 // residency_profile_dims_valid rejects empty and oversized tables.

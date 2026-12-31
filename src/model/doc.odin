@@ -93,11 +93,13 @@
 //     the resource policy below.
 //   - `qwen4_vk_verify_graph.odin`: batched Qwen4 verify scheduling, with GPU
 //     resident-expert planning and timeline readback for CPU misses.
-//   - `qwen4_slab.odin` groups mixed expert layouts by aligned gate, up and
-//     down sizes. Each class gets one slot per layer per budget round and
-//     owns whole buffer chunks. Host slab indices are contiguous. The device
-//     table adds a class bias to skip unused indices in partial chunks.
-//     Uniform layouts share one pool and copy the host table directly.
+//   - `qwen4_slab.odin` records the byte range and total length of each routed
+//     expert. A layer whose experts have equal records keeps exact record
+//     lengths as its classes. When a layer has unequal records, classes group
+//     records by total length rounded to 64 KiB, and a slot holds any expert
+//     of its class from any layer. Each class owns whole buffer chunks. Host
+//     slab indices are contiguous. The device table adds a class bias to skip
+//     unused indices in partial chunks.
 //   - `qwen4_kv_pages.odin`: the Qwen4 Vulkan KV and indexer caches, which grow
 //     in place in buffers with the address range of the whole context. The raw
 //     indexer keys are in system memory, and with `kv_ram` also K and V.

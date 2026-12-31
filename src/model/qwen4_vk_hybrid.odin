@@ -906,6 +906,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	weights:           ^Qwen4_Weights,
 	residency:         Residency_Manager,
 	layout:            Residency_Layout,
+	records:           []Qwen4_Expert_Record,
 	pipelines:         Qwen4_Vk_Hybrid_Pipelines,
 	descriptors:       vk.Descriptor_Arena,
 	layers:            []Qwen4_Vk_Hybrid_Layer,
@@ -1351,7 +1352,10 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		}
 		layer := best/manager.expert_count
 		expert := best%manager.expert_count
-		slab := residency_next_slab(manager, layer)
+		slab := residency_next_slab(manager, layer, expert)
+		if slab < 0 {
+			break
+		}
 		if qwen4_vk_hybrid_upload_expert(executor, layer, expert, slab) != .None {
 			break
 		}
@@ -1514,6 +1518,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	delete(executor.layers, executor.allocator, loc)
 	delete(executor.slabs, executor.allocator, loc)
 	delete(executor.slab_pool, executor.allocator, loc)
+	delete(executor.records, executor.allocator, loc)
 	delete(executor.sparse_slabs, executor.allocator, loc)
 	delete(executor.batched_sets, executor.allocator, loc)
 	delete(executor.batched_entries, executor.allocator, loc)
@@ -4064,30 +4069,69 @@ qwen4_vk_hybrid_shrink_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bu
 	// are laid out in chunk order, so the surviving chunks are those holding
 	// a slab index below `keep_slabs`.
 	keep_chunks := 0
-	for slab, index in executor.slabs {
-		if index < keep_slabs && slab.chunk+1 > keep_chunks {
-			keep_chunks = slab.chunk+1
-		}
-	}
 	surviving_slabs := 0
-	for slab, index in executor.slabs {
-		if slab.chunk < keep_chunks {
-			surviving_slabs = index+1
+	if len(manager.pools) > 1 {
+		for slab, index in executor.slabs {
+			if residency_slab_active(manager, index) && slab.chunk+1 > keep_chunks {
+				keep_chunks = slab.chunk+1
+			}
 		}
-	}
-	// A chunk can hold the whole pool, so keeping one that is only partly
-	// inside the budget would leave the KV growth unpaid. Release it too;
-	// `qwen4_vk_hybrid_regrow_slab_pool` recreates it at the size that fits.
-	if keep_chunks > 0 && surviving_slabs > keep_slabs {
-		first := surviving_slabs
-		for first > 0 && executor.slabs[first-1].chunk == keep_chunks-1 {
-			first -= 1
-		}
-		residency_set_slab_limit(manager, first, for_borrow = true)
-		if manager.total_slabs == first {
+		for keep_chunks > 0 {
+			last := keep_chunks-1
+			partial := false
+			for slab, index in executor.slabs {
+				if slab.chunk == last && !residency_slab_active(manager, index) {
+					partial = true
+					break
+				}
+			}
+			if !partial {
+				break
+			}
+			targets := make([]int, len(manager.pools), context.temp_allocator)
+			for &pool, class in manager.pools {
+				count := 0
+				for local in 0 ..< pool.count {
+					index := pool.first+local
+					if index < len(executor.slabs) && executor.slabs[index].chunk < last {
+						count += 1
+					}
+				}
+				targets[class] = count
+			}
+			residency_apply_counts(manager, targets, for_borrow = true)
 			keep_chunks -= 1
-			surviving_slabs = first
-			keep_slabs = first
+		}
+		for slab, index in executor.slabs {
+			if slab.chunk < keep_chunks {
+				surviving_slabs = index+1
+			}
+		}
+	} else {
+		for slab, index in executor.slabs {
+			if index < keep_slabs && slab.chunk+1 > keep_chunks {
+				keep_chunks = slab.chunk+1
+			}
+		}
+		for slab, index in executor.slabs {
+			if slab.chunk < keep_chunks {
+				surviving_slabs = index+1
+			}
+		}
+		// A chunk can hold the whole pool, so keeping one that is only partly
+		// inside the budget would leave the KV growth unpaid. Release it too;
+		// `qwen4_vk_hybrid_regrow_slab_pool` recreates it at the size that fits.
+		if keep_chunks > 0 && surviving_slabs > keep_slabs {
+			first := surviving_slabs
+			for first > 0 && executor.slabs[first-1].chunk == keep_chunks-1 {
+				first -= 1
+			}
+			residency_set_slab_limit(manager, first, for_borrow = true)
+			if manager.total_slabs == first {
+				keep_chunks -= 1
+				surviving_slabs = first
+				keep_slabs = first
+			}
 		}
 	}
 	// The slab metadata and physical chunks were sized once. Lowering the cap
@@ -4149,8 +4193,68 @@ qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 	// Shrinking only shortens these slices; the arrays keep their first size.
 	slabs := raw_data(executor.slabs)[:len(manager.slabs)]
 	manager.slab_cap = len(slabs)
-	target := residency_total_for_budget(manager, executor.plan_budget_bytes)
 	defer manager.slab_cap = len(executor.slabs)
+	if len(manager.pools) > 1 {
+		reserved := saturating_add(manager.dense_bytes, manager.kv_ssm_bytes)
+		reserved = saturating_add(reserved, RESIDENCY_HEADROOM_BYTES)
+		available := u64(0)
+		if executor.plan_budget_bytes > reserved {
+			available = executor.plan_budget_bytes-reserved
+		}
+		targets := make([]int, len(manager.pools), context.temp_allocator)
+		residency_target_counts(manager, available, len(slabs), targets)
+		needed_chunks := len(executor.slab_pool)
+		for &pool, class in manager.pools {
+			count := targets[class]
+			if count <= 0 {
+				continue
+			}
+			last := pool.first+count-1
+			if last < len(slabs) {
+				needed_chunks = max(needed_chunks, slabs[last].chunk+1)
+			}
+		}
+		slabs_end := len(executor.slabs)
+		for chunk in len(executor.slab_pool) ..< needed_chunks {
+			first_index, end_index := -1, 0
+			size := u64(0)
+			for slab, index in slabs {
+				if slab.chunk != chunk {
+					continue
+				}
+				if first_index < 0 {
+					first_index = index
+				}
+				end_index = index+1
+				size = max(size, slab.offset+qwen4_slab_stride(executor, index))
+			}
+			if first_index < 0 || size == 0 {
+				break
+			}
+			qwen4_vk_decode_graph_destroy(executor)
+			qwen4_vk_hybrid_batch_destroy(executor)
+			buffer: vk.Buffer
+			if err := qwen4_vk_hybrid_create_buffer(executor, &buffer, size, .Device_Local); err != .None {
+				break
+			}
+			executor.slab_pool = raw_data(executor.slab_pool)[:chunk+1]
+			executor.batched_sets = raw_data(executor.batched_sets)[:chunk+1]
+			executor.slab_pool[chunk] = buffer
+			if err := qwen4_vk_hybrid_rebind_slab_chunk(executor, chunk, first_index, slabs[first_index:end_index]); err != .None {
+				vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
+				executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, buffer.size)
+				executor.slab_pool = executor.slab_pool[:chunk]
+				executor.batched_sets = executor.batched_sets[:chunk]
+				break
+			}
+			slabs_end = max(slabs_end, end_index)
+		}
+		if slabs_end > len(executor.slabs) {
+			executor.slabs = slabs[:slabs_end]
+		}
+		return
+	}
+	target := residency_total_for_budget(manager, executor.plan_budget_bytes)
 	for len(executor.slabs) < target {
 		first := len(executor.slabs)
 		chunk := slabs[first].chunk
@@ -4165,14 +4269,14 @@ qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 		qwen4_vk_hybrid_batch_destroy(executor)
 		buffer: vk.Buffer
 		if err := qwen4_vk_hybrid_create_buffer(
-			executor, &buffer, slabs[end-1].offset+qwen4_slab_pool(executor, first).slab_stride, .Device_Local,
+			executor, &buffer, slabs[end-1].offset+qwen4_slab_stride(executor, end-1), .Device_Local,
 		); err != .None {
 			return
 		}
 		executor.slab_pool = raw_data(executor.slab_pool)[:chunk+1]
 		executor.batched_sets = raw_data(executor.batched_sets)[:chunk+1]
 		executor.slab_pool[chunk] = buffer
-		if err := qwen4_vk_hybrid_rebind_slab_chunk(executor, chunk, slabs[first:end]); err != .None {
+		if err := qwen4_vk_hybrid_rebind_slab_chunk(executor, chunk, first, slabs[first:end]); err != .None {
 			vk.destroy_buffer(&executor.ctx, &executor.slab_pool[chunk])
 			executor.vram_accounted_bytes -= min(executor.vram_accounted_bytes, buffer.size)
 			executor.slab_pool = executor.slab_pool[:chunk]
@@ -4187,7 +4291,7 @@ qwen4_vk_hybrid_regrow_slab_pool :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
 // chunk at its new buffer. Binding 0 is the weights in every one of them.
 @(private)
 qwen4_vk_hybrid_rebind_slab_chunk :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor, chunk: int, slabs: []Qwen4_Vk_Hybrid_Slab,
+	executor: ^Qwen4_Vk_Hybrid_Executor, chunk: int, first_slab: int, slabs: []Qwen4_Vk_Hybrid_Slab,
 ) -> Qwen4_Vk_Hybrid_Error {
 	rebind :: proc(
 		executor: ^Qwen4_Vk_Hybrid_Executor, set: vulkan.DescriptorSet, buffer: ^vk.Buffer, offset: u64 = 0, size: u64 = 0,
@@ -4202,14 +4306,14 @@ qwen4_vk_hybrid_rebind_slab_chunk :: proc(
 		return .None
 	}
 	buffer := &executor.slab_pool[chunk]
-	class := qwen4_slab_pool(executor, len(executor.slabs))
-	for &slab in slabs {
-		rebind(executor, slab.gate, buffer, slab.offset, class.gate_capacity) or_return
-		rebind(executor, slab.up, buffer, slab.offset+class.up_offset, class.up_capacity) or_return
+	for &slab, local in slabs {
+		layout := qwen4_slab_layout_for(&executor.residency, first_slab+local)
+		rebind(executor, slab.gate, buffer, slab.offset, layout.gate_capacity) or_return
+		rebind(executor, slab.up, buffer, slab.offset+layout.up_offset, layout.up_capacity) or_return
 		// `down_slots[0]` is `down`.
-		rebind(executor, slab.down, buffer, slab.offset+class.down_offset, class.down_capacity) or_return
+		rebind(executor, slab.down, buffer, slab.offset+layout.down_offset, layout.down_capacity) or_return
 		for set in slab.down_slots[1:] {
-			rebind(executor, set, buffer, slab.offset+class.down_offset, class.down_capacity) or_return
+			rebind(executor, set, buffer, slab.offset+layout.down_offset, layout.down_capacity) or_return
 		}
 	}
 	rebind(executor, executor.batched_sets[chunk].gate_up, buffer) or_return
@@ -4266,16 +4370,12 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	max_dense: u64
 	dense_bytes: u64
 	router_total_bytes: u64
-	mixed := false
 	for &block in weights.blocks {
 		gate_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_gate_exps))
 		up_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_up_exps))
 		down_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_down_exps))
 		if gate_bytes == 0 || up_bytes == 0 || down_bytes == 0 {
 			return .Unsupported_Weights
-		}
-		if max_gate > 0 && (gate_bytes != max_gate || up_bytes != max_up || down_bytes != max_down) {
-			mixed = true
 		}
 		max_gate = max(max_gate, gate_bytes)
 		max_up = max(max_up, up_bytes)
@@ -4324,6 +4424,31 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	if executor.gate_capacity == 0 || executor.slab_stride <= executor.down_offset ||
 		executor.slab_stride > u64(max(int)) {
 		return .Invalid_Argument
+	}
+	records, records_err := qwen4_expert_records_from_weights(weights, alignment, executor.allocator, loc)
+	if records_err != .None {
+		return .Unsupported_Weights
+	}
+	executor.records = records
+	mixed_layer := false
+	for layer in 0 ..< weights.cfg.trunk_block_count {
+		first := records[layer*weights.cfg.expert_count]
+		for expert in 1 ..< weights.cfg.expert_count {
+			if !qwen4_record_equal(first, records[layer*weights.cfg.expert_count+expert]) {
+				mixed_layer = true
+				break
+			}
+		}
+		if mixed_layer {
+			break
+		}
+	}
+	if mixed_layer {
+		max_stride: u64
+		for record in records {
+			max_stride = max(max_stride, qwen4_slab_round(record.total))
+		}
+		executor.scratch_layout.slab_stride = max(executor.scratch_layout.slab_stride, max_stride)
 	}
 	executor.transfer_capacity = int(max(max_dense, executor.slab_stride))
 
@@ -4409,22 +4534,12 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 			vram_budget_bytes = max(plan_budget, executor.vram_follow.total_bytes),
 		})
 	}
-	packing: Qwen4_Slab_Packing
-	if mixed {
-		packing = {weights.blocks, alignment, options.slab_limit, qwen4_vk_hybrid_slabs_per_chunk(executor)}
-	} else if options.slab_limit > 0 && options.slab_limit < layout.total_slabs {
-		// `residency_manager_init` re-derives the count from the budget, so the
-		// clamp is expressed as the exact budget that yields it.
-		target := saturating_add(reserved, state_bytes)
-		target = saturating_add(target, RESIDENCY_HEADROOM_BYTES)
-		target = saturating_add(target, u64(options.slab_limit)*executor.slab_stride)
-		layout = residency_layout_for({
-			dense_vram_bytes  = reserved,
-			kv_ssm_vram_bytes = state_bytes,
-			expert_slab_bytes = executor.slab_stride,
-			total_experts     = qwen4_total_experts(weights),
-			vram_budget_bytes = target,
-		})
+	packing := Qwen4_Slab_Packing {
+		records    = records,
+		alignment  = alignment,
+		limit      = options.slab_limit,
+		per_chunk  = qwen4_vk_hybrid_slabs_per_chunk(executor),
+		expandable = follow_vram && mixed_layer,
 	}
 	executor.layout = layout
 	if err := residency_manager_init(
@@ -4448,7 +4563,7 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 		}
 		slice.fill(offline, true)
 		manager.offline = offline
-		manager.offline_slabs = len(offline)
+		manager.offline_slabs = manager.total_slabs
 	}
 	return .None
 }
@@ -5138,6 +5253,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if executor.residency.pool_chunks > 0 {
 		chunk_count = executor.residency.pool_chunks
 	}
+	manager := &executor.residency
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
 		&executor.buffers.batched_table,
@@ -5157,7 +5273,7 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	}
 	executor.batched_groups = batched_groups
 
-	total_slabs := executor.residency.total_slabs
+	total_slabs := executor.residency.total_capacity
 	if total_slabs <= 0 {
 		return qwen4_vk_hybrid_allocate_trunk_buffers(executor, loc)
 	}
@@ -5183,34 +5299,68 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 		}
 		executor.sparse_slabs = sparse
 	}
-	first := 0
-	for chunk in 0 ..< chunk_count {
-		class := qwen4_slab_pool(executor, first)
-		count := min(slabs_per_chunk, class.first+class.count-first)
-		if len(executor.sparse_slabs) > 0 {
-			vk.mem_use(.Expert_Slabs)
-			sparse, err := vk.create_sparse_buffer(
-				&executor.ctx, class.slab_stride*u64(count), executor.allocator, executor.vram_follow.block_bytes,
-			)
-			if err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, err)
+	if len(manager.pools) > 0 {
+		chunk := 0
+		for pool in manager.pools {
+			for local_chunk in 0 ..< pool.chunks {
+				start := local_chunk*slabs_per_chunk
+				count := min(slabs_per_chunk, pool.capacity-start)
+				if count <= 0 {
+					break
+				}
+				size := pool.stride*u64(count)
+				if len(executor.sparse_slabs) > 0 {
+					vk.mem_use(.Expert_Slabs)
+					sparse, err := vk.create_sparse_buffer(
+						&executor.ctx, size, executor.allocator, executor.vram_follow.block_bytes,
+					)
+					if err != .None {
+						return qwen4_vk_hybrid_vk_failure(executor, err)
+					}
+					executor.sparse_slabs[chunk] = sparse
+					executor.slab_pool[chunk] = sparse.buffer
+					executor.slab_pool[chunk].size = size
+				} else if err := qwen4_vk_hybrid_create_buffer(
+					executor, &executor.slab_pool[chunk], size, .Device_Local,
+				); err != .None {
+					return err
+				}
+				base := pool.first+start
+				for &slab, offset in executor.slabs[base:][:count] {
+					slab.chunk = chunk
+					slab.offset = u64(offset)*pool.stride
+				}
+				chunk += 1
 			}
-			executor.sparse_slabs[chunk] = sparse
-			executor.slab_pool[chunk] = sparse.buffer
-			executor.slab_pool[chunk].size = class.slab_stride*u64(count)
-		} else if err := qwen4_vk_hybrid_create_buffer(
-			executor,
-			&executor.slab_pool[chunk],
-			class.slab_stride*u64(count),
-			.Device_Local,
-		); err != .None {
-			return err
 		}
-		for &slab, index in executor.slabs[first:][:count] {
-			slab.chunk = chunk
-			slab.offset = u64(index)*class.slab_stride
+	} else {
+		first := 0
+		for chunk in 0 ..< chunk_count {
+			class := qwen4_slab_pool(executor, first)
+			count := min(slabs_per_chunk, class.first+class.count-first)
+			size := class.stride*u64(count)
+			if len(executor.sparse_slabs) > 0 {
+				vk.mem_use(.Expert_Slabs)
+				sparse, err := vk.create_sparse_buffer(
+					&executor.ctx, size, executor.allocator, executor.vram_follow.block_bytes,
+				)
+				if err != .None {
+					return qwen4_vk_hybrid_vk_failure(executor, err)
+				}
+				executor.sparse_slabs[chunk] = sparse
+				executor.slab_pool[chunk] = sparse.buffer
+				executor.slab_pool[chunk].size = size
+			} else if err := qwen4_vk_hybrid_create_buffer(
+				executor, &executor.slab_pool[chunk], size, .Device_Local,
+			); err != .None {
+				return err
+			}
+			for &slab, index in executor.slabs[first:][:count] {
+				slab.chunk = chunk
+				slab.offset = u64(index)*class.stride
+			}
+			first += count
 		}
-		first += count
 	}
 	if len(executor.sparse_slabs) > 0 {
 		qwen4_vram_fit(executor) or_return
@@ -5912,11 +6062,11 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 	routed_in := &executor.buffers.moe_input if executor.hadamard_enabled else &executor.buffers.input
 	for slab_index in 0 ..< len(executor.slabs) {
 		slab := &executor.slabs[slab_index]
-		class := qwen4_slab_pool(executor, slab_index)
+		layout := qwen4_slab_layout_for(&executor.residency, slab_index)
 		offset := slab.offset
 		buffer := &executor.slab_pool[slab.chunk]
 		gate_ranges := [3]vk.Buffer_Range{
-			{buffer = buffer, offset = offset, size = class.gate_capacity},
+			{buffer = buffer, offset = offset, size = layout.gate_capacity},
 			{buffer = routed_in},
 			{buffer = &executor.buffers.expert_gate},
 		}
@@ -5926,7 +6076,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		}
 		slab.gate = gate_set
 		up_ranges := [3]vk.Buffer_Range{
-			{buffer = buffer, offset = offset+class.up_offset, size = class.up_capacity},
+			{buffer = buffer, offset = offset+layout.up_offset, size = layout.up_capacity},
 			{buffer = routed_in},
 			{buffer = &executor.buffers.expert_up},
 		}
@@ -5936,7 +6086,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		}
 		slab.up = up_set
 		down_ranges := [3]vk.Buffer_Range{
-			{buffer = buffer, offset = offset+class.down_offset, size = class.down_capacity},
+			{buffer = buffer, offset = offset+layout.down_offset, size = layout.down_capacity},
 			{buffer = &executor.buffers.expert_swiglu},
 			{buffer = &executor.buffers.expert_outputs},
 		}
@@ -5948,7 +6098,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 		slab.down_slots[0] = down_set
 		for batch_slot in 1 ..< executor.batch_slots {
 			slot_ranges := [3]vk.Buffer_Range{
-				{buffer = buffer, offset = offset+class.down_offset, size = class.down_capacity},
+				{buffer = buffer, offset = offset+layout.down_offset, size = layout.down_capacity},
 				{
 					buffer = &executor.buffers.expert_swiglu,
 					offset = u64(batch_slot*executor.slot_stride)*size_of(f32),
@@ -6784,11 +6934,12 @@ qwen4_vk_hybrid_upload_expert :: proc(
 		executor.pending_upload_count += 1
 		return .None
 	}
+	total := residency_expert_total(&executor.residency, layer, expert)
 	if err := vk.copy_buffer(
 		&executor.ctx,
 		&executor.slab_pool[slab_data.chunk],
 		&executor.transfer_staging,
-		qwen4_layer_slab(executor, layer).slab_stride,
+		total,
 		slab_data.offset,
 	); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
@@ -6805,7 +6956,11 @@ qwen4_vk_hybrid_stage_expert :: proc(
 	gate := expert_slice(block.ffn_gate_exps, expert)
 	up := expert_slice(block.ffn_up_exps, expert)
 	down := expert_slice(block.ffn_down_exps, expert)
-	layout := qwen4_layer_slab(executor, layer)
+	record := qwen4_expert_record(&executor.residency, layer, expert)^
+	if record.fused_gate_up {
+		return .Unsupported_Weights
+	}
+	mem.set(staging, 0, int(record.total))
 	regions := [3]struct {
 		offset: u64,
 		used:   int,
@@ -6813,9 +6968,9 @@ qwen4_vk_hybrid_stage_expert :: proc(
 		data:   []u8,
 		q8:     bool,
 	}{
-		{0, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_gate_exps), layout.gate_capacity, gate, block.ffn_gate_exps.dtype == .Q8_0},
-		{layout.up_offset, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_up_exps), layout.up_capacity, up, block.ffn_up_exps.dtype == .Q8_0},
-		{layout.down_offset, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_down_exps), layout.down_capacity, down, block.ffn_down_exps.dtype == .Q8_0},
+		{record.gate.offset, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_gate_exps), record.gate.size, gate, block.ffn_gate_exps.dtype == .Q8_0},
+		{record.up.offset, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_up_exps), record.up.size, up, block.ffn_up_exps.dtype == .Q8_0},
+		{record.down.offset, qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_down_exps), record.down.size, down, block.ffn_down_exps.dtype == .Q8_0},
 	}
 	for region in regions {
 		if region.used == 0 || u64(region.used) > region.cap || len(region.data) == 0 {
@@ -6834,7 +6989,6 @@ qwen4_vk_hybrid_stage_expert :: proc(
 			}
 			mem.copy(rawptr(base), raw_data(region.data), region.used)
 		}
-		mem.set(rawptr(base+uintptr(region.used)), 0, int(region.cap)-region.used)
 	}
 	return .None
 }
@@ -6914,7 +7068,7 @@ qwen4_vk_hybrid_submit_promotion :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, sl
 	if slab_data.chunk < 0 || slab_data.chunk >= len(executor.slab_pool) {
 		return .None
 	}
-	bytes := qwen4_layer_slab(executor, int(occupant.layer)).slab_stride
+	bytes := residency_expert_total(&executor.residency, int(occupant.layer), int(occupant.expert))
 	if err := vk.transfer_ring_submit(&executor.ctx, ring, &executor.slab_pool[slab_data.chunk], slab_data.offset, slab, int(occupant.layer), bytes); err != .None {
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
@@ -6973,7 +7127,7 @@ qwen4_vk_hybrid_finish_upload :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, slab:
 		index := int(occupant.layer)*manager.expert_count+int(occupant.expert)
 		manager.slab_for_expert[index] = i32(slab)
 		executor.counters.uploads += 1
-		executor.counters.upload_bytes += qwen4_layer_slab(executor, int(occupant.layer)).slab_stride
+		executor.counters.upload_bytes += residency_expert_total(manager, int(occupant.layer), int(occupant.expert))
 	} else {
 		residency_clear_slab(manager, slab)
 		for manager.used_slabs > 0 && !manager.slabs[manager.used_slabs-1].occupant {
@@ -7012,7 +7166,11 @@ qwen4_vk_hybrid_record_pending_uploads :: proc(
 			u64(index)*executor.slab_stride,
 			&executor.slab_pool[slab_data.chunk],
 			slab_data.offset,
-			qwen4_layer_slab(executor, int(executor.residency.slabs[slab].layer)).slab_stride,
+			residency_expert_total(
+				&executor.residency,
+				int(executor.residency.slabs[slab].layer),
+				int(executor.residency.slabs[slab].expert),
+			),
 		)
 	}
 	if executor.pending_upload_count > 0 {
