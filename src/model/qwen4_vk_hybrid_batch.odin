@@ -334,8 +334,24 @@ qwen4_vk_hybrid_batch_observe_expert_safety :: proc(batch: ^Qwen4_Vk_Hybrid_Batc
 // prefill for all-position scoring.
 QWEN4_VK_HYBRID_BATCH_SCORE_TOKENS :: 64
 
-// QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the largest speculative window.
-QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 5
+// QWEN4_VK_HYBRID_BATCH_MAX_VERIFY_DEFAULT is the initial speculative verify window.
+QWEN4_VK_HYBRID_BATCH_MAX_VERIFY_DEFAULT :: 5
+
+// QWEN4_VK_HYBRID_BATCH_MAX_VERIFY is the hard backing capacity for speculative
+// verify windows (matches the 16-column small-GEMM/FITQ tile width; actual
+// active windows start at `QWEN4_VK_HYBRID_BATCH_MAX_VERIFY_DEFAULT` and grow
+// on demand only when the SpecGate predicts a throughput gain).
+QWEN4_VK_HYBRID_BATCH_MAX_VERIFY :: 16
+
+// QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX is the widest fixed-width GEMV kernel
+// (`gemv_m_fixed[kernel][2..5]`). Windows above this use dynamic-width GEMV or
+// small-GEMM kernels.
+QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX :: 5
+
+// QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX is the threshold where prefill and
+// MoE switch to GEMM, grouped waves, split attention, and offload kernels.
+// Kept equal to the original window of 5 so prefill and M<=5 keep their speed.
+QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX :: 5
 
 @(private)
 QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS :: 8
@@ -523,7 +539,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// kernels instead of 128-row Dense kernels for dense projections.
 	gemm_dense64: bool,
 	gemv_m_pipes:    [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
-	gemv_m_fixed:    [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]vk.Compute_Pipeline,
+	gemv_m_fixed:    [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX + 1]vk.Compute_Pipeline,
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_q8_small: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
@@ -1312,7 +1328,7 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 			executor, &batch.gemv_m_pipes[kernel], names.variable, 3,
 			u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 		)
-		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		for width in 2 ..= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX {
 			// K-quant formats use their LDS-staged fixed-width kernel (16-row grid
 			// when K is a multiple of 256); other formats keep the 4-row kernel.
 			use_lds := qwen4_vk_hybrid_batch_uses_lds_gemv_m(kernel) && VK_GEMV_M_LDS[kernel][width - 2] != ""
@@ -2121,14 +2137,17 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 			}
 			batch.output_gemv_b[token] = gemv_set
 		}
+	}
+	if batch.argmax_pipe.pipeline != 0 && batch.logits_b.handle != 0 && batch.argmax_part_b.handle != 0 {
 		arg_ranges := [2]vk.Buffer_Range{
 			qwen4_vk_hybrid_batch_whole(&batch.logits_b),
 			qwen4_vk_hybrid_batch_whole(&batch.argmax_part_b),
 		}
-		batch.argmax_set, set_err = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.argmax_pipe, arg_ranges[:])
-		if set_err != .None {
-			return set_err
+		arg_set, arg_err := qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &batch.argmax_pipe, arg_ranges[:])
+		if arg_err != .None {
+			return arg_err
 		}
+		batch.argmax_set = arg_set
 	}
 	// Slab GEMM sets (one layout pipeline per matrix kind from block 0; every
 	// GEMM pipeline declares the same three bindings). The offload scratch
@@ -2899,7 +2918,7 @@ qwen4_vk_hybrid_batch_gemv_m_capable :: proc(
 	case .BF16:
 		return tokens > 1 && cols > 0 && cols%8 == 0
 	case .Q4_K, .Q5_K:
-		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		return tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX &&
 		       qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
 	case .Q6_K:
 		return tokens <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols)
@@ -2979,15 +2998,15 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
 	lds := qwen4_vk_hybrid_batch_uses_lds_gemv_m(kernel) && VK_GEMV_M_LDS[kernel][0] != ""
-	if lds && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+	if lds && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
 		spec_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, VK_GEMV_M_LDS_ROWS)
 		if grid_err == .None {
 			grid = spec_grid
 			pipeline = &batch.gemv_m_fixed[kernel][tokens]
 		}
-	} else if !lds && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+	} else if !lds && tokens <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
 		pipeline = &batch.gemv_m_fixed[kernel][tokens]
-	} else if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+	} else if tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX {
 		spec_pipeline := &batch.gemv_m_spec[kernel]
 		rows_per_group: u32
 		if kernel == .F32 {
@@ -3031,7 +3050,7 @@ qwen4_vk_hybrid_batch_use_batched_mat :: proc(
 ) -> bool {
 	return qwen4_vk_hybrid_batch_gemv_m_capable(batch, kernel, cols, tokens) ||
 	       (batch != nil && batch.gemm_pipes[int(kernel)].pipeline != 0 &&
-	        tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols))
+	        tokens > QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX && qwen4_vk_hybrid_batch_gemm_capable(kernel, cols))
 }
 
 @(private)
@@ -3110,7 +3129,7 @@ qwen4_vk_hybrid_batch_resident_gemm_min :: proc(
 ) -> int {
 	if qwen4_vk_hybrid_batch_sdma_active(batch) {
 		if _, grouped_min := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer); grouped_min > 0 {
-			return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+			return QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX+1
 		}
 	}
 	block := &executor.weights.blocks[layer]
@@ -3120,7 +3139,7 @@ qwen4_vk_hybrid_batch_resident_gemm_min :: proc(
 	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
 	if gate_ok && up_ok && down_ok &&
 	   qwen4_vk_hybrid_batch_expert_gemm_capable(batch.gemm_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
-		return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+		return QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX+1
 	}
 	return 0
 }
@@ -3134,15 +3153,15 @@ qwen4_vk_hybrid_batch_group_resident_bucket :: proc(bucket: Qwen4_Route_Bucket, 
 @(private)
 qwen4_vk_hybrid_batch_prefer_per_token :: proc(kernel: Qwen4_Vk_Hybrid_Gemv, tokens: int, batch: ^Qwen4_Vk_Hybrid_Batch = nil) -> bool {
 	if kernel == .IQ4_XS && (batch == nil || batch.mode != .Verify) {
-		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+		return tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX
 	}
-	if batch != nil && 2 <= tokens && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+	if batch != nil && 2 <= tokens && tokens <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX &&
 	   batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
 		return false
 	}
 	#partial switch kernel {
 	case .IQ4_XS, .Q8_0:
-		return tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+		return tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX
 	}
 	return false
 }
@@ -3512,7 +3531,7 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	// used during decode. With an active HC LoRA delta that small difference
 	// is amplified through the stream mixer, so keep verify/prefill on the
 	// single-token projections to match decode.
-	hc_per_token := lora_state.active && tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+	hc_per_token := lora_state.active && tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX
 	// Fused dual per-stream RMSNorm over all tokens (`gl_WorkGroupID.x` = stream,
 	// `gl_WorkGroupID.y` = token): reads the single-token scaled and plain norm
 	// weights directly and writes `normed_down_b` and `normed_mix_b` in one pass.
@@ -3811,7 +3830,7 @@ qwen4_vk_hybrid_batch_record_gdn :: proc(
 			width, v_dim, tokens, layer, .Ssm_Out,
 		)
 	}
-	if tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+	if tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX {
 		// The trunk keeps the recurrent tile in shared memory across the
 		// window. Its reduction order differs slightly from M=1 decode.
 		pipeline := &executor.pipelines.gdn
@@ -3986,7 +4005,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 	pipeline := &executor.pipelines.qsa
 	sparse_needed := seq_len > cpu.QWEN4_QSA_TOP_K
 	max_splits := qwen4_vk_hybrid_qsa_decode_splits(min(seq_len, cpu.QWEN4_QSA_TOP_K + kpool - 1))
-	use_split_attn := tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && !QWEN4_VK_F32_KV && key_length == 256 && max_splits > 1
+	use_split_attn := tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX && !QWEN4_VK_F32_KV && key_length == 256 && max_splits > 1
 	for operation in 0 ..< 2 {
 		params.operation = qwen4_vk_hybrid_batch_qsa_operation_flags(u32(operation), idx_dim)
 		groups_x := u32(append_groups) if operation == 0 else u32(idx_heads+new_pools)
@@ -3997,7 +4016,7 @@ qwen4_vk_hybrid_batch_record_qsa :: proc(
 			vk.cmd_barrier_compute_buffers(command, {&batch.idx_q_b, &bind.idx_pool})
 		}
 	}
-	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length, tokens <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
+	attn_groups_x, attn_full_op, attn_split_op := qwen4_vk_qsa_dispatch_shape(cfg, key_length, tokens <= QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX)
 	// Selection and attention grow with position. Slice them along tokens,
 	// one submission per slice, so no submission grows with context length.
 	score_rows := min(tokens, int(batch.score_b.size/size_of(u32))/max(pool_total, 1))
@@ -4566,7 +4585,7 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 			executor, batch, command, layer, bucket, gpu_offset,
 			gate_kernel, up_kernel, down_kernel, sets,
 		) or_return
-		if count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		if count > QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX &&
 		   (qwen4_vk_hybrid_batch_is_iq_gemm_kernel(gate_kernel) ||
 		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(up_kernel) ||
 		    qwen4_vk_hybrid_batch_is_iq_gemm_kernel(down_kernel)) {
@@ -5521,7 +5540,7 @@ qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	   !qwen4_vk_hybrid_batch_expert_gemm_capable(batch.grouped_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
 		return
 	}
-	return {gate, up, down}, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
+	return {gate, up, down}, QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX+1
 }
 
 // qwen4_vk_hybrid_batch_grouped_eligible reports whether `bucket` runs in a
@@ -5760,7 +5779,7 @@ qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	dispatch(executor, batch, command, slot, 2, kernels.down, width, ff, chunk_ranges[2], sets, wave)
 	executor.counters.prefill_grouped_gemm_rows += u64(wave_rows)
 	for entry in wave {
-		if entry.bucket.slab_index >= 0 && entry.bucket.count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		if entry.bucket.slab_index >= 0 && entry.bucket.count > QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX {
 			executor.counters.prefill_slab_iq_gemm_rows += u64(entry.bucket.count)
 		}
 	}
@@ -5772,7 +5791,7 @@ qwen4_vk_hybrid_batch_offload_wave :: proc(
 	wave: []Qwen4_Vk_Hybrid_Grouped_Entry, buckets: []Qwen4_Route_Bucket,
 	first, gpu_offset, scratch_slots, max_tokens, ff, width: int, stride: u64,
 	max_tiles := QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
-	grouped_min := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1,
+	grouped_min := QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX+1,
 ) -> (count, rows: int) {
 	limit := min(len(wave), len(buckets)-first, scratch_slots/2)
 	tile_limit := min(max_tiles > 0 ? max_tiles : QWEN4_VK_HYBRID_GROUPED_MAX_TILES, QWEN4_VK_HYBRID_GROUPED_MAX_TILES)
@@ -6324,6 +6343,40 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	out := batch.cpu_partial[:len(job.x)]
 	for &value in out {
 		value = 0
+	}
+	if executor.fitq_vk != nil {
+		cfg := &executor.weights.cfg
+		width := cfg.embedding_length
+		ff := cfg.expert_ff_len
+		block := &executor.weights.blocks[job.layer]
+		cpu_state := Qwen4_State{allocator = context.temp_allocator}
+		if qwen4_fitq_scratch_init(&cpu_state, executor.weights) != .None {
+			job.ok = false
+			job.end = time.tick_now()
+			return
+		}
+		cpu_state.scratch.expert_outputs = make([]f32, cfg.expert_used_count * ff, context.temp_allocator)
+		cpu_state.scratch.expert_buf = make([]f32, ff, context.temp_allocator)
+		cpu_state.scratch.expert_down = make([]f32, width, context.temp_allocator)
+		tmp := make([]f32, width, context.temp_allocator)
+		for bucket in batch.routes.cpu_buckets {
+			eid := int(bucket.expert_id)
+			for entry in batch.routes.entries[int(bucket.offset):][:int(bucket.count)] {
+				tok := int(entry.token_idx)
+				ref := [1]Qwen4_Moe_Cpu_Expert_Ref{{expert_id = eid, weight = entry.weight}}
+				qwen4_moe_cpu_run_decode_fitq(
+					tmp, executor.weights, &cpu_state, block,
+					job.x[tok*width:][:width], ref[:], job.pool,
+				)
+				dst := out[tok*width:][:width]
+				for i in 0 ..< width {
+					dst[i] += tmp[i]
+				}
+			}
+		}
+		job.ok = true
+		job.end = time.tick_now()
+		return
 	}
 	job.ok = qwen4_moe_cpu_run_buckets(
 		&batch.moe_cpu, &executor.weights.blocks[job.layer], job.layer, &batch.routes, job.x, out, job.pool,
@@ -6997,7 +7050,7 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 			vk.cmd_dispatch(command, u32(batch.argmax_groups), u32(tokens))
 		}
 	} else if mode == .Verify || score_rows {
-		if score_rows && tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
+		if score_rows && tokens > QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX &&
 		   !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) {
 			return .Unsupported_Weights
 		}
@@ -8370,7 +8423,7 @@ qwen4_vk_hybrid_batch_indexed_usable :: proc(
 	count: int,
 ) -> bool {
 	cfg := &executor.weights.cfg
-	return batch.offload_indexed_ready && count > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY && count <= batch.max_tokens &&
+	return batch.offload_indexed_ready && count > QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX && count <= batch.max_tokens &&
 		qwen4_vk_hybrid_batch_expert_gemm_capable(batch.indexed_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) &&
 		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, gate, cfg.embedding_length, count) &&
 		!qwen4_vk_hybrid_batch_gemv_m_capable(batch, down, cfg.expert_ff_len, count)

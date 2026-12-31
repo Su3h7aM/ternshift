@@ -334,7 +334,7 @@ command_serve :: proc(args: []string) {
 	// Speculative decoding mirrors `run`: greedy requests keep the
 	// zero-readback argmax fast path, and sampling requests run exact
 	// speculative sampling.
-	mtp_drafts := option_mtp_drafts(&options)
+	mtp_drafts, mtp_auto := option_mtp_drafts_auto(&options)
 	draft_max := max(model.LFM3_VK_SPEC_MAX_M - 1, model.QWEN4_VK_SPEC_MAX_DRAFT_NGRAM)
 	ngram_drafts, ngram_failure := parse_draft_count(&options, "draft", draft_max)
 	if ngram_failure != "" {
@@ -392,7 +392,7 @@ command_serve :: proc(args: []string) {
 		fail("serve --draft-model requires an LFM3-DFlash2 draft on Vulkan")
 	}
 	if mtp_drafts > 0 || ngram_drafts > 0 {
-		if serve_setup_spec(session, mtp_drafts, ngram_drafts, mtp_active, mtp_resident, spec_gate, adaptive_depth) != "" {
+		if serve_setup_spec(session, mtp_drafts, ngram_drafts, mtp_active, mtp_resident, spec_gate, adaptive_depth, mtp_auto) != "" {
 			os.exit(1)
 		}
 	}
@@ -447,6 +447,7 @@ serve_setup_spec :: proc(
 	session: ^Session,
 	mtp_drafts, ngram_drafts, mtp_active, mtp_resident: int,
 	spec_gate, adaptive_depth: bool,
+	mtp_auto := false,
 ) -> string {
 	if session.arch == .Lfm3 {
 		if mtp_drafts > 0 {
@@ -482,7 +483,7 @@ serve_setup_spec :: proc(
 		}
 		session.spec_weights^ = weights
 		mtp_arg = session.spec_weights
-		opts = model.qwen4_mtp_options(mtp_drafts)
+		opts = model.qwen4_mtp_options(mtp_drafts, mtp_auto)
 		if mtp_resident > 0 {
 			opts.mtp_gpu.resident_experts = mtp_resident
 		}
@@ -1640,7 +1641,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	// at the server's stop ids, so a round never commits a token the consumer
 	// would not have emitted from the plain path.
 	spec_armed := serve_spec_armed(session, multimodal)
-	spec_queue: [max(model.QWEN4_VK_SPEC_MAX_DRAFT + 1, model.DFLASH2_MAX_BLOCK)]i32
+	spec_queue: [max(model.QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1, model.DFLASH2_MAX_BLOCK)]i32
 	spec_queue_len, spec_queue_head := 0, 0
 	spec_begun := false
 	position := len(job.prompt)

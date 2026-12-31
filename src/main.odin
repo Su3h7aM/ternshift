@@ -259,8 +259,9 @@ options:
       The default (0) lets the engine choose the size automatically.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
-  --mtp N opts into experimental speculative decoding predicting N draft tokens
-      per step (1..%d, 0 disables) for greedy Qwen4 Vulkan run and bench.
+  --mtp N|auto opts into speculative decoding predicting up to N draft tokens
+      per step (1..%d, 0 disables; "auto" starts at 4 and grows on demand when
+      SpecGate expects a gain) for Qwen4 Vulkan run, bench, and serve.
   --draft N verifies up to N prompt-lookup draft tokens per step
       (1..%d, 0 disables) for greedy LFM3 Vulkan run and bench; on Qwen4 bench
       it enables the block's n-gram drafter (1..4, combine with --mtp).

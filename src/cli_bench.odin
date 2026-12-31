@@ -209,7 +209,7 @@ command_bench :: proc(args: []string) {
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
 	prio := option_prio(&options, BENCH_DEFAULT_PRIO)
-	mtp_drafts := option_mtp_drafts(&options)
+	mtp_drafts, mtp_auto := option_mtp_drafts_auto(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
 		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
@@ -302,7 +302,7 @@ command_bench :: proc(args: []string) {
 				}
 				mtp_weights = weights
 				mtp_arg = &mtp_weights
-				opts = model.qwen4_mtp_options(mtp_drafts)
+				opts = model.qwen4_mtp_options(mtp_drafts, mtp_auto)
 				if mtp_resident > 0 {
 					opts.mtp_gpu.resident_experts = mtp_resident
 				}

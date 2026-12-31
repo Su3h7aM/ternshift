@@ -74,11 +74,14 @@ import "core:time"
 
 QWEN4_VK_SPEC_MAX_DRAFT_NGRAM :: 4
 
+QWEN4_VK_SPEC_DEFAULT_MTP_CAP :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY_DEFAULT - 1
+
 QWEN4_VK_SPEC_MAX_DRAFT_MTP :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY - 1
 
-// QWEN4_VK_SPEC_MAX_DRAFT is the largest draft the verify window holds:
-// `M = draft + 1 <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY`.
-QWEN4_VK_SPEC_MAX_DRAFT :: QWEN4_VK_HYBRID_BATCH_MAX_VERIFY - 1
+// QWEN4_VK_SPEC_MAX_DRAFT is the legacy draft limit kept for n-gram and
+// non-Qwen4 callers (inkling2, serve queue). Qwen4 MTP uses
+// `QWEN4_VK_SPEC_MAX_DRAFT_MTP`.
+QWEN4_VK_SPEC_MAX_DRAFT :: 4
 
 
 QWEN4_VK_SPEC_DEFAULT_NGRAM_WINDOW :: 4096
@@ -127,6 +130,7 @@ Qwen4_Vk_Spec_Options :: struct {
 	enable_mtp:             bool,
 	max_draft_ngram:        int,
 	max_draft_mtp:          int,
+	auto_draft_limit:       bool,
 	mtp_shortlist_capacity: int,
 	mtp_min_p:              f32,
 	mtp_gpu:                 Qwen4_Mtp_Gpu_Options,
@@ -155,10 +159,11 @@ Qwen4_Vk_Spec_Options :: struct {
 // stays bit-exact on the full vocabulary.
 QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY :: 24576
 
-qwen4_mtp_options :: proc(drafts: int) -> Qwen4_Vk_Spec_Options {
+qwen4_mtp_options :: proc(drafts: int, auto_draft_limit := false) -> Qwen4_Vk_Spec_Options {
 	return {
 		enable_mtp             = true,
 		max_draft_mtp          = drafts,
+		auto_draft_limit       = auto_draft_limit,
 		mtp_shortlist_capacity = QWEN4_MTP_DEFAULT_SHORTLIST_CAPACITY,
 		mtp_gpu                = {resident_experts = QWEN4_MTP_GPU_DEFAULT_RESIDENT, persist_heat = true},
 	}
@@ -241,8 +246,8 @@ Qwen4_Vk_Spec_Gate_Source :: struct {
 	// Samples folded into cost_ns, and speculative rounds since the last one.
 	samples:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
 	age:      [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
-	proposed: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
-	accepted: [QWEN4_VK_SPEC_MAX_DRAFT]f32,
+	proposed: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]f32,
+	accepted: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]f32,
 }
 
 // Qwen4_Vk_Spec_Gate is the adaptive SpecGate governor. It picks each round's
@@ -334,7 +339,7 @@ qwen4_vk_spec_skip_pair :: proc(gate: ^Qwen4_Vk_Spec_Gate, probability: f32) -> 
 qwen4_vk_spec_mtp_match :: proc(gate: ^Qwen4_Vk_Spec_Gate, position: int, probability: f32) -> f32 {
 	index := qwen4_vk_spec_confidence_bin(probability)
 	if index < 0 || position < 0 || position >= QWEN4_VK_SPEC_MAX_DRAFT_MTP {
-		return qwen4_vk_spec_gate_acceptance(&gate.sources[.Mtp], clamp(position, 0, QWEN4_VK_SPEC_MAX_DRAFT-1))
+		return qwen4_vk_spec_gate_acceptance(&gate.sources[.Mtp], clamp(position, 0, QWEN4_VK_SPEC_MAX_DRAFT_MTP-1))
 	}
 	bin := gate.mtp_confidence[position][index]
 	return (bin.matches + probability)/(bin.trials + 1)
@@ -441,7 +446,7 @@ qwen4_vk_spec_gate_trace :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_
 	buffer: [320]u8
 	text := strings.builder_from_bytes(buffer[:])
 	fmt.sbprintf(&text, "spec.gate kind=%s chosen=%d", "mtp" if kind == .Mtp else "ngram", chosen)
-	for k in 0 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT) {
+	for k in 0 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT_MTP) {
 		cost := qwen4_vk_spec_gate_cost(gate, &gate.sources[kind], k)
 		tokens := f64(qwen4_vk_spec_gate_gain(gate, kind, k))*cost/gate.ema_m1_ns
 		fmt.sbprintf(&text, " cost%d_ns=%.0f tokens%d=%.3f", k, cost, k, tokens)
@@ -465,7 +470,7 @@ qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_S
 		return 0
 	}
 	best, best_gain := 0, f32(1)
-	for k in 1 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT) {
+	for k in 1 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT_MTP) {
 		// Prefer the shorter draft unless the longer one is measurably better.
 		if gain := qwen4_vk_spec_gate_gain(gate, kind, k); gain > best_gain*1.01 {
 			best, best_gain = k, gain
@@ -531,7 +536,7 @@ qwen4_vk_spec_gate_record_round :: proc(
 	gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, draft_len, accepted: int, nanoseconds: f64,
 	skipped_pair := false,
 ) {
-	if gate == nil || !gate.enabled || draft_len <= 0 || draft_len > QWEN4_VK_SPEC_MAX_DRAFT || nanoseconds <= 0 {
+	if gate == nil || !gate.enabled || draft_len <= 0 || draft_len > QWEN4_VK_SPEC_MAX_DRAFT_MTP || nanoseconds <= 0 {
 		return
 	}
 	source := &gate.sources[kind]
@@ -552,7 +557,7 @@ qwen4_vk_spec_gate_record_round :: proc(
 		age += 1
 	}
 	source.age[window] = 0
-	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
+	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT_MTP {
 		source.proposed[index] *= QWEN4_VK_SPEC_GATE_DECAY
 		source.accepted[index] *= QWEN4_VK_SPEC_GATE_DECAY
 	}
@@ -592,6 +597,8 @@ Qwen4_Vk_Spec_State :: struct {
 	enable_mtp:      bool,
 	max_draft_ngram: int,
 	max_draft_mtp:   int,
+	auto_draft_limit: bool,
+	mtp_active_cap:  int,
 	adaptive_depth:  bool,
 	adaptive_mtp_depth: int,
 	mtp_min_p:       f32,
@@ -602,7 +609,7 @@ Qwen4_Vk_Spec_State :: struct {
 	width:           int,
 	hidden:          int,
 	vocab:           int,
-	draft:           [QWEN4_VK_SPEC_MAX_DRAFT]i32,
+	draft:           [QWEN4_VK_SPEC_MAX_DRAFT_MTP]i32,
 	inputs:          [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY]i32,
 	h_chain:         []f32,
 	h_seed:          []f32,
@@ -736,7 +743,9 @@ qwen4_vk_spec_init :: proc(
 	built.gate = Qwen4_Vk_Spec_Gate{enabled = !options.disable_adaptive_gate && !options.adaptive_depth, backoff = 1}
 	built.max_draft_ngram = max_ngram
 	built.max_draft_mtp = max_mtp
-	built.adaptive_mtp_depth = max_mtp
+	built.auto_draft_limit = options.auto_draft_limit
+	built.mtp_active_cap = min(max_mtp, QWEN4_VK_SPEC_DEFAULT_MTP_CAP) if options.auto_draft_limit else max_mtp
+	built.adaptive_mtp_depth = built.mtp_active_cap
 	built.mtp_min_p = options.mtp_min_p
 	built.mtp_conf_depth = !options.disable_mtp_confidence_depth &&
 		os.get_env(QWEN4_VK_SPEC_CONF_DEPTH_ENV, context.temp_allocator) != "0"
@@ -965,7 +974,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.shortlist_dirty = true
 	spec.stats = {}
 	spec.draft_sampler_seeded = false
-	spec.adaptive_mtp_depth = spec.max_draft_mtp
+	spec.adaptive_mtp_depth = spec.mtp_active_cap
 	gate_enabled := spec.gate.enabled
 	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, backoff = 1}
 }
@@ -1521,7 +1530,7 @@ qwen4_vk_spec_round :: proc(
 	// before any draft touches them; the copy needs an idle device. Clamp to
 	// `spec.mtp.max_seq` so the final tokens before the ceiling do not trip
 	// `Position_Overflow` when fewer than `max_draft_mtp` drafts remain.
-	need_mtp_cap := min(pos + max(spec.max_draft_mtp, 1), spec.mtp.max_seq)
+	need_mtp_cap := min(pos + max(spec.mtp_active_cap, 1), spec.mtp.max_seq)
 	if spec.mtp_ready && spec.mtp.capacity < need_mtp_cap {
 		if drain_err := qwen4_vk_hybrid_wait_pending(executor); drain_err != .None {
 			spec.last_hybrid_err = drain_err
@@ -1553,14 +1562,24 @@ qwen4_vk_spec_round :: proc(
 	}
 	mtp_step0_pos := spec.mtp.pos
 	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
-	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT, len(out) - 1, state.max_seq - pos - 1)
+	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT_MTP, len(out) - 1, state.max_seq - pos - 1)
 	if !gate_paused && draft_cap > 0 {
 		ngram_cap := spec.enable_ngram ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Ngram, min(draft_cap, spec.max_draft_ngram)) : 0
-		mtp_limit := min(draft_cap, spec.max_draft_mtp)
+		mtp_limit := min(draft_cap, spec.mtp_active_cap)
 		if spec.adaptive_depth {
 			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
 		}
 		mtp_cap := spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
+		// Grow auto draft limit only when the gate hits its current ceiling
+		// and predicts a throughput gain from one more draft token.
+		if spec.auto_draft_limit && mtp_cap == spec.mtp_active_cap &&
+		   spec.mtp_active_cap < min(draft_cap, spec.max_draft_mtp) &&
+		   qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, spec.mtp_active_cap+1) >
+		   qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, spec.mtp_active_cap)*1.01 {
+			spec.mtp_active_cap += 1
+			mtp_limit = spec.mtp_active_cap
+			mtp_cap = qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit)
+		}
 		when tracy.ENABLED {
 			if spec.enable_ngram {
 				qwen4_vk_spec_gate_trace(&spec.gate, .Ngram, ngram_cap, min(draft_cap, spec.max_draft_ngram))

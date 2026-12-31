@@ -307,7 +307,7 @@ command_run :: proc(args: []string) {
 		repeat_last_n  = 64,
 		seed           = option_u64(&options, "seed", 1),
 	}
-	mtp_drafts := option_mtp_drafts(&options)
+	mtp_drafts, mtp_auto := option_mtp_drafts_auto(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
 		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
@@ -458,7 +458,7 @@ command_run :: proc(args: []string) {
 			fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
 		}
 		mtp_weights = weights
-		mtp_spec_options := model.qwen4_mtp_options(mtp_drafts)
+		mtp_spec_options := model.qwen4_mtp_options(mtp_drafts, mtp_auto)
 		mtp_spec_options.disable_adaptive_gate = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
 		mtp_spec_options.adaptive_depth = option_flag(&options, ADAPTIVE_DEPTH_OPTION)
 		if init_err := model.qwen4_vk_spec_init(
@@ -668,11 +668,26 @@ command_run :: proc(args: []string) {
 	)
 }
 
-// parse_mtp_option reads `--mtp` as the number of draft tokens per step.
-// Absent or 0 disables MTP; 1..=QWEN4_VK_SPEC_MAX_DRAFT_MTP enables it.
+// parse_mtp_option reads `--mtp` as the maximum number of draft tokens per step,
+// or `auto` to let SpecGate grow the draft limit on demand up to
+// QWEN4_VK_SPEC_MAX_DRAFT_MTP. Absent or 0 disables MTP.
 @(private)
-parse_mtp_option :: proc(options: ^Options) -> (drafts: int, failure: string) {
-	return parse_draft_count(options, "mtp", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP)
+parse_mtp_option :: proc(options: ^Options) -> (drafts: int, auto_limit: bool, failure: string) {
+	value, found := options.named["mtp"]
+	if !found {
+		return 0, false, ""
+	}
+	if strings.trim_space(value) == "auto" {
+		return model.QWEN4_VK_SPEC_MAX_DRAFT_MTP, true, ""
+	}
+	parsed, ok := strconv.parse_int(value)
+	if !ok {
+		return 0, false, fmt.tprintf("option --mtp needs an integer (0..%d) or \"auto\", got %q", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP, value)
+	}
+	if parsed < 0 || parsed > model.QWEN4_VK_SPEC_MAX_DRAFT_MTP {
+		return 0, false, fmt.tprintf("option --mtp must be between 0 and %d (or \"auto\"), got %d", model.QWEN4_VK_SPEC_MAX_DRAFT_MTP, parsed)
+	}
+	return parsed, false, ""
 }
 
 @(private)
@@ -693,11 +708,21 @@ parse_draft_count :: proc(options: ^Options, name: string, maximum: int) -> (dra
 
 @(private)
 option_mtp_drafts :: proc(options: ^Options) -> int {
-	drafts, failure := parse_mtp_option(options)
+	drafts, _, failure := parse_mtp_option(options)
 	if failure != "" {
 		fail(failure)
 	}
 	return drafts
+}
+
+@(private)
+option_mtp_drafts_auto :: proc(options: ^Options) -> (drafts: int, auto_limit: bool) {
+	failure: string
+	drafts, auto_limit, failure = parse_mtp_option(options)
+	if failure != "" {
+		fail(failure)
+	}
+	return
 }
 
 // greedy_decode_params reports whether `params` make the sampler a plain argmax:

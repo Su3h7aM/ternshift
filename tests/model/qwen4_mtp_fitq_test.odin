@@ -133,3 +133,44 @@ test_qwen4_mtp_fitq_block_supported_and_layout :: proc(t: ^testing.T) {
 	testing.expect_value(t, spec.shortlist_pin_n, 1)
 	testing.expect_value(t, spec.shortlist[spec.shortlist_base], u32(20))
 }
+
+@(test)
+test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
+	// Verify constant separation keeps prefill/fixed-width kernels at 5 and n-gram at 4.
+	testing.expect_value(t, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY_DEFAULT, 5)
+	testing.expect_value(t, QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX, 5)
+	testing.expect_value(t, QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX, 5)
+	testing.expect_value(t, QWEN4_VK_SPEC_MAX_DRAFT, 4)
+	testing.expect_value(t, QWEN4_VK_SPEC_MAX_DRAFT_NGRAM, 4)
+	testing.expect(t, QWEN4_VK_SPEC_MAX_DRAFT_MTP > QWEN4_VK_SPEC_DEFAULT_MTP_CAP)
+
+	// High acceptance + cheap columns: gate prefers growing past 4.
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_M1_WARMUP {
+		qwen4_vk_spec_gate_record_m1(&gate, 30_000_000)
+	}
+	for _ in 0 ..< 12 {
+		qwen4_vk_spec_gate_record_round(&gate, .Mtp, 4, 4, 34_000_000)
+	}
+	chosen := qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 4)
+	testing.expect_value(t, chosen, 4)
+	gain4 := qwen4_vk_spec_gate_gain(&gate, .Mtp, 4)
+	gain5 := qwen4_vk_spec_gate_gain(&gate, .Mtp, 5)
+	testing.expect(t, gain5 > gain4*1.01)
+
+	// After window 6 (draft_len=5) measures badly, gate returns to 4.
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
+		qwen4_vk_spec_gate_record_round(&gate, .Mtp, 5, 4, 90_000_000)
+	}
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 6), 4)
+
+	// Low acceptance: gate stays small (does not request growth past 4).
+	low_gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_M1_WARMUP {
+		qwen4_vk_spec_gate_record_m1(&low_gate, 30_000_000)
+	}
+	for _ in 0 ..< 12 {
+		qwen4_vk_spec_gate_record_round(&low_gate, .Mtp, 2, 0, 45_000_000)
+	}
+	testing.expect(t, qwen4_vk_spec_gate_draft_len(&low_gate, .Mtp, 4) < 4)
+}

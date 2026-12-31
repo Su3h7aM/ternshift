@@ -75,6 +75,10 @@ Qwen4_Mtp_Vk_Fitq :: struct {
 	cpu_state:         Qwen4_State,
 	cpu_weights:       Qwen4_Weights,
 	cpu_ready:         bool,
+	// Multi-column KV prefill batch scratch (embedded; allocator left zero).
+	batch:             Qwen4_Vk_Fitq_Batch,
+	batch_idx_qk:      vk.Buffer,
+	batch_add_pipe:    vk.Compute_Pipeline,
 	// Stable arena wrapper passed to qwen4_vk_fitq_upload_entry so returned
 	// vk.Buffer_Range.buffer pointers point into heap/state memory, not the stack.
 	upload_arena:      Qwen4_Vk_Fitq,
@@ -88,6 +92,8 @@ qwen4_mtp_vk_fitq_destroy :: proc(state: ^Qwen4_Mtp_Vk_State) {
 	}
 	vk.fitq_dense_runtime_destroy(&f.dense_rt, &state.ctx)
 	vk.fitq_runtime_destroy(&f.rt, &state.ctx)
+	qwen4_vk_fitq_batch_destroy(&state.ctx, &f.batch)
+	vk.destroy_compute_pipeline(&state.ctx, &f.batch_add_pipe)
 	if f.cpu_ready {
 		qwen4_fitq_scratch_destroy(&f.cpu_state.fitq, state.allocator)
 		delete(f.cpu_state.scratch.expert_outputs, state.allocator)
@@ -517,6 +523,7 @@ qwen4_mtp_vk_fitq_upload :: proc(
 		is_fitq = true,
 		fitq    = idx^,
 	}
+	f.cpu_state.allocator = state.allocator
 	if s_err := qwen4_fitq_scratch_init(&f.cpu_state, &f.cpu_weights); s_err != .None {
 		return .Out_Of_Memory
 	}
@@ -641,9 +648,11 @@ qwen4_mtp_vk_fitq_record_hc_premix :: proc(
 	if head {
 		mtp_hc_norm(state, cmd, b.res, b.norm_hc_head, b.normed_head)
 		mtp_barrier(cmd)
-		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_down, &b.normed_head, 0, &b.raw_head, 0)
+		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_down, &b.normed_down, 0, &b.raw_head, 0)
 		mtp_barrier(cmd)
-		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_up, &b.raw_head, 0, &b.gate_head, 0)
+		mtp_swiglu(state, cmd, mtp_whole(b.raw_head), mtp_whole(b.ones), mtp_whole(b.proj_head), dims.low_rank)
+		mtp_barrier(cmd)
+		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_up, &b.proj_head, 0, &b.gate_head, 0)
 		mtp_barrier(cmd)
 		mtp_hc_mix_gpu(state, cmd, b.gate_head, b.normed_head, b.head_vec)
 		return
@@ -841,4 +850,149 @@ qwen4_mtp_vk_fitq_record_head :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Comma
 	if err := vk.cmd_fitq_dense_head(cmd, &f.dense_rt, params); err != .None {
 		qwen4_mtp_vk_fail(state, err)
 	}
+}
+
+@(private)
+qwen4_mtp_vk_fitq_kv_batch_alloc :: proc(state: ^Qwen4_Mtp_Vk_State, rows: int) -> bool {
+	f := &state.fitq
+	d := state.dims
+	max_k := max(d.hidden, max(d.width, d.low_rank))
+	max_n := max(d.hidden, max(d.kv_dim, max(d.low_rank, d.idx_heads*d.idx_dim+d.idx_dim)))
+	if qwen4_vk_fitq_batch_alloc_scratch(&state.ctx, &f.batch, rows, max_k, max_n) != .None {
+		return false
+	}
+	idx_n := d.idx_heads*d.idx_dim + d.idx_dim
+	mtp_alloc(state, &f.batch_idx_qk, u64(rows*idx_n)*size_of(f32), .Device_Local)
+	if state.err != .None {
+		return false
+	}
+	if f.batch_add_pipe.pipeline == 0 {
+		shader, s_err := vk.load_shader("hc_fused.spv", state.allocator, &state.ctx)
+		if s_err != .None {
+			return false
+		}
+		defer vk.destroy_shader(&shader, state.allocator)
+		p, p_err := vk.create_compute_pipeline(&state.ctx, shader, 9, u32(size_of(Qwen4_Mtp_Vk_HC_Params)), push_descriptors = true)
+		if p_err != .None {
+			return false
+		}
+		f.batch_add_pipe = p
+	}
+	return f.batch_add_pipe.push_descriptors
+}
+
+@(private)
+qwen4_mtp_vk_fitq_project_batch :: proc(
+	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, ref: Qwen4_Vk_Fitq_Ref,
+	src, dst: ^vk.Buffer, rows: int, input_ready := false,
+) {
+	if state.err != .None {
+		return
+	}
+	f := &state.fitq
+	src_r := vk.Buffer_Range{buffer = src, size = u64(rows * ref.k) * size_of(f32)}
+	dst_r := vk.Buffer_Range{buffer = dst, size = u64(rows * ref.n) * size_of(f32)}
+	if err := qwen4_vk_fitq_batch_project_rows(
+		&state.ctx, cmd, &f.rt, &f.batch, ref, src_r, dst_r, rows, f.a8_block_size, input_ready = input_ready,
+	); err != .None {
+		state.err = .Vulkan
+	}
+}
+
+// qwen4_mtp_vk_fitq_record_kv_batch executes the FITQ 2.0 projections inside
+// the shared `qwen4_mtp_vk_record_kv_batch` prompt prefill path.
+@(private)
+qwen4_mtp_vk_fitq_record_kv_batch :: proc(
+	state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, pos, count: int,
+) {
+	f := &state.fitq
+	b := &state.bufs
+	kb := &state.kv_batch
+	d := state.dims
+	dummy := mtp_whole(b.dummy)
+
+	// Gather `normed_h` (all count*streams rows) into kb.normed and `normed_emb`
+	// (count rows) into kb.mixed before `hc_norm` / `hc_mix` use those buffers.
+	qwen4_vk_fitq_batch_copy_columns(cmd, &kb.x_in, &kb.normed, count*d.streams, 2*d.width, d.width, d.width, 0, d.width)
+	qwen4_vk_fitq_batch_copy_columns(cmd, &kb.x_in, &kb.mixed, count, d.streams*2*d.width, 0, d.width, 0, d.width)
+
+	// fc_hidden (BF16) for all count*streams rows into kb.res.
+	mtp_gemm(state, cmd, .BF16, mtp_whole(f.fc_hidden_buf), mtp_whole(kb.normed), mtp_whole(kb.res), d.width, d.width, count*d.streams)
+	// fc_embedding (FITQ2) once per token into kb.gate (dead before hc_attn_up).
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.fc_embedding, &kb.mixed, &kb.gate, count)
+	mtp_barrier(cmd)
+
+	// Broadcast-add fc_embedding[t] into all streams of kb.res[t] using hc_fused mode 1
+	// with zeros_4 (2*sigmoid(0) == 1.0) via push descriptors (zero cache growth).
+	add_pipe := &f.batch_add_pipe
+	add_params := Qwen4_Mtp_Vk_HC_Params{op = 1, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	vk.cmd_bind_pipeline(cmd, add_pipe)
+	vk.cmd_push_constants(cmd, add_pipe, &add_params, u32(size_of(add_params)))
+	hidden_bytes := u64(d.hidden) * size_of(f32)
+	width_bytes := u64(d.width) * size_of(f32)
+	dummy_r := vk.Buffer_Range{buffer = &b.dummy, size = b.dummy.size}
+	zeros_r := vk.Buffer_Range{buffer = &f.zeros_4, size = f.zeros_4.size}
+	for t in 0 ..< count {
+		ranges := [9]vk.Buffer_Range{
+			{buffer = &kb.res, offset = u64(t)*hidden_bytes, size = hidden_bytes},
+			dummy_r, dummy_r, dummy_r, dummy_r, dummy_r, dummy_r,
+			zeros_r,
+			{buffer = &kb.gate, offset = u64(t)*width_bytes, size = width_bytes},
+		}
+		if err := vk.cmd_push_descriptor_ranges(cmd, add_pipe, ranges[:]); err != .None {
+			qwen4_mtp_vk_fail(state, err)
+			return
+		}
+		vk.cmd_dispatch(cmd, 1, u32((d.width+255)/256))
+	}
+	mtp_barrier(cmd)
+
+	vk.cmd_trace_layer(cmd, state.dims.layer)
+	norm_params := Qwen4_Mtp_Vk_HC_Params{op = 8, streams = u32(d.streams), width = u32(d.width), low_rank = u32(d.low_rank), eps = d.eps}
+	norm_binds := [9]Qwen4_Mtp_Vk_Bind{mtp_whole(kb.res), mtp_whole(b.norm_hc_attn), dummy, dummy, mtp_whole(kb.normed), mtp_whole(kb.normed_down), dummy, dummy, dummy}
+	mtp_dispatch(state, cmd, &kb.hc_norm, norm_binds[:], &norm_params, size_of(norm_params), u32(d.streams), u32(count))
+	mtp_barrier(cmd)
+
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.hc_attn_down, &kb.normed_down, &kb.raw, count)
+	mtp_barrier(cmd)
+	mtp_swiglu(state, cmd, mtp_whole(kb.raw), mtp_whole(kb.ones), mtp_whole(kb.proj), count*d.low_rank)
+	mtp_barrier(cmd)
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.hc_attn_up, &kb.proj, &kb.gate, count)
+	mtp_barrier(cmd)
+
+	mix_params := Qwen4_Mtp_Vk_HC_Params{op = 5, streams = u32(d.streams), width = u32(d.width), low_rank = 1, eps = d.eps}
+	mix_binds := [9]Qwen4_Mtp_Vk_Bind{dummy, dummy, dummy, mtp_whole(kb.gate), mtp_whole(kb.normed), mtp_whole(kb.ones), mtp_whole(kb.mixed), dummy, dummy}
+	mtp_dispatch(state, cmd, &state.pipes.hc, mix_binds[:], &mix_params, size_of(mix_params), u32((d.width+63)/64), u32(count))
+	mtp_barrier(cmd)
+
+	// attn_k, attn_v, and indexer_qk share the exact same input activation and rotation.
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.attn_k, &kb.mixed, &kb.key, count)
+	mtp_barrier(cmd)
+	same_v := f.attn_v.kind == .Packed && f.attn_k.kind == .Packed &&
+		f.attn_v.rot_in == f.attn_k.rot_in && f.attn_v.in_signs_packed == f.attn_k.in_signs_packed
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.attn_v, &kb.mixed, &kb.value, count, input_ready = same_v)
+	mtp_barrier(cmd)
+	same_idx := f.indexer_qk.kind == .Packed && f.attn_k.kind == .Packed &&
+		f.indexer_qk.rot_in == f.attn_k.rot_in && f.indexer_qk.in_signs_packed == f.attn_k.in_signs_packed
+	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.indexer_qk, &kb.mixed, &f.batch_idx_qk, count, input_ready = same_idx)
+	mtp_barrier(cmd)
+
+	idx_q := d.idx_heads * d.idx_dim
+	idx_k := d.idx_dim
+	// Copy only the indexer key columns into `b.index_keys` starting at row `pos`.
+	regions: [QWEN4_MTP_KV_PREFILL_ROWS]vulkan.BufferCopy = ---
+	if count > len(regions) {
+		state.err = .Invalid_Argument
+		return
+	}
+	for row in 0 ..< count {
+		regions[row] = {
+			vulkan.DeviceSize(f.batch_idx_qk.base + u64(row*(idx_q+idx_k)+idx_q)*size_of(f32)),
+			vulkan.DeviceSize(b.index_keys.base + u64((pos+row)*idx_k)*size_of(f32)),
+			vulkan.DeviceSize(idx_k * size_of(f32)),
+		}
+	}
+	qwen4_vk_fitq_barrier_bufs(cmd, {&f.batch_idx_qk})
+	vulkan.CmdCopyBuffer(cmd.buffer, f.batch_idx_qk.handle, b.index_keys.handle, u32(count), &regions[0])
+	qwen4_vk_fitq_barrier_bufs(cmd, {&b.index_keys})
 }
