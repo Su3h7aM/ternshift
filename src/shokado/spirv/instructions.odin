@@ -1349,6 +1349,20 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		}
 		ids: [16]u32
 		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		all_lit := true
+		for op in operands {
+			c, ok := op.(ir.Const_Id)
+			if !ok { all_lit = false; break }
+			if _, is_lit := ir.const_get(&ctx.module.constants, c).value.(ir.Literal); !is_lit {
+				all_lit = false; break
+			}
+		}
+		if all_lit && inst.result != 0 {
+			result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
+			if result_type == 0 {return false}
+			ctx.values[inst.result] = emit_composite(ctx.writer, result_type, ..ids[:len(operands)])
+			return ctx.values[inst.result] != 0
+		}
 		if vec, is_vec := ir.type_get(&ctx.module.types, inst.type).(ir.Vector); is_vec && int(vec.lanes) == len(operands) && can_replicate(ctx.writer, ids[:len(operands)]) {
 			require_extension(ctx.writer, "SPV_EXT_replicated_composites")
 			require_capability(ctx.writer, 6024)

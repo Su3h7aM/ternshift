@@ -376,4 +376,16 @@ composites_and_issue65 :: proc(t: ^testing.T) {
 	cg_start := len(rep_writer.types_consts_globals)
 	testing.expect(t, emit_composite(&rep_writer, vec_id, c_id, c_id, c_id, c_id) != 0)
 	testing.expect(t, instr_has_opcode(rep_writer.types_consts_globals[cg_start:], 4461))
+
+	// Constant-only CONSTRUCT folds to OpConstantComposite in globals, not runtime.
+	k1 := ir.const_intern(&module.constants, &module.types, types.u32, ir.Literal{{1}})
+	k2 := ir.const_intern(&module.constants, &module.types, types.u32, ir.Literal{{2}})
+	k3 := ir.const_intern(&module.constants, &module.types, types.u32, ir.Literal{{3}})
+	k4 := ir.const_intern(&module.constants, &module.types, types.u32, ir.Literal{{4}})
+	cf_start := len(writer.functions)
+	cg2_start := len(writer.types_consts_globals)
+	cc_inst := ir.Inst{op = .CONSTRUCT, type = types.vec4_u32, result = 3}
+	testing.expect(t, emit_instruction(&ctx, cc_inst, {k1, k2, k3, k4}))
+	testing.expect(t, len(writer.functions) == cf_start)
+	testing.expect(t, instr_has_opcode(writer.types_consts_globals[cg2_start:], 44))
 }
