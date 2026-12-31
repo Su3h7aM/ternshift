@@ -1754,7 +1754,7 @@ qwen4_vk_hybrid_batch_alloc_buffers :: proc(
 	// The offload tier needs a real slab to copy an expert into, so it exists
 	// only when the executor has slabs at all; the slot count follows the
 	// staging budget and the executor's slab stride.
-	if len(executor.slabs) > 0 && executor.slab_stride > 0 {
+	if (len(executor.slabs) > 0 || executor.fitq_vk != nil) && executor.slab_stride > 0 {
 		slots := int(QWEN4_VK_HYBRID_BATCH_OFFLOAD_STAGING_BYTES/executor.slab_stride)
 		slots = clamp(slots, 1, QWEN4_VK_HYBRID_BATCH_OFFLOAD_MAX_SLOTS)
 		scratch_slots := qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride, executor.plan_budget_bytes)
@@ -2385,6 +2385,8 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return bias_batch_err
 			}
 			batch.shared_bias_batch[layer] = bias_batch_set
+		}
+		if layer_data.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)].handle != 0 {
 			sh_specs: [2]struct {
 				stores: []vulkan.DescriptorSet,
 				kernel: Qwen4_Vk_Hybrid_Gemv,
@@ -3181,6 +3183,9 @@ qwen4_vk_hybrid_batch_project :: proc(
 	lora_target := Qwen4_LoRA_Target.Attn_Q,
 	force_per_token := false,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if qwen4_vk_fitq_batch_project(executor, batch, command, lora_layer, lora_target, batch_act, batch_out, tokens) or_return {
+		return .None
+	}
 	if !force_per_token &&
 	   qwen4_vk_hybrid_batch_use_batched_mat(batch, kernel, cols, tokens) &&
 	   !qwen4_vk_hybrid_batch_prefer_per_token(kernel, tokens, batch) {
@@ -3515,11 +3520,18 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	// Down/injection projections from the scaled normed row.
 	down_rows := mixer.down_rows
 	batch.gemm_merge_count = 0 // a recording that failed may have left some
-	if !hc_per_token &&
+	down_target, up_target := Qwen4_LoRA_Target.Hc_Attn_Down, Qwen4_LoRA_Target.Hc_Attn_Up
+	if mixer.hc_mixer == .Ffn {
+		down_target, up_target = .Hc_Ffn_Down, .Hc_Ffn_Up
+	}
+	low_done := qwen4_vk_fitq_batch_project(
+		executor, batch, command, mixer.lora_layer, down_target, &batch.normed_down_b, &batch.proj_low_b, tokens,
+	) or_return
+	if low_done || (!hc_per_token &&
 	   qwen4_vk_hybrid_batch_use_batched_mat(batch, mixer.down_kernel, hidden, tokens) &&
-	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, batch) {
-		if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens, &batch.proj_low_b); err != .None {
-			return err
+	   !qwen4_vk_hybrid_batch_prefer_per_token(mixer.down_kernel, tokens, batch)) {
+		if !low_done {
+			qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_low[mixer.set_index], low, hidden, tokens, &batch.proj_low_b) or_return
 		}
 		if mixer.has_inject {
 			if err := qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(executor, batch, command, mixer.down_kernel, batch.hc_down_inj[mixer.set_index], streams, hidden, tokens, &batch.inject_b); err != .None {
@@ -3557,12 +3569,15 @@ qwen4_vk_hybrid_batch_record_premix :: proc(
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.hc_silu_set, tokens*low)
 	vk.cmd_barrier_compute(command)
 	// Up projection to the per-stream gate logits.
-	if err := qwen4_vk_hybrid_batch_project(
-		executor, batch, command, mixer.up_kernel, batch.hc_up[mixer.set_index],
-		mixer.up_single, &tb.proj, &tb.gate, &batch.proj_low_b, &batch.gate_b,
-		hidden, low, tokens, force_per_token = hc_per_token,
-	); err != .None {
-		return err
+	up_done := qwen4_vk_fitq_batch_project(
+		executor, batch, command, mixer.lora_layer, up_target, &batch.proj_low_b, &batch.gate_b, tokens,
+	) or_return
+	if !up_done {
+		qwen4_vk_hybrid_batch_project(
+			executor, batch, command, mixer.up_kernel, batch.hc_up[mixer.set_index],
+			mixer.up_single, &tb.proj, &tb.gate, &batch.proj_low_b, &batch.gate_b,
+			hidden, low, tokens, force_per_token = hc_per_token,
+		) or_return
 	}
 	if err := qwen4_vk_hybrid_batch_apply_hc_up_lora(
 		executor, batch, command, mixer, lora_state, tokens,
@@ -4305,6 +4320,69 @@ qwen4_vk_hybrid_batch_adapt_prefill_cpu :: proc(executor: ^Qwen4_Vk_Hybrid_Execu
 	}
 }
 
+// qwen4_vk_hybrid_batch_resident_slab is the slab that holds an expert, or -1. A
+// FITQ expert has no slab: the index is the expert id, and the lookup pins the
+// expert in its pool until the next epoch.
+@(private)
+qwen4_vk_hybrid_batch_resident_slab :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer, expert: int) -> i32 {
+	if fitq := executor.fitq_vk; fitq != nil {
+		_, _, _, resident := qwen4_vk_fitq_pool_slot(&fitq.pool, layer, expert)
+		return i32(expert) if resident else -1
+	}
+	manager := &executor.residency
+	slab := residency_slab_for(manager, layer, expert)
+	if slab >= 0 && slab < len(manager.slabs) {
+		occupant := &manager.slabs[slab]
+		if occupant.occupant && int(occupant.layer) == layer && int(occupant.expert) == expert {
+			return i32(slab)
+		}
+	}
+	return -1
+}
+
+// qwen4_vk_hybrid_batch_offload_limits gives the smallest bucket that the offload
+// tier takes, and how many buckets it takes for one layer.
+@(private)
+qwen4_vk_hybrid_batch_offload_limits :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer: int, promote: bool,
+) -> (min_entries, limit: int) {
+	sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
+	limit = (promote && sdma_active) ? len(batch.routes.offload_storage) : batch.offload_slots
+	if executor.fitq_vk != nil {
+		return 1, promote ? len(batch.routes.offload_storage) : limit
+	}
+	cfg := &executor.weights.cfg
+	block := &executor.weights.blocks[layer]
+	gate, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	if !gate_ok || !up_ok || !down_ok || qwen4_vk_lora_layer_expert_active(&executor.lora, layer) ||
+	   !qwen4_vk_hybrid_batch_offload_capable(batch, gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
+		return QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES, 0
+	}
+	return qwen4_vk_hybrid_batch_offload_min_entries(gate, up, down, sdma_active, promote), limit
+}
+
+// qwen4_vk_hybrid_batch_offload_usable reports whether the offload tier has kernels
+// for a bucket of `count` rows. Call it only when the limit of the tier is not 0.
+@(private)
+qwen4_vk_hybrid_batch_offload_usable :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer, count: int,
+) -> bool {
+	if executor.fitq_vk != nil {
+		return true
+	}
+	cfg := &executor.weights.cfg
+	block := &executor.weights.blocks[layer]
+	gate, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down, _ := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	return qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate, up, down, count) ||
+		(qwen4_vk_hybrid_batch_use_batched_mat(batch, gate, cfg.embedding_length, count) &&
+		 qwen4_vk_hybrid_batch_use_batched_mat(batch, up, cfg.embedding_length, count) &&
+		 qwen4_vk_hybrid_batch_use_batched_mat(batch, down, cfg.expert_ff_len, count))
+}
+
 @(private)
 qwen4_vk_hybrid_batch_moe_split :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -4313,7 +4391,8 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	promote: bool,
 ) -> (gpu_entries: int, cpu_entries: int, err: Qwen4_Vk_Hybrid_Error) {
 	routes := &batch.routes
-	manager := &executor.residency
+	fitq := executor.fitq_vk
+	manager := &executor.residency if fitq == nil else &fitq.pool.residency
 	active := len(routes.active_experts)
 	if active > len(routes.gpu_storage) {
 		return 0, 0, .Invalid_Argument
@@ -4324,7 +4403,11 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 			return 0, 0, .Unsupported_Weights
 		}
 	}
-	promoting := promote && !executor.freeze_promotions && active > 0
+	// The slabs of a FITQ pool have no fixed size, and only its own worker fills them.
+	promoting := promote && !executor.freeze_promotions && active > 0 && fitq == nil
+	if fitq != nil {
+		qwen4_vk_fitq_pool_next_epoch(&fitq.pool)
+	}
 	qwen4_vk_hybrid_batch_plan_buckets(
 		manager,
 		routes,
@@ -4332,23 +4415,8 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		promoting,
 		executor.promote_hysteresis_margin,
 	)
-	block_dtypes := &executor.weights.blocks[layer]
-	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_gate_exps.dtype)
-	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_up_exps.dtype)
-	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block_dtypes.ffn_down_exps.dtype)
-	width := executor.weights.cfg.embedding_length
-	ff := executor.weights.cfg.expert_ff_len
-	offload_limit := 0
-	offload_min := QWEN4_VK_HYBRID_BATCH_OFFLOAD_MIN_ENTRIES
 	sdma_active := qwen4_vk_hybrid_batch_sdma_active(batch)
-	if gate_ok && up_ok && down_ok &&
-	   !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
-	   qwen4_vk_hybrid_batch_offload_capable(
-		batch, gate_kernel, up_kernel, down_kernel, width, ff,
-	) {
-		offload_min = qwen4_vk_hybrid_batch_offload_min_entries(gate_kernel, up_kernel, down_kernel, sdma_active, promote)
-		offload_limit = (promote && sdma_active) ? len(routes.offload_storage) : batch.offload_slots
-	}
+	offload_min, offload_limit := qwen4_vk_hybrid_batch_offload_limits(executor, batch, layer, promote)
 	// The prefill balance only applies to the streaming tier: a bucket that
 	// cannot offload is already on the CPU, and verify keeps its fixed split.
 	cpu_permille := 0
@@ -4363,13 +4431,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		bucket := routes.gpu_storage[bucket_index]
 		// The occupant is re-read here, after every access of this layer: a
 		// promotion above may have taken this expert's slab for a later one.
-		slab := residency_slab_for(manager, layer, int(bucket.expert_id))
-		if slab >= 0 && slab < len(manager.slabs) {
-			occupant := &manager.slabs[slab]
-			if occupant.occupant && int(occupant.layer) == layer && int(occupant.expert) == int(bucket.expert_id) {
-				bucket.slab_index = i32(slab)
-			}
-		}
+		bucket.slab_index = qwen4_vk_hybrid_batch_resident_slab(executor, layer, int(bucket.expert_id))
 		upload_failed := false
 		if bucket.slab_index >= 0 && bucket.promoted {
 			slab_index := int(bucket.slab_index)
@@ -4424,12 +4486,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 		policy_cpu_rows := 0
 		for bucket in candidates {
 			count := int(bucket.count)
-			usable := count >= offload_min &&
-				(!qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
-				 (qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) ||
-				 (qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) &&
-				  qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) &&
-				  qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count))))
+			usable := count >= offload_min && qwen4_vk_hybrid_batch_offload_usable(executor, batch, layer, count)
 			// Keep the first eligible bucket on the GPU even when it alone
 			// exceeds the row budget: a bucket is indivisible, and the CPU
 			// controller corrects the share on the next layer.
@@ -4472,6 +4529,13 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 	ff := cfg.expert_ff_len
 	count := int(bucket.count)
 	slab := int(bucket.slab_index)
+	if fitq := executor.fitq_vk; fitq != nil {
+		buffer, offset, _, resident := qwen4_vk_fitq_pool_slot(&fitq.pool, layer, int(bucket.expert_id))
+		if !resident {
+			return .Invalid_Argument
+		}
+		return qwen4_vk_fitq_batch_record_bucket(executor, batch, command, layer, bucket, buffer, offset, gpu_offset)
+	}
 	if count <= 0 || slab < 0 || slab >= len(batch.slab_gate) {
 		return .Invalid_Argument
 	}
@@ -4687,6 +4751,10 @@ qwen4_vk_hybrid_batch_expert_payload :: proc(
 	layer, expert: int,
 ) -> (payload: [3][]u8, ok: bool) {
 	block := &executor.weights.blocks[layer]
+	if executor.fitq_vk != nil {
+		pair := block.fitq_experts[expert]
+		return {pair.gate_up.streams, pair.down.streams, nil}, true
+	}
 	payload = {
 		expert_slice(block.ffn_gate_exps, expert),
 		expert_slice(block.ffn_up_exps, expert),
@@ -4715,6 +4783,14 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 		return .Unsupported_Weights
 	}
 	tracy.zone_bytes(zone, u64(len(payload[0]) + len(payload[1]) + len(payload[2])))
+	if fitq := executor.fitq_vk; fitq != nil {
+		flat := layer*fitq.pool.expert_count + expert
+		pair := executor.weights.blocks[layer].fitq_experts[expert]
+		target := ([^]u8)(staging)[base:][:fitq.pool.records[flat].total]
+		qwen4_vk_fitq_pack_expert(target, pair.gate_up, pair.down, &fitq.pool.meta[flat])
+		trace_host_copy_bytes(u64(len(target)))
+		return .None
+	}
 	offsets := [3]u64{0, executor.up_offset, executor.down_offset}
 	capacities := [3]u64{executor.gate_capacity, executor.up_capacity, executor.down_capacity}
 	block := &executor.weights.blocks[layer]
@@ -4739,6 +4815,16 @@ qwen4_vk_hybrid_batch_stage_expert :: proc(
 	}
 	trace_host_copy_bytes(u64(len(payload[0]) + len(payload[1]) + len(payload[2])))
 	return .None
+}
+
+// qwen4_vk_hybrid_batch_stage_bytes is the size that qwen4_vk_hybrid_batch_stage_expert
+// writes: a complete slab, or the record of one FITQ expert, which is smaller.
+@(private)
+qwen4_vk_hybrid_batch_stage_bytes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer, expert: int) -> u64 {
+	if fitq := executor.fitq_vk; fitq != nil {
+		return fitq.pool.records[layer*fitq.pool.expert_count+expert].total
+	}
+	return executor.slab_stride
 }
 
 @(private)
@@ -4790,10 +4876,10 @@ qwen4_vk_hybrid_batch_run_stage_tasks :: proc(
 	if parallel {
 		// Kick off kernel readahead across all experts before parallel copy/repack.
 		for task in tasks {
-			block := &executor.weights.blocks[task.layer]
-			qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_gate_exps, task.expert))
-			qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_up_exps, task.expert))
-			qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_down_exps, task.expert))
+			payload, _ := qwen4_vk_hybrid_batch_expert_payload(executor, task.layer, task.expert)
+			for data in payload {
+				qwen4_vk_hybrid_prefetch(data)
+			}
 		}
 	}
 	job := Qwen4_Vk_Hybrid_Stage_Job{executor = executor, tasks = tasks}
@@ -4829,28 +4915,10 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 	gpu_offset: int,
 	prestaged := false,
 ) -> Qwen4_Vk_Hybrid_Error {
-	cfg := &executor.weights.cfg
-	block := &executor.weights.blocks[layer]
-	width := cfg.embedding_length
-	ff := cfg.expert_ff_len
-	count := int(bucket.count)
 	staging_buf := qwen4_vk_hybrid_batch_offload_staging_buf(batch)
-	if count <= 0 || slot < 0 || slot >= max(batch.offload_slots, 2) ||
+	if bucket.count <= 0 || slot < 0 || slot >= max(batch.offload_slots, 2) ||
 	   executor.slab_stride == 0 || staging_buf.mapped == nil || batch.offload_scratch_slots <= 0 {
 		return .Invalid_Argument
-	}
-	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
-	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
-	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
-	if !gate_ok || !up_ok || !down_ok {
-		return .Unsupported_Weights
-	}
-	indexed := !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
-		qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count)
-	if !indexed && (!qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
-	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
-	                !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count)) {
-		return .Unsupported_Weights
 	}
 	base := u64(slot)*executor.slab_stride
 	if !prestaged {
@@ -4858,26 +4926,59 @@ qwen4_vk_hybrid_batch_record_offload_bucket :: proc(
 			return err
 		}
 	}
-	if !indexed {
-		qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
-	}
 	// Host writes and the previous bucket's compute reads both precede this
 	// bucket's transfer; the transfer write then precedes its GEMMs.
 	qwen4_vk_hybrid_cmd_copy_begin(command)
 	qwen4_vk_hybrid_batch_host_to_transfer(command)
 	vk.copy_scope("copy.expert_upload")
-	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &batch.offload_scratch, 0, executor.slab_stride)
+	qwen4_vk_hybrid_cmd_copy_raw(command, staging_buf, base, &batch.offload_scratch, 0, qwen4_vk_hybrid_batch_stage_bytes(executor, layer, int(bucket.expert_id)))
 	qwen4_vk_hybrid_cmd_copy_end(command, false)
-	if indexed {
-		return qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
-			executor, batch, command, layer, bucket, gpu_offset,
-			gate_kernel, up_kernel, down_kernel, batch.offload_indexed[0],
+	return qwen4_vk_hybrid_batch_record_scratch_bucket(executor, batch, command, layer, 0, bucket, gpu_offset)
+}
+
+// qwen4_vk_hybrid_batch_record_scratch_bucket runs one bucket with the expert that
+// is in `scratch_slot` of the offload scratch slabs.
+@(private)
+qwen4_vk_hybrid_batch_record_scratch_bucket :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	command: ^vk.Command,
+	layer, scratch_slot: int,
+	bucket: Qwen4_Route_Bucket,
+	gpu_offset: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_batch_record_bucket(
+			executor, batch, command, layer, bucket, &batch.offload_scratch, u64(scratch_slot)*executor.slab_stride, gpu_offset,
 		)
 	}
+	block := &executor.weights.blocks[layer]
+	width := executor.weights.cfg.embedding_length
+	ff := executor.weights.cfg.expert_ff_len
+	count := int(bucket.count)
+	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
+	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
+	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
+	if !gate_ok || !up_ok || !down_ok {
+		return .Unsupported_Weights
+	}
+	if !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
+	   qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, count) {
+		return qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
+			executor, batch, command, layer, bucket, gpu_offset,
+			gate_kernel, up_kernel, down_kernel, batch.offload_indexed[scratch_slot],
+		)
+	}
+	if !qwen4_vk_hybrid_batch_use_batched_mat(batch, gate_kernel, width, count) ||
+	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, up_kernel, width, count) ||
+	   !qwen4_vk_hybrid_batch_use_batched_mat(batch, down_kernel, ff, count) {
+		return .Unsupported_Weights
+	}
+	qwen4_vk_hybrid_batch_gather_bucket_rows(batch, command, bucket, width)
 	sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
-		gate = batch.offload_gate[0],
-		up   = batch.offload_up[0],
-		down = batch.offload_down[0],
+		gate = batch.offload_gate[scratch_slot],
+		up   = batch.offload_up[scratch_slot],
+		down = batch.offload_down[scratch_slot],
 	}
 	return qwen4_vk_hybrid_batch_record_expert_bucket(
 		executor, batch, command, layer, bucket, gpu_offset,
@@ -5283,7 +5384,7 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	if acquire_err != .None {
 		return 0, qwen4_vk_hybrid_vk_failure(executor, acquire_err)
 	}
-	bytes := executor.slab_stride
+	bytes := qwen4_vk_hybrid_batch_stage_bytes(executor, layer, expert)
 	if phase == .Promotion && len(executor.residency.pools) > 0 {
 		bytes = residency_expert_total(&executor.residency, layer, expert)
 		qwen4_vk_hybrid_stage_expert(executor, layer, expert, mapped) or_return
@@ -5811,7 +5912,6 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	slot_index := first_slot
 	low_priority := executor.ctx.low_priority
 	cfg := &executor.weights.cfg
-	block := &executor.weights.blocks[layer]
 	width := cfg.embedding_length
 	gpu_buckets := batch.routes.gpu_buckets
 	offload_buckets := batch.routes.offload_buckets
@@ -5956,12 +6056,6 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	if len(offload_buckets) == 0 {
 		return .None
 	}
-	gate_kernel, gate_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_exps.dtype)
-	up_kernel, up_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_up_exps.dtype)
-	down_kernel, down_ok := qwen4_vk_hybrid_dtype_kernel(block.ffn_down_exps.dtype)
-	if !gate_ok || !up_ok || !down_ok {
-		return .Unsupported_Weights
-	}
 	group_sz := scratch_slots >= 4 ? 2 : 1
 	group_offloads := grouped && len(batch.grouped_sets) > len(executor.slab_pool)
 	gpu_offset := resident_entries
@@ -6011,25 +6105,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		individual_count := wave_count > 0 ? 0 : batch_n
 		for k in 0 ..< individual_count {
 			bucket := offload_buckets[idx+k]
-			s := (idx+k)%scratch_slots
-			if !qwen4_vk_lora_layer_expert_active(&executor.lora, layer) &&
-			   qwen4_vk_hybrid_batch_indexed_usable(executor, batch, gate_kernel, up_kernel, down_kernel, int(bucket.count)) {
-				qwen4_vk_hybrid_batch_record_expert_bucket_indexed(
-					executor, batch, &command, layer, bucket, gpu_offset,
-					gate_kernel, up_kernel, down_kernel, batch.offload_indexed[s],
-				) or_return
-			} else {
-				qwen4_vk_hybrid_batch_gather_bucket_rows(batch, &command, bucket, width)
-				sets := Qwen4_Vk_Hybrid_Batch_Expert_Sets {
-					gate = batch.offload_gate[s],
-					up   = batch.offload_up[s],
-					down = batch.offload_down[s],
-				}
-				qwen4_vk_hybrid_batch_record_expert_bucket(
-					executor, batch, &command, layer, bucket, gpu_offset,
-					gate_kernel, up_kernel, down_kernel, sets,
-				) or_return
-			}
+			qwen4_vk_hybrid_batch_record_scratch_bucket(executor, batch, &command, layer, (idx+k)%scratch_slots, bucket, gpu_offset) or_return
 			gpu_offset += int(bucket.count)
 		}
 		sig_val := needs_signal ? (stream.compute_submitted + 1) : 0
@@ -6063,7 +6139,8 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 					}
 					submitted_value, submit_err := vk.transfer_stream_submit(
 						&executor.ctx, stream, ring_slot, &batch.offload_scratch,
-						u64(s)*executor.slab_stride, executor.slab_stride, sig_val, .SDMA, layer,
+						u64(s)*executor.slab_stride,
+						qwen4_vk_hybrid_batch_stage_bytes(executor, layer, int(offload_buckets[next_idx].expert_id)), sig_val, .SDMA, layer,
 					)
 					if submit_err != .None {
 						return qwen4_vk_hybrid_vk_failure(executor, submit_err)
@@ -6392,6 +6469,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 			executor, layer, ffn_host, tokens, batch.route_ids, batch.route_weights, batch.route_logits, &batch.scratch, pool,
 		) or_return
 	}
+	fitq_batch_force_routes(batch, layer, start_pos, tokens, cfg.expert_used_count)
 	if executor.route_trace != nil {
 		qwen4_route_trace(executor.route_trace, layer, tokens, slice.reinterpret([]u32, batch.route_ids[:tokens*cfg.expert_used_count]))
 	}
@@ -6407,7 +6485,7 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		}
 	}
 	moe.gpu_entries, moe.cpu_entries = qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, mode == .Prefill) or_return
-	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
+	shared_bias_gpu := executor.layers[layer].shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
 	if !ffn_copied && (moe.cpu_entries > 0 || !shared_bias_gpu) {
 		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens*width*size_of(f32))
 	}
@@ -6496,7 +6574,6 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	block := &executor.weights.blocks[layer]
-	layer_data := &executor.layers[layer]
 	routes := &batch.routes
 	ffn_host := batch.ffn_host_ram[:tokens*width]
 	gpu_entries := moe.gpu_entries
@@ -6555,7 +6632,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			return .Unsupported_Weights
 		}
 	}
-	if !layer_data.shared_gpu {
+	if !executor.layers[layer].shared_gpu {
 		tracy.zone("qwen4.cpu_shared", u64(layer))
 		if cpu_dispatched {
 			// Ensure cpu_worker finishes before reusing `pool` for the shared expert fallback.
@@ -6575,7 +6652,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 			copy(shared_out[token*width:][:width], executor.cpu_down[:width])
 		}
 	}
-	shared_bias_gpu := layer_data.shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
+	shared_bias_gpu := executor.layers[layer].shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
 	if !shared_bias_gpu {
 		shared_gates := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens)
 		if block.ffn_gate_inp_shexp.dtype == .F32 {
@@ -6620,7 +6697,7 @@ qwen4_vk_hybrid_batch_moe_finish :: proc(
 	if cpu_entries > 0 && cpu_job.end != {} && time.tick_diff(cpu_job.start, cpu_job.end) > 0 {
 		moe.cpu_ns = u64(time.tick_diff(cpu_job.start, cpu_job.end))
 	}
-	if mode == .Prefill && (layer_data.shared_gpu || gpu_entries > 0) {
+	if mode == .Prefill && (executor.layers[layer].shared_gpu || gpu_entries > 0) {
 		// Defer waiting on expert_submits (and finishing promoted uploads)
 		// until after dense(layer+1) is recorded and submitted on the same
 		// compute queue; record_pending_post emits the GPU-side barrier before
@@ -6773,55 +6850,31 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	split_gdn := should_split
 	if block.has_ple {
 		vk.cmd_trace_phase(command, "ple")
-		if executor.fitq_vk != nil {
-			qwen4_vk_fitq_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
-		} else {
-			qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
-		}
+		qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
 	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	vk.cmd_trace_phase(command, "hc-mix")
 	attn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, false)
-	if executor.fitq_vk != nil {
-		fl := &executor.fitq_vk.layers[layer]
-		// run_moe_layer already applies hc_post[layer*2+1] after combine_pipe,
-		// so attn premix must not inject the previous layer's FFN output again.
-		qwen4_vk_fitq_batch_record_premix(executor, batch, command, attn_mixer, fl.hc_attn_down, fl.hc_attn_up, &batch.attn_mixed_b, tokens, inject = false) or_return
-	} else {
-		attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, attn_mixer, tokens)
-		qwen4_vk_hybrid_batch_record_premix(executor, batch, command, attn_mixer, tokens, inject = attn_inject) or_return
-	}
+	attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, attn_mixer, tokens)
+	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, attn_mixer, tokens, inject = attn_inject) or_return
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	switch block.kind {
 	case .Recurrent:
 		vk.cmd_trace_phase(command, "gdn")
-		if executor.fitq_vk != nil {
-			qwen4_vk_fitq_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
-		} else {
-			qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
-		}
+		qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
 	case .Full_Attention, .Mtp:
-		if executor.fitq_vk != nil {
-			qwen4_vk_fitq_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
-		} else {
-			qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
-		}
+		qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	vk.cmd_trace_phase(command, "hc-mix")
 	ffn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, true)
-	if executor.fitq_vk != nil {
-		fl := &executor.fitq_vk.layers[layer]
-		qwen4_vk_fitq_batch_record_premix(executor, batch, command, ffn_mixer, fl.hc_ffn_down, fl.hc_ffn_up, &batch.ffn_mixed_b, tokens, inject = ffn_mixer.has_inject) or_return
-	} else {
-		ffn_inject := ffn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, ffn_mixer, tokens)
-		if !ffn_inject {
-			qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2], 1, tokens)
-			vk.cmd_barrier_compute(command)
-		}
-		qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens, inject = ffn_inject) or_return
+	ffn_inject := ffn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, ffn_mixer, tokens)
+	if !ffn_inject {
+		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2], 1, tokens)
+		vk.cmd_barrier_compute(command)
 	}
+	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens, inject = ffn_inject) or_return
 	vk.cmd_trace_phase(command, "moe-route")
 	if qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
 		qwen4_vk_hybrid_batch_record_route(executor, batch, command, layer, tokens) or_return
@@ -6841,6 +6894,8 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 			qwen4_vk_hybrid_cmd_copy_end(command, false)
 		}
 		vk.cmd_barrier_compute(command)
+	} else if executor.fitq_vk != nil {
+		qwen4_vk_fitq_batch_record_expert_input(executor, batch, command, layer, tokens) or_return
 	}
 	return .None
 }
@@ -6881,7 +6936,11 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 	qwen4_vk_hybrid_barrier_all(command)
 	head_mixer := qwen4_vk_hybrid_batch_head_mixer(executor, batch)
 	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, head_mixer, tokens) or_return
-	if mode == .Verify || score_rows {
+	if executor.fitq_vk != nil {
+		if score_rows || compute_logits {
+			qwen4_vk_fitq_batch_record_output(executor, batch, command, tokens, score_rows) or_return
+		}
+	} else if mode == .Verify || score_rows {
 		if score_rows && tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
 		   !qwen4_vk_hybrid_batch_use_batched_mat(batch, executor.output_kernel, width, tokens) {
 			return .Unsupported_Weights
@@ -7087,9 +7146,6 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	score_rows: bool,
 	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
-	if executor.fitq_vk != nil {
-		return qwen4_vk_fitq_batch_run_layers(executor, work_scratch, pool, start_pos, tokens_count, compute_logits, mode, snap, score_rows)
-	}
 	cfg := &executor.weights.cfg
 	batch := executor.batch
 	trunk_submitted := false

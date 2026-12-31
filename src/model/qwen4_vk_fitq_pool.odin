@@ -87,6 +87,7 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	promo_cond:         sync.Cond,
 	promo_thread:       ^thread.Thread,
 	promo_stop:         bool,
+	promo_busy:         bool, // the worker holds an item that is not in the queue
 	promo_cur_epoch:    u64,
 	promo_q:            [256]Qwen4_Vk_Fitq_Promo_Item,
 	promo_head:         int,
@@ -652,6 +653,34 @@ qwen4_vk_fitq_promo_enqueue :: proc(p: ^Qwen4_Vk_Fitq_Pool, layer, eid, flat: in
 	sync.mutex_unlock(&p.promo_mu)
 }
 
+// qwen4_vk_fitq_pool_drain waits until the worker makes no more submissions. The
+// offload stream of the batch path uses the same transfer queue and command pool,
+// and Vulkan lets only one thread at a time use them.
+@(private)
+qwen4_vk_fitq_pool_drain :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
+	if p.promo_thread == nil {
+		return
+	}
+	for {
+		sync.mutex_lock(&p.promo_mu)
+		idle := p.promo_head == p.promo_tail && !p.promo_busy
+		sync.mutex_unlock(&p.promo_mu)
+		if idle {
+			return
+		}
+		time.sleep(50 * time.Microsecond)
+	}
+}
+
+// qwen4_vk_fitq_pool_next_epoch releases the pins of the experts looked up before.
+// Call it only after the submissions that read these experts are complete.
+@(private)
+qwen4_vk_fitq_pool_next_epoch :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
+	sync.mutex_lock(&p.promo_mu)
+	p.promo_cur_epoch += 1
+	sync.mutex_unlock(&p.promo_mu)
+}
+
 // qwen4_vk_fitq_arena_find_free places `owner` into the first free 64 KiB
 // granule hole of size >= `need_g` during initial preload.
 @(private)
@@ -917,6 +946,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 		qwen4_vk_fitq_promo_retire(p)
 
 		sync.mutex_lock(&p.promo_mu)
+		p.promo_busy = false
 		for p.promo_head == p.promo_tail && !p.promo_stop {
 			if p.promo_ring.retired < p.promo_ring.submitted {
 				sync.mutex_unlock(&p.promo_mu)
@@ -933,6 +963,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 		}
 		item := p.promo_q[p.promo_head]
 		p.promo_head = (p.promo_head + 1) % len(p.promo_q)
+		p.promo_busy = true
 		sync.mutex_unlock(&p.promo_mu)
 
 		for vk.transfer_ring_available(&p.promo_ring) == 0 {

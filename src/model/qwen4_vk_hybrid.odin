@@ -1608,7 +1608,7 @@ qwen4_vk_hybrid_set_lora :: proc(
 			}
 			switch target {
 			case .Ffn_Gate_Shexp, .Ffn_Up_Shexp, .Ffn_Down_Shexp:
-				if !executor.layers[layer].shared_gpu {
+				if !executor.layers[layer].shared_gpu || executor.weights.is_fitq {
 					return fmt.aprintf(
 						"Qwen4 Vulkan LoRA target %q requires the GPU shared expert on block %d",
 						key, layer, allocator = allocator,
@@ -5531,15 +5531,13 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	cfg := &executor.weights.cfg
 	for &block, index in executor.weights.blocks {
 		layer_data := &executor.layers[index]
-		if !executor.weights.is_fitq {
-			layer_data.shared_gpu = qwen4_vk_hybrid_shared_supported(
-				block.ffn_gate_shexp,
-				block.ffn_up_shexp,
-				block.ffn_down_shexp,
-				cfg.embedding_length,
-				cfg.shared_ff_len,
-			)
-		}
+		layer_data.shared_gpu = executor.weights.is_fitq || qwen4_vk_hybrid_shared_supported(
+			block.ffn_gate_shexp,
+			block.ffn_up_shexp,
+			block.ffn_down_shexp,
+			cfg.embedding_length,
+			cfg.shared_ff_len,
+		)
 		if layer_data.shared_gpu {
 			layer_data.gate_kernel, _ = qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_shexp.dtype)
 			layer_data.up_kernel, _ = qwen4_vk_hybrid_dtype_kernel(block.ffn_up_shexp.dtype)
@@ -5590,8 +5588,8 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 					data = mem.slice_to_bytes(router.blocks)
 					padded = qwen4_vk_hybrid_q8_router_bytes(view.rows, view.cols)
 				}
-			} else if !layer_data.shared_gpu {
-				continue
+			} else if !layer_data.shared_gpu || (executor.weights.is_fitq && len(data) == 0) {
+				continue // The FITQ projections are not in these views.
 			}
 			if padded == 0 || padded > u64(executor.transfer_capacity) {
 				return .Unsupported_Weights
@@ -6160,7 +6158,7 @@ qwen4_vk_hybrid_create_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) 
 				if !qwen4_router_on_gpu(executor.router_mode) {
 					continue
 				}
-			} else if !layer.shared_gpu {
+			} else if !layer.shared_gpu || layer.weights[weight_index].handle == 0 {
 				continue
 			}
 			pipeline := &executor.pipelines.gemv[int(kernels[weight_index])]
@@ -7304,6 +7302,9 @@ qwen4_vk_hybrid_drain_promotions :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) ->
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	qwen4_vk_hybrid_retire_promotions(executor, executor.promotion_ring.submitted)
+	if executor.fitq_vk != nil {
+		qwen4_vk_fitq_pool_drain(&executor.fitq_vk.pool)
+	}
 	return .None
 }
 

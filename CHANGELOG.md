@@ -23,6 +23,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Qwen4-35B-A3B in FITQ 2.0 reads a prompt on Vulkan through the same batch path as the other formats, with overlapped submissions and expert uploads on the transfer queue. On an RX 580, a prompt of 452 tokens goes from 51-74 to 116-128 tok/s and one of 1355 tokens from 62-79 to 143 tok/s (plain decode).
 - The FITQ 2.0 dense hyper-connection mixer on Vulkan uses 512-lane workgroups for the down projection and 128-thread workgroups for the up projection. On an RX 580, one mixer drops from 50.7 to 39 us.
 - Qwen4 MTP on Linux starts the PLE table read of each token to verify while the MTP draft runs. The worker updates only the OS page cache; the verified tokens and their order do not change. The verify step no longer waits for a cold n-gram table read.
 - A Tracy trace plots the routed experts of each Qwen4 verify round, divided into resident GPU experts and CPU misses, the CPU miss slots, the CPU miss time and the verify layer count (`moe.verify_*`). `mise run trace --report FILE experts` prints them.
