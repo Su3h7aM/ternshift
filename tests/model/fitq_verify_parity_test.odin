@@ -6,6 +6,7 @@ import "core:os"
 import "core:slice"
 import "core:testing"
 import gguf "../gguf"
+import "../tensor"
 import tokenizer "../tokenizer"
 
 // Verify windows of FITQ 2.0 must give each row the hidden state and the logits of plain
@@ -30,6 +31,10 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 	weights, w_err := qwen4_weights_load(file)
 	if !testing.expect_value(t, w_err, nil) { return }
 	defer qwen4_weights_destroy(&weights)
+	// The missed experts run on the CPU: with one thread they are almost all the time of the test.
+	pool: tensor.Thread_Pool
+	if !testing.expect_value(t, tensor.thread_pool_init(&pool, 8), tensor.Pool_Error.None) { return }
+	defer tensor.thread_pool_destroy(&pool)
 	executor: Qwen4_Vk_Hybrid_Executor
 	if !testing.expect_value(t, qwen4_vk_hybrid_init(&executor, &weights, {max_seq = 320}), Qwen4_Vk_Hybrid_Error.None) { return }
 	defer qwen4_vk_hybrid_destroy(&executor)
@@ -51,8 +56,8 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 	defer delete(want_hidden)
 	defer delete(want_logits)
 	testing.expect_value(t, qwen4_vk_hybrid_batch_resize(&executor, 5), Qwen4_Vk_Hybrid_Error.None)
-	decode :: proc(t: ^testing.T, executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, token: i32, pos: int) -> []f32 {
-		logits, err := qwen4_vk_hybrid_forward_token(executor.weights, state, &executor.batch.scratch, nil, executor, token, pos, true)
+	decode :: proc(t: ^testing.T, executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, pool: ^tensor.Thread_Pool, token: i32, pos: int) -> []f32 {
+		logits, err := qwen4_vk_hybrid_forward_token(executor.weights, state, &executor.batch.scratch, pool, executor, token, pos, true)
 		testing.expectf(t, err == .None, "decode at %d: %v", pos, err)
 		return logits
 	}
@@ -81,7 +86,7 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, qwen4_vk_hybrid_bind_trunk(&executor, &state, true), Qwen4_Vk_Hybrid_Error.None) { return }
 		if !testing.expect_value(t, qwen4_vk_hybrid_batch_ensure(&executor, &state), Qwen4_Vk_Hybrid_Error.None) { return }
 		for token, pos in ids[:TOTAL] {
-			logits := decode(t, &executor, &state, token, pos)
+			logits := decode(t, &executor, &state, &pool, token, pos)
 			if pass == 0 {
 				copy(want_logits[pos*vocab:][:vocab], logits)
 				copy(want_hidden[pos*hidden:][:hidden], state.res_hc[:hidden])
@@ -105,7 +110,7 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 		defer qwen4_state_destroy(&state)
 		pos := 0
 		for ; pos < 8; pos += 1 {
-			_ = decode(t, &executor, &state, ids[pos], pos)
+			_ = decode(t, &executor, &state, &pool, ids[pos], pos)
 		}
 		snap: Qwen4_Vk_Hybrid_Snapshot
 		if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &state), Qwen4_Vk_Hybrid_Error.None) { return }
@@ -124,7 +129,7 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 			for &token in inputs[accepted:] {
 				token = rejected
 			}
-			_, err := qwen4_vk_hybrid_verify_batch(&executor, &state, inputs, row_logits, rows, nil, nil, &snap)
+			_, err := qwen4_vk_hybrid_verify_batch(&executor, &state, inputs, row_logits, rows, nil, &pool, &snap)
 			if !testing.expectf(t, err == .None, "verify %v: %v", window, err) { return }
 			for row in 0 ..< accepted {
 				at := pos + row
@@ -136,11 +141,11 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 					row_logits[row*vocab:][:vocab], want_logits[at*vocab:][:vocab])
 				same_text += plain_at[at]
 			}
-			commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, pos, accepted, inputs[:accepted])
+			commit_err := qwen4_vk_hybrid_commit_or_rollback(&executor, &state, &snap, pos, accepted, inputs[:accepted], nil, &pool)
 			if !testing.expectf(t, commit_err == .None, "commit %v: %v", window, commit_err) { return }
 			pos += accepted
 			for _ in 0 ..< 2 {
-				logits := decode(t, &executor, &state, ids[pos], pos)
+				logits := decode(t, &executor, &state, &pool, ids[pos], pos)
 				record(&prints, pos, state.res_hc[:hidden], logits)
 				if pass == 0 {
 					compare(&after, state.res_hc[:hidden], want_hidden[pos*hidden:][:hidden], logits, want_logits[pos*vocab:][:vocab])
