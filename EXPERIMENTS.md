@@ -18,6 +18,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### Workgroup geometry and column splits for the MoE layer (`fitq_moe.odin`, batch GEMV)
+- 2026-12, serial layer, RX 580, M=1 mixed gate_up {fq2, 4x fq2p5, 3x fq3}, down {2x fq2, 3x fq2p5, 3x fq3}, shared fq5: 97.1 us with grouped 256/256/256/512-lane batch workgroups, `gate_splits=2`, `down_splits=1`, slowest code first; Q3_K 130.1 us.
+- fq2p5 128-lane two-tile 104.6 us (gate 67.4 against 58.7 us); fq5 256-lane 105.0 us; fq2 128-lane 97.8 us; four gate splits 98.1 us; two down splits 105.3 us; one batch dispatch for each expert 100 to 104 us.
+- Why: grouped code dispatches already fill the phase wave; smaller workgroups add reduction and wave overhead, and a down split halves k while it doubles partial-sum traffic. Retry if: a code group has fewer workgroups than CUs, or the GPU has more CU capacity per wave.
+
 ### 8-bit row GEMV: A8 integer and FP32-unpacked forms (`fitq_gemv_row_i8.bento`)
 - 2026-12, microbenchmark, RX 580: A16 5.51/8.38/2.29/37.03 us at 256x8192 / 8192x256 / 2048x512 / 2048x4096; A8 integer 7.39/11.01/4.05/38.21 us; A8 FP32-unpacked 7.72/11.15/4.26/38.56 us. A16 also removes the quantizer pass.
 - Why: gfx803 has no `dp4a_s8`; integer `dot4_add_i8` uses quarter-rate multiply, and A8 FP32-unpacked adds the quantizer pass. Retry if: the target has accelerated `dp4a_s8` or activation traffic dominates weight traffic.
@@ -52,18 +57,18 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: `wm` is in the same 64-byte cache line as `w0` and `w1`, so its load adds no memory traffic. Unrolling uses more VGPRs and lowers occupancy.
 - Retry if: the device has more VGPRs per SIMD.
 
-### `fq5`/`fq5p5`/`fq6` GEMV: integer `mad24` and biased `i8` dot (`fitq_decode.bento`)
-- 2026-12, microbenchmark, 4096x4096: `fq5` with `unpack_i8x4_i32` and 24-bit `bitfield_extract`/`mad24` 81.7 us against 95.7 us FP32 at 256 lanes (before the 4-tile layout). RADV/ACO lowered `std::mad24` to `v_mul_lo_u32` plus `v_add_u32` and emitted extra `v_bfe_i32 x,x,0,24` on most operands. `dot4_u8_i8_biased` has no `dp4a_s8`.
-- Why: Polaris 10 has no `dp4a_s8` and no `v_mad_i32_i24` from Shokado; full-rate `v_cvt_f32_ubyte` plus `v_mac_f32` is cheaper at the final geometry.
+### `fq5`/`fq5p5`/`fq6` GEMV: manual `mad24` dot (`fitq_decode.bento`)
+- 2026-12, microbenchmark, 4096x4096: `fq5` with `unpack_i8x4_i32` and 24-bit `bitfield_extract`/`mad24` 81.7 us against 95.7 us FP32 at 256 lanes (before the 4-tile layout); the MoE layer with manual `mad24` 154.0 us against 97.1 us with `dot4_add_i8`. RADV/ACO emitted extra `v_bfe_i32` and quarter-rate multiplies.
+- Why: Polaris 10 has no `dp4a_s8`; Shokado does not fold the byte extracts into `v_mad_i32_i24`. The packed biased i8 dot is kept in the MoE batch path (120.6 -> 105.3 us fq2p5-only) despite the missing `dp4a_s8`.
 - Retry if: Shokado emits `v_mad_i32_i24` without extra 24-bit extracts, or the GPU has `dp4a_s8`.
 
 ### `fq1p5`..`fq0p5` GEMV: variable-shift funnel forms and byte-offset indexing (`fitq_decode.bento`)
 - 2026-12, RX 580, `RADV_DEBUG=asm` probe: `(w0 << off) | (w1 >> (32 - off))` lowers to `v_lshlrev_b32` + `v_lshrrev_b32` + `v_or_b32` (3 ops), not `v_alignbit_b32`; the 64-bit form `(uint64(w0) << 32 | w1) >> (32 - off)` lowers to 4 ops (`v_lshlrev_b64` + 2 `v_or` + `v_lshrrev_b64`); indexing `streams[(base_bytes + j_bytes) >> 2]` keeps `v_and_b32 v, -4, v`, so it does not remove the address shift.
 - Why: RADV/ACO on gfx803 does not combine variable-shift funnels into `v_alignbit_b32`, and the 64-bit shift costs the same as the branchless `window32` select.
 - Retry if: ACO gains a variable-shift funnel combine, or Shokado adds a direct funnel-shift intrinsic.
-### `fq2p5` GEMV: LDS staging, integer dot4, 16-bit u24 mul split, and 4 rows/lane (`fitq_gemv_fq2p5.bento`)
-- 2026-12, microbenchmark, 4096x4096 (baseline v11 2 rows/lane + `std::fma`: 43.30 us, 121.46 GB/s, 48 VGPRs): coalesced LDS staging 47.14 us; integer `dot4_u8_i32` 67.24 us (84 VGPRs); 16-bit `u24` split of `K0`/`K1` 45.71 us (+63 VALU); 4 rows/lane 47.71 us (84 VGPRs); fused output rotation 500 us; split-K on 512x2048 3.39 vs 2.59 us.
-- Why: Polaris 10 has no `dp4a_s8` and executes `v_mul_lo_u32` at quarter rate, so `fq2p5` is ALU-bound; LDS adds barriers without helping, `u24` splitting costs more VALU than hardware `v_mul_lo_u32`, and `>= 84` VGPRs cuts wave occupancy.
+### `fq2p5` GEMV: LDS staging, 16-bit u24 mul split, and 4 rows/lane (`fitq_gemv_fq2p5.bento`)
+- 2026-12, microbenchmark, 4096x4096 (baseline v11 2 rows/lane + `std::fma`: 43.30 us, 121.46 GB/s, 48 VGPRs): coalesced LDS staging 47.14 us; 16-bit `u24` split of `K0`/`K1` 45.71 us (+63 VALU); 4 rows/lane 47.71 us (84 VGPRs); fused output rotation 500 us; split-K on 512x2048 3.39 vs 2.59 us. The MoE layer keeps integer `dot4_i8` because it lowers instructions (105.6 -> 101.4 us mixed, 120.6 -> 105.3 us fq2p5-only).
+- Why: Polaris 10 has no `dp4a_s8` and executes `v_mul_lo_u32` at quarter rate; LDS adds barriers without helping, `u24` splitting costs more VALU, and `>= 84` VGPRs cuts wave occupancy.
 - Retry if: a target GPU supports accelerated `dp4a_s8` or cooperative matrix INT8.
 
 ### `fq3` GEMV: LDS staging, 64-lane 1-tile WG, subgroup shuffle in predicated loop, and 4-tile unroll (`fitq_gemv_fq3.bento`)
@@ -195,10 +200,6 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 ### 64-lane one-tile workgroup for `fq3p5`, `fq4`, `fq4p5`
 - 2026-12, microbenchmark, RX 580: 4096x4096 `fq3p5` 59 us (125 GB/s) vs 36 us (202 GB/s) with 256-lane four-tile workgroups; 12288x2048 `fq4p5` 112 us vs 76 us.
 - Why: too few workgroups and four times the activation reads. Retry if: a shape has at least as many row tiles as workgroups of the smaller layout.
-
-### Manual `std::mad24` dot product (`dot4_u8_i8_i32`)
-- 2026-12, microbenchmark, RX 580: the manual `mad24` dot lowered to quarter-rate `v_mul_lo_u32` on gfx803 and was slower than `std::dot4_add_i8`, which lowers to `v_mul_i32_i24_sdwa` plus adds.
-- Retry if: the target device has a full-rate `u24` multiply path or `dp4a_s8`.
 
 ### `fq4p5` loop split on `tiles_per_block == 8`
 - 2026-12, microbenchmark, RX 580: 2048x512 3.14 to 3.10 us and 4096x4096 46.6 to 46.1 us, but 12288x2048 76.2 to 76.9 us (larger code, 36 VGPRs). Reverted for `fq4p5`.

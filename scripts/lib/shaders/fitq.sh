@@ -18,6 +18,10 @@ for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 f
   link_spv "fitq_gemv_${code}.spv" --entry=main \
     "$SBC_DIR/fitq_gemv_${code}.sbc" "$SBC_DIR/fitq_${code}.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"
 done
+for code in fq2 fq2p5 fq3 fq5; do
+  link_spv "fitq_gemv_${code}_batch.spv" --entry=batch \
+    "$SBC_DIR/fitq_gemv_${code}.sbc" "$SBC_DIR/fitq_${code}.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"
+done
 
 compile_kernel fitq_quantize_a8
 link_spv "fitq_quantize_a8.spv" --entry=main \
@@ -29,7 +33,7 @@ link_spv "fitq_gemv_row_i8.spv" --entry=main \
 
 compile_kernel fitq_rotate_quantize_a8
 link_spv "fitq_rotate_quantize_a8.spv" --entry=main \
-  "$SBC_DIR/fitq_rotate_quantize_a8.sbc"
+  "$SBC_DIR/fitq_rotate_quantize_a8.sbc" "$SBC_DIR/fitq_decode.sbc"
 
 compile_kernel fitq_gemm
 
@@ -54,3 +58,11 @@ for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 f
   link_spv "fitq_gemm_m16_${code}.spv" --entry=small16 \
     --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
 done
+
+compile_kernel fitq_swiglu_a8
+link_spv "fitq_swiglu_a8.spv" --entry=main \
+  "$SBC_DIR/fitq_swiglu_a8.sbc" "$SBC_DIR/fitq_decode.sbc"
+
+compile_kernel fitq_moe_combine
+link_spv "fitq_moe_combine.spv" --entry=main \
+  "$SBC_DIR/fitq_moe_combine.sbc" "$SBC_DIR/fitq_decode.sbc"

@@ -49,6 +49,8 @@ Fitq_Runtime :: struct {
 	ctx:       ^Compute_Context,
 	gemv:      [quant.Fitq_Code]Compute_Pipeline,
 	gemv_ok:   [quant.Fitq_Code]bool,
+	gemv_batch: [quant.Fitq_Code]Compute_Pipeline,
+	gemv_batch_ok: [quant.Fitq_Code]bool,
 	quant:     Compute_Pipeline,
 	quant_ok:  bool,
 	row_i8:    Compute_Pipeline,
@@ -57,6 +59,10 @@ Fitq_Runtime :: struct {
 	rotate_ok:    bool,
 	rotate_quant: Compute_Pipeline,
 	rotate_quant_ok: bool,
+	swiglu:       Compute_Pipeline,
+	swiglu_ok:    bool,
+	combine:      Compute_Pipeline,
+	combine_ok:   bool,
 }
 
 // fitq_runtime_init prepares an empty runtime bound to `ctx`.
@@ -75,6 +81,10 @@ fitq_runtime_destroy :: proc(rt: ^Fitq_Runtime, ctx: ^Compute_Context) {
 			destroy_compute_pipeline(ctx, &rt.gemv[code])
 			rt.gemv_ok[code] = false
 		}
+		if rt.gemv_batch_ok[code] {
+			destroy_compute_pipeline(ctx, &rt.gemv_batch[code])
+			rt.gemv_batch_ok[code] = false
+		}
 	}
 	if rt.quant_ok {
 		destroy_compute_pipeline(ctx, &rt.quant)
@@ -91,6 +101,14 @@ fitq_runtime_destroy :: proc(rt: ^Fitq_Runtime, ctx: ^Compute_Context) {
 	if rt.rotate_quant_ok {
 		destroy_compute_pipeline(ctx, &rt.rotate_quant)
 		rt.rotate_quant_ok = false
+	}
+	if rt.swiglu_ok {
+		destroy_compute_pipeline(ctx, &rt.swiglu)
+		rt.swiglu_ok = false
+	}
+	if rt.combine_ok {
+		destroy_compute_pipeline(ctx, &rt.combine)
+		rt.combine_ok = false
 	}
 	rt^ = {}
 }
@@ -303,7 +321,9 @@ cmd_fitq_quantize_a8 :: proc(
 }
 
 // cmd_fitq_rotate_quantize_a8 records one fused block-128 rotation and A8
-// quantization dispatch for `rows` activation rows. It records no barrier.
+// quantization dispatch for `rows` activation rows. `signs_range` holds the
+// packed LSB-first sign bitvector (`ceil(k / 32)` u32 words). It records no
+// barrier.
 cmd_fitq_rotate_quantize_a8 :: proc(
 	command: ^Command,
 	rt: ^Fitq_Runtime,

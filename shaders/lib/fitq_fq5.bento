@@ -82,3 +82,18 @@ export fn dot_tile_row_f32(
 	r = fitq_decode::dot4_u8_f32_fma(cw.z, af2, r);
 	return fitq_decode::dot4_u8_f32_fma(cw.w, af3, r);
 }
+
+// Accumulates the exact integer dot of 4 decoded code words against 4 packed
+// signed-i8 activations. fq5 codes are in 0..229, so bit 7 is flipped in each
+// byte. The caller subtracts 128 from the centre in the epilogue.
+export fn dot_tile_row_i8_biased(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+) -> i32 {
+	let r = fitq_decode::dot4_u8_i8_biased(cw.x, a_q[a_base + 0], acc);
+	r = fitq_decode::dot4_u8_i8_biased(cw.y, a_q[a_base + 1], r);
+	r = fitq_decode::dot4_u8_i8_biased(cw.z, a_q[a_base + 2], r);
+	return fitq_decode::dot4_u8_i8_biased(cw.w, a_q[a_base + 3], r);
+}

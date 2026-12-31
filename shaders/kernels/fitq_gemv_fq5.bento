@@ -24,6 +24,64 @@ struct Bindings {
 	[[storage(5)]] output_data: [array; _]f32,
 }
 
+[[layout(.Std430)]]
+struct Batch_Params {
+	n:                u32,
+	k:                u32,
+	a8_block_size:    u32,
+	centre:           f32,
+	a_q_token_words:  u32,
+	a_q_expert_words: u32,
+	token_stride_out: u32,
+	split_shift:      u32,
+	expert_offset0:   u32,
+	expert_offset1:   u32,
+	expert_offset2:   u32,
+	expert_offset3:   u32,
+	expert_offset4:   u32,
+	expert_offset5:   u32,
+	expert_offset6:   u32,
+	expert_offset7:   u32,
+	expert_offset8:   u32,
+	unit0:            f32,
+	unit1:            f32,
+	unit2:            f32,
+	unit3:            f32,
+	unit4:            f32,
+	unit5:            f32,
+	unit6:            f32,
+	unit7:            f32,
+	unit8:            f32,
+	expert_ids0:      u32,
+	expert_ids1:      u32,
+}
+
+struct Batch_Bindings {
+	[[immediate(0)]] pc: Batch_Params,
+	[[storage(0)]] streams0: [array; _]u32,
+	[[storage(1)]] streams1: [array; _]u32,
+	[[storage(2)]] streams2: [array; _]u32,
+	[[storage(3)]] streams3: [array; _]u32,
+	[[storage(4)]] streams4: [array; _]u32,
+	[[storage(5)]] streams5: [array; _]u32,
+	[[storage(6)]] streams6: [array; _]u32,
+	[[storage(7)]] streams7: [array; _]u32,
+	[[storage(8)]] streams8: [array; _]u32,
+	[[storage(9)]] srow0: [array; _]f32,
+	[[storage(10)]] srow1: [array; _]f32,
+	[[storage(11)]] srow2: [array; _]f32,
+	[[storage(12)]] srow3: [array; _]f32,
+	[[storage(13)]] srow4: [array; _]f32,
+	[[storage(14)]] srow5: [array; _]f32,
+	[[storage(15)]] srow6: [array; _]f32,
+	[[storage(16)]] srow7: [array; _]f32,
+	[[storage(17)]] srow8: [array; _]f32,
+	[[storage(18)]] a_q: [array; _]u32,
+	[[storage(19)]] a_scales: [array; _]f32,
+	[[storage(20)]] a_sums: [array; _]i32,
+	[[storage(21)]] output_data: [array; _]f32,
+}
+
 // One 512-lane workgroup covers four consecutive 16-row n-tiles (64 rows):
 // each wave reads two k-tiles across four contiguous tiles (160 B per k-tile),
 // and 8 row-pair lanes times 16 K splits (2 block phases x 8 tile phases).
@@ -54,23 +112,19 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 			((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * fitq_decode::FQ5_WORDS;
 		let a_base: u32 = (blk_split * tiles_per_block + lt_split) << 2;
 		for let blk: u32 = blk_split; blk < n_blocks; blk += 2 {
-			let acc = f32x2 { 0.0, 0.0 };
+			let acc = i32x2 { 0, 0 };
 			let tb = tile_base;
 			let ab = a_base;
 			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
 				let cw = fitq_fq5::decode_row_pair(&b.streams, tb, pair);
-				let af0 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 0]);
-				let af1 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 1]);
-				let af2 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 2]);
-				let af3 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 3]);
-				acc.x = fitq_fq5::dot_tile_row_f32(cw.r0, af0, af1, af2, af3, acc.x);
-				acc.y = fitq_fq5::dot_tile_row_f32(cw.r1, af0, af1, af2, af3, acc.y);
+				acc.x = fitq_fq5::dot_tile_row_i8_biased(cw.r0, &b.a_q, ab, acc.x);
+				acc.y = fitq_fq5::dot_tile_row_i8_biased(cw.r1, &b.a_q, ab, acc.y);
 				tb += lt_step;
 				ab += 8 << 2;
 			}
 			let sc = b.a_scales[blk];
-			weighted_dot.x = std::fma(sc, acc.x, weighted_dot.x);
-			weighted_dot.y = std::fma(sc, acc.y, weighted_dot.y);
+			weighted_dot.x = std::fma(sc, acc.x as f32, weighted_dot.x);
+			weighted_dot.y = std::fma(sc, acc.y as f32, weighted_dot.y);
 			tile_base += block_step;
 			a_base += a_block_step;
 		}
@@ -96,7 +150,106 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let row = wg.id.x * 64 + tid;
 		thread if row < b.pc.n {
 			b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
-				total, total_sum_a, b.s_row[row], b.pc.unit, b.pc.centre);
+				total, total_sum_a, b.s_row[row], b.pc.unit, b.pc.centre - 128.0);
+		}
+	}
+}
+
+[[stage(.Compute), workgroup_size(512)]]
+fn batch(b: Batch_Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 1024]f32;
+
+	let tid = wg.thread.id.x;
+	let slot = wg.id.y;
+	let outer_split = wg.id.z & ((1 << b.pc.split_shift) - 1);
+	let token = wg.id.z >> b.pc.split_shift;
+	let pair: u32 = tid & 7;
+	let tile_slot: u32 = (tid >> 3) & 3;
+	let split: u32 = tid >> 5;
+	let lt_split: u32 = split & 7;
+	let blk_split: u32 = split >> 3;
+
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row0: u32 = (n_tile << 4) + (pair << 1);
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let lt_step: u32 = 8 * n_tiles * fitq_decode::FQ5_WORDS;
+	let block_step: u32 = 2 * tiles_per_block * n_tiles * fitq_decode::FQ5_WORDS;
+	let a_block_step: u32 = (2 * tiles_per_block) << 2;
+	let streams = fitq_decode::select_stream9(
+		slot,
+		&b.streams0, &b.streams1, &b.streams2, &b.streams3, &b.streams4,
+		&b.streams5, &b.streams6, &b.streams7, &b.streams8,
+	);
+	let srow = fitq_decode::select_srow9(
+		slot,
+		&b.srow0, &b.srow1, &b.srow2, &b.srow3, &b.srow4,
+		&b.srow5, &b.srow6, &b.srow7, &b.srow8,
+	);
+	let id_word = slot < 8 ? b.pc.expert_ids0 : b.pc.expert_ids1;
+	let expert_id = (id_word >> ((slot & 7) << 2)) & 15;
+	let token_q = token * b.pc.a_q_token_words + expert_id * b.pc.a_q_expert_words + (outer_split * n_blocks << 5);
+	let scale_base = token_q >> 5;
+	let unit = fitq_decode::select_f32_9(
+		slot,
+		b.pc.unit0, b.pc.unit1, b.pc.unit2, b.pc.unit3, b.pc.unit4,
+		b.pc.unit5, b.pc.unit6, b.pc.unit7, b.pc.unit8,
+	);
+
+	let weighted_dot = f32x2 { 0.0, 0.0 };
+
+	thread if row0 < b.pc.n {
+		let split_stream = outer_split * n_blocks * tiles_per_block * n_tiles * fitq_decode::FQ5_WORDS;
+		let tile_base: u32 =
+			split_stream + ((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * fitq_decode::FQ5_WORDS;
+		let a_base: u32 = token_q + ((blk_split * tiles_per_block + lt_split) << 2);
+		for let blk: u32 = blk_split; blk < n_blocks; blk += 2 {
+			let acc = i32x2 { 0, 0 };
+			let tb = tile_base;
+			let ab = a_base;
+			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
+				let cw = fitq_fq5::decode_row_pair(streams, tb, pair);
+				acc.x = fitq_fq5::dot_tile_row_i8_biased(cw.r0, &b.a_q, ab, acc.x);
+				acc.y = fitq_fq5::dot_tile_row_i8_biased(cw.r1, &b.a_q, ab, acc.y);
+				tb += lt_step;
+				ab += 8 << 2;
+			}
+			let sc = b.a_scales[scale_base + blk];
+			weighted_dot.x = std::fma(sc, acc.x as f32, weighted_dot.x);
+			weighted_dot.y = std::fma(sc, acc.y as f32, weighted_dot.y);
+			tile_base += block_step;
+			a_base += a_block_step;
+		}
+	}
+
+	s_dot[tid * 2 + 0] = weighted_dot.x;
+	s_dot[tid * 2 + 1] = weighted_dot.y;
+	subgroups::wg_barrier();
+
+	thread if tid < 64 {
+		let tile_local = tid >> 4;
+		let row_local = tid & 15;
+		let pair_row = row_local >> 1;
+		let comp = row_local & 1;
+		let total: f32 = 0.0;
+		for let s: u32 = 0; s < 16; s += 1 {
+			total += s_dot[(s * 32 + tile_local * 8 + pair_row) * 2 + comp];
+		}
+		let total_sum_a: f32 = 0.0;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			total_sum_a = std::fma(b.a_scales[scale_base + blk], b.a_sums[scale_base + blk] as f32, total_sum_a);
+		}
+		let row = wg.id.x * 64 + tid;
+		thread if row < b.pc.n {
+			let out_offset = fitq_decode::select_u32_9(
+				slot,
+				b.pc.expert_offset0, b.pc.expert_offset1, b.pc.expert_offset2, b.pc.expert_offset3,
+				b.pc.expert_offset4, b.pc.expert_offset5, b.pc.expert_offset6, b.pc.expert_offset7,
+				b.pc.expert_offset8,
+			) + token * b.pc.token_stride_out + outer_split * b.pc.n + row;
+			b.output_data[out_offset] = fitq_decode::factored_centre_epilogue(
+				total, total_sum_a, srow[row], unit, b.pc.centre - 128.0);
 		}
 	}
 }

@@ -883,10 +883,10 @@ bench_fused_rotate_quantize :: proc(
 	for &v, i in x {
 		v = math.sin(f32(i) * 0.07) * 3.0
 	}
-	signs := make([]f32, k)
+	signs := make([]u32, k / 32)
 	defer delete(signs)
 	for &v, i in signs {
-		v = (i % 5 == 0) ? -1.0 : 1.0
+		v = u32(0xAAAAAAAA) ~ (u32(i) * 0x01010101)
 	}
 	rt: vk.Fitq_Runtime
 	vk.fitq_runtime_init(&rt, ctx)
@@ -998,10 +998,23 @@ main :: proc() {
 		fmt.printf("FITQ microbench: GPU unavailable, CPU only\n")
 	}
 	only_row8 := false
+	only_moe := false
 	for arg in os.args[1:] {
 		if arg == "--row8" {
 			only_row8 = true
+		} else if arg == "--moe" {
+			only_moe = true
 		}
+	}
+	if only_moe {
+		if has_vk {
+			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_MIXED_CASE)
+			bench_fitq_moe_layer(&ctx, 3, 2, 1, MOE_MIXED_CASE)
+			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ2P5_CASE)
+			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ3_CASE)
+			bench_q3k_moe_layer(&ctx)
+		}
+		return
 	}
 	if !only_row8 {
 		for shape in BENCH_SHAPES {

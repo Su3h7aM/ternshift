@@ -77,6 +77,88 @@ export fn tile_offset(k_tile: u32, n_tile: u32, n_tiles: u32, words_per_tile: u3
 	return (k_tile * n_tiles + n_tile) * words_per_tile;
 }
 
+// Normalized 64-lane Hadamard butterfly stages with span 1 to 32. Combine two
+// calls and add or subtract them for the span-64 stage of a block-128
+// Hadamard.
+export fn butterfly64(v: f32, lane: u32) -> f32 {
+	let p1 = std::simdgroup_shuffle_xor(v, 1);
+	let v1 = std::select((lane & 1) != 0, p1 - v, v + p1);
+	let p2 = std::simdgroup_shuffle_xor(v1, 2);
+	let v2 = std::select((lane & 2) != 0, p2 - v1, v1 + p2);
+	let p4 = std::simdgroup_shuffle_xor(v2, 4);
+	let v4 = std::select((lane & 4) != 0, p4 - v2, v2 + p4);
+	let p8 = std::simdgroup_shuffle_xor(v4, 8);
+	let v8 = std::select((lane & 8) != 0, p8 - v4, v4 + p8);
+	let p16 = std::simdgroup_shuffle_xor(v8, 16);
+	let v16 = std::select((lane & 16) != 0, p16 - v8, v8 + p16);
+	let p32 = std::simdgroup_shuffle_xor(v16, 32);
+	return std::select((lane & 32) != 0, p32 - v16, v16 + p32);
+}
+
+export fn select_stream9(
+	slot: u32,
+	s0: &storage [array; _]u32, s1: &storage [array; _]u32, s2: &storage [array; _]u32,
+	s3: &storage [array; _]u32, s4: &storage [array; _]u32, s5: &storage [array; _]u32,
+	s6: &storage [array; _]u32, s7: &storage [array; _]u32, s8: &storage [array; _]u32,
+) -> &storage [array; _]u32 {
+	if slot == 0 { return s0; }
+	if slot == 1 { return s1; }
+	if slot == 2 { return s2; }
+	if slot == 3 { return s3; }
+	if slot == 4 { return s4; }
+	if slot == 5 { return s5; }
+	if slot == 6 { return s6; }
+	if slot == 7 { return s7; }
+	return s8;
+}
+
+export fn select_srow9(
+	slot: u32,
+	s0: &storage [array; _]f32, s1: &storage [array; _]f32, s2: &storage [array; _]f32,
+	s3: &storage [array; _]f32, s4: &storage [array; _]f32, s5: &storage [array; _]f32,
+	s6: &storage [array; _]f32, s7: &storage [array; _]f32, s8: &storage [array; _]f32,
+) -> &storage [array; _]f32 {
+	if slot == 0 { return s0; }
+	if slot == 1 { return s1; }
+	if slot == 2 { return s2; }
+	if slot == 3 { return s3; }
+	if slot == 4 { return s4; }
+	if slot == 5 { return s5; }
+	if slot == 6 { return s6; }
+	if slot == 7 { return s7; }
+	return s8;
+}
+
+export fn select_u32_9(
+	slot: u32,
+	v0: u32, v1: u32, v2: u32, v3: u32, v4: u32, v5: u32, v6: u32, v7: u32, v8: u32,
+) -> u32 {
+	if slot == 0 { return v0; }
+	if slot == 1 { return v1; }
+	if slot == 2 { return v2; }
+	if slot == 3 { return v3; }
+	if slot == 4 { return v4; }
+	if slot == 5 { return v5; }
+	if slot == 6 { return v6; }
+	if slot == 7 { return v7; }
+	return v8;
+}
+
+export fn select_f32_9(
+	slot: u32,
+	v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32, v8: f32,
+) -> f32 {
+	if slot == 0 { return v0; }
+	if slot == 1 { return v1; }
+	if slot == 2 { return v2; }
+	if slot == 3 { return v3; }
+	if slot == 4 { return v4; }
+	if slot == 5 { return v5; }
+	if slot == 6 { return v6; }
+	if slot == 7 { return v7; }
+	return v8;
+}
+
 // 32-bit MSB-first circular window starting at bit `off` of `w0`, continuing
 // into `w1`. `off` is in 0..31.
 export fn window32(w0: u32, w1: u32, off: u32) -> u32 {

@@ -1,0 +1,91 @@
+import std;
+import fitq_decode;
+
+// Fused FITQ 2.0 MoE combine. One 576-lane workgroup handles one 128-value
+// block of one token. Nine 64-lane subgroups unrotate and scale one expert
+// each in parallel, then the first subgroup sums them in LDS, adds an optional
+// residual, and writes the result once.
+// Dispatch grid: (width / 128, tokens, 1).
+
+[[layout(.Std430)]]
+struct Params {
+	width:       u32,
+	experts:     u32,
+	has_shared:  u32,
+	residual:    u32,
+	down_splits: u32,
+	reserved:    u32,
+	reserved2:   u32,
+	reserved3:   u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] down_out: [array; _]f32,
+	[[storage(1)]] down_out_signs: [array; _]u32,
+	[[storage(2)]] route_weights: [array; _]f32,
+	[[storage(3)]] shared_gates: [array; _]f32,
+	[[storage(4)]] residual: [array; _]f32,
+	[[storage(5)]] output: [array; _]f32,
+}
+
+fn sign_at(words: &storage [array; _]u32, index: u32) -> f32 {
+	let bit = (words[index >> 5] >> (index & 31)) & 1;
+	return std::select(bit != 0, -1.0, 1.0);
+}
+
+[[stage(.Compute), workgroup_size(576)]]
+fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
+	let tid = wg.thread.id.x;
+	let expert_slot = tid >> 6;
+	let lane = tid & 63;
+	let block = wg.id.x;
+	let token = wg.id.y;
+	let width = b.pc.width;
+	let block_base = block << 7;
+	let routed = b.pc.experts;
+	let total = routed + (b.pc.has_shared != 0 ? 1 : 0);
+	let splits = std::max(b.pc.down_splits, 1);
+	let data: workgroup [array; 1152]f32;
+	let valid = expert_slot < total;
+	let base = valid ? (token * total + expert_slot) * splits * width + block_base : 0;
+	let sum0: f32 = 0.0;
+	let sum1: f32 = 0.0;
+	thread if valid {
+		for let split: u32 = 0; split < splits; split += 1 {
+			let offset = base + split * width;
+			sum0 += b.down_out[offset + lane];
+			sum1 += b.down_out[offset + lane + 64];
+		}
+	}
+	let h0 = fitq_decode::butterfly64(sum0, lane);
+	let h1 = fitq_decode::butterfly64(sum1, lane);
+	thread if valid {
+		let scale_h = 1.0 / std::sqrt(128.0);
+		let shared_gate = 1.0 / (1.0 + std::exp2(-b.shared_gates[token] * 1.4426950408889634));
+		let weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
+		let sign_base = expert_slot * width + block_base;
+		let s0 = sign_at(&b.down_out_signs, sign_base + lane);
+		let s1 = sign_at(&b.down_out_signs, sign_base + lane + 64);
+		data[expert_slot * 128 + lane] = weight * (h0 + h1) * scale_h * s0;
+		data[expert_slot * 128 + lane + 64] = weight * (h0 - h1) * scale_h * s1;
+	}
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+
+	thread if tid < 64 {
+		let sum0: f32 = 0.0;
+		let sum1: f32 = 0.0;
+		const for let e: u32 = 0; e < 9; e += 1 {
+			thread if e < total {
+				sum0 += data[e * 128 + tid];
+				sum1 += data[e * 128 + tid + 64];
+			}
+		}
+		let index0 = token * width + block_base + tid;
+		let index1 = token * width + block_base + tid + 64;
+		let out0 = b.pc.residual != 0 ? sum0 + b.residual[index0] : sum0;
+		let out1 = b.pc.residual != 0 ? sum1 + b.residual[index1] : sum1;
+		b.output[index0] = out0;
+		b.output[index1] = out1;
+	}
+}

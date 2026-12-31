@@ -12,7 +12,7 @@ import tracy "../tracy"
 
 // Storage-buffer bindings one pipeline can declare, matching
 // MAX_PIPELINE_BINDINGS in the descriptor helpers.
-MAX_PIPELINE_BINDINGS :: 16
+MAX_PIPELINE_BINDINGS :: 24
 
 // The shader directory is selected once, in priority order. Never search parent
 // directories: a nearby checkout may contain unrelated or stale SPIR-V.

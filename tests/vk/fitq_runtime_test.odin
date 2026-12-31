@@ -213,6 +213,7 @@ run_fitq_linear_case :: proc(
 	out_buf, _ := create_buffer(ctx, u64(n * 4), .Device_Local)
 	scratch_out_buf, _ := create_buffer(ctx, u64(n * 4), .Device_Local)
 	in_signs_buf, _ := create_buffer(ctx, u64(k * 4), .Device_Local)
+	in_bits_buf, _ := create_buffer(ctx, u64(len(in_bits) * 4), .Device_Local)
 	out_signs_buf, _ := create_buffer(ctx, u64(n * 4), .Device_Local)
 	defer destroy_buffer(ctx, &streams_buf)
 	defer destroy_buffer(ctx, &s_row_buf)
@@ -224,6 +225,7 @@ run_fitq_linear_case :: proc(
 	defer destroy_buffer(ctx, &out_buf)
 	defer destroy_buffer(ctx, &scratch_out_buf)
 	defer destroy_buffer(ctx, &in_signs_buf)
+	defer destroy_buffer(ctx, &in_bits_buf)
 	defer destroy_buffer(ctx, &out_signs_buf)
 
 	upload_bytes(ctx, &streams_buf, mem.slice_to_bytes(streams))
@@ -231,6 +233,7 @@ run_fitq_linear_case :: proc(
 	upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
 	if rot_in > 1 {
 		upload_bytes(ctx, &in_signs_buf, mem.slice_to_bytes(in_signs))
+		upload_bytes(ctx, &in_bits_buf, mem.slice_to_bytes(in_bits))
 	}
 	if rot_out > 1 {
 		upload_bytes(ctx, &out_signs_buf, mem.slice_to_bytes(out_signs))
@@ -238,10 +241,14 @@ run_fitq_linear_case :: proc(
 
 	cmd, cmd_err := cmd_begin(ctx)
 	testing.expectf(t, cmd_err == .None, "cmd_begin: %s", vk_error_string(cmd_err))
+	in_signs_range := fitq_full_range(&in_signs_buf)
+	if rot_in == 128 && block_size == 128 {
+		in_signs_range = fitq_full_range(&in_bits_buf)
+	}
 	err := cmd_fitq_linear(
 		&cmd, rt, code,
 		fitq_full_range(&streams_buf), fitq_full_range(&s_row_buf),
-		fitq_full_range(&in_signs_buf), fitq_full_range(&out_signs_buf),
+		in_signs_range, fitq_full_range(&out_signs_buf),
 		fitq_full_range(&x_buf), fitq_full_range(&scratch_rot_buf),
 		fitq_full_range(&aq_buf), fitq_full_range(&asc_buf), fitq_full_range(&asum_buf),
 		fitq_full_range(&out_buf), fitq_full_range(&scratch_out_buf),
@@ -672,12 +679,14 @@ test_fitq_grouped_gemv_and_linears_vk_parity :: proc(t: ^testing.T) {
 	parts_b[0] = dummy[:]
 	x_b := [2][]f32{}
 	in_b := [2][]f32{}
+	in_bits_b := [2][]u32{}
 	out_s_b := [2][]f32{}
 	y_b_cpu := [2][]f32{}
 	defer {
 		for ci in 0 ..< 2 {
 			delete(x_b[ci])
 			delete(in_b[ci])
+			delete(in_bits_b[ci])
 			delete(out_s_b[ci])
 			delete(y_b_cpu[ci])
 		}
@@ -695,6 +704,7 @@ test_fitq_grouped_gemv_and_linears_vk_parity :: proc(t: ^testing.T) {
 		for &w, i in bits_out {
 			w = u32(0x56780000 + i * 0x03030303 + ci * 0x77)
 		}
+		in_bits_b[ci] = bits_in
 		in_b[ci] = make([]f32, k)
 		out_s_b[ci] = make([]f32, n)
 		fitq_runtime_test_signs(bits_in, in_b[ci])
@@ -724,13 +734,12 @@ test_fitq_grouped_gemv_and_linears_vk_parity :: proc(t: ^testing.T) {
 		sign_scratch := make([]f32, max(k, n))
 		defer delete(sign_scratch)
 		cpu.fitq_gemv(&mat, x_b[ci], y_b_cpu[ci], x_rot, a_q, a_blocks, y_rot, sign_scratch)
-		delete(bits_in)
 		delete(bits_out)
 		base := 1 + ci * fields
 		parts_b[base + 0] = mem.slice_to_bytes(streams_list[ci])
 		parts_b[base + 1] = mem.slice_to_bytes(srow_list[ci])
 		parts_b[base + 2] = mem.slice_to_bytes(x_b[ci])
-		parts_b[base + 3] = mem.slice_to_bytes(in_b[ci])
+		parts_b[base + 3] = mem.slice_to_bytes(in_bits_b[ci])
 		parts_b[base + 4] = mem.slice_to_bytes(out_s_b[ci])
 		parts_b[base + 5] = make([]u8, out_bytes)
 		parts_b[base + 6] = make([]u8, k * 4)
@@ -822,12 +831,9 @@ test_fitq_rotate_quantize_a8_rows_vk_parity :: proc(t: ^testing.T) {
 	for &w, i in sign_bits {
 		w = u32(0xCAFE0000 + i * 0x07070707)
 	}
-	signs := make([]f32, k)
-	defer delete(signs)
-	fitq_runtime_test_signs(sign_bits, signs)
 
 	x_buf, _ := create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
-	signs_buf, _ := create_buffer(&ctx, u64(len(signs) * 4), .Device_Local)
+	signs_buf, _ := create_buffer(&ctx, u64(len(sign_bits) * 4), .Device_Local)
 	aq_buf, _ := create_buffer(&ctx, u64(rows * k), .Device_Local)
 	asc_buf, _ := create_buffer(&ctx, u64(rows * n_blocks * 4), .Device_Local)
 	asum_buf, _ := create_buffer(&ctx, u64(rows * n_blocks * 4), .Device_Local)
@@ -837,7 +843,7 @@ test_fitq_rotate_quantize_a8_rows_vk_parity :: proc(t: ^testing.T) {
 	defer destroy_buffer(&ctx, &asc_buf)
 	defer destroy_buffer(&ctx, &asum_buf)
 	upload_bytes(&ctx, &x_buf, mem.slice_to_bytes(x))
-	upload_bytes(&ctx, &signs_buf, mem.slice_to_bytes(signs))
+	upload_bytes(&ctx, &signs_buf, mem.slice_to_bytes(sign_bits))
 
 	cmd, cmd_err := cmd_begin(&ctx)
 	testing.expectf(t, cmd_err == .None, "cmd_begin: %s", vk_error_string(cmd_err))

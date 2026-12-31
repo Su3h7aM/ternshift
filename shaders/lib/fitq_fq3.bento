@@ -35,8 +35,8 @@ export fn dot_tile_row_i8(
 	a_base: u32,
 	acc: i32,
 ) -> i32 {
-	let r = std::dot4_add_i8(cw.x, a_q[a_base + 0], acc);
-	r = std::dot4_add_i8(cw.y, a_q[a_base + 1], r);
-	r = std::dot4_add_i8(cw.z, a_q[a_base + 2], r);
-	return std::dot4_add_i8(cw.w, a_q[a_base + 3], r);
+	let r = fitq_decode::dot4_u8_i8_i32(cw.x, a_q[a_base + 0], acc);
+	r = fitq_decode::dot4_u8_i8_i32(cw.y, a_q[a_base + 1], r);
+	r = fitq_decode::dot4_u8_i8_i32(cw.z, a_q[a_base + 2], r);
+	return fitq_decode::dot4_u8_i8_i32(cw.w, a_q[a_base + 3], r);
 }

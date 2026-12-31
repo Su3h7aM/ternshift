@@ -1,9 +1,11 @@
 module fitq_rotate_quantize_a8;
 
 import std;
+import fitq_decode;
 
 // Fused FITQ 2.0 input rotation (Hadamard block 128 with pre-signs) and
-// block-128 A8 quantization. One 128-lane workgroup handles one (row, block).
+// block-128 A8 quantization. One 64-lane workgroup handles one (row, block)
+// with registers and subgroup butterflies.
 // Dispatch grid: (k / 128, rows, 1).
 
 [[layout(.Std430)]]
@@ -17,13 +19,13 @@ struct Params {
 struct Bindings {
 	[[immediate(0)]] pc: Params,
 	[[storage(0)]] x: [array; _]f32,
-	[[storage(1)]] signs: [array; _]f32,
+	[[storage(1)]] signs: [array; _]u32,
 	[[storage(2)]] a_q: [array; _]u32,
 	[[storage(3)]] a_scales: [array; _]f32,
 	[[storage(4)]] a_sums: [array; _]i32,
 }
 
-fn reduce_max_32(v: f32) -> f32 {
+fn reduce_max_32(v: f32) -> f32 with (simd: std::SimdGroup) {
 	let r0 = std::max(v, std::simdgroup_shuffle_xor(v, 16));
 	let r1 = std::max(r0, std::simdgroup_shuffle_xor(r0, 8));
 	let r2 = std::max(r1, std::simdgroup_shuffle_xor(r1, 4));
@@ -31,7 +33,7 @@ fn reduce_max_32(v: f32) -> f32 {
 	return std::max(r3, std::simdgroup_shuffle_xor(r3, 1));
 }
 
-fn reduce_sum_i32_32(v: i32) -> i32 {
+fn reduce_sum_i32_32(v: i32) -> i32 with (simd: std::SimdGroup) {
 	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
 	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
 	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
@@ -39,8 +41,13 @@ fn reduce_sum_i32_32(v: i32) -> i32 {
 	return r3 + std::simdgroup_shuffle_xor(r3, 1);
 }
 
-[[stage(.Compute), workgroup_size(128)]]
-fn main(b: Bindings) with (wg: std::WorkGroup) {
+fn sign_at(words: &storage [array; _]u32, index: u32) -> f32 {
+	let bit = (words[index >> 5] >> (index & 31)) & 1;
+	return std::select(bit != 0, -1.0, 1.0);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tid = wg.thread.id.x;
 	let block = wg.id.x;
 	let row = wg.id.y;
@@ -49,33 +56,16 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let row_base = row * b.pc.k + col_base;
 	let active = row < b.pc.rows && col_base + 128 <= b.pc.k;
 
-	thread if tid < 64 {
-		let i0 = tid;
-		let i1 = tid + 64;
-		let v0 = active ? b.x[row_base + i0] * b.signs[col_base + i0] : 0.0;
-		let v1 = active ? b.x[row_base + i1] * b.signs[col_base + i1] : 0.0;
-		data[i0] = v0;
-		data[i1] = v1;
-	}
-	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-
-	for let span: u32 = 1; span < 128; span = span << 1 {
-		thread if tid < 64 {
-			let lo_mask = span - 1;
-			let i0 = ((tid & ~lo_mask) << 1) | (tid & lo_mask);
-			let i1 = i0 | span;
-			let a = data[i0];
-			let c = data[i1];
-			data[i0] = a + c;
-			data[i1] = a - c;
-		}
-		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	}
-
-	thread if tid < 64 {
-		let scale_h = 1.0 / std::sqrt(128.0);
-		data[tid] = data[tid] * scale_h;
-		data[tid + 64] = data[tid + 64] * scale_h;
+	let index0 = active ? col_base + tid : 0;
+	let index1 = active ? col_base + tid + 64 : 0;
+	let v0 = active ? b.x[row_base + tid] * sign_at(&b.signs, index0) : 0.0;
+	let v1 = active ? b.x[row_base + tid + 64] * sign_at(&b.signs, index1) : 0.0;
+	let h0 = fitq_decode::butterfly64(v0, tid);
+	let h1 = fitq_decode::butterfly64(v1, tid);
+	let scale_h = 1.0 / std::sqrt(128.0);
+	thread if active {
+		data[tid] = (h0 + h1) * scale_h;
+		data[tid + 64] = (h0 - h1) * scale_h;
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 

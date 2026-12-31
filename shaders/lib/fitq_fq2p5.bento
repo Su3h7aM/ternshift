@@ -67,3 +67,15 @@ export fn dot_tile_row_f32(
 	r = fitq_decode::dot4_u8_f32_fma(cw.z, af2, r);
 	return fitq_decode::dot4_u8_f32_fma(cw.w, af3, r);
 }
+
+// Accumulates the exact integer dot of 4 decoded code words against 4 packed
+// signed-i8 activations. fq2p5 codes are in 0..45, so they are valid signed
+// bytes without a bias.
+export fn dot_tile_row_i8(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+) -> i32 {
+	return fitq_decode::dot_row_i8(cw, a_q, a_base, acc);
+}
