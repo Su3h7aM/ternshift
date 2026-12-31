@@ -8,6 +8,8 @@ import fitq_fq1p5;
 import fitq_fq3p5;
 import fitq_fq4;
 import fitq_fq4p5;
+import fitq_fq5p5;
+import fitq_fq6;
 import subgroups;
 
 enum Code {
@@ -19,6 +21,8 @@ enum Code {
 	FQ3P5,
 	FQ4,
 	FQ4P5,
+	FQ5P5,
+	FQ6,
 }
 
 feature FitqMultiSpec {
@@ -383,6 +387,88 @@ fn main_mid(
 	}
 }
 
+fn high_words(const CODE: Code) -> u32 {
+	const if CODE == .FQ5P5 { return fitq_decode::FQ5P5_WORDS; }
+	return fitq_decode::FQ6_WORDS;
+}
+
+fn high_dot_f32(
+	streams: &storage [array; _]u32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	n: u32,
+	n_tiles: u32,
+	tiles_per_block: u32,
+	n_blocks: u32,
+	pair: u32,
+	n_tile: u32,
+	row0: u32,
+	lt_split: u32,
+	blk_split: u32,
+	const BLK_PHASES: u32,
+	const CODE: Code,
+) -> f32x2 {
+	let words: u32 = high_words(CODE);
+	let lt_step: u32 = 8 * n_tiles * words;
+	let block_step: u32 = BLK_PHASES * tiles_per_block * n_tiles * words;
+	let a_block_step: u32 = (BLK_PHASES * tiles_per_block) << 2;
+	let weighted_dot = f32x2 { 0.0, 0.0 };
+
+	thread if row0 < n {
+		let tile_base: u32 =
+			((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * words;
+		let a_base: u32 = (blk_split * tiles_per_block + lt_split) << 2;
+		for let blk: u32 = blk_split; blk < n_blocks; blk += BLK_PHASES {
+			let acc = f32x2 { 0.0, 0.0 };
+			let tb = tile_base;
+			let ab = a_base;
+			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
+				let af0 = fitq_decode::unpack_i8x4_f32(a_q[ab + 0]);
+				let af1 = fitq_decode::unpack_i8x4_f32(a_q[ab + 1]);
+				let af2 = fitq_decode::unpack_i8x4_f32(a_q[ab + 2]);
+				let af3 = fitq_decode::unpack_i8x4_f32(a_q[ab + 3]);
+				const if CODE == .FQ5P5 {
+					let cw = fitq_fq5p5::decode_row_pair(streams, tb, pair);
+					acc.x = fitq_fq5p5::dot_tile_row_f32(cw.r0, af0, af1, af2, af3, acc.x);
+					acc.y = fitq_fq5p5::dot_tile_row_f32(cw.r1, af0, af1, af2, af3, acc.y);
+				} else {
+					let cw = fitq_fq6::decode_row_pair(streams, tb, pair);
+					acc.x = fitq_fq6::dot_tile_row_f32(cw.r0, af0, af1, af2, af3, acc.x);
+					acc.y = fitq_fq6::dot_tile_row_f32(cw.r1, af0, af1, af2, af3, acc.y);
+				}
+				tb += lt_step;
+				ab += 8 << 2;
+			}
+			let sc = a_scales[blk];
+			weighted_dot.x = std::fma(sc, acc.x, weighted_dot.x);
+			weighted_dot.y = std::fma(sc, acc.y, weighted_dot.y);
+			tile_base += block_step;
+			a_base += a_block_step;
+		}
+	}
+	return weighted_dot;
+}
+
+fn high_epilogue(
+	pc: Params,
+	s_row: &storage [array; _]f32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+	total: f32,
+	n_blocks: u32,
+	row: u32,
+) {
+	let total_sum_a: f32 = 0.0;
+	for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+		total_sum_a = std::fma(a_scales[blk], a_sums[blk] as f32, total_sum_a);
+	}
+	thread if row < pc.n {
+		output_data[pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total, total_sum_a, s_row[row], pc.unit, pc.centre);
+	}
+}
+
 [[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	const if FitqMultiSpec.Code == .FQ3P5 || FitqMultiSpec.Code == .FQ4 || FitqMultiSpec.Code == .FQ4P5 {
@@ -395,5 +481,69 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 			b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data,
 			FitqMultiSpec.Code,
 		);
+	}
+}
+
+[[stage(.Compute), workgroup_size(512)]]
+fn main_wg512(b: Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 1024]f32;
+	let tid = wg.thread.id.x;
+	let pair: u32 = tid & 7;
+	let tile_slot: u32 = (tid >> 3) & 3;
+	let split: u32 = tid >> 5;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row0: u32 = (n_tile << 4) + (pair << 1);
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let weighted_dot = high_dot_f32(
+		&b.streams, &b.a_q, &b.a_scales, b.pc.n, n_tiles, tiles_per_block, n_blocks,
+		pair, n_tile, row0, split & 7, split >> 3, 2, FitqMultiSpec.Code,
+	);
+	s_dot[tid * 2 + 0] = weighted_dot.x;
+	s_dot[tid * 2 + 1] = weighted_dot.y;
+	subgroups::wg_barrier();
+	thread if tid < 64 {
+		let tile_local = tid >> 4;
+		let row_local = tid & 15;
+		let pair_row = row_local >> 1;
+		let comp = row_local & 1;
+		let total: f32 = 0.0;
+		for let s: u32 = 0; s < 16; s += 1 {
+			total += s_dot[(s * 32 + tile_local * 8 + pair_row) * 2 + comp];
+		}
+		high_epilogue(b.pc, &b.s_row, &b.a_scales, &b.a_sums, &b.output_data, total, n_blocks, wg.id.x * 64 + tid);
+	}
+}
+
+[[stage(.Compute), workgroup_size(1024)]]
+fn main_wg1024(b: Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 2048]f32;
+	let tid = wg.thread.id.x;
+	let pair: u32 = tid & 7;
+	let tile_slot: u32 = (tid >> 3) & 3;
+	let split: u32 = tid >> 5;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row0: u32 = (n_tile << 4) + (pair << 1);
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let weighted_dot = high_dot_f32(
+		&b.streams, &b.a_q, &b.a_scales, b.pc.n, n_tiles, tiles_per_block, n_blocks,
+		pair, n_tile, row0, split & 7, split >> 3, 4, FitqMultiSpec.Code,
+	);
+	s_dot[tid * 2 + 0] = weighted_dot.x;
+	s_dot[tid * 2 + 1] = weighted_dot.y;
+	subgroups::wg_barrier();
+	thread if tid < 64 {
+		let tile_local = tid >> 4;
+		let row_local = tid & 15;
+		let pair_row = row_local >> 1;
+		let comp = row_local & 1;
+		let total: f32 = 0.0;
+		for let s: u32 = 0; s < 32; s += 1 {
+			total += s_dot[(s * 32 + tile_local * 8 + pair_row) * 2 + comp];
+		}
+		high_epilogue(b.pc, &b.s_row, &b.a_scales, &b.a_sums, &b.output_data, total, n_blocks, wg.id.x * 64 + tid);
 	}
 }
