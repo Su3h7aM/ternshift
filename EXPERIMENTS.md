@@ -136,6 +136,18 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the second expert adds uploads and does not remove the forced misses.
 - Retry if: an expert upload is much cheaper, or the lookahead has much higher precision.
 
+### Lookahead of the next layers' experts for the FITQ 2.0 expert arena
+- 2026-12, RX 580, `serve --ctx 256000`, plain, prose and code, 2 pairs: FITQ2 2.75bpw 39.4 tok/s with the miss division below, and 39.4 with the lookahead added.
+- Why: the promotions of the token before leave few experts to predict. Retry if: a trace shows more than two misses for each token that a prediction finds.
+
+### Divide missed experts between the CPU and the GPU by measured time
+- 2026-12, RX 580, `serve --ctx 256000`, plain, 2 pairs: FITQ2 2.75bpw 39.6 to 39.4 tok/s. All misses on the GPU (pp512 tg96): Q3_K_XXS 46.1 to 41.5, FITQ2 38.3 to 37.6.
+- Why: the CPU completes the few misses while the GPU does the other work of the layer. Retry if: the CPU is slower, or many more experts are not in VRAM.
+
+### Verify graph for FITQ 2.0 windows of 6 to 16 tokens
+- 2026-12, RX 580, `serve --ctx 256000`, 2 pairs, together with the miss division: `--mtp auto` 46.3 to 46.0 tok/s, plain 42.7 to 41.9; Q3_K_XXS `--mtp auto` 48.3 to 48.4.
+- Why: not traced; long drafts are probably rare in prose and code. Retry if: the text is very predictable, such as a file that the model repeats with small edits.
+
 ### Highest-recent-hit expert in the lookahead (`qwen4_lookahead.odin`)
 - 2026-12, MTP 3, prose, quiet pairs: new 49.73 / 48.78 / 51.45 / 67.53 ms against base 48.54 / 46.98 / 47.36 / 64.37 ms.
 - Why: not measured; the selection changed the chosen experts but not the round time.
