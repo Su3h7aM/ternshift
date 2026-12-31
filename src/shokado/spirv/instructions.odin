@@ -1574,6 +1574,14 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		return emit_mul24_mad24(ctx, inst, operands)
 	case .IMAD:
 		return emit_imad(ctx, inst, operands)
+	case .IMULHI, .UMULHI, .IMADHI, .UMADHI:
+		return emit_mulhi_madhi(ctx, inst, operands)
+	case .IMADSAT, .UMADSAT:
+		return emit_madsat(ctx, inst, operands)
+	case .MSAD:
+		return emit_msad(ctx, inst, operands)
+	case .FSATURATE, .FLOG10, .FEXP10, .FSINPI, .FCOSPI:
+		return emit_float_derived(ctx, inst, operands)
 	case .FMUL:
 		opcode := u32(133); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .UDIV:
@@ -1880,6 +1888,247 @@ emit_imad :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> 
 	product := emit_temp_op(ctx, inst.type, 132, ids[:2])
 	if product == 0 {return false}
 	return emit_result_op(ctx, inst, 128, []u32{product, ids[2]})
+}
+
+@(private)
+emit_int_splat :: proc(ctx: ^Emit_Context, type: ir.Type_Id, bits: u64) -> u32 {
+	table := &ctx.module.types
+	scalar, ok := scalar_of_type(table, type)
+	if !ok {return 0}
+	elem := emit_constant(ctx.writer, scalar, bits)
+	if elem == 0 {return 0}
+	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
+		return splat_scalar(ctx, type, elem, int(vec.lanes))
+	}
+	return elem
+}
+
+@(private)
+emit_float_splat :: proc(ctx: ^Emit_Context, type: ir.Type_Id, value: f64) -> u32 {
+	table := &ctx.module.types
+	scalar, ok := scalar_of_type(table, type)
+	if !ok {return 0}
+	raw: u64
+	#partial switch scalar {
+	case .F32:
+		raw = u64(transmute(u32)f32(value))
+	case .F64:
+		raw = transmute(u64)value
+	case .F16:
+		raw = u64(transmute(u16)f16(value))
+	case:
+		return 0
+	}
+	elem := emit_constant(ctx.writer, scalar, raw)
+	if elem == 0 {return 0}
+	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
+		return splat_scalar(ctx, type, elem, int(vec.lanes))
+	}
+	return elem
+}
+
+@(private)
+int_bool_type :: proc(ctx: ^Emit_Context, type: ir.Type_Id) -> ir.Type_Id {
+	table := &ctx.module.types
+	b32 := ir.type_intern(table, ir.Scalar.B32)
+	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
+		return ir.type_intern(table, ir.Vector{b32, vec.lanes})
+	}
+	return b32
+}
+
+@(private)
+int_with_class_bits :: proc(ctx: ^Emit_Context, type: ir.Type_Id, class: ir.Scalar_Class, bits: u8) -> ir.Type_Id {
+	table := &ctx.module.types
+	sc, ok := scalar_with_class_bits(class, bits)
+	if !ok {return 0}
+	elem := ir.type_intern(table, sc)
+	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
+		return ir.type_intern(table, ir.Vector{elem, vec.lanes})
+	}
+	return elem
+}
+
+@(private)
+emit_pair_ids :: proc(ctx: ^Emit_Context, type: ir.Type_Id, opcode: u32, a, b: u32) -> (lo, hi: u32, ok: bool) {
+	elem_id := emit_type(ctx.writer, &ctx.module.types, type)
+	if elem_id == 0 {return 0, 0, false}
+	pair_type, _ := declare(ctx.writer, 30, 0, 0, elem_id, elem_id)
+	both := alloc_id(ctx.writer)
+	emit_op_typed(&ctx.writer.functions, opcode, []u32{pair_type, both}, []u32{a, b})
+	lo = alloc_id(ctx.writer)
+	hi = alloc_id(ctx.writer)
+	emit_op(&ctx.writer.functions, 81, elem_id, lo, both, 0)
+	emit_op(&ctx.writer.functions, 81, elem_id, hi, both, 1)
+	return lo, hi, true
+}
+
+@(private)
+emit_mulhi_madhi :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	signed := inst.op == .IMULHI || inst.op == .IMADHI
+	add := inst.op == .IMADHI || inst.op == .UMADHI
+	expected := 3 if add else 2
+	if len(operands) != expected || inst.result == 0 {return false}
+	scalar, ok := scalar_of_type(&ctx.module.types, inst.type)
+	if !ok {return false}
+	bits := ir.scalar_info(scalar).bits
+	ids: [3]u32
+	if !resolve_operands(ctx, operands, ids[:expected]) {return false}
+	if bits < 32 {
+		wide := int_with_class_bits(ctx, inst.type, .Sint if signed else .Uint, 32)
+		if wide == 0 {return false}
+		ext_op: u32 = 114 if signed else 113
+		wa := emit_temp_op(ctx, wide, ext_op, []u32{ids[0]})
+		wb := emit_temp_op(ctx, wide, ext_op, []u32{ids[1]})
+		prod := emit_temp_op(ctx, wide, 132, []u32{wa, wb})
+		shift := emit_int_splat(ctx, wide, u64(bits))
+		shr_op: u32 = 195 if signed else 194
+		res := emit_temp_op(ctx, wide, shr_op, []u32{prod, shift})
+		if add {
+			wc := emit_temp_op(ctx, wide, ext_op, []u32{ids[2]})
+			res = emit_temp_op(ctx, wide, 128, []u32{res, wc})
+		}
+		if res == 0 {return false}
+		return emit_result_op(ctx, inst, ext_op, []u32{res})
+	}
+	mul_op: u32 = 152 if signed else 151
+	_, hi, pair_ok := emit_pair_ids(ctx, inst.type, mul_op, ids[0], ids[1])
+	if !pair_ok {return false}
+	if !add {
+		ctx.values[inst.result] = hi
+		return true
+	}
+	return emit_result_op(ctx, inst, 128, []u32{hi, ids[2]})
+}
+
+@(private)
+emit_madsat :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 3 || inst.result == 0 {return false}
+	signed := inst.op == .IMADSAT
+	scalar, ok := scalar_of_type(&ctx.module.types, inst.type)
+	if !ok {return false}
+	bits := ir.scalar_info(scalar).bits
+	ids: [3]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	glsl := import_glsl_std_450(ctx.writer)
+	if bits < 32 {
+		wide := int_with_class_bits(ctx, inst.type, .Sint if signed else .Uint, 32)
+		if wide == 0 {return false}
+		ext_op: u32 = 114 if signed else 113
+		wa := emit_temp_op(ctx, wide, ext_op, []u32{ids[0]})
+		wb := emit_temp_op(ctx, wide, ext_op, []u32{ids[1]})
+		wc := emit_temp_op(ctx, wide, ext_op, []u32{ids[2]})
+		prod := emit_temp_op(ctx, wide, 132, []u32{wa, wb})
+		sum := emit_temp_op(ctx, wide, 128, []u32{prod, wc})
+		max_val := (u64(1) << (bits - 1)) - 1 if signed else (u64(1) << bits) - 1
+		min_val := (~max_val) & 0xffffffff if signed else 0
+		lo_c := emit_int_splat(ctx, wide, min_val)
+		hi_c := emit_int_splat(ctx, wide, max_val)
+		clamp_fn: u32 = 45 if signed else 44
+		clamped := alloc_id(ctx.writer)
+		wide_id := emit_type(ctx.writer, &ctx.module.types, wide)
+		emit_op(&ctx.writer.functions, 12, wide_id, clamped, glsl, clamp_fn, sum, lo_c, hi_c)
+		return emit_result_op(ctx, inst, ext_op, []u32{clamped})
+	}
+	bool_t := int_bool_type(ctx, inst.type)
+	zero := emit_int_splat(ctx, inst.type, 0)
+	max_bits := (u64(1) << (bits - 1)) - 1 if signed else (~u64(0) >> (64 - bits))
+	most := emit_int_splat(ctx, inst.type, max_bits)
+	if !signed {
+		lo, hi, p_ok := emit_pair_ids(ctx, inst.type, 151, ids[0], ids[1])
+		if !p_ok {return false}
+		s, carry, c_ok := emit_pair_ids(ctx, inst.type, 149, lo, ids[2])
+		if !c_ok {return false}
+		over := emit_temp_op(ctx, inst.type, 197, []u32{hi, carry})
+		cond := emit_temp_op(ctx, bool_t, 171, []u32{over, zero})
+		return emit_result_op(ctx, inst, 169, []u32{cond, most, s})
+	}
+	utype := int_with_class_bits(ctx, inst.type, .Uint, bits)
+	if utype == 0 {return false}
+	lo, hi, p_ok := emit_pair_ids(ctx, inst.type, 152, ids[0], ids[1])
+	if !p_ok {return false}
+	ulo := emit_temp_op(ctx, utype, 124, []u32{lo})
+	uc := emit_temp_op(ctx, utype, 124, []u32{ids[2]})
+	us, ucarry, c_ok := emit_pair_ids(ctx, utype, 149, ulo, uc)
+	if !c_ok {return false}
+	s := emit_temp_op(ctx, inst.type, 124, []u32{us})
+	carry := emit_temp_op(ctx, inst.type, 124, []u32{ucarry})
+	top := emit_int_splat(ctx, inst.type, u64(bits - 1))
+	shifted := emit_temp_op(ctx, inst.type, 195, []u32{ids[2], top})
+	partial := emit_temp_op(ctx, inst.type, 128, []u32{hi, shifted})
+	t := emit_temp_op(ctx, inst.type, 128, []u32{partial, carry})
+	sign := emit_temp_op(ctx, inst.type, 195, []u32{s, top})
+	fits := emit_temp_op(ctx, bool_t, 170, []u32{t, sign})
+	fill := emit_temp_op(ctx, inst.type, 195, []u32{t, top})
+	limit := emit_temp_op(ctx, inst.type, 198, []u32{fill, most})
+	return emit_result_op(ctx, inst, 169, []u32{fits, s, limit})
+}
+
+@(private)
+emit_msad :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 3 || inst.result == 0 {return false}
+	ids: [3]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	glsl := import_glsl_std_450(ctx.writer)
+	type_id := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	bool_t := int_bool_type(ctx, inst.type)
+	zero := emit_int_splat(ctx, inst.type, 0)
+	width := emit_constant(ctx.writer, .U32, 8)
+	if type_id == 0 || zero == 0 || width == 0 {return false}
+	acc := ids[2]
+	for byte_idx in 0 ..< 4 {
+		off := emit_constant(ctx.writer, .U32, u64(byte_idx * 8))
+		rb := emit_temp_op(ctx, inst.type, 203, []u32{ids[0], off, width})
+		sb := emit_temp_op(ctx, inst.type, 203, []u32{ids[1], off, width})
+		hi := alloc_id(ctx.writer)
+		lo := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 12, type_id, hi, glsl, 41, rb, sb)
+		emit_op(&ctx.writer.functions, 12, type_id, lo, glsl, 38, rb, sb)
+		diff := emit_temp_op(ctx, inst.type, 130, []u32{hi, lo})
+		nz := emit_temp_op(ctx, bool_t, 171, []u32{rb, zero})
+		term := emit_temp_op(ctx, inst.type, 169, []u32{nz, diff, zero})
+		if byte_idx == 3 {
+			return emit_result_op(ctx, inst, 128, []u32{acc, term})
+		}
+		acc = emit_temp_op(ctx, inst.type, 128, []u32{acc, term})
+	}
+	return false
+}
+
+@(private)
+emit_float_derived :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 1 || inst.result == 0 {return false}
+	x := operand_id(ctx, operands[0])
+	if x == 0 {return false}
+	glsl := import_glsl_std_450(ctx.writer)
+	type_id := emit_type(ctx.writer, &ctx.module.types, inst.type)
+	if type_id == 0 {return false}
+	#partial switch inst.op {
+	case .FSATURATE:
+		zero := emit_float_splat(ctx, inst.type, 0.0)
+		one := emit_float_splat(ctx, inst.type, 1.0)
+		if zero == 0 || one == 0 {return false}
+		number: u32 = 43 if .No_NaN in math_flags_of(ctx, inst) else 81
+		return emit_ext_result(ctx, inst, glsl, number, []u32{x, zero, one}, true)
+	case .FLOG10:
+		k := emit_float_splat(ctx, inst.type, 0.30102999566398119521373889472449)
+		if k == 0 {return false}
+		lg := alloc_id(ctx.writer)
+		emit_op(&ctx.writer.functions, 12, type_id, lg, glsl, 30, x)
+		return emit_result_op(ctx, inst, 133, []u32{lg, k}, true)
+	case .FEXP10:
+		k := emit_float_splat(ctx, inst.type, 3.3219280948873623478703194294894)
+		if k == 0 {return false}
+		scaled := emit_temp_op(ctx, inst.type, 133, []u32{x, k}, true, inst)
+		return emit_ext_result(ctx, inst, glsl, 29, []u32{scaled}, true)
+	case .FSINPI, .FCOSPI:
+		pi := emit_float_splat(ctx, inst.type, 3.1415926535897932384626433832795)
+		if pi == 0 {return false}
+		scaled := emit_temp_op(ctx, inst.type, 133, []u32{x, pi}, true, inst)
+		number: u32 = 13 if inst.op == .FSINPI else 14
+		return emit_ext_result(ctx, inst, glsl, number, []u32{scaled}, true)
+	}
+	return false
 }
 
 @(private)

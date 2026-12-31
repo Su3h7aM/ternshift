@@ -292,3 +292,44 @@ mul24_mad24 :: proc(t: ^testing.T) {
 		testing.expect(t, instr_has_opcode(emitted, 128))
 	}
 }
+
+@(test)
+lowered_arith_p1 :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	i16_t := ir.type_intern(&module.types, ir.Scalar.I16)
+	ops := [3]ir.Operand{ir.Value_Id(900), ir.Value_Id(901), ir.Value_Id(902)}
+	cases := []struct {
+		op:     ir.Op,
+		type:   ir.Type_Id,
+		ar:     int,
+		expect: u32,
+	}{
+		{.IMULHI, types.i32, 2, 152},
+		{.UMULHI, types.vec4_u32, 2, 151},
+		{.IMADHI, types.i32, 3, 128},
+		{.UMADHI, types.u32, 3, 128},
+		{.IMULHI, i16_t, 2, 114},
+		{.IMADSAT, types.i32, 3, 169},
+		{.UMADSAT, types.u32, 3, 169},
+		{.IMADSAT, i16_t, 3, 114},
+		{.MSAD, types.u32, 3, 203},
+		{.FSATURATE, types.f32, 1, 12},
+		{.FLOG10, types.vec3_f32, 1, 133},
+		{.FEXP10, types.f32, 1, 12},
+		{.FSINPI, types.f32, 1, 12},
+		{.FCOSPI, types.vec3_f32, 1, 12},
+	}
+	for c, i in cases {
+		start := len(writer.functions)
+		inst := ir.Inst{op = c.op, type = c.type, result = ir.Value_Id(40 + i)}
+		testing.expect(t, emit_instruction(&ctx, inst, ops[:c.ar]))
+		testing.expect(t, instr_has_opcode(writer.functions[start:], c.expect))
+	}
+}
