@@ -1,0 +1,376 @@
+package vk
+
+import "../quant"
+
+FITQ_MULTI_BINDING_COUNT :: 6
+FITQ_MULTI_ROWS_PER_WORKGROUP :: 64
+FITQ_MULTI_TOKENS_PER_WORKGROUP :: 64
+FITQ_MULTI_SMALL_MAX_TOKENS :: 4
+FITQ_MULTI_SMALL16_MAX_TOKENS :: 16
+
+// Fitq_Multi_Params matches `Params` in `shaders/kernels/fitq_gemm.bento`.
+// `out_offset` is in output f32 elements; `weight_offset` is in u32 stream
+// words. `reserved` stays 0 and is a runtime zero for fq1p75.
+Fitq_Multi_Params :: struct {
+	n:             u32,
+	k:             u32,
+	a8_block_size: u32,
+	tokens:        u32,
+	unit:          f32,
+	centre:        f32,
+	out_offset:    u32,
+	weight_offset: u32,
+	reserved:      u32,
+}
+
+#assert(size_of(Fitq_Multi_Params) == 36)
+
+Fitq_Multi_Plan :: struct {
+	x: u32,
+	y: u32,
+}
+
+@(rodata)
+fitq_multi_gemm_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_fq0p75.spv",
+	.FQ1    = "fitq_gemm_fq1.spv",
+	.FQ1P25 = "fitq_gemm_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_fq1p75.spv",
+	.FQ2    = "fitq_gemm_fq2.spv",
+	.FQ2P5  = "fitq_gemm_fq2p5.spv",
+	.FQ3    = "fitq_gemm_fq3.spv",
+	.FQ3P5  = "fitq_gemm_fq3p5.spv",
+	.FQ4    = "fitq_gemm_fq4.spv",
+	.FQ4P5  = "fitq_gemm_fq4p5.spv",
+	.FQ5    = "fitq_gemm_fq5.spv",
+	.FQ5P5  = "fitq_gemm_fq5p5.spv",
+	.FQ6    = "fitq_gemm_fq6.spv",
+}
+
+@(rodata)
+fitq_multi_small_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemv_m_fq0p5.spv",
+	.FQ0P75 = "fitq_gemv_m_fq0p75.spv",
+	.FQ1    = "fitq_gemv_m_fq1.spv",
+	.FQ1P25 = "fitq_gemv_m_fq1p25.spv",
+	.FQ1P5  = "fitq_gemv_m_fq1p5.spv",
+	.FQ1P75 = "fitq_gemv_m_fq1p75.spv",
+	.FQ2    = "fitq_gemv_m_fq2.spv",
+	.FQ2P5  = "fitq_gemv_m_fq2p5.spv",
+	.FQ3    = "fitq_gemv_m_fq3.spv",
+	.FQ3P5  = "fitq_gemv_m_fq3p5.spv",
+	.FQ4    = "fitq_gemv_m_fq4.spv",
+	.FQ4P5  = "fitq_gemv_m_fq4p5.spv",
+	.FQ5    = "fitq_gemv_m_fq5.spv",
+	.FQ5P5  = "fitq_gemv_m_fq5p5.spv",
+	.FQ6    = "fitq_gemv_m_fq6.spv",
+}
+
+@(rodata)
+fitq_multi_small16_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_m16_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_m16_fq0p75.spv",
+	.FQ1    = "fitq_gemm_m16_fq1.spv",
+	.FQ1P25 = "fitq_gemm_m16_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_m16_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_m16_fq1p75.spv",
+	.FQ2    = "fitq_gemm_m16_fq2.spv",
+	.FQ2P5  = "fitq_gemm_m16_fq2p5.spv",
+	.FQ3    = "fitq_gemm_m16_fq3.spv",
+	.FQ3P5  = "fitq_gemm_m16_fq3p5.spv",
+	.FQ4    = "fitq_gemm_m16_fq4.spv",
+	.FQ4P5  = "fitq_gemm_m16_fq4p5.spv",
+	.FQ5    = "fitq_gemm_m16_fq5.spv",
+	.FQ5P5  = "fitq_gemm_m16_fq5p5.spv",
+	.FQ6    = "fitq_gemm_m16_fq6.spv",
+}
+
+fitq_multi_gemm_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_gemm_shaders[code]
+}
+
+fitq_multi_small_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small_shaders[code]
+}
+
+fitq_multi_small16_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small16_shaders[code]
+}
+
+@(private)
+fitq_multi_check_shape :: proc(n, k, block_size, tokens: int) {
+	ensure(n > 0 && n % quant.FITQ_TILE_SIDE == 0, "FITQ multi n must be a positive multiple of 16")
+	ensure(k > 0 && k % quant.FITQ_TILE_SIDE == 0, "FITQ multi k must be a positive multiple of 16")
+	ensure(block_size >= quant.FITQ_TILE_SIDE && block_size % quant.FITQ_TILE_SIDE == 0,
+		"FITQ multi block size must be a multiple of 16")
+	ensure((block_size & (block_size - 1)) == 0, "FITQ multi block size must be a power of two")
+	ensure(k % block_size == 0, "FITQ multi k must be a multiple of block size")
+	ensure(tokens > 0, "FITQ multi tokens must be positive")
+}
+
+fitq_multi_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_ROWS_PER_WORKGROUP - 1) / FITQ_MULTI_ROWS_PER_WORKGROUP),
+		y = u32((tokens + FITQ_MULTI_TOKENS_PER_WORKGROUP - 1) / FITQ_MULTI_TOKENS_PER_WORKGROUP),
+	}
+	return
+}
+
+fitq_multi_small_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL_MAX_TOKENS, "FITQ small-M supports at most 4 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_ROWS_PER_WORKGROUP - 1) / FITQ_MULTI_ROWS_PER_WORKGROUP),
+		y = 1,
+	}
+	return
+}
+
+// fitq_multi_small16_plan sizes one small-row prefill dispatch of 1 to 16 token
+// columns. Use it for expert buckets that have few token rows.
+fitq_multi_small16_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL16_MAX_TOKENS,
+		"FITQ small-M16 supports at most 16 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_ROWS_PER_WORKGROUP - 1) / FITQ_MULTI_ROWS_PER_WORKGROUP),
+		y = 1,
+	}
+	return
+}
+
+fitq_multi_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
+fitq_multi_small_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
+fitq_multi_small16_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small16_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
+create_fitq_multi_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_gemm_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small16_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small16_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+@(private)
+fitq_range_bytes :: proc(range: Buffer_Range) -> (size: u64, ok: bool) {
+	if range.buffer == nil || range.offset >= range.buffer.size {
+		return 0, false
+	}
+	size = range.size if range.size > 0 else range.buffer.size - range.offset
+	if size > range.buffer.size - range.offset {
+		return 0, false
+	}
+	return size, true
+}
+
+@(private)
+fitq_multi_validate_ranges :: proc(
+	code: quant.Fitq_Code,
+	params: Fitq_Multi_Params,
+	ranges: []Buffer_Range,
+) -> Vk_Error {
+	if len(ranges) != FITQ_MULTI_BINDING_COUNT {
+		return .Invalid_Binding_Count
+	}
+	n := u64(params.n)
+	k := u64(params.k)
+	tokens := u64(params.tokens)
+	block := u64(params.a8_block_size)
+	if n == 0 || k == 0 || tokens == 0 || block == 0 || n % 16 != 0 || k % 16 != 0 ||
+	   block % 16 != 0 || k % block != 0 || (block & (block - 1)) != 0 {
+		return .Invalid_Buffer_Size
+	}
+	words := u64(quant.FITQ_SPECS[code].words_per_tile)
+	n_tiles := n / 16
+	k_tiles := k / 16
+	n_blocks := k / block
+	weight_words := u64(params.weight_offset) + k_tiles * n_tiles * words
+	out_end := u64(params.out_offset) + tokens * n
+	x_words := tokens * (k / 4)
+	if weight_words > u64(max(u32)) || out_end > u64(max(u32)) || x_words > u64(max(u32)) {
+		return .Invalid_Buffer_Size
+	}
+	need := [FITQ_MULTI_BINDING_COUNT]u64{
+		weight_words * 4,
+		n * 4,
+		tokens * k,
+		tokens * n_blocks * 4,
+		tokens * n_blocks * 4,
+		out_end * 4,
+	}
+	for range, index in ranges {
+		size, ok := fitq_range_bytes(range)
+		if !ok {
+			return .Invalid_Buffer_Size
+		}
+		if size < need[index] {
+			return .Buffer_Too_Small
+		}
+	}
+	return .None
+}
+
+@(private)
+cmd_fitq_multi_record :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	code: quant.Fitq_Code,
+	ranges: []Buffer_Range,
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) -> Vk_Error {
+	if err := fitq_multi_validate_ranges(code, params, ranges); err != .None {
+		return err
+	}
+	if plan.x == 0 || plan.y == 0 {
+		return .Invalid_Binding_Count
+	}
+	cmd_bind_pipeline(command, pipeline)
+	if err := cmd_push_descriptor_ranges(command, pipeline, ranges); err != .None {
+		return err
+	}
+	local := params
+	cmd_push_constants(command, pipeline, &local, size_of(local))
+	cmd_dispatch(command, plan.x, plan.y, 1)
+	return .None
+}
+
+// cmd_fitq_multi records one prefill dispatch of up to 64 token columns.
+cmd_fitq_multi :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	code: quant.Fitq_Code,
+	ranges: []Buffer_Range,
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) -> Vk_Error {
+	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
+}
+
+// cmd_fitq_multi_small records one small-M dispatch of at most 4 token columns.
+cmd_fitq_multi_small :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	code: quant.Fitq_Code,
+	ranges: []Buffer_Range,
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) -> Vk_Error {
+	if params.tokens > FITQ_MULTI_SMALL_MAX_TOKENS {
+		return .Invalid_Buffer_Size
+	}
+	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
+}
+
+// cmd_fitq_multi_small16 records one small-row prefill dispatch of at most 16
+// token columns.
+cmd_fitq_multi_small16 :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	code: quant.Fitq_Code,
+	ranges: []Buffer_Range,
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) -> Vk_Error {
+	if params.tokens > FITQ_MULTI_SMALL16_MAX_TOKENS {
+		return .Invalid_Buffer_Size
+	}
+	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
+}
+

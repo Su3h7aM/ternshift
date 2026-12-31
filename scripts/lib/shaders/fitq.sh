@@ -30,3 +30,27 @@ link_spv "fitq_gemv_row_i8.spv" --entry=main \
 compile_kernel fitq_rotate_quantize_a8
 link_spv "fitq_rotate_quantize_a8.spv" --entry=main \
   "$SBC_DIR/fitq_rotate_quantize_a8.sbc"
+
+compile_kernel fitq_gemm
+
+fitq_multi_sbcs=(
+  "$SBC_DIR/fitq_gemm.sbc" "$SBC_DIR/fitq_decode.sbc"
+  "$SBC_DIR/fitq_fq0p5.sbc" "$SBC_DIR/fitq_fq0p75.sbc" "$SBC_DIR/fitq_fq1.sbc"
+  "$SBC_DIR/fitq_fq1p25.sbc" "$SBC_DIR/fitq_fq1p5.sbc" "$SBC_DIR/fitq_fq1p75.sbc"
+  "$SBC_DIR/fitq_fq2.sbc" "$SBC_DIR/fitq_fq2p5.sbc" "$SBC_DIR/fitq_fq3.sbc"
+  "$SBC_DIR/fitq_fq3p5.sbc" "$SBC_DIR/fitq_fq4.sbc" "$SBC_DIR/fitq_fq4p5.sbc"
+  "$SBC_DIR/fitq_fq5.sbc" "$SBC_DIR/fitq_fq5p5.sbc" "$SBC_DIR/fitq_fq6.sbc"
+  "$SBC_DIR/subgroups.sbc"
+)
+for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
+  enum_code=${code^^}
+  link_spv "fitq_gemm_${code}.spv" --entry=main \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+  link_spv "fitq_gemv_m_${code}.spv" --entry=small \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+done
+for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
+  enum_code=${code^^}
+  link_spv "fitq_gemm_m16_${code}.spv" --entry=small16 \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+done
