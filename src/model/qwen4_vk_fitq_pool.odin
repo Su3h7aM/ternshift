@@ -241,11 +241,13 @@ qwen4_vk_fitq_pool_init :: proc(
 	if dev_total == 0 {
 		dev_total = budget.device_local_size_bytes
 	}
-	// Reserve headroom for driver page tables, desktop/compositor, KV growth,
-	// and the 8-slot transient stream buffer (~12-16 MiB) so nothing spills.
+	// VK_EXT_memory_budget already excludes other processes' VRAM. Reserve
+	// modest headroom for KV growth, driver page tables, and the 8-slot
+	// transient stream buffer (~12-16 MiB) so dense weights stay resident
+	// without leaving ~1 GiB of expert pool unused.
 	reserve := options.reserved_vram_bytes
 	if reserve == 0 {
-		reserve = max(u64(1024) * 1024 * 1024, dev_total / 8)
+		reserve = min(u64(384) * 1024 * 1024, dev_total / 16)
 	}
 	max_rec_est: u64 = 0
 	for rec in records {
@@ -428,16 +430,19 @@ qwen4_vk_fitq_pool_init :: proc(
 			}
 		}
 	}
-	fmt.eprintfln("fitq-vk: VRAM table (MiB): size=%.1f budget=%.1f usage=%.1f free=%.1f dense_w=%.1f dense_s=%.1f exp_s=%.2f scratch=%.1f avail=%.1f pool=%.1f resident=%d/%d (%d classes)",
+	fmt.eprintfln("fitq-vk: VRAM table (MiB): size=%.1f budget=%.1f vram_opt=%.1f reserve=%.1f stream_est=%.1f usage=%.1f free=%.1f dense_w=%.1f dense_s=%.1f exp_s=%.2f hc_n=%.2f scratch=%.1f pool=%.1f resident=%d/%d (%d classes)",
 		f64(budget.device_local_size_bytes)/(1024*1024),
 		f64(budget.device_local_budget_bytes)/(1024*1024),
+		f64(options.vram_total_bytes)/(1024*1024),
+		f64(reserve)/(1024*1024),
+		f64(stream_bytes_est)/(1024*1024),
 		f64(budget.device_local_usage_bytes)/(1024*1024),
 		f64(usable_free)/(1024*1024),
 		f64(fv.weight_buf.size)/(1024*1024),
 		f64(fv.signs_buf.size)/(1024*1024),
 		f64(sign_total)/(1024*1024),
-		f64(fv.vram_bytes - fv.weight_buf.size - fv.signs_buf.size)/(1024*1024),
-		f64(usable_free)/(1024*1024),
+		f64(fv.hc_norms_buf.size)/(1024*1024),
+		f64(fv.vram_bytes - fv.weight_buf.size - fv.signs_buf.size - fv.hc_norms_buf.size)/(1024*1024),
 		f64(total_pool_bytes)/(1024*1024),
 		p.resident, total_experts, n_pools)
 	return .None
