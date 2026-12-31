@@ -24,6 +24,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - Qwen4 MTP on Linux starts the PLE table read of each token to verify while the MTP draft runs. The worker updates only the OS page cache; the verified tokens and their order do not change. The verify step no longer waits for a cold n-gram table read.
 - A Tracy trace plots the routed experts of each Qwen4 verify round, divided into resident GPU experts and CPU misses, the CPU miss slots, the CPU miss time and the verify layer count (`moe.verify_*`). `mise run trace --report FILE experts` prints them.
+- Qwen4 on Vulkan dispatches the routed experts of a layer only over the slab chunks of its slab layout class, not over every chunk of the expert pool. On an RX 580 with Qwen4-35B-A3B Q3_K_XXS, an M=4 verify round drops from 489 to 89 expert dispatches, and the routed expert kernels take 10.8 to 9.6 ms per round in a pair of traces. Four paired runs measured 53.7 against 52.8 ms for an M=4 round (noise). The tokens do not change.
 
 ## 26.12.29
 

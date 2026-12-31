@@ -540,6 +540,23 @@ qwen4_slab_bias :: proc(manager: ^Residency_Manager, layer: int) -> int {
 	return 0
 }
 
+// qwen4_slab_layer_chunks returns the half-open range of slab chunks that can
+// hold slabs of `layer`. A slab layout class maps its slabs to its own chunk
+// range; without slab classes every layer can use every chunk.
+qwen4_slab_layer_chunks :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> (first, count: int) {
+	per_chunk := qwen4_vk_hybrid_slabs_per_chunk(executor)
+	if len(executor.residency.layer_pools) == 0 {
+		if len(executor.slab_pool) > 0 {
+			return 0, len(executor.slab_pool)
+		}
+		return 0, max(1, (executor.residency.total_slabs+per_chunk-1)/per_chunk)
+	}
+	pool := executor.residency.layer_pools[layer]
+	first = (pool.first+pool.bias)/per_chunk
+	count = max(1, (pool.count+per_chunk-1)/per_chunk)
+	return
+}
+
 @(private)
 qwen4_slab_snapshot :: proc(manager: ^Residency_Manager, mapped: rawptr) {
 	slabs := manager.slab_for_expert

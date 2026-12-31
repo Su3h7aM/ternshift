@@ -222,7 +222,7 @@ qwen4_vk_verify_graph_record_plan :: proc(
 			layer = u32(layer),
 			experts = u32(cfg.expert_count),
 			top_k = top_k,
-			chunks = u32(len(graph.groups)),
+			chunks = u32(len(executor.batch.batched_sets)),
 			slabs_per_chunk = slabs_per_chunk,
 			stride = u32(layout.slab_stride / 16),
 			up_offset = u32(layout.up_offset / 16),
@@ -302,7 +302,14 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	defer vk.cmd_abandon_reuse(&command)
 	vk.cmd_barrier_compute_to_indirect(&command)
 	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, &command, layer, tokens, true) or_return
-	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	first_chunk, chunk_count := qwen4_slab_layer_chunks(executor, layer)
+	slots_per_chunk := tokens*executor.weights.cfg.expert_used_count
+	groups := graph.groups[:min(chunk_count, len(graph.groups))]
+	for &group, index in groups {
+		chunk := first_chunk+index
+		group = {chunk = chunk, first = chunk*slots_per_chunk, count = slots_per_chunk}
+	}
+	qwen4_vk_hybrid_record_batched_gate_up(executor, &command, layer, tokens, batch.batched_sets, groups, &graph.indirect) or_return
 	vk.cmd_barrier_compute(&command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, &command, batch.sh_swiglu_set, tokens*executor.weights.cfg.shared_ff_len)
 	vk.cmd_barrier_compute(&command)
@@ -314,7 +321,7 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		) or_return
 		vk.cmd_barrier_compute(&command)
 	}
-	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, graph.groups, &graph.indirect) or_return
+	qwen4_vk_hybrid_record_batched_down(executor, &command, layer, batch.batched_sets, groups, &graph.indirect) or_return
 	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, &command, layer, tokens) or_return
 	qwen4_vk_decode_graph_end(executor, &command, &slots.experts) or_return
 	slots.experts_cached = true
@@ -628,9 +635,6 @@ qwen4_vk_verify_graph_run :: proc(
 		graph.snap_rec = snap_rec
 		graph.snap_conv = snap_conv
 	}
-	for &group, chunk in graph.groups {
-		group = {chunk = chunk, first = chunk*tokens*top_k, count = tokens*top_k}
-	}
 	when tracy.ENABLED {
 		graph.stats_pending = false
 		graph.stats_cpu_experts, graph.stats_gpu_experts = 0, 0
@@ -662,7 +666,8 @@ qwen4_vk_verify_graph_run :: proc(
 		}
 		graph.pending = &slots.experts
 		graph.submitted += 1
-		executor.counters.expert_dispatches += u64(2*len(graph.groups))
+		_, layer_chunks := qwen4_slab_layer_chunks(executor, layer)
+		executor.counters.expert_dispatches += u64(2*layer_chunks)
 		if lookahead != nil {
 			qwen4_lookahead_plan(executor, &graph.moves, placement, layer) or_return
 		}

@@ -2301,7 +2301,10 @@ qwen4_vk_hybrid_record_gpu_experts_batched :: proc(
 	groups: []Qwen4_Vk_Hybrid_Batched_Group
 	if indirect {
 		args = &executor.decode_graph.indirect
-		groups = executor.decode_graph.groups[:executor.decode_graph.resident_groups]
+		first_chunk, chunk_count := qwen4_slab_layer_chunks(executor, layer)
+		end_chunk := min(first_chunk+chunk_count, executor.decode_graph.resident_groups)
+		first_chunk = min(first_chunk, end_chunk)
+		groups = executor.decode_graph.groups[first_chunk:end_chunk]
 	} else {
 		groups = qwen4_vk_hybrid_prepare_batched_experts(
 			executor, layer, executor.slab_indices[:top_k], executor.gpu_slots_host[:top_k], top_k,
