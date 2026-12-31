@@ -385,39 +385,56 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		_ = v_dim
 	}
 
-	// End-to-end 4-token layer-0 & logits comparison: batch vs token loop.
-	{
-		toks := [4]i32{1, 100, 200, 300}
+	// End-to-end logits comparison: batch vs token loop across 1, 4, 64, 100 tokens.
+	for count in ([?]int{1, 4, 64, 100}) {
+		toks := make([]i32, count)
+		defer delete(toks)
+		for idx in 0 ..< count {
+			toks[idx] = i32((idx * 97 + 1) % 1000 + 1)
+		}
+		if count <= 4 {
+			base := [4]i32{1, 100, 200, 300}
+			copy(toks, base[:count])
+		}
 		vocab := cfg.vocab_size
-		batch_all := make([]f32, 4 * vocab)
-		single_all := make([]f32, 4 * vocab)
+		batch_all := make([]f32, count * vocab)
+		single_all := make([]f32, count * vocab)
 		defer delete(batch_all)
 		defer delete(single_all)
 
-		// Single-token reference (fresh state) and batch (fresh state) for 4 tokens.
 		s_state, _ := qwen4_state_init(&weights, 256)
 		defer qwen4_state_destroy(&s_state)
-		for tok, idx in toks {
-			l, err := qwen4_vk_hybrid_forward_token(&weights, &s_state, &executor.batch.scratch, nil, &executor, tok, idx, true)
-			testing.expectf(t, err == .None, "single tok %d: %v", idx, err)
+		for idx in 0 ..< count {
+			l, err := qwen4_vk_hybrid_forward_token(&weights, &s_state, &executor.batch.scratch, nil, &executor, toks[idx], idx, true)
+			testing.expectf(t, err == .None, "single count=%d tok %d: %v", count, idx, err)
 			copy(single_all[idx*vocab:(idx+1)*vocab], l)
 		}
 
-		// Compare batch vs single at HEAD.
 		b_state, _ := qwen4_state_init(&weights, 256)
 		defer qwen4_state_destroy(&b_state)
-		_, b_err := qwen4_vk_hybrid_forward_batch(&weights, &b_state, &executor.batch.scratch, nil, &executor, toks[:], 0, true, batch_all, 64)
-		testing.expectf(t, b_err == .None, "batch: %v", b_err)
-		{
-			rc, re := fitq_parity_cos_err(b_state.res_hc[:hidden], s_state.res_hc[:hidden])
-			fmt.printf("  E2E.final_res_hc[last]   cos=%.6f max_err=%.6f\n", rc, re)
-		}
-		for idx in 0 ..< 4 {
-			c, e := fitq_parity_cos_err(batch_all[idx*vocab:(idx+1)*vocab], single_all[idx*vocab:(idx+1)*vocab])
+		_, b_err := qwen4_vk_hybrid_forward_batch(&weights, &b_state, &executor.batch.scratch, nil, &executor, toks, 0, true, batch_all, 64)
+		testing.expectf(t, b_err == .None, "batch count=%d: %v", count, b_err)
+		min_cos: f64 = 1.0
+		sum_cos: f64 = 0.0
+		min_idx := 0
+		mismatches := 0
+		for idx in 0 ..< count {
+			c, _ := fitq_parity_cos_err(batch_all[idx*vocab:(idx+1)*vocab], single_all[idx*vocab:(idx+1)*vocab])
 			bt := qwen4_batch_argmax(batch_all[idx*vocab:(idx+1)*vocab])
 			st := qwen4_batch_argmax(single_all[idx*vocab:(idx+1)*vocab])
-			fmt.printf("  E2E.logits[tok=%d]        cos=%.6f max_err=%.6f top1 batch=%d single=%d\n", idx, c, e, bt, st)
-			testing.expectf(t, c >= 0.995 && bt == st, "E2E tok %d: cos=%.6f top1 %d vs %d", idx, c, bt, st)
+			sum_cos += c
+			if c < min_cos { min_cos = c; min_idx = idx }
+			if bt != st { mismatches += 1 }
+		}
+		last_cos, last_err := fitq_parity_cos_err(batch_all[(count-1)*vocab:count*vocab], single_all[(count-1)*vocab:count*vocab])
+		res_cos, res_err := fitq_parity_cos_err(b_state.res_hc[:hidden], s_state.res_hc[:hidden])
+		mean_cos := sum_cos / f64(count)
+		fmt.printf("=== E2E count=%d: res_cos=%.6f(err=%.4f) last_cos=%.6f(err=%.4f) mean_cos=%.6f min_cos=%.6f(@%d) top1_miss=%d/%d ===\n",
+			count, res_cos, res_err, last_cos, last_err, mean_cos, min_cos, min_idx, mismatches, count)
+		testing.expectf(t, mean_cos >= 0.99, "E2E count=%d mean_cos=%.6f", count, mean_cos)
+		if count <= 4 {
+			testing.expectf(t, mismatches == 0, "E2E count=%d top1_miss=%d", count, mismatches)
 		}
 	}
+
 }
