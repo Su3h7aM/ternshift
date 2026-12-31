@@ -228,3 +228,67 @@ dot_trinary_pairs_and_matrix :: proc(t: ^testing.T) {
 	testing.expect(t, emit_instruction(&ctx, transpose, {mat}))
 	testing.expect(t, instr_has_opcode(writer.functions[start:], 84))
 }
+
+@(test)
+mul24_mad24 :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	cases := []struct {
+		op:     ir.Op,
+		type:   ir.Type_Id,
+		ar:     int,
+		bfe_op: u32,
+		is_mad: bool,
+	}{
+		{.IMUL24, types.i32, 2, 202, false},
+		{.UMUL24, types.vec4_u32, 2, 203, false},
+		{.IMAD24, types.vec4_i32, 3, 202, true},
+		{.UMAD24, types.u32, 3, 203, true},
+	}
+	all_ops := [3]ir.Operand{ir.Value_Id(900), ir.Value_Id(901), ir.Value_Id(902)}
+	for c, i in cases {
+		start := len(writer.functions)
+		inst := ir.Inst{op = c.op, type = c.type, result = ir.Value_Id(10 + i)}
+		testing.expect(t, emit_instruction(&ctx, inst, all_ops[:c.ar]))
+		emitted := writer.functions[start:]
+		testing.expect(t, instr_has_opcode(emitted, c.bfe_op))
+		testing.expect(t, instr_has_opcode(emitted, 132))
+		testing.expect(t, instr_has_opcode(emitted, 128) == c.is_mad)
+	}
+
+	sig := ir.type_intern(&module.types, ir.Signature{result = types.i32})
+	fn_id := ir.function_add(&module, ir.name_intern(&module, "mad24_bfe"), sig, .Specialized)
+	fn := ir.function_get(&module, fn_id)
+	b := ir.builder_init(fn)
+	ir.builder_block(&b)
+	a_id := ir.builder_emit(&b, .IBFE, types.i32, {ir.Value_Id(900), ir.Literal_Operand(0), ir.Literal_Operand(8)})
+	a_val := ir.inst_get(fn, a_id).result
+	c_id := ir.builder_emit(&b, .IBFE, types.i32, {ir.Value_Id(901), ir.Literal_Operand(0), ir.Literal_Operand(8)})
+	c_val := ir.inst_get(fn, c_id).result
+	ctx.function = fn
+	ctx.values[a_val] = 903
+	ctx.values[c_val] = 904
+	start := len(writer.functions)
+	inst := ir.Inst{op = .IMAD24, type = types.i32, result = 20}
+	testing.expect(t, emit_instruction(&ctx, inst, {a_val, c_val, ir.Value_Id(902)}))
+	emitted := writer.functions[start:]
+	testing.expect(t, !instr_has_opcode(emitted, 202))
+	testing.expect(t, instr_has_opcode(emitted, 132))
+	testing.expect(t, instr_has_opcode(emitted, 128))
+
+	for t_id, idx in ([]ir.Type_Id{types.i32, types.vec4_u32}) {
+		start = len(writer.functions)
+		mad_inst := ir.Inst{op = .IMAD, type = t_id, result = ir.Value_Id(30 + idx)}
+		testing.expect(t, emit_instruction(&ctx, mad_inst, all_ops[:3]))
+		emitted = writer.functions[start:]
+		testing.expect(t, !instr_has_opcode(emitted, 202) && !instr_has_opcode(emitted, 203))
+		testing.expect(t, instr_has_opcode(emitted, 132))
+		testing.expect(t, instr_has_opcode(emitted, 128))
+	}
+}

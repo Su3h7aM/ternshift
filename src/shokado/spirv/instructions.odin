@@ -1570,6 +1570,10 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		opcode := u32(131); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .IMUL:
 		opcode := u32(132); return emit_binary_core(ctx, inst, operands, opcode, false)
+	case .IMUL24, .UMUL24, .IMAD24, .UMAD24:
+		return emit_mul24_mad24(ctx, inst, operands)
+	case .IMAD:
+		return emit_imad(ctx, inst, operands)
 	case .FMUL:
 		opcode := u32(133); return emit_binary_core(ctx, inst, operands, opcode, true)
 	case .UDIV:
@@ -1817,6 +1821,65 @@ broadcast_binary_operands :: proc(
 		ids[index] = splatted
 	}
 	return true
+}
+
+@(private)
+is_24bit_operand :: proc(ctx: ^Emit_Context, operand: ir.Operand, signed: bool) -> bool {
+	if ctx.function == nil {return false}
+	val, is_val := operand.(ir.Value_Id)
+	if !is_val {return false}
+	def := ir.inst_get(ctx.function, ir.value_get(ctx.function, val).inst)
+	if def == nil {return false}
+	ops, ok := ir.inst_operands(ctx.function, def^)
+	if !ok || len(ops) != 3 {return false}
+	count, count_ok := literal_word(ctx, ops[2])
+	if !count_ok {return false}
+	#partial switch def.op {
+	case .IBFE:
+		return signed && count <= 24
+	case .UBFE:
+		return count <= (23 if signed else 24)
+	}
+	return false
+}
+
+@(private)
+emit_mul24_mad24 :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	is_mad := inst.op == .IMAD24 || inst.op == .UMAD24
+	signed := inst.op == .IMUL24 || inst.op == .IMAD24
+	expected := 3 if is_mad else 2
+	if len(operands) != expected || inst.result == 0 {return false}
+	ids: [3]u32
+	if !resolve_operands(ctx, operands, ids[:expected]) {return false}
+	bfe_op: u32 = 202 if signed else 203
+	zero_id, width_id: u32
+	for i in 0 ..< 2 {
+		if is_24bit_operand(ctx, operands[i], signed) {continue}
+		if zero_id == 0 {
+			zero_id = emit_constant(ctx.writer, .U32, 0)
+			width_id = emit_constant(ctx.writer, .U32, 24)
+			if zero_id == 0 || width_id == 0 {return false}
+		}
+		extracted := emit_temp_op(ctx, inst.type, bfe_op, []u32{ids[i], zero_id, width_id})
+		if extracted == 0 {return false}
+		ids[i] = extracted
+	}
+	if !is_mad {
+		return emit_result_op(ctx, inst, 132, ids[:2])
+	}
+	product := emit_temp_op(ctx, inst.type, 132, ids[:2])
+	if product == 0 {return false}
+	return emit_result_op(ctx, inst, 128, []u32{product, ids[2]})
+}
+
+@(private)
+emit_imad :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 3 || inst.result == 0 {return false}
+	ids: [3]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	product := emit_temp_op(ctx, inst.type, 132, ids[:2])
+	if product == 0 {return false}
+	return emit_result_op(ctx, inst, 128, []u32{product, ids[2]})
 }
 
 @(private)
