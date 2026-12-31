@@ -1,0 +1,42 @@
+module fitq_fq3;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq3` (Q2+1f, V=4, L=32,
+// kS_c=8, f_bits=1, delta=8, W=24). Shared by decode (GEMV) and prefill (GEMM).
+
+// Decodes one row (16 weights = 4 packed u8x4 words) of a 24-word fq3 tile.
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+	tile_prev: u32,
+	fine_word_index: u32,
+	fine_shift: u32,
+) -> u32x4 {
+	let wc = streams[tile_base + r_local];
+	let wp = streams[tile_base + tile_prev];
+	let wf = streams[tile_base + fine_word_index];
+	let fw = (wf >> fine_shift) << 3;
+	return u32x4 {
+		fitq_decode::decode_q2_word((wp << 8) | (wc >> 24), 0) + (fw & 0x08080808),
+		fitq_decode::decode_q2_word((wp << 16) | (wc >> 16), 1) + ((fw >> 1) & 0x08080808),
+		fitq_decode::decode_q2_word((wp << 24) | (wc >> 8), 2) + ((fw >> 2) & 0x08080808),
+		fitq_decode::decode_q2_word(wc, 3) + ((fw >> 3) & 0x08080808),
+	};
+}
+
+// Accumulates the signed-i8 dot product of one decoded fq3 row against 4
+// packed i8x4 activations starting at `a_base`.
+export fn dot_tile_row_i8(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+) -> i32 {
+	let r = std::dot4_add_i8(cw.x, a_q[a_base + 0], acc);
+	r = std::dot4_add_i8(cw.y, a_q[a_base + 1], r);
+	r = std::dot4_add_i8(cw.z, a_q[a_base + 2], r);
+	return std::dot4_add_i8(cw.w, a_q[a_base + 3], r);
+}

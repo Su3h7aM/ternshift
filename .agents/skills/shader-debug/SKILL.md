@@ -13,6 +13,7 @@ Follow the fast path: test correctness on synthetic inputs first, dump compiler 
 - Dump `spirv-dis` and `RADV_DEBUG=shaders` output to files under `/tmp/re/`, then slice with `rg` or `awk`.
 - Batch independent probes into one shell call with `echo '--- <label>'` markers.
 - Mark every diagnosis as **observed** (exact `shaderstats` line or ACO instruction) or **inferred**. Do not guess what the compiler emitted.
+- `src/shokado/` (the Bento shader compiler) is owned in-repo. If you hit a Shokado/Bento compiler bug, missing feature, or codegen/SPIR-V optimization opportunity, report it (or fix it when in scope) instead of silently accepting a slow workaround.
 
 ## First move: compile, verify, and dump stats
 

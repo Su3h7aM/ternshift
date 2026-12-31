@@ -1,0 +1,69 @@
+module fitq_fq2p5;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq2p5` (Q3, V=4, L=32,
+// kS_c=10, f_bits=0, W=20). Shared by decode (GEMV) and prefill (GEMM) kernels.
+
+export struct Row_Pair {
+	r0: u32x4,
+	r1: u32x4,
+}
+
+// Decodes one pair of consecutive rows (`r_local0`, `r_local0 + 1`) from a
+// 20-word fq2p5 tile into 4+4 packed Q3 code words using 4 contiguous loads
+// and branchless shifts (`off0` is 10 for even `r_group` or 26 for odd).
+export fn decode_row_pair(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	j3: u32,
+	off0: u32,
+	rsh0: u32,
+) -> Row_Pair {
+	let w0 = streams[tile_base + j0];
+	let w1 = streams[tile_base + j1];
+	let w2 = streams[tile_base + j2];
+	let w3 = streams[tile_base + j3];
+
+	let u0 = (w0 << off0) | (w1 >> rsh0);
+	let u1 = (w1 << off0) | (w2 >> rsh0);
+	let u2 = (w2 << off0) | (w3 >> rsh0);
+
+	let r1a = (u1 << 8) | (u2 >> 24);
+	let r1b = (u2 << 8) | ((w3 << off0) >> 24);
+
+	return Row_Pair {
+		.r0 = u32x4 {
+			fitq_decode::decode_q3_word(u0, 0),
+			fitq_decode::decode_q3_word((u0 << 10) | (u1 >> 22), 1),
+			fitq_decode::decode_q3_word((u0 << 20) | (u1 >> 12), 2),
+			fitq_decode::decode_q3_word((u0 << 30) | (u1 >> 2), 3),
+		},
+		.r1 = u32x4 {
+			fitq_decode::decode_q3_word(r1a, 0),
+			fitq_decode::decode_q3_word((r1a << 10) | (r1b >> 22), 1),
+			fitq_decode::decode_q3_word((r1a << 20) | (r1b >> 12), 2),
+			fitq_decode::decode_q3_word((r1a << 30) | (r1b >> 2), 3),
+		},
+	};
+}
+
+// Accumulates the exact FP32 dot of 4 decoded code words against 4 unpacked
+// `f32x4` activations.
+export fn dot_tile_row_f32(
+	cw: u32x4,
+	af0: f32x4,
+	af1: f32x4,
+	af2: f32x4,
+	af3: f32x4,
+	acc: f32,
+) -> f32 {
+	let r = fitq_decode::dot4_u8_f32_fma(cw.x, af0, acc);
+	r = fitq_decode::dot4_u8_f32_fma(cw.y, af1, r);
+	r = fitq_decode::dot4_u8_f32_fma(cw.z, af2, r);
+	return fitq_decode::dot4_u8_f32_fma(cw.w, af3, r);
+}

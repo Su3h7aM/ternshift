@@ -1,5 +1,6 @@
 import std;
 import fitq_decode;
+import fitq_fq2p5;
 import subgroups;
 
 [[layout(.Std430)]]
@@ -23,14 +24,9 @@ struct Bindings {
 	[[storage(5)]] output_data: [array; _]f32,
 }
 
-// RX 580 (Polaris10/RADV) tuned FITQ 2.0 `fq2p5` GEMV kernel:
-// - 1 workgroup of 64 lanes covers one 16x16 n-tile (16 rows).
-// - Each lane owns 2 consecutive rows (`r_group = 0..7`), split 4x2 across K
-//   blocks and tile phases so all 64 lanes stay busy even at K = 512.
-// - Two consecutive rows span 102 contiguous bits, fitting in 4 u32 words with
-//   branchless shifts.
-// - Explicit `std::fma` fuses all dot ops to `v_fma_f32`/`v_mac_f32` (exact in
-//   FP32 inside each 128-element A8 block: max sum 731520 << 2^24).
+// Layer 3 decode (GEMV) kernel for FITQ 2.0 `fq2p5` on RX 580 (Polaris 10):
+// 64 lanes / 16x16 n-tile, 2 rows/lane, 4x2 K-split, importing Layer 2
+// `fitq_fq2p5` and Layer 1 `fitq_decode`.
 [[stage(.Compute), workgroup_size(64)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
@@ -69,57 +65,15 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let tile_base = (kt_base * n_tiles + n_tile) * fitq_decode::FQ2P5_WORDS;
 		let a_base = kt_base << 2;
 		for let lt: u32 = lt_split; lt < tiles_per_block; lt += 2 {
-			let w0 = b.streams[tile_base + j0];
-			let w1 = b.streams[tile_base + j1];
-			let w2 = b.streams[tile_base + j2];
-			let w3 = b.streams[tile_base + j3];
+			let pair = fitq_fq2p5::decode_row_pair(&b.streams, tile_base, j0, j1, j2, j3, off0, rsh0);
 
-			let u0 = (w0 << off0) | (w1 >> rsh0);
-			let u1 = (w1 << off0) | (w2 >> rsh0);
-			let u2 = (w2 << off0) | (w3 >> rsh0);
+			let af0 = fitq_decode::unpack_i8x4_f32(b.a_q[a_base + 0]);
+			let af1 = fitq_decode::unpack_i8x4_f32(b.a_q[a_base + 1]);
+			let af2 = fitq_decode::unpack_i8x4_f32(b.a_q[a_base + 2]);
+			let af3 = fitq_decode::unpack_i8x4_f32(b.a_q[a_base + 3]);
 
-			let r1a = (u1 << 8) | (u2 >> 24);
-			let r1b = (u2 << 8) | ((w3 << off0) >> 24);
-
-			let aq0 = b.a_q[a_base + 0] as i32;
-			let aq1 = b.a_q[a_base + 1] as i32;
-			let aq2 = b.a_q[a_base + 2] as i32;
-			let aq3 = b.a_q[a_base + 3] as i32;
-
-			let af0 = f32x4 {
-				std::bitfield_extract(aq0, 0, 8) as f32,
-				std::bitfield_extract(aq0, 8, 8) as f32,
-				std::bitfield_extract(aq0, 16, 8) as f32,
-				std::bitfield_extract(aq0, 24, 8) as f32,
-			};
-			let af1 = f32x4 {
-				std::bitfield_extract(aq1, 0, 8) as f32,
-				std::bitfield_extract(aq1, 8, 8) as f32,
-				std::bitfield_extract(aq1, 16, 8) as f32,
-				std::bitfield_extract(aq1, 24, 8) as f32,
-			};
-			let af2 = f32x4 {
-				std::bitfield_extract(aq2, 0, 8) as f32,
-				std::bitfield_extract(aq2, 8, 8) as f32,
-				std::bitfield_extract(aq2, 16, 8) as f32,
-				std::bitfield_extract(aq2, 24, 8) as f32,
-			};
-			let af3 = f32x4 {
-				std::bitfield_extract(aq3, 0, 8) as f32,
-				std::bitfield_extract(aq3, 8, 8) as f32,
-				std::bitfield_extract(aq3, 16, 8) as f32,
-				std::bitfield_extract(aq3, 24, 8) as f32,
-			};
-
-			acc0 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word(u0, 0), af0, acc0);
-			acc0 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((u0 << 10) | (u1 >> 22), 1), af1, acc0);
-			acc0 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((u0 << 20) | (u1 >> 12), 2), af2, acc0);
-			acc0 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((u0 << 30) | (u1 >> 2), 3), af3, acc0);
-
-			acc1 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word(r1a, 0), af0, acc1);
-			acc1 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((r1a << 10) | (r1b >> 22), 1), af1, acc1);
-			acc1 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((r1a << 20) | (r1b >> 12), 2), af2, acc1);
-			acc1 = fitq_decode::dot4_u8_f32_fma(fitq_decode::decode_q3_word((r1a << 30) | (r1b >> 2), 3), af3, acc1);
+			acc0 = fitq_fq2p5::dot_tile_row_f32(pair.r0, af0, af1, af2, af3, acc0);
+			acc1 = fitq_fq2p5::dot_tile_row_f32(pair.r1, af0, af1, af2, af3, acc1);
 
 			tile_base += tile_step;
 			a_base += 8;
