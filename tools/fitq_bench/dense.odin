@@ -93,6 +93,41 @@ dense_scratch :: proc(ctx: ^vk.Compute_Context, bytes: int) -> vk.Buffer {
 	return buffer
 }
 
+DENSE_COLD_BUDGET :: 8 * 1024 * 1024
+
+dense_copies :: proc(bytes: int) -> int {
+	if bytes >= 16 * 1024 * 1024 {
+		return 1
+	}
+	copies := (DENSE_COLD_BUDGET + max(bytes, 1) - 1) / max(bytes, 1)
+	if copies < 2 {
+		return 2
+	}
+	if copies > 8 {
+		return 8
+	}
+	return copies
+}
+
+dense_weight_buffer :: proc(ctx: ^vk.Compute_Context, bytes: int, fill: u8) -> vk.Buffer {
+	total := bytes * dense_copies(bytes)
+	staging := make([]u8, total)
+	defer delete(staging)
+	mem.set(raw_data(staging), fill, total)
+	buffer, _ := vk.create_buffer(ctx, u64(total), .Device_Local)
+	vk.upload_bytes(ctx, &buffer, staging)
+	return buffer
+}
+
+dense_cycle_range :: proc(buffer: ^vk.Buffer, bytes: int, index: u32) -> vk.Buffer_Range {
+	copies := u32(dense_copies(bytes))
+	return vk.Buffer_Range {
+		buffer = buffer,
+		offset = u64(index % copies) * u64(bytes),
+		size   = u64(bytes),
+	}
+}
+
 dense_bench_record :: proc(
 	ctx: ^vk.Compute_Context,
 	iters: int,
@@ -143,13 +178,15 @@ dense_bench_record :: proc(
 }
 
 Dense_Fitq_Matrix :: struct {
-	code:        quant.Fitq_Code,
-	n:           int,
-	k:           int,
-	unit:        f32,
-	centre:      f32,
-	streams_buf: vk.Buffer,
-	s_row_buf:   vk.Buffer,
+	code:          quant.Fitq_Code,
+	n:             int,
+	k:             int,
+	unit:          f32,
+	centre:        f32,
+	streams_bytes: int,
+	s_row_bytes:   int,
+	streams_buf:   vk.Buffer,
+	s_row_buf:     vk.Buffer,
 }
 
 dense_fitq_matrix_create :: proc(
@@ -170,8 +207,14 @@ dense_fitq_matrix_create :: proc(
 		unit   = spec.default_unit,
 		centre = spec.centre,
 	}
-	m.streams_buf = dense_device_buffer(ctx, streams * 4, 0x38)
-	m.s_row_buf = dense_f32_buffer(ctx, s_row_values, 0.03)
+	m.streams_bytes = streams * 4
+	m.s_row_bytes = len(s_row_values) * 4
+	m.streams_buf = dense_weight_buffer(ctx, m.streams_bytes, 0x38)
+	m.s_row_buf, _ = vk.create_buffer(ctx, u64(m.s_row_bytes * dense_copies(m.s_row_bytes)), .Device_Local)
+	s_row_staging := make([]u8, m.s_row_bytes * dense_copies(m.s_row_bytes))
+	defer delete(s_row_staging)
+	mem.set(raw_data(s_row_staging), 0x3D, len(s_row_staging))
+	vk.upload_bytes(ctx, &m.s_row_buf, s_row_staging)
 	return m
 }
 
@@ -180,26 +223,33 @@ dense_fitq_matrix_destroy :: proc(ctx: ^vk.Compute_Context, m: ^Dense_Fitq_Matri
 	vk.destroy_buffer(ctx, &m.s_row_buf)
 }
 
-dense_fitq_matrix_desc :: proc(m: ^Dense_Fitq_Matrix) -> vk.Fitq_Dense_Matrix {
+dense_fitq_matrix_desc :: proc(m: ^Dense_Fitq_Matrix, index: u32 = 0) -> vk.Fitq_Dense_Matrix {
 	return vk.Fitq_Dense_Matrix {
 		code    = m.code,
 		n       = m.n,
 		k       = m.k,
 		unit    = m.unit,
 		centre  = m.centre,
-		streams = dense_range(&m.streams_buf),
-		s_row   = dense_range(&m.s_row_buf),
+		streams = dense_cycle_range(&m.streams_buf, m.streams_bytes, index),
+		s_row   = dense_cycle_range(&m.s_row_buf, m.s_row_bytes, index),
 	}
 }
 
 Dense_Fitq_GDN_In_State :: struct {
 	rt:     ^vk.Fitq_Dense_Runtime,
 	params: vk.Fitq_Dense_GDN_In_Params,
+	qkv:    ^Dense_Fitq_Matrix,
+	z:      ^Dense_Fitq_Matrix,
+	step:   u32,
 }
 
 dense_record_fitq_gdn_in :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_GDN_In_State)data
-	return vk.cmd_fitq_dense_gdn_in(command, state.rt, state.params) == .None
+	params := state.params
+	params.qkv.mat = dense_fitq_matrix_desc(state.qkv, state.step)
+	params.z.mat = dense_fitq_matrix_desc(state.z, state.step)
+	state.step += 1
+	return vk.cmd_fitq_dense_gdn_in(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_gdn_in :: proc(
@@ -238,6 +288,8 @@ dense_bench_fitq_gdn_in :: proc(
 	defer vk.destroy_buffer(ctx, &z_out)
 	state := Dense_Fitq_GDN_In_State {
 		rt = rt,
+		qkv = &qkv,
+		z = &z,
 		params = {
 			width       = DENSE_WIDTH,
 			qk_dim      = 2048,
@@ -272,11 +324,16 @@ dense_bench_fitq_gdn_in :: proc(
 Dense_Fitq_GDN_Out_State :: struct {
 	rt:     ^vk.Fitq_Dense_Runtime,
 	params: vk.Fitq_Dense_GDN_Out_Params,
+	proj:   ^Dense_Fitq_Matrix,
+	step:   u32,
 }
 
 dense_record_fitq_gdn_out :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_GDN_Out_State)data
-	return vk.cmd_fitq_dense_gdn_out(command, state.rt, state.params) == .None
+	params := state.params
+	params.proj.mat = dense_fitq_matrix_desc(state.proj, state.step)
+	state.step += 1
+	return vk.cmd_fitq_dense_gdn_out(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_gdn_out :: proc(
@@ -307,6 +364,7 @@ dense_bench_fitq_gdn_out :: proc(
 	defer vk.destroy_buffer(ctx, &out)
 	state := Dense_Fitq_GDN_Out_State {
 		rt = rt,
+		proj = &proj,
 		params = {
 			width       = 2048,
 			v_dim       = 4096,
@@ -333,11 +391,18 @@ dense_bench_fitq_gdn_out :: proc(
 Dense_Fitq_Attn_In_State :: struct {
 	rt:     ^vk.Fitq_Dense_Runtime,
 	params: vk.Fitq_Dense_Attention_In_Params,
+	mats:   ^[4]Dense_Fitq_Matrix,
+	step:   u32,
 }
 
 dense_record_fitq_attn_in :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_Attn_In_State)data
-	return vk.cmd_fitq_dense_attention_in(command, state.rt, state.params) == .None
+	params := state.params
+	for &projection, index in params.projections {
+		projection.mat = dense_fitq_matrix_desc(&state.mats[index], state.step)
+	}
+	state.step += 1
+	return vk.cmd_fitq_dense_attention_in(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_attn_in :: proc(
@@ -383,6 +448,7 @@ dense_bench_fitq_attn_in :: proc(
 	}
 	state := Dense_Fitq_Attn_In_State {
 		rt = rt,
+		mats = &matrices,
 		params = {
 			width       = DENSE_WIDTH,
 			x           = dense_range(&x),
@@ -397,13 +463,24 @@ dense_bench_fitq_attn_in :: proc(
 }
 
 Dense_Fitq_Attn_Out_State :: struct {
-	rt:     ^vk.Fitq_Dense_Runtime,
-	params: vk.Fitq_Dense_Attention_Out_Params,
+	rt:           ^vk.Fitq_Dense_Runtime,
+	params:       vk.Fitq_Dense_Attention_Out_Params,
+	mat:          ^Dense_Fitq_Matrix,
+	weight_buf:   ^vk.Buffer,
+	weight_bytes: int,
+	step:         u32,
 }
 
 dense_record_fitq_attn_out :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_Attn_Out_State)data
-	return vk.cmd_fitq_dense_attention_out(command, state.rt, state.params) == .None
+	params := state.params
+	if state.mat != nil {
+		params.proj.mat = dense_fitq_matrix_desc(state.mat, state.step)
+	} else {
+		params.proj.weights = dense_cycle_range(state.weight_buf, state.weight_bytes, state.step)
+	}
+	state.step += 1
+	return vk.cmd_fitq_dense_attention_out(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_attn_out :: proc(
@@ -441,7 +518,7 @@ dense_bench_fitq_attn_out :: proc(
 	defer vk.destroy_buffer(ctx, &a_sums)
 	defer vk.destroy_buffer(ctx, &x_rot)
 	if plain8 {
-		weights := dense_device_buffer(ctx, 2048 * 4096, 0x80)
+		weights := dense_weight_buffer(ctx, 2048 * 4096, 0x80)
 		scales_values := make([]f32, 2048)
 		defer delete(scales_values)
 		scales := dense_f32_buffer(ctx, scales_values, 0.03)
@@ -456,6 +533,8 @@ dense_bench_fitq_attn_out :: proc(
 		}
 		state := Dense_Fitq_Attn_Out_State {
 			rt = rt,
+			weight_buf = &weights,
+			weight_bytes = 2048 * 4096,
 			params = {
 				input_dim = 4096,
 				x = dense_range(&x),
@@ -474,6 +553,7 @@ dense_bench_fitq_attn_out :: proc(
 	proj.mat = dense_fitq_matrix_desc(&mat)
 	state := Dense_Fitq_Attn_Out_State {
 		rt = rt,
+		mat = &mat,
 		params = {
 			input_dim = 4096,
 			x = dense_range(&x),
@@ -491,11 +571,16 @@ dense_bench_fitq_attn_out :: proc(
 Dense_Fitq_Head_State :: struct {
 	rt:     ^vk.Fitq_Dense_Runtime,
 	params: vk.Fitq_Dense_Head_Params,
+	mat:    ^Dense_Fitq_Matrix,
+	step:   u32,
 }
 
 dense_record_fitq_head :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_Head_State)data
-	return vk.cmd_fitq_dense_head(command, state.rt, state.params) == .None
+	params := state.params
+	params.proj = dense_fitq_matrix_desc(state.mat, state.step)
+	state.step += 1
+	return vk.cmd_fitq_dense_head(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_head :: proc(
@@ -522,6 +607,7 @@ dense_bench_fitq_head :: proc(
 	defer vk.destroy_buffer(ctx, &out)
 	state := Dense_Fitq_Head_State {
 		rt = rt,
+		mat = &mat,
 		params = {
 			width = DENSE_WIDTH,
 			x = dense_range(&x),
@@ -537,13 +623,22 @@ dense_bench_fitq_head :: proc(
 }
 
 Dense_Fitq_HC_State :: struct {
-	rt:     ^vk.Fitq_Dense_Runtime,
-	params: vk.Fitq_Dense_HC_Params,
+	rt:           ^vk.Fitq_Dense_Runtime,
+	params:       vk.Fitq_Dense_HC_Params,
+	down_weights: ^vk.Buffer,
+	up_weights:   ^vk.Buffer,
+	down_bytes:   int,
+	up_bytes:     int,
+	step:         u32,
 }
 
 dense_record_fitq_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Fitq_HC_State)data
-	return vk.cmd_fitq_dense_hc(command, state.rt, state.params) == .None
+	params := state.params
+	params.down_weights = dense_cycle_range(state.down_weights, state.down_bytes, state.step)
+	params.up_weights = dense_cycle_range(state.up_weights, state.up_bytes, state.step)
+	state.step += 1
+	return vk.cmd_fitq_dense_hc(command, state.rt, params) == .None
 }
 
 dense_bench_fitq_hc_stage :: proc(
@@ -586,8 +681,8 @@ dense_bench_fitq_hc_impl :: proc(
 	up_scales := dense_f32_buffer(ctx, up_scales_values, 0.02)
 	norm_weight := dense_device_buffer(ctx, DENSE_HC_HIDDEN * 2, 0x38)
 	block_inject := dense_device_buffer(ctx, DENSE_HC_STREAMS * DENSE_HC_HIDDEN * 2, 0x38)
-	down_weights := dense_device_buffer(ctx, DENSE_HC_LOW_RANK * DENSE_HC_HIDDEN, 0x80)
-	up_weights := dense_device_buffer(ctx, DENSE_HC_HIDDEN * DENSE_HC_LOW_RANK, 0x80)
+	down_weights := dense_weight_buffer(ctx, DENSE_HC_LOW_RANK * DENSE_HC_HIDDEN, 0x80)
+	up_weights := dense_weight_buffer(ctx, DENSE_HC_HIDDEN * DENSE_HC_LOW_RANK, 0x80)
 	down_in_signs := dense_device_buffer(ctx, (DENSE_HC_HIDDEN / 32) * 4, 0xA5)
 	down_out_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0x5A)
 	up_in_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0xA5)
@@ -617,6 +712,10 @@ dense_bench_fitq_hc_impl :: proc(
 	defer vk.destroy_buffer(ctx, &inject_logits)
 	state := Dense_Fitq_HC_State {
 		rt = rt,
+		down_weights = &down_weights,
+		up_weights = &up_weights,
+		down_bytes = DENSE_HC_LOW_RANK * DENSE_HC_HIDDEN,
+		up_bytes = DENSE_HC_HIDDEN * DENSE_HC_LOW_RANK,
 		params = {
 			streams = DENSE_HC_STREAMS,
 			width = DENSE_WIDTH,
@@ -653,37 +752,41 @@ Dense_Present_Op_Spec :: struct {
 }
 
 Dense_Present_Op :: struct {
-	pipeline: vk.Compute_Pipeline,
-	weights:  vk.Buffer,
-	x:        vk.Buffer,
-	out:      vk.Buffer,
-	params:   QB_Gemv_Params,
-	groups:   u32,
+	pipeline:     vk.Compute_Pipeline,
+	weights:      vk.Buffer,
+	x:            vk.Buffer,
+	out:          vk.Buffer,
+	params:       QB_Gemv_Params,
+	groups:       u32,
+	weight_bytes: int,
 }
 
 Dense_Plain8_State :: struct {
-	pipeline: vk.Compute_Pipeline,
-	weights:  vk.Buffer,
-	scales:   vk.Buffer,
-	x:        vk.Buffer,
-	out:      vk.Buffer,
-	params:   vk.Fitq_Dense_Plain8_Params,
-	barrier:  bool,
+	pipeline:  vk.Compute_Pipeline,
+	weights:   vk.Buffer,
+	scales:    vk.Buffer,
+	x:         vk.Buffer,
+	out:       vk.Buffer,
+	params:    vk.Fitq_Dense_Plain8_Params,
+	rows_per_wg: u32,
+	weight_bytes: int,
+	step:      u32,
+	barrier:   bool,
 }
 
 dense_record_plain8 :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
 	state := cast(^Dense_Plain8_State)data
 	vk.cmd_bind_pipeline(command, &state.pipeline)
 	ranges := [4]vk.Buffer_Range {
-		dense_range(&state.weights), dense_range(&state.scales),
-		dense_range(&state.x), dense_range(&state.out),
+		dense_cycle_range(&state.weights, state.weight_bytes, state.step),
+		dense_range(&state.scales), dense_range(&state.x), dense_range(&state.out),
 	}
+	state.step += 1
 	if vk.cmd_push_descriptor_ranges(command, &state.pipeline, ranges[:]) != .None {
 		return false
 	}
 	vk.cmd_push_constants(command, &state.pipeline, &state.params, size_of(state.params))
-	rows_per_wg := u32(32) if state.params.k <= 256 && state.params.k % 128 == 0 else u32(4)
-	vk.cmd_dispatch(command, u32((state.params.n + rows_per_wg - 1) / rows_per_wg))
+	vk.cmd_dispatch(command, u32((state.params.n + state.rows_per_wg - 1) / state.rows_per_wg))
 	if state.barrier {
 		vk.cmd_barrier_compute_buffers(command, []^vk.Buffer{&state.out})
 	}
@@ -699,7 +802,10 @@ dense_bench_plain8 :: proc(
 	us: f64,
 	ok: bool,
 ) {
-	shader, shader_err := vk.load_shader(vk.FITQ_DENSE_PLAIN8_SHADER, ctx = ctx)
+	small := k <= 256 && k % 128 == 0
+	shader, shader_err := vk.load_shader(
+		vk.FITQ_DENSE_PLAIN8_SMALL_SHADER if small else vk.FITQ_DENSE_PLAIN8_SHADER, ctx = ctx,
+	)
 	if shader_err != .None {
 		return 0, false
 	}
@@ -717,11 +823,13 @@ dense_bench_plain8 :: proc(
 	defer delete(scales_values)
 	state := Dense_Plain8_State {
 		pipeline = pipeline,
-		weights  = dense_device_buffer(ctx, n * k, 0x80),
+		weights  = dense_weight_buffer(ctx, n * k, 0x80),
 		scales   = dense_f32_buffer(ctx, scales_values, 0.03),
 		x        = dense_f32_buffer(ctx, x_values, 0.1),
 		out      = dense_scratch(ctx, n * 4),
 		params   = {n = u32(n), k = u32(k)},
+		rows_per_wg = u32(32) if small else u32(4),
+		weight_bytes = n * k,
 		barrier  = barrier,
 	}
 	defer vk.destroy_buffer(ctx, &state.weights)
@@ -810,6 +918,7 @@ dense_bench_rotate :: proc(
 Dense_Present_State :: struct {
 	ops:   [5]Dense_Present_Op,
 	count: int,
+	step:  u32,
 	barrier: bool,
 }
 
@@ -847,7 +956,8 @@ dense_present_op_create :: proc(
 	groups, lanes_log2 := ggml_gemv_plan(spec.n, spec.k, spec.unit)
 	op = Dense_Present_Op {
 		pipeline = pipeline,
-		weights = dense_device_buffer(ctx, weight_bytes, 0x38),
+		weights = dense_weight_buffer(ctx, weight_bytes, 0x38),
+		weight_bytes = weight_bytes,
 		x = dense_f32_buffer(ctx, make([]f32, spec.k), 0.1),
 		out = dense_scratch(ctx, spec.n * 4),
 		params = {
@@ -868,7 +978,8 @@ dense_record_present_ops :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command,
 		op := &state.ops[index]
 		vk.cmd_bind_pipeline(command, &op.pipeline)
 		ranges := [3]vk.Buffer_Range {
-			dense_range(&op.weights), dense_range(&op.x), dense_range(&op.out),
+			dense_cycle_range(&op.weights, op.weight_bytes, state.step),
+			dense_range(&op.x), dense_range(&op.out),
 		}
 		if vk.cmd_push_descriptor_ranges(command, &op.pipeline, ranges[:]) != .None {
 			return false
@@ -877,6 +988,7 @@ dense_record_present_ops :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command,
 		vk.cmd_dispatch(command, op.groups)
 		outs[index] = &op.out
 	}
+	state.step += 1
 	if state.barrier {
 		vk.cmd_barrier_compute_buffers(command, outs[:state.count])
 	}
@@ -946,6 +1058,9 @@ Dense_Present_HC_State :: struct {
 	projection:    ^vk.Buffer,
 	inject_input:  ^vk.Buffer,
 	mixed_out:     ^vk.Buffer,
+	down_bytes:    int,
+	up_bytes:      int,
+	step:          u32,
 }
 
 dense_record_present_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, data: rawptr) -> bool {
@@ -959,7 +1074,7 @@ dense_record_present_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, 
 	vk.cmd_bind_pipeline(command, s.down_pipeline)
 	down_ranges := [6]vk.Buffer_Range {
 		dense_range(s.residual), dense_range(s.norm_scaled), dense_range(s.partials),
-		dense_range(s.down_weights), dense_range(s.projection), dense_range(s.inject_input),
+		dense_cycle_range(s.down_weights, s.down_bytes, s.step), dense_range(s.projection), dense_range(s.inject_input),
 	}
 	if vk.cmd_push_descriptor_ranges(command, s.down_pipeline, down_ranges[:]) != .None {
 		return false
@@ -977,7 +1092,7 @@ dense_record_present_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, 
 	vk.cmd_bind_pipeline(command, s.up_pipeline)
 	up_ranges := [7]vk.Buffer_Range {
 		dense_range(s.residual), dense_range(s.norm), dense_range(s.partials),
-		dense_range(s.up_weights), dense_range(s.projection), dense_range(s.mixed_out),
+		dense_cycle_range(s.up_weights, s.up_bytes, s.step), dense_range(s.projection), dense_range(s.mixed_out),
 		dense_range(s.inject_input),
 	}
 	if vk.cmd_push_descriptor_ranges(command, s.up_pipeline, up_ranges[:]) != .None {
@@ -986,6 +1101,7 @@ dense_record_present_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, 
 	vk.cmd_push_constants(command, s.up_pipeline, &up_params, size_of(up_params))
 	vk.cmd_dispatch(command, DENSE_WIDTH / 8, 1, 1)
 	vk.cmd_barrier_compute(command)
+	s.step += 1
 	return true
 }
 
@@ -1029,8 +1145,8 @@ dense_bench_present_hc :: proc(ctx: ^vk.Compute_Context) -> (us: f64, ok: bool) 
 	norm := dense_f32_buffer(ctx, norm_values, 0.1)
 	norm_scaled := dense_f32_buffer(ctx, norm_scaled_values, 0.1)
 	partials := dense_scratch(ctx, (6 + DENSE_HC_LOW_RANK) * 16)
-	down_weights := dense_device_buffer(ctx, down_weight_bytes, 0x38)
-	up_weights := dense_device_buffer(ctx, up_weight_bytes, 0x38)
+	down_weights := dense_weight_buffer(ctx, down_weight_bytes, 0x38)
+	up_weights := dense_weight_buffer(ctx, up_weight_bytes, 0x38)
 	projection := dense_scratch(ctx, (DENSE_HC_LOW_RANK + DENSE_HC_STREAMS) * 4)
 	inject_input := dense_f32_buffer(ctx, inject_values, 0.1)
 	mixed_out := dense_scratch(ctx, DENSE_WIDTH * 4)
@@ -1044,6 +1160,8 @@ dense_bench_present_hc :: proc(ctx: ^vk.Compute_Context) -> (us: f64, ok: bool) 
 	defer vk.destroy_buffer(ctx, &inject_input)
 	defer vk.destroy_buffer(ctx, &mixed_out)
 	state := Dense_Present_HC_State {
+		down_bytes = down_weight_bytes,
+		up_bytes = up_weight_bytes,
 		down_pipeline = &down_pipeline,
 		up_pipeline = &up_pipeline,
 		residual = &residual,
@@ -1086,7 +1204,7 @@ bench_dense_section :: proc(ctx: ^vk.Compute_Context) {
 			barrier, rot_ok ? "" : "failed ", rot_us)
 	}
 
-	for stage in ([5]u32{1, 2, 5, 3, 4}) {
+	for stage in ([4]u32{1, 2, 3, 4}) {
 		hc_s, hc_s_ok := dense_bench_fitq_hc_stage(ctx, &rt, stage)
 		fmt.printf("  HC FITQ stage %d: %s%.2f us\n", stage, hc_s_ok ? "" : "failed ", hc_s)
 	}

@@ -264,3 +264,21 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 ### `fq4p5` loop split on `tiles_per_block == 8`
 - 2026-12, microbenchmark, RX 580: 2048x512 3.14 to 3.10 us and 4096x4096 46.6 to 46.1 us, but 12288x2048 76.2 to 76.9 us (larger code, 36 VGPRs). Reverted for `fq4p5`.
 - Retry if: a shape runs only `tiles_per_block == 8` and code size does not cut instruction cache residency.
+
+## FITQ 2.0 Dense HC mixer variants
+
+### One fused dispatch for HC up, mix and inject
+- 2026-12, microbenchmark, RX 580: a 512-lane workgroup for each 128-column block gives 16 workgroups and takes 27 us for up+mix, against 14 us for up and 5 us for mix as two dispatches.
+- Why: 16 workgroups use only 16 of 36 compute units. Retry if: each workgroup covers fewer columns and the unrotation does not need a workgroup-wide block.
+
+### Four 64-thread workgroups for HC normalization
+- 2026-12, microbenchmark, RX 580: prep takes 11.5 us with one workgroup for each stream, against 4.2 us with eight 256-thread workgroups.
+- Why: four workgroups cannot hide the load latency of the full stream. Retry if: the stream is much shorter than 2048 channels.
+
+### Separate HC middle rotation kernel
+- 2026-12, microbenchmark, RX 580: a separate 256-thread kernel for the 256-wide middle step gives 17.2 us for middle plus up, against 14.8 us with the middle step inline in up.
+- Why: the extra dispatch and barrier cost more than the repeated inline work. Retry if: the low-rank width is much larger than 256.
+
+### Wide 128-thread plain8 GEMV with a 16 KiB workgroup activation tile
+- 2026-12, microbenchmark, RX 580, cold copies: 2048x4096 takes 60.6 us raw and 167.6 us with barriers, against 40.9 us raw and 75.4 us with barriers for the 64-thread kernel.
+- Why: the 16 KiB workgroup array limits residency, and 128 workgroups are too few for full occupancy. Retry if: the activation tile comes from the L2 cache instead of workgroup memory.
