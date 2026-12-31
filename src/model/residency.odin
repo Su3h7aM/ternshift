@@ -762,13 +762,6 @@ residency_sketch_add :: proc(manager: ^Residency_Manager, layer, expert: int, co
 	}
 }
 
-// residency_record_access feeds one routed expert selection into the placement
-// policy and reports whether it hit, was promoted, or stayed below L1.
-//
-// Promotion requires `promote_min_hits` accesses, respect of
-// `promote_cooldown_steps` since the expert was last evicted, and a free slot in
-// the per-step promotion allowance. When every slab is taken the victim is the
-// resident expert with the lowest decaying-LFU-plus-recency score.
 // residency_record_stat updates only frequency/recency statistics for disk
 // profile persistence. Unlike `residency_record_access`, it never places or
 // evicts experts in `slab_for_expert` or `slabs`, so an external slot owner
@@ -799,6 +792,13 @@ residency_record_stat :: proc(
 	stat.last_step = step
 }
 
+// residency_record_access feeds one routed expert selection into the placement
+// policy and reports whether it hit, was promoted, or stayed below L1.
+//
+// Promotion requires `promote_min_hits` accesses, respect of
+// `promote_cooldown_steps` since the expert was last evicted, and a free slot in
+// the per-step promotion allowance. When every slab is taken the victim is the
+// resident expert with the lowest decaying-LFU-plus-recency score.
 residency_record_access :: proc(
 	manager: ^Residency_Manager,
 	layer, expert: int,

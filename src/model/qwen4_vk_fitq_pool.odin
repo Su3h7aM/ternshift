@@ -38,6 +38,18 @@ Qwen4_Vk_Fitq_Expert_Meta :: struct {
 // Qwen4_Vk_Fitq_Pool owns the variable-size VRAM slab pool for FITQ 2.0 routed
 // experts and the scratch buffers required by `vk.fitq_moe_record_layer`.
 @(private)
+FITQ_ARENA_GRANULE :: u64(64 * 1024)
+FITQ_ARENA_CHUNK_MAX_BYTES :: u64(1024 * 1024 * 1024)
+
+@(private)
+Qwen4_Vk_Fitq_Arena_Seg :: struct {
+	start_g:  u32,
+	len_g:    u32,
+	owner:    i32, // flat expert id, or -1 for free hole
+	inflight: bool,
+}
+
+@(private)
 Qwen4_Vk_Fitq_Promo_Item :: struct {
 	layer: int,
 	eid:   int,
@@ -50,8 +62,14 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	residency:       Residency_Manager,
 	records:         []Qwen4_Expert_Record,
 	meta:            []Qwen4_Vk_Fitq_Expert_Meta,
-	pool_bufs:       []vk.Buffer,
 	expert_signs:    vk.Buffer, // device-local packed u32 sign_in bits (deduplicated)
+	// Global 64 KiB-granule arena (replaces rigid 15-class slot walls).
+	arena_chunks:      []vk.Buffer,
+	arena_segs:        [][dynamic]Qwen4_Vk_Fitq_Arena_Seg,
+	expert_chunk:      []i32,
+	expert_start_g:    []u32,
+	expert_len_g:      []u32,
+	expert_in_use_pos: []u64,
 	uploaded:        []bool,
 	slot_owner:      []i32,
 	slot_in_flight:  []bool,
@@ -77,6 +95,8 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	promo_head:         int,
 	promo_tail:         int,
 	ring_flat:          [vk.TRANSFER_RING_MAX_SLOTS]i32,
+	ring_chunk:         [vk.TRANSFER_RING_MAX_SLOTS]i32,
+	ring_start_g:       [vk.TRANSFER_RING_MAX_SLOTS]u32,
 	// Scratch buffers for `vk.fitq_moe_record_layer` (up to 8 routed experts).
 	moe_x:           vk.Buffer, // Host_Visible: [width] f32
 	moe_aq_in:       vk.Buffer, // Device_Local: [width] i8
@@ -376,26 +396,63 @@ qwen4_vk_fitq_pool_init :: proc(
 	}
 
 	n_pools := len(p.residency.pools)
-	pool_bufs, pb_err := make([]vk.Buffer, n_pools, allocator, loc)
-	if pb_err != nil {
-		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
-		return .Out_Of_Memory
-	}
-	p.pool_bufs = pool_bufs
-
 	total_pool_bytes: u64 = 0
-	for &cls, c in p.residency.pools {
-		if cls.count <= 0 {
-			continue
+	for &cls in p.residency.pools {
+		if cls.count > 0 {
+			total_pool_bytes += u64(cls.count) * cls.stride
 		}
-		bytes := u64(cls.count) * cls.stride
-		buf, b_err := vk.create_buffer(ctx, bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST})
-		if b_err != .None {
+	}
+	// Allocate global 64 KiB-granule arena in <= 1 GiB chunks (respects maxStorageBufferRange).
+	n_chunks := int((total_pool_bytes + FITQ_ARENA_CHUNK_MAX_BYTES - 1) / FITQ_ARENA_CHUNK_MAX_BYTES)
+	if total_pool_bytes > 0 && n_chunks > 0 {
+		arena_chunks, ac_err := make([]vk.Buffer, n_chunks, allocator, loc)
+		arena_segs, as_err := make([][dynamic]Qwen4_Vk_Fitq_Arena_Seg, n_chunks, allocator, loc)
+		ec, ec_err := make([]i32, total_experts, allocator, loc)
+		esg, esg_err := make([]u32, total_experts, allocator, loc)
+		elg, elg_err := make([]u32, total_experts, allocator, loc)
+		eiup, eiup_err := make([]u64, total_experts, allocator, loc)
+		if ac_err != nil || as_err != nil || ec_err != nil || esg_err != nil || elg_err != nil || eiup_err != nil {
+			delete(arena_chunks, allocator, loc)
+			delete(arena_segs, allocator, loc)
+			delete(ec, allocator, loc)
+			delete(esg, allocator, loc)
+			delete(elg, allocator, loc)
+			delete(eiup, allocator, loc)
 			qwen4_vk_fitq_pool_destroy(ctx, p, loc)
-			return .Vulkan
+			return .Out_Of_Memory
 		}
-		p.pool_bufs[c] = buf
-		total_pool_bytes += bytes
+		for &v in ec { v = -1 }
+		p.arena_chunks = arena_chunks
+		p.arena_segs = arena_segs
+		p.expert_chunk = ec
+		p.expert_start_g = esg
+		p.expert_len_g = elg
+		p.expert_in_use_pos = eiup
+
+		rem := total_pool_bytes
+		actual_total: u64 = 0
+		for ci in 0 ..< n_chunks {
+			chunk_bytes := min(rem, FITQ_ARENA_CHUNK_MAX_BYTES)
+			chunk_bytes = (chunk_bytes / FITQ_ARENA_GRANULE) * FITQ_ARENA_GRANULE
+			if chunk_bytes == 0 {
+				break
+			}
+			buf, b_err := vk.create_buffer(ctx, chunk_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST})
+			if b_err != .None {
+				qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+				return .Vulkan
+			}
+			p.arena_chunks[ci] = buf
+			p.arena_segs[ci] = make([dynamic]Qwen4_Vk_Fitq_Arena_Seg, 0, 1024, allocator, loc)
+			append(&p.arena_segs[ci], Qwen4_Vk_Fitq_Arena_Seg{
+				start_g = 0,
+				len_g   = u32(chunk_bytes / FITQ_ARENA_GRANULE),
+				owner   = -1,
+			})
+			rem -= chunk_bytes
+			actual_total += chunk_bytes
+		}
+		total_pool_bytes = actual_total
 	}
 	p.vram_bytes = sign_total + total_pool_bytes
 
@@ -460,24 +517,22 @@ qwen4_vk_fitq_pool_init :: proc(
 				expert := flat % n_experts
 				block := &weights.blocks[layer]
 				rec := &p.records[flat]
-				cls := &p.residency.pools[rec.class]
-				if cls.next >= cls.first + cls.count {
+				need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
+				ci, start_g, ok := qwen4_vk_fitq_arena_find_free(p, need_g, i32(flat))
+				if !ok {
 					continue
 				}
-				slab := cls.next
-				cls.next += 1
-				local := slab - cls.first
-				slot_off := u64(local) * cls.stride
+				slot_off := u64(start_g) * FITQ_ARENA_GRANULE
 				pair := block.fitq_experts[expert]
 				em := &p.meta[flat]
 				qwen4_vk_fitq_pack_expert(p.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-				if c_err := qwen4_vk_fitq_stage_copy(ctx, &p.pool_bufs[rec.class], staging, p.pack_buf[:rec.total], slot_off); c_err != .None {
+				if c_err := qwen4_vk_fitq_stage_copy(ctx, &p.arena_chunks[ci], staging, p.pack_buf[:rec.total], slot_off); c_err != .None {
 					qwen4_vk_fitq_pool_destroy(ctx, p, loc)
 					return .Vulkan
 				}
-				p.residency.slab_for_expert[flat] = i32(slab)
-				p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(expert)}
-				p.slot_owner[slab] = i32(flat)
+				p.expert_chunk[flat] = i32(ci)
+				p.expert_start_g[flat] = start_g
+				p.expert_len_g[flat] = need_g
 				p.uploaded[flat] = true
 				p.resident += 1
 				qwen4_vk_fitq_dontneed(pair.gate_up.streams)
@@ -556,10 +611,18 @@ qwen4_vk_fitq_pool_destroy :: proc(
 			p.hits, p.misses, p.streamed, p.cpu_misses, 100.0 * f64(p.misses) / f64(total_acc), p.promotions)
 	}
 	qwen4_vram_log_fdinfo("fitq-vk", always = true)
-	for &buf in p.pool_bufs {
+	for &buf in p.arena_chunks {
 		vk.destroy_buffer(ctx, &buf)
 	}
-	delete(p.pool_bufs, p.allocator, loc)
+	for &segs in p.arena_segs {
+		delete(segs)
+	}
+	delete(p.arena_chunks, p.allocator, loc)
+	delete(p.arena_segs, p.allocator, loc)
+	delete(p.expert_chunk, p.allocator, loc)
+	delete(p.expert_start_g, p.allocator, loc)
+	delete(p.expert_len_g, p.allocator, loc)
+	delete(p.expert_in_use_pos, p.allocator, loc)
 	delete(p.uploaded, p.allocator, loc)
 	delete(p.slot_owner, p.allocator, loc)
 	delete(p.slot_in_flight, p.allocator, loc)
@@ -651,6 +714,183 @@ qwen4_vk_fitq_promo_enqueue :: proc(p: ^Qwen4_Vk_Fitq_Pool, layer, eid, flat: in
 	sync.mutex_unlock(&p.promo_mu)
 }
 
+// qwen4_vk_fitq_arena_find_free places `owner` into the first free 64 KiB
+// granule hole of size >= `need_g` during initial preload.
+@(private)
+qwen4_vk_fitq_arena_find_free :: proc(p: ^Qwen4_Vk_Fitq_Pool, need_g: u32, owner: i32) -> (chunk: int, start_g: u32, ok: bool) {
+	for ci in 0 ..< len(p.arena_segs) {
+		segs := &p.arena_segs[ci]
+		for si in 0 ..< len(segs^) {
+			seg := segs[si]
+			if seg.owner < 0 && seg.len_g >= need_g {
+				start := seg.start_g
+				if seg.len_g > need_g {
+					segs[si] = {start_g = start, len_g = need_g, owner = owner}
+					inject_at(segs, si + 1, Qwen4_Vk_Fitq_Arena_Seg{
+						start_g = start + need_g,
+						len_g   = seg.len_g - need_g,
+						owner   = -1,
+					})
+				} else {
+					segs[si].owner = owner
+				}
+				return ci, start, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// qwen4_vk_fitq_arena_alloc allocates a contiguous `need_g`-granule window in
+// the global arena by evicting the coldest contiguous run containing no
+// in-flight segment and no expert used in `cur_epoch`. Caller holds `promo_mu`.
+@(private)
+qwen4_vk_fitq_arena_alloc :: proc(
+	p: ^Qwen4_Vk_Fitq_Pool,
+	need_g: u32,
+	flat: int,
+	cur_epoch: u64,
+	mark_inflight: bool,
+) -> (chunk: int, start_g: u32, ok: bool) {
+	best_c := -1
+	best_i := -1
+	best_j := -1
+	best_max_t := max(u64)
+
+	for ci in 0 ..< len(p.arena_segs) {
+		segs := p.arena_segs[ci]
+		n := len(segs)
+		for si in 0 ..< n {
+			seg := segs[si]
+			if seg.owner < 0 && !seg.inflight && seg.len_g >= need_g {
+				best_c = ci; best_i = si; best_j = si + 1; best_max_t = 0
+				break
+			}
+		}
+		if best_max_t == 0 {
+			break
+		}
+		j := 0
+		cur_len: u32 = 0
+		for i in 0 ..< n {
+			for j < n && cur_len < need_g {
+				cur_len += segs[j].len_g
+				j += 1
+			}
+			if cur_len < need_g {
+				break
+			}
+			blocked := false
+			mx: u64 = 0
+			for k := i; k < j; k += 1 {
+				seg := segs[k]
+				if seg.inflight {
+					blocked = true
+					break
+				}
+				if seg.owner >= 0 {
+					ow := int(seg.owner)
+					if cur_epoch > 0 && p.expert_in_use_pos[ow] >= cur_epoch {
+						blocked = true
+						break
+					}
+					t := p.last_use[ow]
+					if t > mx {
+						mx = t
+					}
+				}
+			}
+			if !blocked && mx < best_max_t {
+				best_max_t = mx
+				best_c = ci
+				best_i = i
+				best_j = j
+			}
+			cur_len -= segs[i].len_g
+		}
+	}
+	if best_c < 0 {
+		return 0, 0, false
+	}
+	segs := &p.arena_segs[best_c]
+	start := segs[best_i].start_g
+	span_g: u32 = 0
+	for k := best_i; k < best_j; k += 1 {
+		span_g += segs[k].len_g
+		ow := int(segs[k].owner)
+		if ow >= 0 {
+			p.uploaded[ow] = false
+			p.expert_chunk[ow] = -1
+			p.expert_len_g[ow] = 0
+		}
+	}
+	segs[best_i] = Qwen4_Vk_Fitq_Arena_Seg{
+		start_g  = start,
+		len_g    = need_g,
+		owner    = i32(flat),
+		inflight = mark_inflight,
+	}
+	remove_from := best_i + 1
+	if span_g > need_g {
+		hole := Qwen4_Vk_Fitq_Arena_Seg{
+			start_g = start + need_g,
+			len_g   = span_g - need_g,
+			owner   = -1,
+		}
+		if remove_from < best_j {
+			segs[remove_from] = hole
+			remove_from += 1
+		} else {
+			inject_at(segs, remove_from, hole)
+			best_j += 1
+			remove_from += 1
+		}
+	}
+	if remove_from < best_j {
+		remove_range(segs, remove_from, best_j)
+	}
+	p.expert_chunk[flat] = i32(best_c)
+	p.expert_start_g[flat] = start
+	p.expert_len_g[flat] = need_g
+	if mark_inflight {
+		p.expert_in_flight[flat] = true
+	} else {
+		p.uploaded[flat] = true
+		p.expert_in_use_pos[flat] = cur_epoch
+		qwen4_vk_fitq_pool_touch(p, flat)
+		p.promotions += 1
+	}
+	return best_c, start, true
+}
+
+@(private)
+qwen4_vk_fitq_arena_clear_inflight :: proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool, chunk: int, start_g: u32, flat: int, success: bool) {
+	if chunk >= 0 && chunk < len(p.arena_segs) {
+		segs := p.arena_segs[chunk]
+		for &seg in segs {
+			if seg.start_g == start_g && seg.owner == i32(flat) {
+				seg.inflight = false
+				if !success {
+					seg.owner = -1
+				}
+				break
+			}
+		}
+	}
+	if flat >= 0 && flat < len(p.expert_in_flight) {
+		p.expert_in_flight[flat] = false
+		if success {
+			p.uploaded[flat] = true
+			qwen4_vk_fitq_pool_touch(p, flat)
+			p.promotions += 1
+		} else {
+			p.uploaded[flat] = false
+			p.expert_chunk[flat] = -1
+			p.expert_len_g[flat] = 0
+		}
+	}
+}
+
 @(private)
 qwen4_vk_fitq_promo_retire :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
 	completed, err := vk.transfer_ring_poll(p.promo_ctx, &p.promo_ring)
@@ -659,27 +899,16 @@ qwen4_vk_fitq_promo_retire :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
 	}
 	for p.promo_ring.retired < completed {
 		ring_slot := int(p.promo_ring.retired % u64(p.promo_ring.slots))
-		slab, ready := vk.transfer_ring_retire(p.promo_ctx, &p.promo_ring, completed)
+		_, ready := vk.transfer_ring_retire(p.promo_ctx, &p.promo_ring, completed)
 		if !ready {
 			break
 		}
 		flat := int(p.ring_flat[ring_slot])
+		chunk := int(p.ring_chunk[ring_slot])
+		start_g := p.ring_start_g[ring_slot]
 		p.ring_flat[ring_slot] = -1
 		sync.mutex_lock(&p.promo_mu)
-		if slab >= 0 && slab < len(p.slot_in_flight) {
-			p.slot_in_flight[slab] = false
-		}
-		if flat >= 0 && flat < len(p.expert_in_flight) {
-			p.expert_in_flight[flat] = false
-			layer := flat / p.expert_count
-			eid := flat % p.expert_count
-			p.residency.slab_for_expert[flat] = i32(slab)
-			p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(eid)}
-			p.slot_owner[slab] = i32(flat)
-			p.uploaded[flat] = true
-			qwen4_vk_fitq_pool_touch(p, flat)
-			p.promotions += 1
-		}
+		qwen4_vk_fitq_arena_clear_inflight(p, chunk, start_g, flat, true)
 		sync.mutex_unlock(&p.promo_mu)
 	}
 }
@@ -777,30 +1006,22 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 
 		flat := item.flat
 		rec := &p.records[flat]
+		need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
 		sync.mutex_lock(&p.promo_mu)
 		if p.uploaded[flat] || p.expert_in_flight[flat] {
 			sync.mutex_unlock(&p.promo_mu)
 			continue
 		}
-		slab := qwen4_vk_fitq_pool_lru_victim(p, rec.class, max(u64), p.promo_cur_epoch)
-		if slab < 0 {
-			sync.mutex_unlock(&p.promo_mu)
+		chunk, start_g, ok := qwen4_vk_fitq_arena_alloc(p, need_g, flat, p.promo_cur_epoch, mark_inflight = true)
+		sync.mutex_unlock(&p.promo_mu)
+		if !ok {
 			continue
 		}
-		if old := int(p.slot_owner[slab]); old >= 0 && old < len(p.uploaded) {
-			p.uploaded[old] = false
-			p.residency.slab_for_expert[old] = -1
-		}
-		p.slot_owner[slab] = -1
-		p.slot_in_flight[slab] = true
-		p.expert_in_flight[flat] = true
-		sync.mutex_unlock(&p.promo_mu)
 
 		staging := vk.transfer_ring_staging(&p.promo_ring)
 		if staging == nil {
 			sync.mutex_lock(&p.promo_mu)
-			p.slot_in_flight[slab] = false
-			p.expert_in_flight[flat] = false
+			qwen4_vk_fitq_arena_clear_inflight(p, chunk, start_g, flat, false)
 			sync.mutex_unlock(&p.promo_mu)
 			continue
 		}
@@ -808,16 +1029,15 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 		pair := p.promo_weights.blocks[item.layer].fitq_experts[item.eid]
 		qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, &p.meta[flat])
 
-		cls := &p.residency.pools[rec.class]
-		local := slab - cls.first
-		slot_off := u64(local) * cls.stride
+		slot_off := u64(start_g) * FITQ_ARENA_GRANULE
 		ring_slot := int(p.promo_ring.submitted % u64(p.promo_ring.slots))
 		p.ring_flat[ring_slot] = i32(flat)
-		if !qwen4_vk_fitq_promo_submit(p.promo_ctx, &p.promo_ring, &p.pool_bufs[rec.class], slot_off, slab, item.layer, rec.total) {
+		p.ring_chunk[ring_slot] = i32(chunk)
+		p.ring_start_g[ring_slot] = start_g
+		if !qwen4_vk_fitq_promo_submit(p.promo_ctx, &p.promo_ring, &p.arena_chunks[chunk], slot_off, int(start_g), item.layer, rec.total) {
 			p.ring_flat[ring_slot] = -1
 			sync.mutex_lock(&p.promo_mu)
-			p.slot_in_flight[slab] = false
-			p.expert_in_flight[flat] = false
+			qwen4_vk_fitq_arena_clear_inflight(p, chunk, start_g, flat, false)
 			sync.mutex_unlock(&p.promo_mu)
 		}
 	}
@@ -853,29 +1073,22 @@ qwen4_vk_fitq_pool_slot :: proc(
 		if !p.uploaded[flat] || p.expert_in_flight[flat] {
 			return nil, 0, nil, false
 		}
-		slab := p.residency.slab_for_expert[flat]
-		if slab < 0 || p.slot_in_flight[slab] {
+		ci := int(p.expert_chunk[flat])
+		if ci < 0 || ci >= len(p.arena_chunks) {
 			return nil, 0, nil, false
 		}
-		assert(int(p.slot_owner[slab]) == flat, "FITQ pool slot owner mismatch")
-		p.slot_in_use_pos[slab] = p.promo_cur_epoch
+		p.expert_in_use_pos[flat] = p.promo_cur_epoch
 		qwen4_vk_fitq_pool_touch(p, flat)
-		rec := &p.records[flat]
-		cls := &p.residency.pools[rec.class]
-		local := int(slab) - cls.first
-		return &p.pool_bufs[rec.class], u64(local) * cls.stride, &p.meta[flat], true
+		return &p.arena_chunks[ci], u64(p.expert_start_g[flat]) * FITQ_ARENA_GRANULE, &p.meta[flat], true
 	}
 	if !p.uploaded[flat] {
 		return nil, 0, nil, false
 	}
-	slab := p.residency.slab_for_expert[flat]
-	if slab < 0 {
+	ci := int(p.expert_chunk[flat])
+	if ci < 0 || ci >= len(p.arena_chunks) {
 		return nil, 0, nil, false
 	}
-	rec := &p.records[flat]
-	cls := &p.residency.pools[rec.class]
-	local := int(slab) - cls.first
-	return &p.pool_bufs[rec.class], u64(local) * cls.stride, &p.meta[flat], true
+	return &p.arena_chunks[ci], u64(p.expert_start_g[flat]) * FITQ_ARENA_GRANULE, &p.meta[flat], true
 }
 
 @(private)
@@ -916,7 +1129,7 @@ qwen4_vk_fitq_moe_run :: proc(
 		w := s.expert_weights[slot]
 		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
 		if ok && n_hits < len(hits) {
-			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
+			residency_record_stat(&fp.residency, layer, eid, u64(pos))
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
 			fp.hits += 1
@@ -1026,35 +1239,31 @@ qwen4_vk_fitq_moe_run :: proc(
 		for j in 0 ..< width {
 			s.routed[j] += s.expert_down[j]
 		}
-		// Promote hot missed experts after the GPU hits and CPU misses finish.
+		// Promote missed experts into the global 64 KiB arena via the single slot API.
 		if fp.promo_stage.handle != 0 && len(fp.pack_buf) > 0 {
 			for m in 0 ..< n_misses {
 				eid := fv.expert_refs[m].expert_id
 				flat := layer * fp.expert_count + eid
-				if residency_record_access(&fp.residency, layer, eid, u64(pos)) == .Promoted {
-					slab := fp.residency.slab_for_expert[flat]
-					if slab < 0 || int(slab) >= len(fp.slot_owner) {
-						continue
-					}
-					if old := fp.slot_owner[slab]; old >= 0 && int(old) < len(fp.uploaded) {
-						fp.uploaded[old] = false
-					}
-					rec := &fp.records[flat]
-					cls := &fp.residency.pools[rec.class]
-					local := int(slab) - cls.first
-					slot_off := u64(local) * cls.stride
-					pair := block.fitq_experts[eid]
-					em := &fp.meta[flat]
-					qwen4_vk_fitq_pack_expert(fp.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-					if qwen4_vk_fitq_stage_copy(ctx, &fp.pool_bufs[rec.class], &fp.promo_stage, fp.pack_buf[:rec.total], slot_off) == .None {
-						fp.slot_owner[slab] = i32(flat)
-						fp.uploaded[flat] = true
-						fp.promotions += 1
-					} else {
-						fp.slot_owner[slab] = -1
-						fp.uploaded[flat] = false
-					}
+				residency_record_stat(&fp.residency, layer, eid, u64(pos))
+				if fp.promo_thread != nil {
+					qwen4_vk_fitq_promo_enqueue(fp, layer, eid, flat)
+					continue
 				}
+				if fp.uploaded[flat] {
+					continue
+				}
+				rec := &fp.records[flat]
+				need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
+				ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = true)
+				if !ok {
+					continue
+				}
+				slot_off := u64(start_g) * FITQ_ARENA_GRANULE
+				pair := block.fitq_experts[eid]
+				em := &fp.meta[flat]
+				qwen4_vk_fitq_pack_expert(fp.pack_buf[:rec.total], pair.gate_up, pair.down, em)
+				ok_copy := qwen4_vk_fitq_stage_copy(ctx, &fp.arena_chunks[ci], &fp.promo_stage, fp.pack_buf[:rec.total], slot_off) == .None
+				qwen4_vk_fitq_arena_clear_inflight(fp, ci, start_g, flat, ok_copy)
 			}
 		}
 	}
