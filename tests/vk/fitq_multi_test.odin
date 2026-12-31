@@ -498,7 +498,7 @@ test_fitq_plain8_multi_and_rotate_parity :: proc(t: ^testing.T) {
 		{256, 8192, 5},
 		{8192, 256, 9},
 		{2048, 4096, 3},
-		{2048, 512, 12},
+		{2040, 384, 12}, // Partial row and token tiles, odd block count.
 	}
 	for shape in shapes {
 		n, k, tokens := shape[0], shape[1], shape[2]

@@ -1011,6 +1011,7 @@ main :: proc() {
 	only_row8 := false
 	only_moe := false
 	only_dense := false
+	only_gemm, gemm_packed := false, false
 	for arg in os.args[1:] {
 		if arg == "--row8" {
 			only_row8 = true
@@ -1018,6 +1019,8 @@ main :: proc() {
 			only_moe = true
 		} else if arg == "--dense" {
 			only_dense = true
+		} else if arg == "--gemm" || arg == "--gemm-packed" {
+			only_gemm, gemm_packed = true, arg == "--gemm-packed"
 		}
 	}
 	if only_moe {
@@ -1027,6 +1030,12 @@ main :: proc() {
 			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ2P5_CASE)
 			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ3_CASE)
 			bench_q3k_moe_layer(&ctx)
+		}
+		return
+	}
+	if only_gemm {
+		if has_vk {
+			bench_gemm_section(&ctx, gemm_packed)
 		}
 		return
 	}

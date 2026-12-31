@@ -53,6 +53,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the pair path uses more VGPRs and reads staged activations for both rows, which lowers occupancy.
 - Retry if: a pair path for `fq3` keeps occupancy at 3 subgroups/SIMD or does not repeat activation reads.
 
+### `plain8` GEMM: 256-column activation stage (`fitq_gemm_plain8.bento`)
+- 2026-12, microbenchmark, RX 580, 128 rows, 256x8192 / 8192x256 / 2048x4096: 207 / 205 / 945 us, against 187 / 224 / 837 us with 128 columns.
+- Why: not traced. Workgroup memory doubles to 16 KiB, and the two hyper-connection shapes cancel out.
+- Retry if: most of the work moves to matrices with k = 256.
+
 ### 8-bit row GEMV: A8 integer and FP32-unpacked forms (`fitq_gemv_row_i8.bento`)
 - 2026-12, microbenchmark, RX 580: A16 5.51/8.38/2.29/37.03 us at 256x8192 / 8192x256 / 2048x512 / 2048x4096; A8 integer 7.39/11.01/4.05/38.21 us; A8 FP32-unpacked 7.72/11.15/4.26/38.56 us. A16 also removes the quantizer pass.
 - Why: gfx803 has no `dp4a_s8`; integer `dot4_add_i8` uses quarter-rate multiply, and A8 FP32-unpacked adds the quantizer pass. Retry if: the target has accelerated `dp4a_s8` or activation traffic dominates weight traffic.

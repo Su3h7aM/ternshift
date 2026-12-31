@@ -15,6 +15,10 @@ export fn unpack_u8_f32(w: u32) -> f32x4 {
 	};
 }
 
+export fn unpack_i8_f32(w: u32) -> f32x4 {
+	return unpack_u8_f32(w) - f32x4 { 128.0, 128.0, 128.0, 128.0 };
+}
+
 export fn sum4(v: f32x4) -> f32 {
 	return v.x + v.y + v.z + v.w;
 }
@@ -29,8 +33,4 @@ export fn dot_word(w: u32, x: f32x4) -> f32 {
 
 export fn finish_dot(sum_wx: f32, sum_x: f32, scale: f32) -> f32 {
 	return scale * (sum_wx - 128.0 * sum_x);
-}
-
-export fn finish_dot_bias(sum_wx: f32, bias_x: f32, scale: f32) -> f32 {
-	return scale * (sum_wx - bias_x);
 }

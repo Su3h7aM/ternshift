@@ -533,7 +533,7 @@ cmd_fitq_plain8_multi :: proc(
 	weights, row_scales, x, out: Buffer_Range,
 	n, k, tokens, out_offset: int,
 ) -> Vk_Error {
-	if n <= 0 || k <= 0 || k % 4 != 0 || tokens <= 0 || out_offset < 0 {
+	if n <= 0 || k <= 0 || k % 128 != 0 || tokens <= 0 || out_offset < 0 {
 		return .Invalid_Buffer_Size
 	}
 	ranges := [FITQ_PLAIN8_MULTI_BINDINGS]Buffer_Range{weights, row_scales, x, out}
@@ -563,7 +563,7 @@ cmd_fitq_plain8_multi :: proc(
 		out_offset = u32(out_offset),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
-	cmd_dispatch(command, u32((n + 7) / 8), u32((tokens + 7) / 8), 1)
+	cmd_dispatch(command, u32((n + 31) / 32), u32((tokens + 7) / 8), 1)
 	return .None
 }
 

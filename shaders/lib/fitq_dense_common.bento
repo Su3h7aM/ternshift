@@ -115,6 +115,26 @@ export fn dot4(a: f32x4, b: f32x4) -> f32 {
 	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
 }
 
+export fn fma4(a: f32x4, b: f32x4, acc: f32) -> f32 {
+	return std::fma(a.w, b.w, std::fma(a.z, b.z, std::fma(a.y, b.y, std::fma(a.x, b.x, acc))));
+}
+
+// Adds each of 32 values across a group of 32 lanes. Lane i returns the sum of value i.
+// Each step sends half of the values, so it needs 31 exchanges and not 160.
+export fn reduce_scatter_32(values: [array; 32]f32, lane: u32) -> f32 {
+	let v = values;
+	const for let shift: u32 = 0; shift < 5; shift += 1 {
+		const HALF: u32 = 16 >> shift;
+		let upper = (lane & HALF) != 0;
+		const for let i: u32 = 0; i < HALF; i += 1 {
+			let keep = upper ? v[i + HALF] : v[i];
+			let send = upper ? v[i] : v[i + HALF];
+			v[i] = keep + std::simdgroup_shuffle_xor(send, HALF);
+		}
+	}
+	return v[0];
+}
+
 export fn reduce_sum_f32_64(v: f32) -> f32 {
 	let r0 = v + std::simdgroup_shuffle_xor(v, 32);
 	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 16);

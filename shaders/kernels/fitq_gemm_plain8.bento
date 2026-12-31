@@ -3,9 +3,10 @@ module fitq_gemm_plain8;
 import std;
 import fitq_dense_common;
 import fitq_plain8;
+import subgroups;
 
 // Multi-column offset-binary u8 GEMM for FITQ 2.0 `plain8`.
-// Dispatch grid: (ceil(n / 8), ceil(tokens / 8), 1).
+// Dispatch grid: (ceil(n / 32), ceil(tokens / 8), 1).
 
 [[layout(.Std430)]]
 struct Params {
@@ -25,92 +26,74 @@ struct Bindings {
 	[[storage(3)]] output_data: [array; _]f32,
 }
 
-[[stage(.Compute), workgroup_size(64)]]
+const TOKENS: u32 = 8;
+const LANES: u32 = 32;
+const STAGE_SLOTS: u32 = TOKENS * 2 * LANES;
+
+// Each group of 32 lanes makes 4 rows for 8 tokens. The 8 groups of the workgroup read
+// the same activations, so each group stages one token of a 128-column block in workgroup
+// memory. Two stage buffers need only one barrier for each block, and the next activations
+// load while the current block runs.
+[[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tile_x: workgroup [array; 2 * STAGE_SLOTS]f32x2;
 	let tid = wg.thread.id.x;
-	let sg = tid >> 5;
+	let group = tid >> 5;
 	let lane = tid & 31;
-	let row0 = (wg.id.x * 2 + sg) * 4;
-	let tok0 = wg.id.y * 8;
+	let row0 = wg.id.x * 32 + group * 4;
+	let tok0 = wg.id.y * TOKENS;
 	let words = b.pc.k >> 2;
 	let n_last = b.pc.n - 1;
-	let t_last = b.pc.tokens - 1;
+	let xbase = std::min(tok0 + group, b.pc.tokens - 1) * words + lane;
 
-	let base0 = std::min(row0 + 0, n_last) * words;
-	let base1 = std::min(row0 + 1, n_last) * words;
-	let base2 = std::min(row0 + 2, n_last) * words;
-	let base3 = std::min(row0 + 3, n_last) * words;
-
-	let xbase0 = std::min(tok0 + 0, t_last) * words;
-	let xbase1 = std::min(tok0 + 1, t_last) * words;
-	let xbase2 = std::min(tok0 + 2, t_last) * words;
-	let xbase3 = std::min(tok0 + 3, t_last) * words;
-	let xbase4 = std::min(tok0 + 4, t_last) * words;
-	let xbase5 = std::min(tok0 + 5, t_last) * words;
-	let xbase6 = std::min(tok0 + 6, t_last) * words;
-	let xbase7 = std::min(tok0 + 7, t_last) * words;
-
+	let base: [array; 4]u32;
+	const for let r: u32 = 0; r < 4; r += 1 {
+		base[r] = std::min(row0 + r, n_last) * words + lane;
+	}
 	let acc: [array; 32]f32;
 	const for let i: u32 = 0; i < 32; i += 1 {
 		acc[i] = 0.0;
 	}
-	let sx: [array; 8]f32;
-	const for let t: u32 = 0; t < 8; t += 1 {
-		sx[t] = 0.0;
-	}
 
-	for let w: u32 = lane; w < words; w += 32 {
-		let w0 = fitq_plain8::unpack_u8_f32(b.weights[base0 + w]);
-		let w1 = fitq_plain8::unpack_u8_f32(b.weights[base1 + w]);
-		let w2 = fitq_plain8::unpack_u8_f32(b.weights[base2 + w]);
-		let w3 = fitq_plain8::unpack_u8_f32(b.weights[base3 + w]);
-
-		let x0 = b.x[xbase0 + w];
-		sx[0] += fitq_plain8::sum4(x0);
-		acc[0] += fitq_dense_common::dot4(w0, x0); acc[8]  += fitq_dense_common::dot4(w1, x0); acc[16] += fitq_dense_common::dot4(w2, x0); acc[24] += fitq_dense_common::dot4(w3, x0);
-
-		let x1 = b.x[xbase1 + w];
-		sx[1] += fitq_plain8::sum4(x1);
-		acc[1] += fitq_dense_common::dot4(w0, x1); acc[9]  += fitq_dense_common::dot4(w1, x1); acc[17] += fitq_dense_common::dot4(w2, x1); acc[25] += fitq_dense_common::dot4(w3, x1);
-
-		let x2 = b.x[xbase2 + w];
-		sx[2] += fitq_plain8::sum4(x2);
-		acc[2] += fitq_dense_common::dot4(w0, x2); acc[10] += fitq_dense_common::dot4(w1, x2); acc[18] += fitq_dense_common::dot4(w2, x2); acc[26] += fitq_dense_common::dot4(w3, x2);
-
-		let x3 = b.x[xbase3 + w];
-		sx[3] += fitq_plain8::sum4(x3);
-		acc[3] += fitq_dense_common::dot4(w0, x3); acc[11] += fitq_dense_common::dot4(w1, x3); acc[19] += fitq_dense_common::dot4(w2, x3); acc[27] += fitq_dense_common::dot4(w3, x3);
-
-		let x4 = b.x[xbase4 + w];
-		sx[4] += fitq_plain8::sum4(x4);
-		acc[4] += fitq_dense_common::dot4(w0, x4); acc[12] += fitq_dense_common::dot4(w1, x4); acc[20] += fitq_dense_common::dot4(w2, x4); acc[28] += fitq_dense_common::dot4(w3, x4);
-
-		let x5 = b.x[xbase5 + w];
-		sx[5] += fitq_plain8::sum4(x5);
-		acc[5] += fitq_dense_common::dot4(w0, x5); acc[13] += fitq_dense_common::dot4(w1, x5); acc[21] += fitq_dense_common::dot4(w2, x5); acc[29] += fitq_dense_common::dot4(w3, x5);
-
-		let x6 = b.x[xbase6 + w];
-		sx[6] += fitq_plain8::sum4(x6);
-		acc[6] += fitq_dense_common::dot4(w0, x6); acc[14] += fitq_dense_common::dot4(w1, x6); acc[22] += fitq_dense_common::dot4(w2, x6); acc[30] += fitq_dense_common::dot4(w3, x6);
-
-		let x7 = b.x[xbase7 + w];
-		sx[7] += fitq_plain8::sum4(x7);
-		acc[7] += fitq_dense_common::dot4(w0, x7); acc[15] += fitq_dense_common::dot4(w1, x7); acc[23] += fitq_dense_common::dot4(w2, x7); acc[31] += fitq_dense_common::dot4(w3, x7);
-	}
-
-	let sum_x: [array; 8]f32;
-	const for let t: u32 = 0; t < 8; t += 1 {
-		sum_x[t] = 128.0 * fitq_dense_common::reduce_sum_f32_32(sx[t]);
-	}
-
-	const for let r: u32 = 0; r < 4; r += 1 {
-		let row = row0 + r;
-		let sc = b.row_scales[std::min(row, n_last)];
-		const for let t: u32 = 0; t < 8; t += 1 {
-			let s = fitq_dense_common::reduce_sum_f32_32(acc[r * 8 + t]);
-			thread if lane == 0 && row < b.pc.n && tok0 + t < b.pc.tokens {
-				b.output_data[b.pc.out_offset + (tok0 + t) * b.pc.n + row] = fitq_plain8::finish_dot_bias(s, sum_x[t], sc);
-			}
+	// The distance between rows is a power of two, so equal columns are in the same memory
+	// channel. Each workgroup starts at a different block to use all channels.
+	let blocks = words / LANES;
+	let w = (wg.id.x + wg.id.y * 3) % blocks * LANES;
+	let half: u32 = 0;
+	let next = b.x[xbase + w];
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let packed: [array; 4]u32;
+		const for let r: u32 = 0; r < 4; r += 1 {
+			packed[r] = b.weights[base[r] + w];
 		}
+		let stage = half + group * 2 * LANES + lane;
+		tile_x[stage] = f32x2 { next.x, next.y };
+		tile_x[stage + LANES] = f32x2 { next.z, next.w };
+		w = w + LANES < words ? w + LANES : 0;
+		next = b.x[xbase + w];
+		subgroups::wg_barrier();
+
+		let w0 = fitq_plain8::unpack_i8_f32(packed[0]);
+		let w1 = fitq_plain8::unpack_i8_f32(packed[1]);
+		let w2 = fitq_plain8::unpack_i8_f32(packed[2]);
+		let w3 = fitq_plain8::unpack_i8_f32(packed[3]);
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			let slot = half + t * 2 * LANES + lane;
+			let lo = tile_x[slot];
+			let hi = tile_x[slot + LANES];
+			let xv = f32x4 { lo.x, lo.y, hi.x, hi.y };
+			acc[t] = fitq_dense_common::fma4(w0, xv, acc[t]);
+			acc[8 + t] = fitq_dense_common::fma4(w1, xv, acc[8 + t]);
+			acc[16 + t] = fitq_dense_common::fma4(w2, xv, acc[16 + t]);
+			acc[24 + t] = fitq_dense_common::fma4(w3, xv, acc[24 + t]);
+		}
+		half = STAGE_SLOTS - half;
+	}
+
+	let sum = fitq_dense_common::reduce_scatter_32(acc, lane);
+	let row = row0 + (lane >> 3);
+	let tok = tok0 + (lane & 7);
+	thread if row < b.pc.n && tok < b.pc.tokens {
+		b.output_data[b.pc.out_offset + tok * b.pc.n + row] = b.row_scales[row] * sum;
 	}
 }
