@@ -35,8 +35,11 @@ Fitq_Entry :: struct {
 	scale:      []u8,
 	data:       []u8,
 	bits:       []u8,
-	dtype:      tensor.DType,
-	info:       ^gguf.Tensor,
+	dtype:          tensor.DType,
+	info:           ^gguf.Tensor, // primary payload tensor (streams, u8, data, or bits)
+	info_s_row:     ^gguf.Tensor,
+	info_out_signs: ^gguf.Tensor,
+	info_scale:     ^gguf.Tensor,
 }
 
 // Fitq_Index holds parsed FITQ 2.0 manifest entries indexed by GGUF base name.
@@ -198,12 +201,12 @@ fitq_index_build :: proc(
 			entry.rot_in = fitq_json_int_or(rec, "rot_in", 1)
 			entry.rot_out = fitq_json_int_or(rec, "rot_out", 1)
 
-			streams_gguf, streams_bytes, s_found := fitq_resolve_part(file, tm_obj, parts, "streams")
+			streams_gguf, streams_bytes, streams_info, s_found := fitq_resolve_part_info(file, tm_obj, parts, "streams")
 			if !s_found {
 				skip = true
 				break
 			}
-			_, srow_bytes, sr_found := fitq_resolve_part(file, tm_obj, parts, "s_row")
+			_, srow_bytes, srow_info, sr_found := fitq_resolve_part_info(file, tm_obj, parts, "s_row")
 			if !sr_found {
 				skip = true
 				break
@@ -213,8 +216,10 @@ fitq_index_build :: proc(
 			}
 			entry.streams = streams_bytes
 			entry.s_row = srow_bytes
+			entry.info = streams_info
+			entry.info_s_row = srow_info
 			if entry.rot_out > 1 {
-				_, os_bytes, os_found := fitq_resolve_part(file, tm_obj, parts, "out_signs")
+				_, os_bytes, os_info, os_found := fitq_resolve_part_info(file, tm_obj, parts, "out_signs")
 				if !os_found {
 					skip = true
 					break
@@ -223,6 +228,7 @@ fitq_index_build :: proc(
 					return {}, .Missing_Tensor_Data
 				}
 				entry.out_signs = os_bytes
+				entry.info_out_signs = os_info
 			}
 			base_name = fitq_strip_suffix(streams_gguf, ".streams")
 
@@ -237,12 +243,12 @@ fitq_index_build :: proc(
 			entry.rot_in = fitq_json_int_or(rec, "rot_in", 1)
 			entry.rot_out = fitq_json_int_or(rec, "rot_out", 1)
 
-			q_gguf, q_bytes, q_found := fitq_resolve_part(file, tm_obj, parts, "u8")
+			q_gguf, q_bytes, q_info, q_found := fitq_resolve_part_info(file, tm_obj, parts, "u8")
 			if !q_found {
 				skip = true
 				break
 			}
-			_, srow_bytes, sr_found := fitq_resolve_part(file, tm_obj, parts, "s_row")
+			_, srow_bytes, srow_info, sr_found := fitq_resolve_part_info(file, tm_obj, parts, "s_row")
 			if !sr_found {
 				skip = true
 				break
@@ -252,8 +258,10 @@ fitq_index_build :: proc(
 			}
 			entry.u8_data = q_bytes
 			entry.s_row = srow_bytes
+			entry.info = q_info
+			entry.info_s_row = srow_info
 			if entry.rot_out > 1 {
-				_, os_bytes, os_found := fitq_resolve_part(file, tm_obj, parts, "out_signs")
+				_, os_bytes, os_info, os_found := fitq_resolve_part_info(file, tm_obj, parts, "out_signs")
 				if !os_found {
 					skip = true
 					break
@@ -262,6 +270,7 @@ fitq_index_build :: proc(
 					return {}, .Missing_Tensor_Data
 				}
 				entry.out_signs = os_bytes
+				entry.info_out_signs = os_info
 			}
 			base_name = fitq_strip_suffix(q_gguf, ".q")
 
@@ -273,12 +282,12 @@ fitq_index_build :: proc(
 			}
 			entry.n = n
 			entry.k = k
-			q_gguf, q_bytes, q_found := fitq_resolve_part(file, tm_obj, parts, "u8")
+			q_gguf, q_bytes, q_info, q_found := fitq_resolve_part_info(file, tm_obj, parts, "u8")
 			if !q_found {
 				skip = true
 				break
 			}
-			_, scale_bytes, sc_found := fitq_resolve_part(file, tm_obj, parts, "scale")
+			_, scale_bytes, scale_info, sc_found := fitq_resolve_part_info(file, tm_obj, parts, "scale")
 			if !sc_found {
 				skip = true
 				break
@@ -288,6 +297,8 @@ fitq_index_build :: proc(
 			}
 			entry.u8_data = q_bytes
 			entry.scale = scale_bytes
+			entry.info = q_info
+			entry.info_scale = scale_info
 			base_name = fitq_strip_suffix(q_gguf, ".q")
 
 		case "exact":
@@ -318,7 +329,7 @@ fitq_index_build :: proc(
 
 		case "signs":
 			entry.kind = .Signs
-			bits_gguf, bits_bytes, b_found := fitq_resolve_part(file, tm_obj, parts, "bits")
+			bits_gguf, bits_bytes, bits_info, b_found := fitq_resolve_part_info(file, tm_obj, parts, "bits")
 			if !b_found {
 				skip = true
 				break
@@ -327,6 +338,7 @@ fitq_index_build :: proc(
 				return {}, .Missing_Tensor_Data
 			}
 			entry.bits = bits_bytes
+			entry.info = bits_info
 			entry.n = fitq_json_int_or(rec, "n", len(bits_bytes) * 8)
 			base_name = bits_gguf
 
@@ -402,17 +414,6 @@ fitq_index_destroy :: proc(idx: ^Fitq_Index, loc := #caller_location) {
 Fitq_Sign_Ref :: struct {
 	entry_id: int,
 	sign_key: string,
-}
-
-@(private)
-fitq_resolve_part :: proc(
-	file: ^gguf.File,
-	tm: json.Object,
-	parts: json.Object,
-	part_name: string,
-) -> (gguf_name: string, data: []u8, found: bool) {
-	gguf_name, data, _, found = fitq_resolve_part_info(file, tm, parts, part_name)
-	return
 }
 
 @(private)

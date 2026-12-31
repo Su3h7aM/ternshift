@@ -367,6 +367,30 @@ Qwen4_Block_Weights :: struct {
 	nextn_hc_head_down: Tensor_View,
 	nextn_hc_head_up:   Tensor_View,
 
+	// Per-layer FITQ 2.0 quantized weight references (nil for standard GGUF).
+	fitq_experts:        []Fitq_Expert_Pair,
+	fitq_ffn_gate_shexp: ^Fitq_Entry,
+	fitq_ffn_up_shexp:   ^Fitq_Entry,
+	fitq_ffn_down_shexp: ^Fitq_Entry,
+	hc_attn_down:        Tensor_View,
+	hc_attn_inject:      Tensor_View,
+	hc_ffn_down:         Tensor_View,
+	hc_ffn_inject:       Tensor_View,
+	fitq_hc_attn_down:   ^Fitq_Entry,
+	fitq_hc_attn_up:     ^Fitq_Entry,
+	fitq_hc_ffn_down:    ^Fitq_Entry,
+	fitq_hc_ffn_up:      ^Fitq_Entry,
+	fitq_attn_qkv:       ^Fitq_Entry,
+	fitq_attn_z:         ^Fitq_Entry,
+	fitq_ssm_out:        ^Fitq_Entry,
+	fitq_attn_q:         ^Fitq_Entry,
+	fitq_attn_k:         ^Fitq_Entry,
+	fitq_attn_v:         ^Fitq_Entry,
+	fitq_attn_output:    ^Fitq_Entry,
+	fitq_indexer_qk:     ^Fitq_Entry,
+	fitq_ple_key:        ^Fitq_Entry,
+	fitq_ple_value:      ^Fitq_Entry,
+
 	has_ple:  bool,
 	has_mtp:  bool,
 }
@@ -398,6 +422,12 @@ Qwen4_Weights :: struct {
 	mtp_loaded:     bool,
 	// lora is the active adapter borrowed by the session, never owned here.
 	lora:           ^LoRA_Adapter,
+	// FITQ 2.0 state (active when is_fitq is true).
+	is_fitq:        bool,
+	fitq:           Fitq_Index,
+	fitq_token_embd: ^Fitq_Entry,
+	fitq_output:     ^Fitq_Entry,
+	fitq_owned_f32: [dynamic][]f32,
 }
 
 // Dtype families a Qwen4 tensor may use. The observed UD-Q4_K_S file picks one
@@ -1020,6 +1050,13 @@ qwen4_weights_load :: proc(
 	}
 	built.cfg = cfg
 
+	if fitq_is_gguf(file) {
+		if fitq_err := qwen4_weights_load_fitq(file, &built, options, allocator, loc); fitq_err != .None {
+			return {}, fitq_err
+		}
+		return built, .None
+	}
+
 	loaded: Qwen4_Load_State
 	if options.cold_experts {
 		for &shard in file.shards {
@@ -1104,6 +1141,16 @@ qwen4_weights_destroy :: proc(weights: ^Qwen4_Weights, loc := #caller_location) 
 		}
 	}
 	delete(weights.dense_mappings, allocator, loc)
+	if weights.is_fitq {
+		for &block in weights.blocks {
+			delete(block.fitq_experts, allocator, loc)
+		}
+		for buf in weights.fitq_owned_f32 {
+			delete(buf, allocator, loc)
+		}
+		delete(weights.fitq_owned_f32)
+		fitq_index_destroy(&weights.fitq, loc)
+	}
 	qwen4_config_destroy(&weights.cfg, allocator, loc)
 	delete(weights.blocks, allocator, loc)
 	weights^ = {}
