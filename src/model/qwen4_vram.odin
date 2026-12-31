@@ -437,3 +437,61 @@ qwen4_vram_evicted_from :: proc(fdinfo: string) -> (bytes: u64, ok: bool) {
 	}
 	return bytes, true
 }
+
+@(private)
+qwen4_vram_read_fdinfo_stats :: proc() -> (total_vram, resident_vram, gtt, evicted: u64, ok: bool) {
+	field :: proc(text, key: string) -> (bytes: u64, found: bool) {
+		at := strings.index(text, key)
+		if at < 0 {
+			return 0, false
+		}
+		line := text[at+len(key):]
+		if end := strings.index_byte(line, '\n'); end >= 0 {
+			line = line[:end]
+		}
+		kib, parsed := linux_parse_decimal_u64(strings.trim_space(line), " KiB")
+		return kib*1024, parsed
+	}
+	entries, err := os.read_all_directory_by_path("/proc/self/fdinfo", context.temp_allocator)
+	if err != nil {
+		return 0, 0, 0, 0, false
+	}
+	buf: [64]u8
+	for entry in entries {
+		path := fmt.bprintf(buf[:], "/proc/self/fdinfo/%s", entry.name)
+		data, r_err := os.read_entire_file(path, context.temp_allocator)
+		if r_err != nil {
+			continue
+		}
+		text := string(data)
+		tv, has_tv := field(text, "drm-total-vram:")
+		rv, has_rv := field(text, "drm-resident-vram:")
+		if has_tv && has_rv {
+			gv, _ := field(text, "drm-memory-gtt:")
+			ev, _ := qwen4_vram_evicted_from(text)
+			if tv > total_vram {
+				total_vram = tv
+				resident_vram = rv
+				gtt = gv
+				evicted = ev
+				ok = true
+			}
+		}
+	}
+	return
+}
+
+@(private)
+qwen4_vram_log_fdinfo :: proc(tag: string, always := false) {
+	tv, rv, gv, ev, ok := qwen4_vram_read_fdinfo_stats()
+	if !ok {
+		return
+	}
+	displaced := tv - rv if tv > rv else 0
+	if !always && displaced == 0 && ev == 0 {
+		return
+	}
+	mib :: 1024.0 * 1024.0
+	fmt.eprintfln("%s: fdinfo vram total=%.1f MiB resident=%.1f MiB displaced=%.1f MiB gtt=%.1f MiB evicted=%.1f MiB",
+		tag, f64(tv)/mib, f64(rv)/mib, f64(displaced)/mib, f64(gv)/mib, f64(ev)/mib)
+}

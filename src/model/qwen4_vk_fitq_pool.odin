@@ -231,13 +231,23 @@ qwen4_vk_fitq_pool_init :: proc(
 	}
 
 	budget := vk.query_memory_budget(ctx)
-	free_vram: u64 = 0
-	if budget.device_local_budget_bytes > budget.device_local_usage_bytes {
-		free_vram = budget.device_local_budget_bytes - budget.device_local_usage_bytes
+	dev_total := budget.device_local_budget_bytes
+	if dev_total == 0 {
+		dev_total = budget.device_local_size_bytes
 	}
+	// Reserve headroom for driver page tables, desktop/compositor, and KV growth
+	// so the driver never evicts dense weights into GTT/PCIe.
+	reserve := options.reserved_vram_bytes
+	if reserve == 0 {
+		reserve = max(u64(1024) * 1024 * 1024, dev_total / 8)
+	}
+	max_total := dev_total - reserve if dev_total > reserve else 0
+	if options.vram_total_bytes > 0 {
+		max_total = min(max_total, options.vram_total_bytes)
+	}
+	usage := budget.device_local_usage_bytes
 	fixed_bytes := fv.vram_bytes + sign_total
-	slack: u64 = 128 * 1024 * 1024
-	usable_free := free_vram - slack if free_vram > slack else 0
+	usable_free := max_total - usage if max_total > usage else 0
 	total_budget := fixed_bytes + usable_free
 
 	layout := Residency_Layout{
@@ -356,7 +366,7 @@ qwen4_vk_fitq_pool_init :: proc(
 		f64(budget.device_local_size_bytes)/(1024*1024),
 		f64(budget.device_local_budget_bytes)/(1024*1024),
 		f64(budget.device_local_usage_bytes)/(1024*1024),
-		f64(free_vram)/(1024*1024),
+		f64(usable_free)/(1024*1024),
 		f64(fv.weight_buf.size)/(1024*1024),
 		f64(fv.signs_buf.size)/(1024*1024),
 		f64(sign_total)/(1024*1024),
@@ -389,6 +399,7 @@ qwen4_vk_fitq_pool_destroy :: proc(
 		fmt.eprintfln("fitq-vk: expert cache hits=%d misses=%d (miss_rate=%.1f%%) promotions=%d",
 			p.hits, p.misses, 100.0 * f64(p.misses) / f64(total_acc), p.promotions)
 	}
+	qwen4_vram_log_fdinfo("fitq-vk", always = true)
 	for &buf in p.pool_bufs {
 		vk.destroy_buffer(ctx, &buf)
 	}

@@ -1415,6 +1415,8 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		if executor.fitq_vk != nil {
 			qwen4_vk_fitq_destroy(executor, loc)
+		} else {
+			qwen4_vram_log_fdinfo("vk", always = true)
 		}
 		qwen4_lookahead_destroy(executor)
 		if err := vk.transfer_ring_destroy(&executor.ctx, &executor.promotion_ring); err != .None {
