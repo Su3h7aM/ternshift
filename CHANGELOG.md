@@ -6,11 +6,6 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
-### Changed
-
-- The expert router of MoE models on Vulkan does less work: the route keeps the selected experts in registers, and the FP32 matrix of the router loads each row in one step.
-- `scripts/eval` (suite v2) expands the evaluation to 346 items (69 in `--quick`): adds 10-option `supergpqa` (120 hard items, ODC-BY), `mmlu-pro` (80 items, MIT), 40 original `systems-mc` items (Vulkan/GPU, Linux kernel, concurrency, asm/SIMD), and 24 original compiled Odin/C11/Go tasks verified in bubblewrap; removes trivial arithmetic, factual and Python items. Adds continuous `mean_logprob` scoring of the correct option and paired 95% bootstrap confidence intervals alongside exact McNemar p-values.
-
 ### Added
 
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan accepts `--mtp N` (`src/model/qwen4_mtp_cpu.odin`, `src/model/qwen4_fitq.odin`, `src/model/qwen4_mtp_vk_fitq.odin`, `src/model/qwen4_mtp_vk.odin`, `src/model/qwen4_vk_hybrid_batch.odin`, `src/model/qwen4_vk_spec.odin`): it loads the `mtp.*` tensors, runs the FITQ2 drafter inside the shared MTP state with shared `output.weight` and adaptive SpecGate/confidence depth, and verifies through the shared batch path (`qwen4_vk_hybrid_batch_run_layers`) with GPU argmax and snapshots.
@@ -32,8 +27,9 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- The expert router of MoE models on Vulkan does less work: the route keeps the selected experts in registers, and the FP32 matrix of the router loads each row in one step.
+- `scripts/eval` (suite v2) expands the evaluation to 346 items (69 in `--quick`): adds 10-option `supergpqa` (120 hard items, ODC-BY), `mmlu-pro` (80 items, MIT), 40 original `systems-mc` items (Vulkan/GPU, Linux kernel, concurrency, asm/SIMD), and 24 original compiled Odin/C11/Go tasks verified in bubblewrap; removes trivial arithmetic, factual and Python items. Adds continuous `mean_logprob` scoring of the correct option and paired 95% bootstrap confidence intervals alongside exact McNemar p-values.
 - On an RX 580, the FITQ `fq5` output head (248320 × 2048) takes 1.66 ms instead of 2.28 ms in a Vulkan decode microbenchmark. The weights stay in the same format.
-
 - Qwen4-35B-A3B FITQ 2.0 decode on Vulkan uses fewer dispatches and barriers: the hyper-connection mixer removes the output rotation of the layer before it, and makes the rotated 8-bit input of the layer or the experts after it. MTP verify windows of up to 5 tokens use the same stages, and not the prefill projections.
 - The FITQ 2.0 hyper-connection mixer on Vulkan uses two GPU passes and not four. On an RX 580, one mixer drops from 46.7 to 44.2 us for one token, and from 61.7 to 58.2, 94.1 to 66.2, 106.8 to 74.5 and 136.5 to 82.2 us for MTP windows of 2 to 5 tokens (microbenchmark).
 - LFM3 on Vulkan returns logits from the readback buffer without a second copy in host memory.
