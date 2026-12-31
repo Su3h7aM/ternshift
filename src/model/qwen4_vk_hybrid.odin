@@ -8572,7 +8572,7 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 		fl := &executor.fitq_vk.layers[layer]
 		down_ref := fl.hc_attn_down if kind == .Attn else fl.hc_ffn_down
 		up_ref := fl.hc_attn_up if kind == .Attn else fl.hc_ffn_up
-		return qwen4_vk_fitq_record_hc_premix(executor, command, sets, down_set, down_kernel, down_ref, up_ref, inject)
+		return qwen4_vk_fitq_record_hc_premix(executor, command, layer, kind, down_ref, up_ref, inject)
 	}
 	lora_state := qwen4_vk_hybrid_hc_lora_state(executor, kind, layer)
 	if !lora_state.active && sets.fused_down != 0 && sets.fused_up != 0 {

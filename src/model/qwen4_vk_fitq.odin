@@ -11,24 +11,28 @@ import vk "../vk"
 // Qwen4_Vk_Fitq_Ref describes one dense FITQ 2.0 matrix uploaded into the
 // executor's device-local weight and sign arenas.
 Qwen4_Vk_Fitq_Ref :: struct {
-	kind:          Fitq_Entry_Kind,
-	code:          quant.Fitq_Code,
-	n:             int,
-	k:             int,
-	unit:          f32,
-	rot_in:        int,
-	rot_out:       int,
-	weights_range: vk.Buffer_Range, // streams (Packed) or u8_data (Plain8)
-	s_row_range:   vk.Buffer_Range, // f32 row scales
-	in_signs:      vk.Buffer_Range, // deduplicated packed sign bitvector
-	out_signs:     vk.Buffer_Range, // packed output sign bitvector (when rot_out > 1)
+	kind:             Fitq_Entry_Kind,
+	code:             quant.Fitq_Code,
+	n:                int,
+	k:                int,
+	unit:             f32,
+	rot_in:           int,
+	rot_out:          int,
+	weights_range:    vk.Buffer_Range, // streams (Packed) or u8_data (Plain8)
+	s_row_range:      vk.Buffer_Range, // f32 row scales
+	in_signs:         vk.Buffer_Range, // deduplicated packed (Packed) or f32 (Plain8) sign_in
+	out_signs:        vk.Buffer_Range, // f32 output sign vector (when rot_out > 1)
+	in_signs_packed:  vk.Buffer_Range, // deduplicated packed u32 sign_in bits (fitq_dense)
+	out_signs_packed: vk.Buffer_Range, // packed u32 out_signs bits (fitq_dense)
 }
 
 Qwen4_Vk_Fitq_Layer :: struct {
-	hc_attn_down: Qwen4_Vk_Fitq_Ref,
-	hc_attn_up:   Qwen4_Vk_Fitq_Ref,
-	hc_ffn_down:  Qwen4_Vk_Fitq_Ref,
-	hc_ffn_up:    Qwen4_Vk_Fitq_Ref,
+	hc_attn_down:      Qwen4_Vk_Fitq_Ref,
+	hc_attn_up:        Qwen4_Vk_Fitq_Ref,
+	hc_ffn_down:       Qwen4_Vk_Fitq_Ref,
+	hc_ffn_up:         Qwen4_Vk_Fitq_Ref,
+	hc_attn_norm_bf16: vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_prep)
+	hc_ffn_norm_bf16:  vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_prep)
 	// Recurrent Gated DeltaNet.
 	attn_qkv:     Qwen4_Vk_Fitq_Ref,
 	attn_z:       Qwen4_Vk_Fitq_Ref,
@@ -52,11 +56,14 @@ Qwen4_Vk_Fitq_Layer :: struct {
 // buffers, and a `vk.Fitq_Runtime`. Step 1 runs every dense FITQ projection on
 // the GPU and every routed expert through `qwen4_moe_cpu_run_decode_fitq`.
 Qwen4_Vk_Fitq :: struct {
-	allocator:      mem.Allocator,
-	rt:             vk.Fitq_Runtime,
-	weight_buf:     vk.Buffer,
-	signs_buf:      vk.Buffer,
-	x_buf:          vk.Buffer,
+	allocator:       mem.Allocator,
+	rt:              vk.Fitq_Runtime,
+	dense_rt:        vk.Fitq_Dense_Runtime,
+	weight_buf:      vk.Buffer,
+	signs_buf:       vk.Buffer,
+	hc_norms_buf:    vk.Buffer,
+	hc_partials_buf: vk.Buffer,
+	x_buf:           vk.Buffer,
 	rot_buf:        vk.Buffer,
 	a_q_buf:        vk.Buffer,
 	a_scales_buf:   vk.Buffer,
@@ -95,11 +102,14 @@ qwen4_vk_fitq_align_up :: proc "contextless" (v, align: u64) -> u64 {
 
 @(private)
 Qwen4_Vk_Fitq_Builder :: struct {
-	weight_size:    u64,
-	sign_in_size:   u64,
-	out_signs_size: u64,
-	align:          u64,
-	sign_offs:      map[int]u64,
+	weight_size:       u64,
+	sign_in_size:      u64,
+	sign_in_pack_size: u64,
+	out_signs_size:    u64,
+	out_pack_size:     u64,
+	align:             u64,
+	sign_offs:         map[int]u64,
+	sign_pack_offs:    map[int]u64,
 }
 
 @(private)
@@ -122,10 +132,16 @@ qwen4_vk_fitq_measure :: proc(b: ^Qwen4_Vk_Fitq_Builder, idx: ^Fitq_Index, e: ^F
 				b.sign_in_size = off + u64(e.k * size_of(f32))
 			}
 		}
+		if _, seen := b.sign_pack_offs[e.sign_in_id]; !seen {
+			off := qwen4_vk_fitq_align_up(b.sign_in_pack_size, b.align)
+			b.sign_pack_offs[e.sign_in_id] = off
+			b.sign_in_pack_size = off + u64(len(idx.entries[e.sign_in_id].bits))
+		}
 	}
 	if e.rot_out > 1 && len(e.out_signs) > 0 {
 		// `hadamard_block` (used by cmd_fitq_rotate_out) reads f32 signs.
 		b.out_signs_size = qwen4_vk_fitq_align_up(b.out_signs_size, b.align) + u64(e.n * size_of(f32))
+		b.out_pack_size = qwen4_vk_fitq_align_up(b.out_pack_size, b.align) + u64(len(e.out_signs))
 	}
 }
 
@@ -167,17 +183,38 @@ qwen4_vk_fitq_dontneed :: proc "contextless" (data: []u8) {
 }
 
 @(private)
+qwen4_vk_fitq_upload_f32_as_bf16 :: proc(
+	ctx: ^vk.Compute_Context,
+	dst, staging: ^vk.Buffer,
+	data: []u8,
+	dst_offset: u64,
+) -> (size: u64, err: vk.Vk_Error) {
+	vals := (cast([^]f32)raw_data(data))[:len(data)/size_of(f32)]
+	out := make([]u16, len(vals), context.temp_allocator)
+	for v, i in vals {
+		bits := transmute(u32)v
+		rounding := u32(0x7FFF) + ((bits >> 16) & 1)
+		out[i] = u16((bits + rounding) >> 16)
+	}
+	raw := (cast([^]u8)raw_data(out))[:len(out)*size_of(u16)]
+	return u64(len(raw)), qwen4_vk_fitq_stage_copy(ctx, dst, staging, raw, dst_offset)
+}
+
+@(private)
 qwen4_vk_fitq_upload_entry :: proc(
 	ctx: ^vk.Compute_Context,
 	fv: ^Qwen4_Vk_Fitq,
 	staging: ^vk.Buffer,
-	w_cur, s_cur: ^u64,
+	w_cur, s_cur, sp_cur, op_cur: ^u64,
 	sign_offs: map[int]u64,
+	sign_pack_offs: map[int]u64,
 	sign_uploaded: ^map[int]bool,
+	sign_pack_uploaded: ^map[int]bool,
 	idx: ^Fitq_Index,
 	e: ^Fitq_Entry,
 	reclaim := false,
 ) -> (ref: Qwen4_Vk_Fitq_Ref, err: Qwen4_Vk_Hybrid_Error) {
+	_ = sp_cur
 	if e == nil {
 		return {}, .None
 	}
@@ -198,6 +235,7 @@ qwen4_vk_fitq_upload_entry :: proc(
 	w_cur^ = sr_off + u64(len(e.s_row))
 
 	in_range := vk.Buffer_Range{}
+	in_pack_range := vk.Buffer_Range{}
 	if e.rot_in > 1 && e.sign_in_id >= 0 {
 		off := sign_offs[e.sign_in_id]
 		bits := idx.entries[e.sign_in_id].bits
@@ -215,9 +253,19 @@ qwen4_vk_fitq_upload_entry :: proc(
 			sign_uploaded[e.sign_in_id] = true
 		}
 		in_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = off, size = sz}
+
+		poff := sign_pack_offs[e.sign_in_id]
+		if !sign_pack_uploaded[e.sign_in_id] {
+			if u_err := qwen4_vk_fitq_stage_copy(ctx, &fv.signs_buf, staging, bits, poff); u_err != .None {
+				return {}, .Vulkan
+			}
+			sign_pack_uploaded[e.sign_in_id] = true
+		}
+		in_pack_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = poff, size = u64(len(bits))}
 	}
 
 	out_range := vk.Buffer_Range{}
+	out_pack_range := vk.Buffer_Range{}
 	if e.rot_out > 1 && len(e.out_signs) > 0 {
 		off := qwen4_vk_fitq_align_up(s_cur^, fv.align)
 		f32_bytes := u64(e.n * size_of(f32))
@@ -226,20 +274,29 @@ qwen4_vk_fitq_upload_entry :: proc(
 		}
 		s_cur^ = off + f32_bytes
 		out_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = off, size = f32_bytes}
+
+		poff := qwen4_vk_fitq_align_up(op_cur^, fv.align)
+		if vk_err := qwen4_vk_fitq_stage_copy(ctx, &fv.signs_buf, staging, e.out_signs, poff); vk_err != .None {
+			return {}, .Vulkan
+		}
+		op_cur^ = poff + u64(len(e.out_signs))
+		out_pack_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = poff, size = u64(len(e.out_signs))}
 	}
 
 	return Qwen4_Vk_Fitq_Ref{
-		kind          = e.kind,
-		code          = e.code,
-		n             = e.n,
-		k             = e.k,
-		unit          = e.unit,
-		rot_in        = e.rot_in,
-		rot_out       = e.rot_out,
-		weights_range = vk.Buffer_Range{buffer = &fv.weight_buf, offset = w_off, size = u64(len(w))},
-		s_row_range   = vk.Buffer_Range{buffer = &fv.weight_buf, offset = sr_off, size = u64(len(e.s_row))},
-		in_signs      = in_range,
-		out_signs     = out_range,
+		kind             = e.kind,
+		code             = e.code,
+		n                = e.n,
+		k                = e.k,
+		unit             = e.unit,
+		rot_in           = e.rot_in,
+		rot_out          = e.rot_out,
+		weights_range    = vk.Buffer_Range{buffer = &fv.weight_buf, offset = w_off, size = u64(len(w))},
+		s_row_range      = vk.Buffer_Range{buffer = &fv.weight_buf, offset = sr_off, size = u64(len(e.s_row))},
+		in_signs         = in_range,
+		out_signs        = out_range,
+		in_signs_packed  = in_pack_range,
+		out_signs_packed = out_pack_range,
 	}, .None
 }
 
@@ -284,6 +341,7 @@ qwen4_vk_fitq_init :: proc(
 	fv.a8_block_size = weights.fitq.a8_block_size
 	fv.align = max(u64(256), ctx.caps.min_storage_buffer_offset_alignment)
 	vk.fitq_runtime_init(&fv.rt, ctx)
+	vk.fitq_dense_runtime_init(&fv.dense_rt, ctx)
 	executor.fitq_vk = fv
 	defer if err != .None {
 		qwen4_vk_fitq_destroy(executor, loc)
@@ -291,8 +349,9 @@ qwen4_vk_fitq_init :: proc(
 
 	// Pass 1: measure device-local weight and deduplicated sign arenas.
 	builder := Qwen4_Vk_Fitq_Builder{
-		align     = fv.align,
-		sign_offs = make(map[int]u64, 256, context.temp_allocator),
+		align          = fv.align,
+		sign_offs      = make(map[int]u64, 256, context.temp_allocator),
+		sign_pack_offs = make(map[int]u64, 256, context.temp_allocator),
 	}
 	qwen4_vk_fitq_measure(&builder, &weights.fitq, weights.fitq_output)
 	for &block in weights.blocks {
@@ -315,11 +374,20 @@ qwen4_vk_fitq_init :: proc(
 		qwen4_vk_fitq_measure(&builder, &weights.fitq, block.fitq_ffn_down_shexp)
 	}
 	sign_in_total := qwen4_vk_fitq_align_up(builder.sign_in_size, fv.align)
-	signs_total := max(u64(256), sign_in_total + builder.out_signs_size)
+	sign_in_pack_base := sign_in_total
+	for key, off in builder.sign_pack_offs {
+		builder.sign_pack_offs[key] = sign_in_pack_base + off
+	}
+	out_signs_base := qwen4_vk_fitq_align_up(sign_in_pack_base + builder.sign_in_pack_size, fv.align)
+	out_pack_base := qwen4_vk_fitq_align_up(out_signs_base + builder.out_signs_size, fv.align)
+	signs_total := max(u64(256), out_pack_base + builder.out_pack_size)
 	weight_total := max(u64(256), builder.weight_size)
 
 	emb := cfg.embedding_length
 	streams := cfg.hc_count * emb
+	hc_norm_stride := qwen4_vk_fitq_align_up(u64(streams) * size_of(u16), fv.align)
+	hc_norms_total := max(u64(256), u64(len(weights.blocks)) * 2 * hc_norm_stride)
+	hc_partials_total := max(u64(256), u64(cfg.hc_count * cfg.hc_low_rank) * size_of(f32))
 	qk_dim := 2 * cfg.head_count * cfg.ssm_state_size
 	v_dim := cfg.ssm_time_step_rank * cfg.ssm_state_size
 	idx_q := cfg.indexer_head_count * cfg.indexer_key_length
@@ -329,7 +397,7 @@ qwen4_vk_fitq_init :: proc(
 	fv.max_y = max(cfg.vocab_size, max(qk_dim + 2 * v_dim, max(2 * cfg.head_count * cfg.key_length + 2 * cfg.head_count_kv * cfg.key_length + idx_q + idx_k, max(2 * cfg.shared_ff_len, streams + emb))))
 	max_blocks := u64(fv.max_k / 16 + 1)
 
-	fv.vram_bytes = weight_total + signs_total +
+	fv.vram_bytes = weight_total + signs_total + hc_norms_total + hc_partials_total +
 		u64(fv.max_k * 4) * 2 + u64(fv.max_k) + max_blocks * 8 + u64(fv.max_y * 4) * 2
 	if options.vram_total_bytes > 0 && fv.vram_bytes > options.vram_total_bytes {
 		return .Context_Exceeds_VRAM
@@ -348,6 +416,14 @@ qwen4_vk_fitq_init :: proc(
 		return .Vulkan
 	}
 	fv.signs_buf = s_buf
+
+	hcn_b, hcn_err := vk.create_buffer(ctx, hc_norms_total, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_DST})
+	hcp_b, hcp_err := vk.create_buffer(ctx, hc_partials_total, .Device_Local, {.STORAGE_BUFFER})
+	if hcn_err != .None || hcp_err != .None {
+		return .Vulkan
+	}
+	fv.hc_norms_buf = hcn_b
+	fv.hc_partials_buf = hcp_b
 
 	// Activation + output buffers (device-local in GPU-graph mode).
 	y_kind: vk.Buffer_Kind = .Readback if init_pool else .Device_Local
@@ -377,12 +453,15 @@ qwen4_vk_fitq_init :: proc(
 	defer vk.destroy_buffer(ctx, &staging)
 
 	w_cur: u64 = 0
-	s_cur: u64 = sign_in_total
+	s_cur: u64 = out_signs_base
+	sp_cur: u64 = sign_in_pack_base
+	op_cur: u64 = out_pack_base
 	sign_uploaded := make(map[int]bool, len(builder.sign_offs), context.temp_allocator)
+	sign_pack_uploaded := make(map[int]bool, len(builder.sign_pack_offs), context.temp_allocator)
 	idx := &weights.fitq
 
 	reclaim_dense := !init_pool
-	fv.output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, weights.fitq_output, reclaim_dense) or_return
+	fv.output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, weights.fitq_output, reclaim_dense) or_return
 
 	layers, layers_err := make([]Qwen4_Vk_Fitq_Layer, len(weights.blocks), allocator, loc)
 	if layers_err != nil {
@@ -390,25 +469,42 @@ qwen4_vk_fitq_init :: proc(
 	}
 	fv.layers = layers
 
+	norm_cur: u64 = 0
 	for &block, l in weights.blocks {
 		dst := &fv.layers[l]
-		dst.hc_attn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_down, reclaim_dense) or_return
-		dst.hc_attn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_attn_up, reclaim_dense) or_return
-		dst.hc_ffn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_down, reclaim_dense) or_return
-		dst.hc_ffn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_hc_ffn_up, reclaim_dense) or_return
-		dst.attn_qkv = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_qkv, reclaim_dense) or_return
-		dst.attn_z = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_z, reclaim_dense) or_return
-		dst.ssm_out = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ssm_out, reclaim_dense) or_return
-		dst.attn_q = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_q, reclaim_dense) or_return
-		dst.attn_k = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_k, reclaim_dense) or_return
-		dst.attn_v = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_v, reclaim_dense) or_return
-		dst.attn_output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_attn_output, reclaim_dense) or_return
-		dst.indexer_qk = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_indexer_qk, reclaim_dense) or_return
-		dst.ple_key = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_key, reclaim_dense) or_return
-		dst.ple_value = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ple_value, reclaim_dense) or_return
-		dst.sh_gate = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_gate_shexp, reclaim_dense) or_return
-		dst.sh_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_up_shexp, reclaim_dense) or_return
-		dst.sh_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, builder.sign_offs, &sign_uploaded, idx, block.fitq_ffn_down_shexp, reclaim_dense) or_return
+		dst.hc_attn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_hc_attn_down, reclaim_dense) or_return
+		dst.hc_attn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_hc_attn_up, reclaim_dense) or_return
+		dst.hc_ffn_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_hc_ffn_down, reclaim_dense) or_return
+		dst.hc_ffn_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_hc_ffn_up, reclaim_dense) or_return
+		if len(block.hc_attn_norm.data) > 0 {
+			sz, ne := qwen4_vk_fitq_upload_f32_as_bf16(ctx, &fv.hc_norms_buf, &staging, block.hc_attn_norm.data, norm_cur)
+			if ne != .None {
+				return .Vulkan
+			}
+			dst.hc_attn_norm_bf16 = vk.Buffer_Range{buffer = &fv.hc_norms_buf, offset = norm_cur, size = sz}
+			norm_cur += hc_norm_stride
+		}
+		if len(block.hc_ffn_norm.data) > 0 {
+			sz, ne := qwen4_vk_fitq_upload_f32_as_bf16(ctx, &fv.hc_norms_buf, &staging, block.hc_ffn_norm.data, norm_cur)
+			if ne != .None {
+				return .Vulkan
+			}
+			dst.hc_ffn_norm_bf16 = vk.Buffer_Range{buffer = &fv.hc_norms_buf, offset = norm_cur, size = sz}
+			norm_cur += hc_norm_stride
+		}
+		dst.attn_qkv = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_qkv, reclaim_dense) or_return
+		dst.attn_z = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_z, reclaim_dense) or_return
+		dst.ssm_out = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ssm_out, reclaim_dense) or_return
+		dst.attn_q = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_q, reclaim_dense) or_return
+		dst.attn_k = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_k, reclaim_dense) or_return
+		dst.attn_v = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_v, reclaim_dense) or_return
+		dst.attn_output = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_attn_output, reclaim_dense) or_return
+		dst.indexer_qk = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_indexer_qk, reclaim_dense) or_return
+		dst.ple_key = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ple_key, reclaim_dense) or_return
+		dst.ple_value = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ple_value, reclaim_dense) or_return
+		dst.sh_gate = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ffn_gate_shexp, reclaim_dense) or_return
+		dst.sh_up = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ffn_up_shexp, reclaim_dense) or_return
+		dst.sh_down = qwen4_vk_fitq_upload_entry(ctx, fv, &staging, &w_cur, &s_cur, &sp_cur, &op_cur, builder.sign_offs, builder.sign_pack_offs, &sign_uploaded, &sign_pack_uploaded, idx, block.fitq_ffn_down_shexp, reclaim_dense) or_return
 	}
 
 	if cmd_err := vk.create_command_resources(ctx, &fv.cmd_res); cmd_err != .None {
@@ -491,6 +587,8 @@ qwen4_vk_fitq_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #calle
 	vk.destroy_command_resources(ctx, &fv.cmd_res)
 	vk.destroy_buffer(ctx, &fv.weight_buf)
 	vk.destroy_buffer(ctx, &fv.signs_buf)
+	vk.destroy_buffer(ctx, &fv.hc_norms_buf)
+	vk.destroy_buffer(ctx, &fv.hc_partials_buf)
 	vk.destroy_buffer(ctx, &fv.x_buf)
 	vk.destroy_buffer(ctx, &fv.rot_buf)
 	vk.destroy_buffer(ctx, &fv.a_q_buf)
@@ -498,6 +596,7 @@ qwen4_vk_fitq_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #calle
 	vk.destroy_buffer(ctx, &fv.a_sums_buf)
 	vk.destroy_buffer(ctx, &fv.y_buf)
 	vk.destroy_buffer(ctx, &fv.y_rot_buf)
+	vk.fitq_dense_runtime_destroy(&fv.dense_rt, ctx)
 	vk.fitq_runtime_destroy(&fv.rt, ctx)
 	delete(fv.layers, fv.allocator, loc)
 	delete(fv.expert_refs, fv.allocator, loc)
