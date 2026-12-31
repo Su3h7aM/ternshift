@@ -1635,6 +1635,8 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		opcode := u32(195); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .USHR:
 		opcode := u32(194); return emit_binary_core(ctx, inst, operands, opcode, false)
+	case .IROTATE:
+		return emit_irotate(ctx, inst, operands)
 	case .BAND:
 		opcode := u32(199); return emit_binary_core(ctx, inst, operands, opcode, false)
 	case .BOR:
@@ -2225,6 +2227,29 @@ emit_float_derived :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Ope
 		return emit_ext_result(ctx, inst, glsl, number, []u32{scaled}, true)
 	}
 	return false
+}
+
+@(private)
+emit_irotate :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	if len(operands) != 2 || inst.result == 0 {return false}
+	scalar, ok := scalar_of_type(&ctx.module.types, inst.type)
+	if !ok {return false}
+	bits := ir.scalar_info(scalar).bits
+	ids: [2]u32
+	if !resolve_operands(ctx, operands, ids[:]) {return false}
+	if !broadcast_binary_operands(ctx, operands, ids[:], inst.type) {return false}
+	mask := emit_int_splat(ctx, inst.type, u64(bits - 1))
+	one := emit_int_splat(ctx, inst.type, 1)
+	if mask == 0 || one == 0 {return false}
+	// Branchless rotate-left with shifts strictly in [0, bits-1]:
+	//   (x << s) | ((x >> 1) >> ((bits - 1) - s))  where s = by & (bits - 1)
+	s := emit_temp_op(ctx, inst.type, 199, []u32{ids[1], mask})
+	inv := emit_temp_op(ctx, inst.type, 130, []u32{mask, s})
+	lhs := emit_temp_op(ctx, inst.type, 196, []u32{ids[0], s})
+	x1 := emit_temp_op(ctx, inst.type, 194, []u32{ids[0], one})
+	rhs := emit_temp_op(ctx, inst.type, 194, []u32{x1, inv})
+	if s == 0 || inv == 0 || lhs == 0 || x1 == 0 || rhs == 0 {return false}
+	return emit_result_op(ctx, inst, 197, []u32{lhs, rhs})
 }
 
 @(private)

@@ -404,4 +404,13 @@ composites_and_issue65 :: proc(t: ^testing.T) {
 	testing.expect(t, emit_instruction(&ctx, cc_inst, {k1, k2, k3, k4}))
 	testing.expect(t, len(writer.functions) == cf_start)
 	testing.expect(t, instr_has_opcode(writer.types_consts_globals[cg2_start:], 44))
+
+	// IROTATE lowers branchlessly without OpSelect (169).
+	rot_start := len(writer.functions)
+	testing.expect(t, emit_instruction(&ctx, ir.Inst{op = .IROTATE, type = types.u32, result = 4}, {ir.Value_Id(900), ir.Value_Id(901)}))
+	rot_ops := writer.functions[rot_start:]
+	testing.expect(t, !instr_has_opcode(rot_ops, 169))
+	testing.expect(t, instr_has_opcode(rot_ops, 196))
+	testing.expect(t, instr_has_opcode(rot_ops, 194))
+	testing.expect(t, instr_has_opcode(rot_ops, 197))
 }
