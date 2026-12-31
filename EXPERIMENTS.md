@@ -78,6 +78,31 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## Qwen4 decode
 
+### Batched catch-up KV after a partial accept (`qwen4_mtp_vk.odin`)
+- 2026-12, MTP 3, prose: per-token draft phase 4.11 to 5.26 ms/round, batched 4.77 to 5.43 ms/round; batched rounds 47.06 to 51.95 ms against per-token 46.62 to 53.71 ms.
+- Why: the draft phase hides the catch-up KV cost behind its small GPU work; the batch adds a copy and extra submissions.
+- Retry if: the draft has many more accepted tokens, or catch-up KV moves off the draft critical path.
+
+### Two experts for each lookahead layer (`qwen4_lookahead.odin`)
+- 2026-12, MTP 3, prose: decode miss rate 17.7 to 14.0 per token; 3 pairs new 62.19 / 46.90 / 52.82 ms against base 49.74 / 48.30 / 50.13 ms. Four experts thrash the cache: decode hit rate 53.9%, prefill 29.4%.
+- Why: the second expert adds uploads and does not remove the forced misses.
+- Retry if: an expert upload is much cheaper, or the lookahead has much higher precision.
+
+### Highest-recent-hit expert in the lookahead (`qwen4_lookahead.odin`)
+- 2026-12, MTP 3, prose, quiet pairs: new 49.73 / 48.78 / 51.45 / 67.53 ms against base 48.54 / 46.98 / 47.36 / 64.37 ms.
+- Why: not measured; the selection changed the chosen experts but not the round time.
+- Retry if: a trace shows that the selection lowers the miss rate against the current one.
+
+### MTP shortlist sizes 8192 and 49152 against 24576
+- 2026-12, MTP 3, prose 96 tokens: 8192 gave 21 to 22/32 at position 1 and 17/32 at position 2 (24576: 23/30 and 18/29) and needed 31 to 32 rounds against 30; 49152 gave the same 24/30, 23/30, 18/29 and 30 rounds as 24576, with 2.06 against 1.42 ms/draft.
+- Why: the shorter low-id base removes tokens that the draft still needs at positions 1 and 2; the longer base costs more head time without more accepted tokens.
+- Retry if: a model has a different token-id distribution, or the head kernel is much faster.
+
+### Fewer GPU experts for each MTP draft (`--mtp-active`)
+- 2026-12, bench, fixed MTP 3: `--mtp-active 1` gave 35.85 tok/s, 2 gave 40.98, and the default 45.18; position 1 acceptance was 7/56, 15/49 and 15/46.
+- Why: the CPU misses and the second submission cost more than the resident GPU experts.
+- Retry if: a device has slow small GPU dispatches and fast CPU expert compute.
+
 ### Release experts that are not used, to free VRAM (`qwen4_vram.odin`)
 - 2026-12, 3 runs for each fixed size, prose / code tok/s: 2600 experts 39.2 / 41.2, 2288 (-370 MiB) 38.0 / 40.4, 1859 36.8 / 39.1. RAM: the engine owns only 390 MiB; the kernel can take back the file pages.
 - Why: each expert that leaves VRAM gives more CPU misses. A policy that adapts was not built.

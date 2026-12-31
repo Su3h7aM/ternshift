@@ -19,6 +19,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - FITQ 2.0 on Vulkan has multi-column kernels (`shaders/kernels/fitq_gemm.bento`, `src/vk/fitq_multi.odin`, `scripts/lib/shaders/fitq.sh`) for prefill with up to 64 token columns for each decoded tile, MTP verify with 2 to 4 columns, and buckets of at most 16 tokens. `tests/vk/fitq_multi_test.odin` checks all 15 codes, and `tools/fitq_bench` compares them with M single GEMVs and Q3_K.
 - The Qwen4 Vulkan expert slab pool accepts routed experts that have different byte sizes in one layer through `Qwen4_Expert_Record` part offsets and sizes. Layers with equal expert records keep exact lengths; mixed layers use 64 KiB size classes and can share slots across layers. Preload, promotion and eviction rank mixed records by value for each byte, and the budget counts class strides.
 
+### Changed
+
+- Qwen4 MTP on Linux starts the PLE table read of each token to verify while the MTP draft runs. The worker updates only the OS page cache; the verified tokens and their order do not change. The verify step no longer waits for a cold n-gram table read.
+
 ## 26.12.29
 
 ### Added

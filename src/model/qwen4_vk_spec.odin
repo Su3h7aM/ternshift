@@ -1282,6 +1282,11 @@ qwen4_vk_spec_draft_mtp :: proc(
 	step0_pos = base + (saved_catchup if gpu_chain else 0)
 	spec.mtp_draft_stride = 0
 	spec.mtp_draft_vocab_ids_len = 0
+	ple_roll := spec.state != nil ? spec.state.ple.history : [2]i32{-1, -1}
+	if spec.state == nil || spec.state.pos == 0 {
+		ple_roll = {-1, -1}
+	}
+	ple_roll = {ple_roll[1], cur_token}
 	shortlist_ids: []u32
 	draft_vocab_ids: []i32
 	for step in 0 ..< count {
@@ -1365,8 +1370,60 @@ qwen4_vk_spec_draft_mtp :: proc(
 			spec.stats.mtp_conf_stops += 1
 			break
 		}
+		if produced < count {
+			qwen4_vk_spec_prefetch_ple_token(spec, draft_token, ple_roll)
+			ple_roll = {ple_roll[1], draft_token}
+		}
 	}
 	return produced, step0_pos, .None
+}
+
+// qwen4_vk_spec_prefetch_ple_token starts the PLE read of one known verify
+// token. The next draft step runs on the GPU while the PLE worker reads its
+// rows from the table into the page cache. It leaves a run that is still in
+// flight alone, so a slow read cannot delay the draft.
+@(private)
+qwen4_vk_spec_prefetch_ple_token :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32, history: [2]i32) {
+	if ODIN_OS != .Linux || spec == nil || spec.executor == nil || spec.state == nil ||
+	   spec.executor.batch == nil {
+		return
+	}
+	state := spec.state
+	batch := spec.executor.batch
+	if !batch.has_ple || !state.ple.has_table || spec.executor.weights == nil {
+		return
+	}
+	cfg := &spec.executor.weights.cfg
+	heads := 2*cfg.ple.heads_per_ngram
+	rows: [32]i32
+	if heads <= 0 || heads > len(rows) || qwen4_ple_batch_prefetch_busy(&batch.ple_scratch) {
+		return
+	}
+	qwen4_batch_ple_rows(cfg, state, []i32{token}, rows[:heads], history)
+	job := &batch.ple_scratch.prefetch
+	if job.count > 0 {
+		covered := true
+		for row in rows[:heads] {
+			if qwen4_ple_batch_cache_resident(&state.ple.cache, int(row)) {
+				continue
+			}
+			found := false
+			for queued in job.rows[:job.count] {
+				if queued == row {
+					found = true
+					break
+				}
+			}
+			if !found {
+				covered = false
+				break
+			}
+		}
+		if covered {
+			return
+		}
+	}
+	qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows[:heads])
 }
 
 // qwen4_vk_spec_begin starts a new stream after the caller prefills the
@@ -1552,6 +1609,11 @@ qwen4_vk_spec_round :: proc(
 		}
 		if draft_len == 0 && mtp_cap > 0 {
 			req := mtp_cap
+			ple_history := state.ple.history
+			if pos == 0 {
+				ple_history = {-1, -1}
+			}
+			qwen4_vk_spec_prefetch_ple_token(spec, current, ple_history)
 			draft_start := time.tick_now()
 			produced, step0, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, req, sampler, history)
 			if draft_err != .None {

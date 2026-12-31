@@ -73,6 +73,19 @@ qwen4_ple_batch_prefetch_drop :: proc(scratch: ^Qwen4_Ple_Batch_Scratch) {
 	scratch.prefetch.count = 0
 }
 
+// qwen4_ple_batch_prefetch_busy reports whether a prefetch run is in flight.
+// It does not wait for the run.
+qwen4_ple_batch_prefetch_busy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch) -> bool {
+	if scratch == nil {
+		return false
+	}
+	job := &scratch.prefetch
+	sync.mutex_lock(&job.lock)
+	busy := job.pending
+	sync.mutex_unlock(&job.lock)
+	return busy
+}
+
 @(private)
 ple_prefetch_destroy :: proc(scratch: ^Qwen4_Ple_Batch_Scratch) {
 	job := &scratch.prefetch
