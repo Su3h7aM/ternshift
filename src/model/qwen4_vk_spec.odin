@@ -698,6 +698,7 @@ qwen4_vk_spec_init :: proc(
 		return .Invalid_Argument
 	}
 	if options.enable_mtp && options.mtp_gpu.resident_experts > 0 &&
+	   !executor.weights.is_fitq &&
 	   !qwen4_matrix_dtype(executor.weights.token_embd.dtype) {
 		spec.last_mtp_err = .Unsupported_Weights
 		return .Mtp
@@ -786,7 +787,13 @@ qwen4_vk_spec_init :: proc(
 		} else if options.mtp_shortlist_capacity > 0 && options.mtp_shortlist_capacity < built.vocab {
 			mtp_options.shortlist_capacity = options.mtp_shortlist_capacity
 		}
-		if executor.trunk_enabled &&
+		if mtp_weights.is_fitq {
+			mtp_options.shortlist_capacity = 0
+		}
+		if mtp_weights.is_fitq && executor.trunk_enabled && executor.fitq_vk != nil && executor.fitq_vk.output.n > 0 {
+			mtp_options.shared_fitq_output = &executor.fitq_vk.output
+			built.shared_output = true
+		} else if executor.trunk_enabled &&
 		   executor.output_weight.handle != 0 &&
 		   executor.output_kernel == mtp_weights.output.dtype &&
 		   raw_data(executor.weights.output.data) == raw_data(mtp_weights.output.data) {
@@ -1259,7 +1266,9 @@ qwen4_vk_spec_draft_mtp :: proc(
 	draft_vocab_ids: []i32
 	for step in 0 ..< count {
 		packed_embedding: []u8
-		if gpu_chain && weights.token_embd.dtype == .IQ4_NL {
+		if weights.is_fitq {
+			qwen4_fitq_embed_row(weights.fitq_token_embd, int(token_in), spec.width, spec.embed_buf)
+		} else if gpu_chain && weights.token_embd.dtype == .IQ4_NL {
 			row_bytes := tensor.dtype_byte_size(.IQ4_NL, spec.width)
 			packed_embedding = weights.token_embd.data[int(token_in)*row_bytes:][:row_bytes]
 		} else {

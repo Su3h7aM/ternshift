@@ -8,6 +8,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Added
 
+- Qwen4-35B-A3B FITQ 2.0 on Vulkan accepts `--mtp N` (`src/model/qwen4_mtp_cpu.odin`, `src/model/qwen4_fitq.odin`, `src/model/qwen4_mtp_vk_fitq.odin`, `src/model/qwen4_mtp_vk.odin`, `src/model/qwen4_vk_hybrid_batch.odin`, `src/model/qwen4_vk_spec.odin`): it loads the `mtp.*` tensors, runs the FITQ2 drafter inside the shared MTP state with shared `output.weight` and adaptive SpecGate/confidence depth, and verifies through the shared batch path (`qwen4_vk_hybrid_batch_run_layers`) with GPU argmax and snapshots.
 - `mise run debug` finds faults: LLDB with the Odin formatters (a run, a test or a core dump), the Vulkan validation layer with synchronization checks, RADV hang reports and UMR. A debug build gives each compute pipeline the name of its shader.
 - `mise run trace --submissions` times only complete GPU command buffers, for the true idle time of the GPU in a run with many small dispatches.
 - `mise run trace --sample` also records CPU samples and hardware counters, with no root, and `mise run trace --report FILE samples` prints the hottest threads, functions, source lines and CPU zones, with IPC and miss rates. It replaces `perf`.

@@ -452,7 +452,8 @@ command_run :: proc(args: []string) {
 		if !on_gpu || !engine.exec.trunk_enabled {
 			fail("--mtp requires the Qwen4 Vulkan trunk")
 		}
-		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg)
+		parent_fitq := &session.qwen4.fitq if session.qwen4.is_fitq else nil
+		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg, parent_fitq = parent_fitq)
 		if load_err != .None {
 			fail(fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err)))
 		}

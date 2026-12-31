@@ -475,7 +475,8 @@ serve_setup_spec :: proc(
 	mtp_arg: ^model.Qwen4_Mtp_Weights
 	session.spec_weights = new(model.Qwen4_Mtp_Weights)
 	if mtp_drafts > 0 {
-		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg)
+		parent_fitq := &session.qwen4.fitq if session.qwen4.is_fitq else nil
+		weights, load_err := model.qwen4_mtp_weights_load(session.file, session.qwen4.cfg, parent_fitq = parent_fitq)
 		if load_err != .None {
 			return fmt.tprintf("cannot load Qwen4 MTP weights: %s", model.qwen4_error_string(load_err))
 		}

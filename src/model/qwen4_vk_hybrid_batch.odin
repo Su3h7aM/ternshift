@@ -6978,8 +6978,23 @@ qwen4_vk_hybrid_batch_record_head :: proc(
 	head_mixer := qwen4_vk_hybrid_batch_head_mixer(executor, batch)
 	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, head_mixer, tokens) or_return
 	if executor.fitq_vk != nil {
-		if score_rows || compute_logits {
-			qwen4_vk_fitq_batch_record_output(executor, batch, command, tokens, score_rows) or_return
+		all_rows := mode == .Verify || score_rows
+		if all_rows || compute_logits {
+			qwen4_vk_fitq_batch_record_output(executor, batch, command, tokens, all_rows) or_return
+		}
+		if mode == .Verify && !skip_argmax {
+			vk.cmd_barrier_compute(command)
+			pipeline := &batch.argmax_pipe
+			vk.cmd_bind_pipeline(command, pipeline)
+			qwen4_vk_hybrid_bind_set(command, pipeline, batch.argmax_set)
+			params := Qwen4_Vk_Hybrid_Batch_Argmax_Params{
+				count  = u32(cfg.vocab_size),
+				groups = u32(batch.argmax_groups),
+				stride = 1024,
+				row    = 0,
+			}
+			vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+			vk.cmd_dispatch(command, u32(batch.argmax_groups), u32(tokens))
 		}
 	} else if mode == .Verify || score_rows {
 		if score_rows && tokens > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY &&
@@ -7717,7 +7732,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if h_trunk_out != nil && len(h_trunk_out) != hidden && len(h_trunk_out) < count*hidden {
 		return {}, .Invalid_Argument
 	}
-	if !executor.trunk_enabled || executor.fitq_vk != nil {
+	if !executor.trunk_enabled {
 		// Without a supported GPU trunk, verify each position through decode.
 		work_scratch := scratch
 		if work_scratch == nil {
@@ -7910,7 +7925,7 @@ qwen4_vk_hybrid_snapshot_init :: proc(
 	// Host mirrors exist only for the non-trunk path: with the GPU trunk the
 	// device buffers below are the rollback image, and mirroring tens of
 	// MiB of stale host state per snapshot would be pure waste.
-	if !executor.trunk_enabled || executor.fitq_vk != nil {
+	if !executor.trunk_enabled {
 		host_rec, rec_err := make([]f32, rec_layers*rec_elems, allocator, loc)
 		if rec_err != nil {
 			return .Out_Of_Memory
@@ -8082,7 +8097,7 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	if !executor.trunk_enabled || executor.fitq_vk != nil {
+	if !executor.trunk_enabled {
 		rec_slot := 0
 		for layer in 0 ..< len(executor.weights.blocks) {
 			if executor.weights.blocks[layer].kind != .Recurrent {
@@ -8139,7 +8154,7 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	if !executor.trunk_enabled || executor.fitq_vk != nil {
+	if !executor.trunk_enabled {
 		rec_slot := 0
 		for layer in 0 ..< len(executor.weights.blocks) {
 			if executor.weights.blocks[layer].kind != .Recurrent {

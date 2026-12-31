@@ -743,3 +743,158 @@ qwen4_fitq_widen_f32 :: proc(
 	}
 	return qwen4_fitq_f32_view(vals, rows, cols), .None
 }
+
+@(private)
+qwen4_fitq_widen_f32_idx :: proc(
+	idx: ^Fitq_Index,
+	owned: ^[dynamic][]f32,
+	name: string,
+	rows, cols: int,
+	offset: f32,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> (Tensor_View, Qwen4_Error) {
+	entry, err := qwen4_fitq_require_entry(idx, name, .Exact)
+	if err != .None {
+		return {}, err
+	}
+	count := rows * cols
+	dst, alloc_err := make([]f32, count, allocator, loc)
+	if alloc_err != nil {
+		return {}, .Out_Of_Memory
+	}
+	append(owned, dst)
+	#partial switch entry.dtype {
+	case .F32:
+		if len(entry.data) < count * 4 {
+			return {}, .Invalid_Tensor_Shape
+		}
+		src := (cast([^]f32)raw_data(entry.data))[:count]
+		for i in 0 ..< count {
+			dst[i] = src[i] + offset
+		}
+	case .BF16:
+		if len(entry.data) < count * 2 {
+			return {}, .Invalid_Tensor_Shape
+		}
+		src := (cast([^]u16)raw_data(entry.data))[:count]
+		for i in 0 ..< count {
+			bits := u32(src[i]) << 16
+			dst[i] = transmute(f32)bits + offset
+		}
+	case .F16:
+		if len(entry.data) < count * 2 {
+			return {}, .Invalid_Tensor_Shape
+		}
+		src := (cast([^]u16)raw_data(entry.data))[:count]
+		for i in 0 ..< count {
+			dst[i] = quant.f16_to_f32(src[i]) + offset
+		}
+	case:
+		return {}, .Invalid_Tensor_Type
+	}
+	return qwen4_fitq_f32_view(dst, rows, cols), .None
+}
+
+// qwen4_fitq_load_mtp_weights loads the FITQ 2.0 `mtp.*` tensors into `built`.
+@(private)
+qwen4_fitq_load_mtp_weights :: proc(
+	file: ^gguf.File,
+	built: ^Qwen4_Mtp_Weights,
+	parent_fitq: ^Fitq_Index,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> Qwen4_Error {
+	built.is_fitq = true
+	built.fitq_allocator = allocator
+	built.fitq_owned_f32 = make([dynamic][]f32, 0, 32, allocator, loc)
+	if parent_fitq != nil {
+		built.fitq_index = parent_fitq
+	} else {
+		idx, idx_err := fitq_index_build(file, allocator, loc)
+		if idx_err != .None {
+			return .Invalid_Metadata
+		}
+		built.fitq_owned_index = idx
+		built.fitq_owns_index = true
+	}
+	idx := qwen4_mtp_fitq_index(built)
+	cfg := &built.cfg
+	emb := cfg.embedding_length
+	streams := cfg.hc_count * emb
+	low_rank := cfg.hc_low_rank
+	exp := cfg.expert_count
+	ff := cfg.expert_ff_len
+	sh_ff := cfg.shared_ff_len
+	kd := cfg.key_length
+	kv_dim := cfg.head_count_kv * kd
+	q_dim := 2 * cfg.head_count * kd
+	o_dim := cfg.head_count * kd
+	idx_q := cfg.indexer_head_count * cfg.indexer_key_length
+	idx_k := cfg.indexer_key_length
+
+	built.fitq_token_embd = qwen4_fitq_require_entry(idx, "token_embd.weight", .Int8row) or_return
+	if built.fitq_token_embd.n != cfg.vocab_size || built.fitq_token_embd.k != emb {
+		return .Invalid_Tensor_Shape
+	}
+	built.fitq_output = qwen4_fitq_require_entry(idx, "output.weight", .Packed) or_return
+	if built.fitq_output.n != cfg.vocab_size || built.fitq_output.k != emb {
+		return .Invalid_Tensor_Shape
+	}
+
+	built.fitq_fc_embedding = qwen4_fitq_require_quant(idx, "mtp.fc_embedding.weight", emb, emb) or_return
+	built.fitq_fc_hidden = qwen4_fitq_exact_view(idx, "mtp.fc_hidden.weight", emb, emb) or_return
+	built.fitq_hc_head_down = qwen4_fitq_require_quant(idx, "mtp.hyper_connection_mixer.input_mix_weight_down.weight", low_rank, streams) or_return
+	built.fitq_hc_head_up = qwen4_fitq_require_quant(idx, "mtp.hyper_connection_mixer.input_mix_weight_up.weight", streams, low_rank) or_return
+
+	out := &built.block
+	out.kind = .Mtp
+	out.has_mtp = true
+	owned := &built.fitq_owned_f32
+	out.nextn_enorm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.pre_fc_norm_embedding.weight", 1, emb, 1.0, allocator, loc) or_return
+	out.nextn_hnorm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.pre_fc_norm_hidden.weight", 1, streams, 1.0, allocator, loc) or_return
+	out.nextn_hc_head_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.hyper_connection_mixer.hc_norm.weight", 1, streams, 1.0, allocator, loc) or_return
+
+	out.hc_attn_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.attn_hyper_connection.hc_norm.weight", 1, streams, 1.0, allocator, loc) or_return
+	out.hc_attn_inject = qwen4_fitq_exact_view(idx, "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", cfg.hc_count, streams) or_return
+	out.fitq_hc_attn_down = qwen4_fitq_require_quant(idx, "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", low_rank, streams) or_return
+	out.fitq_hc_attn_up = qwen4_fitq_require_quant(idx, "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", streams, low_rank) or_return
+
+	out.hc_ffn_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", 1, streams, 1.0, allocator, loc) or_return
+	out.hc_ffn_inject = qwen4_fitq_exact_view(idx, "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", cfg.hc_count, streams) or_return
+	out.fitq_hc_ffn_down = qwen4_fitq_require_quant(idx, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", low_rank, streams) or_return
+	out.fitq_hc_ffn_up = qwen4_fitq_require_quant(idx, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", streams, low_rank) or_return
+
+	out.fitq_attn_q = qwen4_fitq_require_quant(idx, "mtp.layers.0.self_attn.q_proj.weight", q_dim, emb) or_return
+	out.fitq_attn_k = qwen4_fitq_require_quant(idx, "mtp.layers.0.self_attn.k_proj.weight", kv_dim, emb) or_return
+	out.fitq_attn_v = qwen4_fitq_require_quant(idx, "mtp.layers.0.self_attn.v_proj.weight", kv_dim, emb) or_return
+	out.fitq_attn_output = qwen4_fitq_require_quant(idx, "mtp.layers.0.self_attn.o_proj.weight", emb, o_dim) or_return
+	out.fitq_indexer_qk = qwen4_fitq_require_quant(idx, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", idx_q + idx_k, emb) or_return
+
+	out.attn_q_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.self_attn.q_norm.weight", 1, kd, 1.0, allocator, loc) or_return
+	out.attn_k_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.self_attn.k_norm.weight", 1, kd, 1.0, allocator, loc) or_return
+	out.indexer_q_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", 1, idx_k, 1.0, allocator, loc) or_return
+	out.indexer_k_norm = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", 1, idx_k, 1.0, allocator, loc) or_return
+
+	out.ffn_gate_inp = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.mlp.gate.weight", exp, emb, 0.0, allocator, loc) or_return
+	out.ffn_gate_inp_shexp = qwen4_fitq_widen_f32_idx(idx, owned, "mtp.layers.0.mlp.shared_expert_gate.weight", 1, emb, 0.0, allocator, loc) or_return
+
+	experts, exp_err := make([]Fitq_Expert_Pair, exp, allocator, loc)
+	if exp_err != nil {
+		return .Out_Of_Memory
+	}
+	out.fitq_experts = experts
+	buf: [QWEN4_TENSOR_NAME_BYTES]u8
+	for e in 0 ..< exp {
+		gu_name := fmt.bprintf(buf[:], "mtp.layers.0.mlp.experts.%d.gate_up", e)
+		gu := qwen4_fitq_require_quant(idx, gu_name, 2 * ff, emb) or_return
+		dn_name := fmt.bprintf(buf[:], "mtp.layers.0.mlp.experts.%d.down", e)
+		dn := qwen4_fitq_require_quant(idx, dn_name, emb, ff) or_return
+		out.fitq_experts[e] = {gate_up = gu, down = dn}
+	}
+
+	out.fitq_ffn_gate_shexp = qwen4_fitq_require_quant(idx, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", sh_ff, emb) or_return
+	out.fitq_ffn_up_shexp = qwen4_fitq_require_quant(idx, "mtp.layers.0.mlp.shared_expert.up_proj.weight", sh_ff, emb) or_return
+	out.fitq_ffn_down_shexp = qwen4_fitq_require_quant(idx, "mtp.layers.0.mlp.shared_expert.down_proj.weight", emb, sh_ff) or_return
+	return .None
+}

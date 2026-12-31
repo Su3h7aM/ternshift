@@ -9,25 +9,38 @@ import tracy "../tracy"
 
 // Qwen4_Mtp_Weights borrows blk.40 and output.weight from the open GGUF map.
 Qwen4_Mtp_Weights :: struct {
-	cfg:    Qwen4_Config,
-	file:   ^gguf.File,
-	block:  Qwen4_Block_Weights,
-	output: Tensor_View,
+	cfg:               Qwen4_Config,
+	file:              ^gguf.File,
+	block:             Qwen4_Block_Weights,
+	output:            Tensor_View,
 	// lora is the active adapter borrowed by the caller, never owned here.
-	lora:   ^LoRA_Adapter,
+	lora:              ^LoRA_Adapter,
+	// FITQ 2.0 MTP fields (populated when `is_fitq` is true).
+	is_fitq:           bool,
+	fitq_index:        ^Fitq_Index,
+	fitq_owned_index:  Fitq_Index,
+	fitq_owns_index:   bool,
+	fitq_owned_f32:    [dynamic][]f32,
+	fitq_output:       ^Fitq_Entry,
+	fitq_token_embd:   ^Fitq_Entry,
+	fitq_fc_embedding: ^Fitq_Entry,
+	fitq_fc_hidden:    Tensor_View,
+	fitq_hc_head_down: ^Fitq_Entry,
+	fitq_hc_head_up:   ^Fitq_Entry,
+	fitq_allocator:    mem.Allocator,
 }
 
 // qwen4_mtp_weights_load maps and validates all 30 blk.40 tensors and the
 // shared output head. Tensor payloads remain zero-copy views into the GGUF map.
+// For FITQ 2.0 files it loads the `mtp.*` tensors, reusing `parent_fitq` when provided.
 qwen4_mtp_weights_load :: proc(
 	gf: ^gguf.File,
 	cfg: Qwen4_Config,
 	allocator := context.allocator,
 	loc := #caller_location,
+	parent_fitq: ^Fitq_Index = nil,
 ) -> (weights: Qwen4_Mtp_Weights, err: Qwen4_Error) {
 	tracy.zone("load.qwen4_mtp_weights")
-	_ = allocator
-	_ = loc
 	if gf == nil || cfg.embedding_length <= 0 || cfg.trunk_block_count <= 0 {
 		return {}, .Invalid_Argument
 	}
@@ -35,6 +48,13 @@ qwen4_mtp_weights_load :: proc(
 		return {}, .Missing_Tensor
 	}
 	built := Qwen4_Mtp_Weights{cfg = cfg, file = gf}
+	if fitq_is_gguf(gf) {
+		if err = qwen4_fitq_load_mtp_weights(gf, &built, parent_fitq, allocator, loc); err != .None {
+			qwen4_mtp_weights_destroy(&built)
+			return {}, err
+		}
+		return built, .None
+	}
 	loaded := 0
 	if err = qwen4_load_block(gf, &built.cfg, &loaded, cfg.trunk_block_count, &built.block); err != .None {
 		return {}, err
@@ -64,10 +84,36 @@ qwen4_mtp_view :: proc(gf: ^gguf.File, name: string, rows, cols: int) -> (view: 
 	return view, .None
 }
 
+// qwen4_mtp_fitq_index returns the live FITQ index pointer for `weights`.
+@(private)
+qwen4_mtp_fitq_index :: proc(weights: ^Qwen4_Mtp_Weights) -> ^Fitq_Index {
+	if weights == nil || !weights.is_fitq {
+		return nil
+	}
+	if weights.fitq_owns_index {
+		return &weights.fitq_owned_index
+	}
+	return weights.fitq_index
+}
+
 // qwen4_mtp_weights_destroy clears borrowed views. The GGUF file and config
 // storage remain owned by the caller.
 qwen4_mtp_weights_destroy :: proc(weights: ^Qwen4_Mtp_Weights) {
 	if weights != nil {
+		if weights.is_fitq {
+			alloc := weights.fitq_allocator
+			if alloc.procedure == nil {
+				alloc = context.allocator
+			}
+			delete(weights.block.fitq_experts, alloc)
+			for buf in weights.fitq_owned_f32 {
+				delete(buf, alloc)
+			}
+			delete(weights.fitq_owned_f32)
+			if weights.fitq_owns_index {
+				fitq_index_destroy(&weights.fitq_owned_index)
+			}
+		}
 		weights^ = {}
 	}
 }

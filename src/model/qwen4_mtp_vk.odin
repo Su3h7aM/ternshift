@@ -215,6 +215,15 @@ qwen4_mtp_vk_shared_reserve_bytes :: proc(
 	}
 	dims := qwen4_mtp_vk_dims(&weights.cfg) or_return
 	block := &weights.block
+	if weights.is_fitq {
+		if !qwen4_mtp_vk_fitq_block_supported(weights, dims) {
+			return 0, 0, .Unsupported_Weights
+		}
+		initial := qwen4_mtp_vk_initial_capacity(max_seq, 0, budget)
+		reserve_experts := 0 if qwen4_vk_hybrid_tight_vram(budget) else resident_experts
+		bytes = qwen4_mtp_vk_fitq_estimate_bytes(weights, dims, reserve_experts, false) + qwen4_mtp_vk_cache_bytes_for(dims, initial, initial < max_seq, {})
+		return bytes, mtp_cache_sizes(dims, initial, initial < max_seq)[2], .None
+	}
 	if !qwen4_mtp_vk_block_supported(block, dims) {
 		return 0, 0, .Unsupported_Weights
 	}
@@ -268,6 +277,7 @@ Qwen4_Mtp_Vk_Error :: enum {
 Qwen4_Mtp_Vk_Options :: struct {
 	ctx:                ^vk.Compute_Context,
 	shared_output:      ^vk.Buffer,
+	shared_fitq_output: ^Qwen4_Vk_Fitq_Ref,
 	// initial_capacity bounds the first physical cache size; zero selects
 	// the trunk's initial window. The drafter grows to `max_seq` on demand.
 	initial_capacity:   int,
@@ -496,6 +506,7 @@ Qwen4_Mtp_Vk_State :: struct {
 	router_quantized:   Qwen4_Router_Cpu_Quantized,
 	router_scratch:     cpu.Scratch,
 	gpu:                Qwen4_Mtp_Gpu_State,
+	fitq:               Qwen4_Mtp_Vk_Fitq,
 	shared_gate_inp:    []f32,
 	pipes:              Qwen4_Mtp_Vk_Pipelines,
 	bufs:               Qwen4_Mtp_Vk_Buffers,
@@ -655,7 +666,8 @@ qwen4_mtp_vk_init :: proc(
 	built.kv_batch_disabled = os.get_env("TERNSHIFT_QWEN4_MTP_KV_PER_TOKEN", context.temp_allocator) != ""
 	built.dims = dims
 	built.block = weights.block
-	built.output_dtype = weights.output.dtype
+	built.output_dtype = .F32 if weights.is_fitq else weights.output.dtype
+	built.fitq.enabled = weights.is_fitq
 	built.max_seq = max_seq
 	// Physical capacity starts at the trunk's initial window; the drafter
 	// grows on demand (`qwen4_mtp_vk_ensure_capacity`) up to the ceiling.
@@ -688,7 +700,11 @@ qwen4_mtp_vk_init :: proc(
 	if vk.inference_device_issue(&built.ctx.caps) != "" {
 		return .Unsupported_Device
 	}
-	if !qwen4_mtp_vk_block_supported(&built.block, dims) || !qwen4_mtp_projection_ok(weights.output) ||
+	if weights.is_fitq {
+		if !qwen4_mtp_vk_fitq_block_supported(weights, dims) {
+			return .Unsupported_Weights
+		}
+	} else if !qwen4_mtp_vk_block_supported(&built.block, dims) || !qwen4_mtp_projection_ok(weights.output) ||
 		weights.output.rows != dims.vocab || weights.output.cols != dims.width {
 		return .Unsupported_Weights
 	}
@@ -700,10 +716,17 @@ qwen4_mtp_vk_init :: proc(
 			built.kv_paged = false
 		}
 	}
-	if gpu_err := qwen4_mtp_gpu_configure(&built, options.gpu); gpu_err != .None {
+	if weights.is_fitq {
+		if options.gpu.resident_experts < 0 {
+			return .Invalid_Argument
+		}
+		built.gpu.bank.count = min(max(options.gpu.resident_experts, 0), dims.experts)
+		built.gpu.active = dims.top_k_experts
+		built.gpu.persist = options.gpu.persist_heat
+	} else if gpu_err := qwen4_mtp_gpu_configure(&built, options.gpu); gpu_err != .None {
 		return gpu_err
 	}
-	if usage.vram_hard_limit_bytes > 0 && built.gpu.active > 0 {
+	if !weights.is_fitq && usage.vram_hard_limit_bytes > 0 && built.gpu.active > 0 {
 		BANK_HEADROOM_BYTES :: u64(16 << 20)
 		remaining := vk.vram_remaining(usage)
 		reserve := options.vram_reserve + BANK_HEADROOM_BYTES
@@ -769,6 +792,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 	}
 	if state.ctx.device != nil {
 		qwen4_mtp_gpu_save_heat(state)
+		qwen4_mtp_vk_fitq_destroy(state)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit_post)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit)
 		vk.destroy_timestamp_queries(&state.ctx, &state.kv_prefill_timing.queries)
@@ -1026,7 +1050,14 @@ qwen4_mtp_vk_run_step :: proc(
 		for i in 0 ..< catchup_count {
 			base := (i+1)*slot_stride
 			copy(raw[base:][:hidden], catchup_h[i*hidden:][:hidden])
-			if !mtp_stage_embedding(raw[base+hidden:][:width], token_embd, catchup_tokens[i]) {
+			staged := false
+			if state.fitq.enabled {
+				qwen4_fitq_embed_row(state.fitq.token_embd, int(catchup_tokens[i]), width, raw[base+hidden:][:width])
+				staged = true
+			} else {
+				staged = mtp_stage_embedding(raw[base+hidden:][:width], token_embd, catchup_tokens[i])
+			}
+			if !staged {
 				vk.cmd_abandon_reuse(&cmd)
 				return {}, .Invalid_Argument
 			}
@@ -1037,7 +1068,7 @@ qwen4_mtp_vk_run_step :: proc(
 				state, &cmd, state.pos+i,
 				mtp_whole(gpu.raw_input), base,
 				mtp_whole(gpu.raw_input), base+u32(hidden),
-				token_embd.dtype == .IQ4_NL,
+				!state.fitq.enabled && token_embd.dtype == .IQ4_NL,
 				leading_barrier = false,
 			)
 		}
@@ -1068,29 +1099,38 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 	}
 	block := &state.block
-	mtp_gemv_m(state, &cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
-	mtp_eh_proj_lora(state, &cmd, b.x_in, b.res, streams)
-	mtp_barrier(&cmd)
-	vk.cmd_trace_layer(&cmd, state.dims.layer)
-	mtp_hc_premix(state, &cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
-	mtp_barrier(&cmd)
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_eh(state, &cmd)
+		mtp_barrier(&cmd)
+		vk.cmd_trace_layer(&cmd, state.dims.layer)
+		qwen4_mtp_vk_fitq_record_hc_premix(state, &cmd, true, false)
+		mtp_barrier(&cmd)
+		qwen4_mtp_vk_fitq_record_qsa_proj(state, &cmd, pos, false)
+	} else {
+		mtp_gemv_m(state, &cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
+		mtp_eh_proj_lora(state, &cmd, b.x_in, b.res, streams)
+		mtp_barrier(&cmd)
+		vk.cmd_trace_layer(&cmd, state.dims.layer)
+		mtp_hc_premix(state, &cmd, {block.hc_attn_down_inject.dtype, block.hc_attn_up.dtype}, b.norm_hc_attn, b.normed_attn, b.hc_attn_down, low_rank+streams, b.hc_attn_up, b.raw_attn, b.proj_attn, b.gate_attn, b.mixed_attn)
+		mtp_barrier(&cmd)
 
-	head_dim := dims.head_dim
-	mtp_gemv(
-		state,
-		&cmd,
-		block.attn_q.dtype,
-		mtp_whole(b.attn_q),
-		mtp_whole(b.mixed_attn),
-		mtp_whole(b.query),
-		2*dims.n_heads*head_dim,
-		width,
-		0,
-	)
-	mtp_gemv(state, &cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
-	mtp_gemv(state, &cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
-	mtp_gemv(state, &cmd, block.indexer_q_proj.dtype, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
-	mtp_gemv(state, &cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+		head_dim := dims.head_dim
+		mtp_gemv(
+			state,
+			&cmd,
+			block.attn_q.dtype,
+			mtp_whole(b.attn_q),
+			mtp_whole(b.mixed_attn),
+			mtp_whole(b.query),
+			2*dims.n_heads*head_dim,
+			width,
+			0,
+		)
+		mtp_gemv(state, &cmd, block.attn_k.dtype, mtp_whole(b.attn_k), mtp_whole(b.mixed_attn), mtp_whole(b.key), dims.kv_dim, width, 0)
+		mtp_gemv(state, &cmd, block.attn_v.dtype, mtp_whole(b.attn_v), mtp_whole(b.mixed_attn), mtp_whole(b.value), dims.kv_dim, width, 0)
+		mtp_gemv(state, &cmd, block.indexer_q_proj.dtype, mtp_whole(b.idx_q), mtp_whole(b.mixed_attn), mtp_whole(b.index_query), dims.idx_heads*dims.idx_dim, width, 0)
+		mtp_gemv(state, &cmd, block.indexer_k_proj.dtype, mtp_whole(b.idx_k), mtp_whole(b.mixed_attn), mtp_whole(b.index_keys), dims.idx_dim, width, pos*dims.idx_dim)
+	}
 	mtp_barrier(&cmd)
 	qsa := qwen4_mtp_vk_qsa_params(state, pos)
 	mtp_qsa_dispatch(state, &cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
@@ -1099,11 +1139,19 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_barrier(&cmd)
 	mtp_qsa_attention(state, &cmd, &qsa)
 	mtp_barrier(&cmd)
-	mtp_gemv(state, &cmd, block.attn_output.dtype, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*head_dim, 0)
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.attn_output, &b.attn_context, 0, &b.attn_layer, 0)
+	} else {
+		mtp_gemv(state, &cmd, block.attn_output.dtype, mtp_whole(b.attn_out), mtp_whole(b.attn_context), mtp_whole(b.attn_layer), width, dims.n_heads*dims.head_dim, 0)
+	}
 	mtp_barrier(&cmd)
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.attn_layer), mtp_part(b.raw_attn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
-	mtp_hc_premix(state, &cmd, {block.hc_ffn_down_inject.dtype, block.hc_ffn_up.dtype}, b.norm_hc_ffn, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_hc_premix(state, &cmd, false, false)
+	} else {
+		mtp_hc_premix(state, &cmd, {block.hc_ffn_down_inject.dtype, block.hc_ffn_up.dtype}, b.norm_hc_ffn, b.normed_ffn, b.hc_ffn_down, low_rank+streams, b.hc_ffn_up, b.raw_ffn, b.proj_ffn, b.gate_ffn, b.mixed_ffn)
+	}
 	mtp_barrier(&cmd)
 	hybrid := qwen4_mtp_hybrid(state)
 	gpu_count := gpu.active
@@ -1163,15 +1211,28 @@ qwen4_mtp_vk_run_step :: proc(
 		vk.cmd_trace_layer(&cmd, state.dims.layer)
 	}
 	if gpu_count > 0 {
-		qwen4_mtp_gpu_record_experts(state, &cmd, gpu_count)
+		if state.fitq.enabled {
+			qwen4_mtp_vk_fitq_record_experts(state, &cmd, gpu_count)
+		} else {
+			qwen4_mtp_gpu_record_experts(state, &cmd, gpu_count)
+		}
 	}
 
-	mtp_gemv(state, &cmd, block.ffn_gate_shexp.dtype, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
-	mtp_gemv(state, &cmd, block.ffn_up_shexp.dtype, mtp_whole(b.sh_up), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_up_out), dims.shared_ff, width, 0)
-	mtp_barrier(&cmd)
-	mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
-	mtp_barrier(&cmd)
-	mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.sh_gate, &b.mixed_ffn, 0, &b.sh_gate_out, 0)
+		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.sh_up, &b.mixed_ffn, 0, &b.sh_up_out, 0)
+		mtp_barrier(&cmd)
+		mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
+		mtp_barrier(&cmd)
+		qwen4_mtp_vk_fitq_record_dense(state, &cmd, state.fitq.sh_down, &b.sh_act, 0, &b.sh_out, 0)
+	} else {
+		mtp_gemv(state, &cmd, block.ffn_gate_shexp.dtype, mtp_whole(b.sh_gate), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_gate_out), dims.shared_ff, width, 0)
+		mtp_gemv(state, &cmd, block.ffn_up_shexp.dtype, mtp_whole(b.sh_up), mtp_whole(b.mixed_ffn), mtp_whole(b.sh_up_out), dims.shared_ff, width, 0)
+		mtp_barrier(&cmd)
+		mtp_swiglu(state, &cmd, mtp_whole(b.sh_gate_out), mtp_whole(b.sh_up_out), mtp_whole(b.sh_act), dims.shared_ff)
+		mtp_barrier(&cmd)
+		mtp_gemv(state, &cmd, block.ffn_down_shexp.dtype, mtp_whole(b.sh_down), mtp_whole(b.sh_act), mtp_whole(b.sh_out), width, dims.shared_ff, 0)
+	}
 	split_hybrid := hybrid && cpu_experts > 0
 	if split_hybrid {
 		// Queue the resident hits and the shared expert now, without waiting:
@@ -1192,11 +1253,12 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 	mtp_barrier(&cmd)
 	has_cpu_partial := !gpu_moe || split_hybrid
-	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(gpu_count), has_cpu_partial = u32(has_cpu_partial)}
+	combine_gpu_count := (1 if gpu_count > 0 else 0) if state.fitq.enabled else gpu_count
+	combine := Qwen4_Mtp_Vk_Combine_Params{width = u32(width), gpu_experts = u32(combine_gpu_count), has_cpu_partial = u32(has_cpu_partial)}
 	combine_binds := [6]Qwen4_Mtp_Vk_Bind{mtp_whole(b.dummy), mtp_whole(b.dummy), mtp_whole(b.sh_out), mtp_whole(b.gate_scalar), mtp_whole(b.cpu_partial), mtp_whole(b.ffn_layer)}
 	if gpu_moe {
 		combine_binds[0] = mtp_whole(gpu.outputs)
-		combine_binds[1] = mtp_whole(gpu.weights)
+		combine_binds[1] = mtp_whole(b.ones) if state.fitq.enabled else mtp_whole(gpu.weights)
 		if !has_cpu_partial {
 			combine_binds[4] = mtp_whole(b.dummy)
 		}
@@ -1215,12 +1277,20 @@ qwen4_mtp_vk_run_step :: proc(
 	mtp_hc_post(state, &cmd, b.res, mtp_whole(b.ffn_layer), mtp_part(b.raw_ffn, u64(low_rank*size_of(f32)), u64(streams*size_of(f32))))
 	mtp_barrier(&cmd)
 	vk.cmd_trace_layer(&cmd, nil)
-	mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec, head = true)
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_hc_premix(state, &cmd, false, true)
+	} else {
+		mtp_hc_premix(state, &cmd, {block.nextn_hc_head_down.dtype, block.nextn_hc_head_up.dtype}, b.norm_hc_head, b.normed_head, b.hc_head_down, low_rank, b.hc_head_up, b.raw_head, b.proj_head, b.gate_head, b.head_vec, head = true)
+	}
 	mtp_barrier(&cmd)
 
 	// The LM head, exact over the full vocabulary or over the shortlist.
 	shortlist_len := len(shortlist_ids)
-	if shortlist_len == 0 {
+	if state.fitq.enabled {
+		shortlist_len = 0
+		logit_count = dims.vocab
+		qwen4_mtp_vk_fitq_record_head(state, &cmd)
+	} else if shortlist_len == 0 {
 		mtp_gemv(state, &cmd, state.output_dtype, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
 	} else {
 		if !reuse_shortlist {
@@ -1589,6 +1659,9 @@ qwen4_mtp_vk_host_route :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread
 	}
 	mtp_host_f32(b.gate_scalar, 1)[0] = gate_dot
 	if hybrid {
+		if state.fitq.enabled {
+			return qwen4_mtp_vk_fitq_split_routes(state), .None
+		}
 		return qwen4_mtp_split_routes(state), .None
 	}
 	for slot in 0 ..< top {
@@ -1605,6 +1678,9 @@ qwen4_mtp_vk_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Threa
 	tracy.zone("qwen4.cpu_experts", u64(state.dims.layer))
 	if count == 0 && qwen4_mtp_hybrid(state) {
 		return .None
+	}
+	if state.fitq.enabled {
+		return qwen4_mtp_vk_fitq_host_routed(state, pool, count)
 	}
 	width := state.dims.width
 	cpu_partial := mtp_host_f32(state.bufs.cpu_partial, width)
@@ -1683,7 +1759,7 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 	}
 	gpu_moe := state.gpu.active > 0
 	needed := bit_set[tensor.DType]{state.output_dtype}
-	if gpu_moe {
+	if gpu_moe && !state.fitq.enabled {
 		needed += {.F32, state.block.ffn_gate_inp.dtype}
 		for dtype in state.gpu.project_dtypes {
 			target := &state.gpu.project[int(dtype)]
@@ -1691,6 +1767,8 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 				mtp_load_matrix(state, target, qwen4_matrix_shader("gemv_expert", dtype, "_down"), 4, size_of(Qwen4_Vk_Hybrid_Batched_Down_Params)) or_return
 			}
 		}
+	} else if state.fitq.enabled {
+		needed += {.F32, .BF16}
 	} else if state.router_mode == .Q8_0_GPU {
 		needed += {.Q8_0}
 	}
@@ -1698,13 +1776,16 @@ qwen4_mtp_vk_load_pipelines :: proc(state: ^Qwen4_Mtp_Vk_State) -> Qwen4_Mtp_Vk_
 		pipe_target := pipes[index]
 		if (pipe_target == &state.pipes.route && !qwen4_mtp_hybrid(state) && (gpu_moe || state.router_mode != .Q8_0_GPU)) ||
 		   (pipe_target == &state.gpu.route_pipe && (!gpu_moe || qwen4_mtp_hybrid(state))) ||
+		   (state.fitq.enabled && (pipe_target == &state.pipes.shortlist || pipe_target == &state.pipes.gemv_m_q4 || pipe_target == &state.pipes.gemv_m_q5)) ||
 		   (!gpu_moe && (pipe_target == &state.gpu.input_pipe || pipe_target == &state.gpu.finish_pipe)) {
 			continue
 		}
 		mtp_load_matrix(state, pipe_target, name, bindings[index], push[index]) or_return
 	}
-	for view in qwen4_mtp_projections(&state.block) {
-		needed += {view.dtype}
+	if !state.fitq.enabled {
+		for view in qwen4_mtp_projections(&state.block) {
+			needed += {view.dtype}
+		}
 	}
 	for dtype in needed {
 		name := "gemv_f32.spv" if dtype == .F32 else qwen4_matrix_shader("gemv", dtype)
@@ -1859,6 +1940,9 @@ qwen4_mtp_vk_upload :: proc(
 	weights: ^Qwen4_Mtp_Weights,
 	options: Qwen4_Mtp_Vk_Options,
 ) -> Qwen4_Mtp_Vk_Error {
+	if weights.is_fitq {
+		return qwen4_mtp_vk_fitq_upload(state, weights, options)
+	}
 	vk.mem_use(.Drafter)
 	b := &state.bufs
 	block := &state.block
@@ -2097,7 +2181,9 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	}
 	if gpu_moe {
 		qwen4_mtp_gpu_allocate(state)
-		mtp_kv_batch_allocate(state)
+		if !state.fitq.enabled {
+			mtp_kv_batch_allocate(state)
+		}
 	}
 	if host_experts {
 		mtp_alloc(state, &b.cpu_partial, u64(d.width)*size_of(f32), .Staging)
@@ -2133,7 +2219,7 @@ qwen4_mtp_vk_allocate :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.Thread_P
 	if pool != nil && pool.num_threads > 0 {
 		pool_threads = pool.num_threads
 	}
-	if host_experts && !qwen4_moe_cpu_scratch_init(
+	if host_experts && !state.fitq.enabled && !qwen4_moe_cpu_scratch_init(
 		&state.moe,
 		d.width,
 		d.ff,
@@ -2798,6 +2884,21 @@ qwen4_mtp_vk_record_kv_one :: proc(
 	mtp_dispatch(state, cmd, &gpu.input_pipe, in_binds[:], &in_params, size_of(in_params), 1, 1)
 	mtp_barrier(cmd)
 	block := &state.block
+	if state.fitq.enabled {
+		qwen4_mtp_vk_fitq_record_eh(state, cmd)
+		mtp_barrier(cmd)
+		vk.cmd_trace_layer(cmd, state.dims.layer)
+		qwen4_mtp_vk_fitq_record_hc_premix(state, cmd, true, false)
+		mtp_barrier(cmd)
+		qwen4_mtp_vk_fitq_record_qsa_proj(state, cmd, pos, true)
+		mtp_barrier(cmd)
+		qsa := qwen4_mtp_vk_qsa_params(state, pos)
+		mtp_qsa_dispatch(state, cmd, &qsa, 0, u32(dims.n_heads+dims.n_kv), 1)
+		mtp_barrier(cmd)
+		mtp_qsa_dispatch(state, cmd, &qsa, 1, u32(dims.idx_heads+1), 1)
+		mtp_barrier(cmd)
+		return
+	}
 	mtp_gemv_m(state, cmd, block.nextn_eh_proj.dtype, mtp_whole(b.eh_proj), mtp_whole(b.x_in), mtp_whole(b.res), width, 2*width, streams)
 	mtp_eh_proj_lora(state, cmd, b.x_in, b.res, streams)
 	mtp_barrier(cmd)
@@ -2965,7 +3066,14 @@ qwen4_mtp_vk_prefill_kv_gpu :: proc(
 		chunk := mtp_prefill_rows(state, len(next_tokens)-offset, row_work, max_rows)
 		raw := mtp_host_f32(gpu.raw_input, chunk*embed_stride)
 		for i in 0 ..< chunk {
-			if !mtp_stage_embedding(raw[i*embed_stride:][:embed_stride], token_embd, next_tokens[offset+i]) {
+			staged := false
+			if state.fitq.enabled {
+				qwen4_fitq_embed_row(state.fitq.token_embd, int(next_tokens[offset+i]), embed_stride, raw[i*embed_stride:][:embed_stride])
+				staged = true
+			} else {
+				staged = mtp_stage_embedding(raw[i*embed_stride:][:embed_stride], token_embd, next_tokens[offset+i])
+			}
+			if !staged {
 				return .Invalid_Argument
 			}
 		}
@@ -3055,7 +3163,14 @@ qwen4_mtp_vk_append_kv_host :: proc(
 			for i in 0 ..< chunk {
 				base := i*slot_stride
 				copy(raw[base:][:dims.hidden], h_rows[(offset+i)*dims.hidden:][:dims.hidden])
-				if !mtp_stage_embedding(raw[base+dims.hidden:][:dims.width], token_embd, next_tokens[offset+i]) {
+				staged := false
+				if state.fitq.enabled {
+					qwen4_fitq_embed_row(state.fitq.token_embd, int(next_tokens[offset+i]), dims.width, raw[base+dims.hidden:][:dims.width])
+					staged = true
+				} else {
+					staged = mtp_stage_embedding(raw[base+dims.hidden:][:dims.width], token_embd, next_tokens[offset+i])
+				}
+				if !staged {
 					return .Invalid_Argument
 				}
 			}

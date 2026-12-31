@@ -731,7 +731,8 @@ open_session :: proc(
 		session.ctx = positions
 		mtp_reserve, mtp_index_raw: u64
 		if qwen4_mtp || qwen4_mtp_reserve {
-			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg)
+			parent_fitq := &session.qwen4.fitq if session.qwen4.is_fitq else nil
+			mtp_weights, mtp_err := model.qwen4_mtp_weights_load(file, session.qwen4.cfg, parent_fitq = parent_fitq)
 			if mtp_err != .None {
 				fmt.eprintfln("ternshift: --mtp cannot map the drafter: %s", model.qwen4_error_string(mtp_err))
 				return nil, false

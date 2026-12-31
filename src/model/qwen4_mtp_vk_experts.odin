@@ -170,6 +170,9 @@ qwen4_mtp_gpu_configure :: proc(state: ^Qwen4_Mtp_Vk_State, options: Qwen4_Mtp_G
 
 @(private)
 qwen4_mtp_hybrid :: proc(state: ^Qwen4_Mtp_Vk_State) -> bool {
+	if state.fitq.enabled {
+		return state.gpu.active > 0
+	}
 	return state.gpu.active > 0 && state.gpu.active == state.dims.top_k_experts &&
 	       state.gpu.bank.count < state.dims.experts
 }
