@@ -328,3 +328,32 @@ test_opt_simplify_trivial_phis :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(ir.block_get(b.function, header).params), 0)
 	opt_test_verify(t, &mod)
 }
+
+@(test)
+test_opt_ubfe_and_identity_construct :: proc(t: ^testing.T) {
+	mod: ir.Module
+	ir.module_init(&mod)
+	defer ir.module_destroy(&mod)
+	u32_t := ir.type_intern(&mod.types, ir.Scalar.U32)
+	v2_t := ir.type_intern(&mod.types, ir.Vector{u32_t, 2})
+	entry, b := opt_test_function(&mod, v2_t, {u32_t, v2_t})
+	params := ir.block_get(b.function, b.block).params
+	x, v := params[0].value, params[1].value
+	sh := opt_test_emit(&b, .USHR, u32_t, {x, intern_lane(&mod, u32_t, 4)})
+	ex := opt_test_emit(&b, .BAND, u32_t, {sh, intern_lane(&mod, u32_t, 15)})
+	e0 := opt_test_emit(&b, .EXTRACT, u32_t, {v, ir.Literal_Operand(0)})
+	e1 := opt_test_emit(&b, .EXTRACT, u32_t, {v, ir.Literal_Operand(1)})
+	re := opt_test_emit(&b, .CONSTRUCT, v2_t, {e0, e1})
+	s0 := opt_test_emit(&b, .CONSTRUCT, v2_t, {ex, ex})
+	out := opt_test_emit(&b, .IADD, v2_t, {re, s0})
+	ir.builder_terminate(&b, .RETURN, {out})
+
+	opt_test_verify(t, &mod)
+	testing.expect(t, optimize(&mod, entry, {.Algebra, .DCE}))
+	testing.expect_value(t, opt_test_count(b.function, .UBFE), 1)
+	testing.expect_value(t, opt_test_count(b.function, .USHR), 0)
+	testing.expect_value(t, opt_test_count(b.function, .BAND), 0)
+	testing.expect_value(t, opt_test_count(b.function, .EXTRACT), 0)
+	testing.expect_value(t, opt_test_count(b.function, .CONSTRUCT), 1)
+	opt_test_verify(t, &mod)
+}

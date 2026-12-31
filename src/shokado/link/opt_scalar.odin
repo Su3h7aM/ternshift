@@ -599,6 +599,32 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 	bit_width := u64(info.bits)
 	mask_all := lane_mask(info.bits)
 
+	// Fold (x >> s) & ((1 << w) - 1) -> UBFE(x, s, w) for scalar 32-bit uint.
+	if inst.op == .BAND && info.class == .Uint && info.bits == 32 && count == 1 {
+		for side in 0..<2 {
+			mask_val := opt_literal(mod, args[1 - side])
+			if len(mask_val) != 1 { continue }
+			m := u32(mask_val[0])
+			if m == 0 || m == 0xffffffff || (m & (m + 1)) != 0 { continue }
+			width := u64(0)
+			for tmp := m; tmp != 0; tmp >>= 1 { width += 1 }
+			shr_val, is_val := args[side].(ir.Value_Id)
+			if !is_val { continue }
+			shr := ir.inst_get(function, ir.value_get(function, shr_val).inst)
+			if shr == nil || shr.op != .USHR || shr.result == 0 || shr.type != inst.type { continue }
+			shr_args, shr_ok := ir.inst_operands(function, shr^)
+			if !shr_ok || len(shr_args) != 2 { continue }
+			shift_val := opt_literal(mod, shr_args[1])
+			if len(shift_val) != 1 { continue }
+			s := shift_val[0]
+			if s + width > 32 { continue }
+			u32_t := ir.type_intern(&mod.types, ir.Scalar.U32)
+			new_args := [3]ir.Operand{shr_args[0], intern_lane(mod, u32_t, s), intern_lane(mod, u32_t, width)}
+			opt_replace_inst(function, block, slot^, id, .UBFE, new_args[:], inst.math, inst.math_policy, use_counts[:])
+			return
+		}
+	}
+
 	// Automatic FMA contraction:
 	//   FADD(FMUL(a, b), c) or FADD(c, FMUL(a, b)) -> FMA(a, b, c)
 	//   FSUB(FMUL(a, b), c) -> FMA(a, b, FNEG(c))
@@ -754,6 +780,28 @@ opt_algebra_rewrite :: proc(mod: ^ir.Module, function: ^ir.Function, block: ^ir.
 @(private)
 opt_algebra :: proc(mod: ^ir.Module, function: ^ir.Function, inst: ir.Inst, args: []ir.Operand) -> ir.Operand {
 	if inst.op == .SELECT && args[1] == args[2] { return args[1] }
+	if inst.op == .CONSTRUCT && len(args) >= 2 {
+		src: ir.Operand
+		matched := true
+		for arg, idx in args {
+			val, is_val := arg.(ir.Value_Id)
+			if !is_val { matched = false; break }
+			ex := ir.inst_get(function, ir.value_get(function, val).inst)
+			if ex == nil || ex.op != .EXTRACT { matched = false; break }
+			ex_args, ex_ok := ir.inst_operands(function, ex^)
+			if !ex_ok || len(ex_args) != 2 { matched = false; break }
+			lane, lane_ok := static_index(mod, ex_args[1])
+			if !lane_ok || lane != u64(idx) { matched = false; break }
+			if idx == 0 {
+				src = ex_args[0]
+			} else if ex_args[0] != src {
+				matched = false; break
+			}
+		}
+		if matched && src != nil && operand_type(mod, function, src) == inst.type {
+			return src
+		}
+	}
 	if inst.op == .EXTRACT {
 		forwarded, _ := opt_extract_forward(mod, function, inst, args)
 		return forwarded
