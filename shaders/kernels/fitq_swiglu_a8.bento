@@ -54,6 +54,15 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		valid = valid && sign_row != 0xffffffff;
 	}
 	let block_base = block << 7;
+	let sign_base = valid ? sign_row * hidden + block_base : 0;
+	let d0 = fitq_dense_common::sign_at(&b.down_in_signs, sign_base + tid);
+	let d1 = fitq_dense_common::sign_at(&b.down_in_signs, sign_base + tid + 64);
+	let gate_sign_base = valid ? sign_row * hidden2 + block_base : 0;
+	let up_sign_base = gate_sign_base + hidden;
+	let gate_sign0 = fitq_dense_common::sign_at(&b.gate_up_signs, gate_sign_base + tid);
+	let gate_sign1 = fitq_dense_common::sign_at(&b.gate_up_signs, gate_sign_base + tid + 64);
+	let up_sign0 = fitq_dense_common::sign_at(&b.gate_up_signs, up_sign_base + tid);
+	let up_sign1 = fitq_dense_common::sign_at(&b.gate_up_signs, up_sign_base + tid + 64);
 	let row_index = token * experts + expert;
 	let scale_h = 1.0 / std::sqrt(128.0);
 	let base = row_index * splits * hidden2;
@@ -85,16 +94,12 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let gate1_value = gate_h0 - gate_h1;
 	let up0_value = up_h0 + up_h1;
 	let up1_value = up_h0 - up_h1;
-	let gate_sign_base = sign_row * hidden2 + block_base;
-	let up_sign_base = sign_row * hidden2 + hidden + block_base;
-	let g0 = valid ? gate0_value * scale_h * fitq_dense_common::sign_at(&b.gate_up_signs, gate_sign_base + tid) : 0.0;
-	let g1 = valid ? gate1_value * scale_h * fitq_dense_common::sign_at(&b.gate_up_signs, gate_sign_base + tid + 64) : 0.0;
-	let u0 = valid ? up0_value * scale_h * fitq_dense_common::sign_at(&b.gate_up_signs, up_sign_base + tid) : 0.0;
-	let u1 = valid ? up1_value * scale_h * fitq_dense_common::sign_at(&b.gate_up_signs, up_sign_base + tid + 64) : 0.0;
+	let g0 = gate0_value * scale_h * gate_sign0;
+	let g1 = gate1_value * scale_h * gate_sign1;
+	let u0 = up0_value * scale_h * up_sign0;
+	let u1 = up1_value * scale_h * up_sign1;
 	let h0 = (g0 / (1.0 + std::exp(-g0))) * u0;
 	let h1 = (g1 / (1.0 + std::exp(-g1))) * u1;
-	let d0 = fitq_dense_common::sign_at(&b.down_in_signs, sign_row * hidden + block_base + tid);
-	let d1 = fitq_dense_common::sign_at(&b.down_in_signs, sign_row * hidden + block_base + tid + 64);
 	let rot_h0 = fitq_decode::butterfly64(valid ? h0 * d0 : 0.0, tid);
 	let rot_h1 = fitq_decode::butterfly64(valid ? h1 * d1 : 0.0, tid);
 	let data: workgroup [array; 128]f32;
