@@ -71,6 +71,7 @@ Qwen4_Vk_Fitq :: struct {
 	max_k:          int,
 	max_y:          int,
 	expert_refs:    []Qwen4_Moe_Cpu_Expert_Ref,
+	pool:           Qwen4_Vk_Fitq_Pool,
 }
 
 @(private)
@@ -303,8 +304,8 @@ qwen4_vk_fitq_init :: proc(
 	x_b, x_err := vk.create_buffer(ctx, u64(fv.max_k * size_of(f32)), .Host_Visible, {.STORAGE_BUFFER})
 	r_b, r_err := vk.create_buffer(ctx, u64(fv.max_k * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
 	aq_b, aq_err := vk.create_buffer(ctx, u64(fv.max_k), .Device_Local, {.STORAGE_BUFFER})
-	as_b, as_err := vk.create_buffer(ctx, max_blocks * size_of(f32), .Device_Local, {.STORAGE_BUFFER})
-	am_b, am_err := vk.create_buffer(ctx, max_blocks * size_of(i32), .Device_Local, {.STORAGE_BUFFER})
+	as_b, as_err := vk.create_buffer(ctx, max(max_blocks * size_of(f32), u64(16) * fv.align), .Device_Local, {.STORAGE_BUFFER})
+	am_b, am_err := vk.create_buffer(ctx, max(max_blocks * size_of(i32), u64(16) * fv.align), .Device_Local, {.STORAGE_BUFFER})
 	y_b, y_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), .Readback, {.STORAGE_BUFFER})
 	yr_b, yr_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
 	if x_err != .None || r_err != .None || aq_err != .None || as_err != .None || am_err != .None || y_err != .None || yr_err != .None {
@@ -369,6 +370,9 @@ qwen4_vk_fitq_init :: proc(
 		return .Out_Of_Memory
 	}
 	fv.expert_refs = refs
+	if pool_err := qwen4_vk_fitq_pool_init(ctx, fv, weights, options, &staging, allocator, loc); pool_err != .None {
+		return pool_err
+	}
 	return .None
 }
 
@@ -379,6 +383,7 @@ qwen4_vk_fitq_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #calle
 		return
 	}
 	ctx := &executor.ctx
+	qwen4_vk_fitq_pool_destroy(ctx, &fv.pool, loc)
 	vk.destroy_command_resources(ctx, &fv.cmd_res)
 	vk.destroy_buffer(ctx, &fv.weight_buf)
 	vk.destroy_buffer(ctx, &fv.signs_buf)
@@ -664,10 +669,7 @@ qwen4_vk_fitq_forward_token :: proc(
 			return nil, .Non_Finite_Logits
 		}
 		top := cpu.qwen4_moe_route(s.experts, s.expert_weights, s.router_logits, s.router_probs)
-		for slot in 0 ..< top {
-			fv.expert_refs[slot] = {expert_id = s.experts[slot], weight = s.expert_weights[slot]}
-		}
-		qwen4_moe_cpu_run_decode_fitq(s.routed, weights, state, block, s.mixed, fv.expert_refs[:top], pool)
+		qwen4_vk_fitq_moe_run(executor, weights, state, block, layer, pos, top, pool) or_return
 
 		sh_refs := [2]^Qwen4_Vk_Fitq_Ref{&fl.sh_gate, &fl.sh_up}
 		sh_dsts := [2][]f32{s.shared_gate, s.shared_up}
