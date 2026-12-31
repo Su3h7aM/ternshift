@@ -260,7 +260,7 @@ fitq_extract_window :: proc "contextless" (words: []u32, step, ks_c, l: int) -> 
 		res = (words[j] << off) | (w1 >> (32 - off))
 	}
 	if l < 32 {
-		res &= (u32(1) << uint(l)) - 1
+		res >>= uint(32 - l)
 	}
 	return res
 }

@@ -44,7 +44,7 @@ Use `RADV_DEBUG=asm` when you only need final ISA without NIR.
 | --- | --- | --- |
 | `RADV_DEBUG=shaderstats` prints nothing | RADV hit its disk pipeline cache | Run with a new `XDG_CACHE_HOME=/tmp/radv_<new>` |
 | `// no-reassoc` splits `v_mul_f32` + `v_add_f32` | Strict FP reassociation prevents FMA fusion | Call `std::fma(a, b, acc)` explicitly in Bento |
-| Many `v_mul_lo_u32` on Polaris 10 (`gfx803`) | 32-bit integer mul is quarter-rate on GCN4 | Use `v_fma_f32`, `v_mad_i32_i24`, or algebraic identities (e.g. `a - 15*hi` -> `lo + hi`) |
+| Many `v_mul_lo_u32` on Polaris 10 (`gfx803`) | 32-bit integer mul is quarter-rate on GCN4; RADV/ACO also lowers signed `i24` `OpIMul` to `v_mul_lo_u32` | Use unsigned `u24` (`std::mad24` on `u32` / `OpBitFieldUExtract` -> full-rate `v_mad_u32_u24`), FP32 `std::fma`, or algebraic identities (`a - 15*hi` -> `lo + hi`) |
 | `std::dot4_add_i8` / `OpSDot` is slow | Device has `dp4a_s8 == false`; RADV lowers it to extracts + scalar muls | Check FP32 `std::fma` with `std::bitfield_extract` when exact in 24-bit mantissa, or benchmark both |
 | Shift + mask per byte (`>> 8`, `& 0xFF`) | Manual byte unpack emits 2 ops per lane | Use `std::bitfield_extract(word, offset, 8)` so ACO emits `v_bfe_u32` / `extract_i8` |
 | `VGPRs >= 64` or `Scratch > 0` | Register pressure cuts wave occupancy or spills to scratch | Reduce rows per lane or live accumulators; target `<= 48` VGPRs and `0` spills on GCN4 |

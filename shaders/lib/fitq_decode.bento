@@ -83,7 +83,7 @@ export fn extract_window(
 		res = (w0 << off) | (w1 >> (32 - off));
 	}
 	thread if l < 32 {
-		res = res & ((1 << l) - 1);
+		res = res >> (32 - l);
 	}
 	return res;
 }
