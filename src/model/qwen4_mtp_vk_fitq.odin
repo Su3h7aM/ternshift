@@ -817,7 +817,7 @@ qwen4_mtp_vk_fitq_record_experts :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Co
 }
 
 @(private)
-qwen4_mtp_vk_fitq_record_head :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
+qwen4_mtp_vk_fitq_record_head :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command, tile_count := 0) {
 	if state.err != .None {
 		return
 	}
@@ -825,15 +825,18 @@ qwen4_mtp_vk_fitq_record_head :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Comma
 	b := &state.bufs
 	width := f.output.k
 	nb := width / f.a8_block_size
+	out_elems := tile_count * 16 if tile_count > 0 else f.output.n
 	params := vk.Fitq_Dense_Head_Params{
-		width    = width,
-		x        = qwen4_vk_fitq_buf_range(&b.head_vec, width, size_of(f32)),
-		in_signs = f.output.in_signs_packed,
-		a_q      = qwen4_vk_fitq_buf_range(&f.a_q_buf, width, 1),
-		a_scales = qwen4_vk_fitq_buf_range(&f.a_scales_buf, nb, size_of(f32)),
-		a_sums   = qwen4_vk_fitq_buf_range(&f.a_sums_buf, nb, size_of(i32)),
-		proj     = qwen4_vk_fitq_dense_matrix(f.output),
-		out      = qwen4_vk_fitq_buf_range(&b.logits, f.output.n, size_of(f32)),
+		width      = width,
+		x          = qwen4_vk_fitq_buf_range(&b.head_vec, width, size_of(f32)),
+		in_signs   = f.output.in_signs_packed,
+		a_q        = qwen4_vk_fitq_buf_range(&f.a_q_buf, width, 1),
+		a_scales   = qwen4_vk_fitq_buf_range(&f.a_scales_buf, nb, size_of(f32)),
+		a_sums     = qwen4_vk_fitq_buf_range(&f.a_sums_buf, nb, size_of(i32)),
+		proj       = qwen4_vk_fitq_dense_matrix(f.output),
+		out        = qwen4_vk_fitq_buf_range(&b.logits, out_elems, size_of(f32)),
+		tile_ids   = qwen4_vk_fitq_buf_range(&b.shortlist_ids, max(tile_count, 1), size_of(u32)),
+		tile_count = tile_count,
 	}
 	if err := vk.cmd_fitq_dense_head(cmd, &f.dense_rt, params); err != .None {
 		qwen4_mtp_vk_fail(state, err)

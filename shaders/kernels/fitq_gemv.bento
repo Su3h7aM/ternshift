@@ -68,6 +68,16 @@ struct Planned_Bindings {
 	[[storage(13)]] plan: [array; _]fitq_decode::PlannedMatrix,
 }
 
+struct Shortlist_Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]u32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+	[[storage(6)]] tile_ids: [array; _]u32,
+}
 struct Low_Geom {
 	j0: u32,
 	j1: u32,
@@ -328,6 +338,8 @@ fn main_mid(
 	a_scales: &storage [array; _]f32,
 	a_sums: &storage [array; _]i32,
 	output_data: &storage [array; _]f32,
+	tile_ids: &storage [array; _]u32,
+	const INDEXED: u32,
 	const CODE: Code,
 ) with (wg: std::WorkGroup) {
 	let s_dot: workgroup [array; 256]f32;
@@ -337,9 +349,13 @@ fn main_mid(
 	let slot: u32 = tid & 63;
 	let tile_slot: u32 = slot >> 4;
 	let r_local: u32 = slot & 15;
-	let n_tile: u32 = wg.id.x * 4 + tile_slot;
-	let row: u32 = n_tile * 16 + r_local;
+	let out_tile: u32 = wg.id.x * 4 + tile_slot;
 	let n_tiles: u32 = pc.n >> 4;
+	let tile_limit: u32 = INDEXED != 0 ? pc.zero : n_tiles;
+	let valid = out_tile < tile_limit;
+	let n_tile: u32 = INDEXED != 0 ? (valid ? tile_ids[out_tile] : 0) : out_tile;
+	let out_row: u32 = out_tile * 16 + r_local;
+	let row: u32 = n_tile * 16 + r_local;
 	let tiles_per_block: u32 = pc.a8_block_size >> 4;
 	let n_blocks: u32 = pc.k / pc.a8_block_size;
 	let words: u32 = mid_words(CODE);
@@ -352,7 +368,7 @@ fn main_mid(
 	let pos = mid_pos(r_local, CODE);
 	let weighted_dot: f32 = 0.0;
 
-	thread if n_tile < n_tiles {
+	thread if valid && n_tile < n_tiles {
 		let tile_base = pc.streams + n_tile * words + split * tile_stride;
 		let a_base = pc.a_q + (split << 2);
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
@@ -388,14 +404,14 @@ fn main_mid(
 	s_dot[tid] = weighted_dot;
 	subgroups::wg_barrier();
 
-	thread if split == 0 && row < pc.n {
+	thread if split == 0 && valid && row < pc.n {
 		let base = tile_slot * 16 + r_local;
 		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
 		let total_sum_a: f32 = 0.0;
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
 			total_sum_a = std::fma(a_scales[(pc.a_q >> 5) + blk], a_sums[(pc.a_q >> 5) + blk] as f32, total_sum_a);
 		}
-		output_data[pc.output + row] = fitq_decode::factored_centre_epilogue(
+		output_data[pc.output + out_row] = fitq_decode::factored_centre_epilogue(
 			total_dot,
 			total_sum_a,
 			std::uint_bits_to_float(s_row[pc.s_row + row]),
@@ -497,7 +513,7 @@ fn main_wide(
 	output_data: &storage [array; _]f32,
 ) with (wg: std::WorkGroup) {
 	const if FitqMultiSpec.Code == .FQ3P5 || FitqMultiSpec.Code == .FQ4 || FitqMultiSpec.Code == .FQ4P5 {
-		main_mid(pc, streams, s_row, a_q, a_scales, a_sums, output_data, FitqMultiSpec.Code);
+		main_mid(pc, streams, s_row, a_q, a_scales, a_sums, output_data, streams, 0, FitqMultiSpec.Code);
 	} else {
 		main_low(pc, streams, s_row, a_q, a_scales, a_sums, output_data, FitqMultiSpec.Code);
 	}
@@ -591,6 +607,14 @@ fn single_row(pc: Params) -> fitq_decode::GemvRow {
 [[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	main_wide(single_row(b.pc), &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn shortlist_mid(b: Shortlist_Bindings) with (wg: std::WorkGroup) {
+	main_mid(
+		single_row(b.pc), &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data,
+		&b.tile_ids, 1, FitqMultiSpec.Code,
+	);
 }
 
 [[stage(.Compute), workgroup_size(256)]]

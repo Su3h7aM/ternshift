@@ -51,6 +51,8 @@ Fitq_Runtime :: struct {
 	gemv_ok:   [quant.Fitq_Code]bool,
 	gemv_batch: [quant.Fitq_Code]Compute_Pipeline,
 	gemv_batch_ok: [quant.Fitq_Code]bool,
+	gemv_shortlist:    [quant.Fitq_Code]Compute_Pipeline,
+	gemv_shortlist_ok: [quant.Fitq_Code]bool,
 	quant:     Compute_Pipeline,
 	quant_ok:  bool,
 	row_i8:    Compute_Pipeline,
@@ -84,6 +86,10 @@ fitq_runtime_destroy :: proc(rt: ^Fitq_Runtime, ctx: ^Compute_Context) {
 		if rt.gemv_batch_ok[code] {
 			destroy_compute_pipeline(ctx, &rt.gemv_batch[code])
 			rt.gemv_batch_ok[code] = false
+		}
+		if rt.gemv_shortlist_ok[code] {
+			destroy_compute_pipeline(ctx, &rt.gemv_shortlist[code])
+			rt.gemv_shortlist_ok[code] = false
 		}
 	}
 	if rt.quant_ok {
@@ -346,6 +352,75 @@ cmd_fitq_rotate_quantize_a8 :: proc(
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	cmd_dispatch(command, u32(k / 128), u32(rows), 1)
+	return .None
+}
+
+fitq_gemv_shortlist_supported :: proc(code: quant.Fitq_Code) -> bool {
+	#partial switch code {
+	case .FQ3P5, .FQ4, .FQ4P5, .FQ5:
+		return true
+	}
+	return false
+}
+
+@(private)
+fitq_gemv_shortlist_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	#partial switch code {
+	case .FQ3P5: return "fitq_gemv_shortlist_fq3p5.spv"
+	case .FQ4:   return "fitq_gemv_shortlist_fq4.spv"
+	case .FQ4P5: return "fitq_gemv_shortlist_fq4p5.spv"
+	case .FQ5:   return "fitq_gemv_shortlist_fq5.spv"
+	}
+	return ""
+}
+
+@(private)
+fitq_runtime_ensure_gemv_shortlist :: proc(
+	rt: ^Fitq_Runtime,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: ^Compute_Pipeline,
+	err: Vk_Error,
+) {
+	name := fitq_gemv_shortlist_shader_name(code)
+	if name == "" {
+		return nil, .Device_Unsupported
+	}
+	if !rt.gemv_shortlist_ok[code] {
+		p, create_err := fitq_runtime_create_push_pipeline(
+			rt, name, FITQ_GEMV_BINDING_COUNT + 1, u32(size_of(Fitq_Gemv_Params)),
+		)
+		if create_err != .None {
+			return nil, create_err
+		}
+		rt.gemv_shortlist[code] = p
+		rt.gemv_shortlist_ok[code] = true
+	}
+	return &rt.gemv_shortlist[code], .None
+}
+
+@(private)
+fitq_runtime_dispatch_gemv_shortlist :: proc(
+	command: ^Command,
+	rt: ^Fitq_Runtime,
+	code: quant.Fitq_Code,
+	streams_range, s_row_range, a_q_range, a_scales_range, a_sums_range, out_range, tile_ids_range: Buffer_Range,
+	n, k, block_size, out_offset, tile_count: int,
+	unit, centre: f32,
+) -> Vk_Error {
+	pipeline, err := fitq_runtime_ensure_gemv_shortlist(rt, code)
+	if err != .None {
+		return err
+	}
+	cmd_bind_pipeline(command, pipeline)
+	ranges := [7]Buffer_Range{streams_range, s_row_range, a_q_range, a_scales_range, a_sums_range, out_range, tile_ids_range}
+	if push_err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); push_err != .None {
+		return push_err
+	}
+	params, _ := fitq_gemv_params(code, n, k, block_size, out_offset, unit, centre)
+	params.reserved = u32(tile_count)
+	groups := u32((tile_count + 3) / 4)
+	cmd_fitq_gemv(command, pipeline, code, params, groups)
 	return .None
 }
 

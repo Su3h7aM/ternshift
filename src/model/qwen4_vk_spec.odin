@@ -3,6 +3,7 @@ package model
 import "../tracy"
 import cpu "../cpu"
 import tensor "../tensor"
+import vk "../vk"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -622,6 +623,7 @@ Qwen4_Vk_Spec_State :: struct {
 	shortlist_hist_n: int,
 	shortlist_hist_head: int,
 	shortlist_len:   int,
+	shortlist_tile_shift: int,
 	shortlist_dirty: bool,
 	catchup_h:       []f32,
 	catchup_tokens:  [QWEN4_MTP_KV_BATCH_MAX]i32,
@@ -787,7 +789,7 @@ qwen4_vk_spec_init :: proc(
 		} else if options.mtp_shortlist_capacity > 0 && options.mtp_shortlist_capacity < built.vocab {
 			mtp_options.shortlist_capacity = options.mtp_shortlist_capacity
 		}
-		if mtp_weights.is_fitq {
+		if mtp_weights.is_fitq && !vk.fitq_gemv_shortlist_supported(mtp_weights.fitq_output.code) {
 			mtp_options.shortlist_capacity = 0
 		}
 		if mtp_weights.is_fitq && executor.trunk_enabled && executor.fitq_vk != nil && executor.fitq_vk.output.n > 0 {
@@ -818,17 +820,21 @@ qwen4_vk_spec_init :: proc(
 		// state pointer.
 		built.mtp.lora = &executor.lora
 		if mtp_options.shortlist_capacity > 0 && mtp_options.shortlist_capacity < built.vocab {
-			shortlist, shortlist_err := make([]u32, mtp_options.shortlist_capacity, allocator, loc)
+			tile_shift := 4 if mtp_weights.is_fitq else 0
+			entries_cap := mtp_options.shortlist_capacity >> uint(tile_shift)
+			entries_vocab := (built.vocab + (1 << uint(tile_shift)) - 1) >> uint(tile_shift)
+			built.shortlist_tile_shift = tile_shift
+			shortlist, shortlist_err := make([]u32, entries_cap, allocator, loc)
 			if shortlist_err != nil {
 				return .Out_Of_Memory
 			}
 			built.shortlist = shortlist
-			seen, seen_err := make([]u64, (built.vocab+63)/64, allocator, loc)
+			seen, seen_err := make([]u64, (entries_vocab+63)/64, allocator, loc)
 			if seen_err != nil {
 				return .Out_Of_Memory
 			}
 			built.shortlist_seen = seen
-			layout := qwen4_vk_spec_shortlist_layout(mtp_options.shortlist_capacity)
+			layout := qwen4_vk_spec_shortlist_layout(entries_cap)
 			hist, hist_err := make([]u32, max(layout.ring, 1), allocator, loc)
 			if hist_err != nil {
 				return .Out_Of_Memory
@@ -1046,16 +1052,19 @@ qwen4_vk_spec_ingest :: proc(spec: ^Qwen4_Vk_Spec_State, tokens: []i32, pin := f
 @(private)
 qwen4_vk_spec_shortlist_note :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32, pin := false) {
 	ring := spec.shortlist_hist
-	if token < 0 || int(token) >= spec.vocab || int(token) < spec.shortlist_base {
+	if token < 0 || int(token) >= spec.vocab {
 		return
 	}
-	idx := int(token)
+	idx := int(token) >> uint(spec.shortlist_tile_shift)
+	if idx < spec.shortlist_base {
+		return
+	}
 	bit := u64(1) << u64(idx&63)
 	if spec.shortlist_seen[idx>>6]&bit != 0 {
 		return
 	}
 	if pin && spec.shortlist_pin_n < spec.shortlist_pin_cap {
-		spec.shortlist[spec.shortlist_base+spec.shortlist_pin_n] = u32(token)
+		spec.shortlist[spec.shortlist_base+spec.shortlist_pin_n] = u32(idx)
 		spec.shortlist_pin_n += 1
 		spec.shortlist_seen[idx>>6] |= bit
 		spec.shortlist_dirty = true
@@ -1070,7 +1079,7 @@ qwen4_vk_spec_shortlist_note :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32, pin
 	} else {
 		spec.shortlist_hist_n += 1
 	}
-	ring[spec.shortlist_hist_head] = u32(token)
+	ring[spec.shortlist_hist_head] = u32(idx)
 	spec.shortlist_hist_head = (spec.shortlist_hist_head + 1) % len(ring)
 	spec.shortlist_seen[idx>>6] |= bit
 	spec.shortlist_dirty = true

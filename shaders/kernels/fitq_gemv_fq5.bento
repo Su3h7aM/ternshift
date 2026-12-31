@@ -100,11 +100,28 @@ struct Batch_Bindings {
 	[[storage(21)]] output_data: [array; _]f32,
 }
 
-// One 512-lane workgroup covers four consecutive 16-row n-tiles (64 rows):
-// each wave reads two k-tiles across four contiguous tiles (160 B per k-tile),
-// and 8 row-pair lanes times 16 K splits (2 block phases x 8 tile phases).
-[[stage(.Compute), workgroup_size(512)]]
-fn main(b: Bindings) with (wg: std::WorkGroup) {
+struct Shortlist_Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+	[[storage(6)]] tile_ids: [array; _]u32,
+}
+
+fn gemv_core(
+	pc: Params,
+	streams: &storage [array; _]u32,
+	s_row: &storage [array; _]f32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+	tile_ids: &storage [array; _]u32,
+	const INDEXED: u32,
+) with (wg: std::WorkGroup) {
 	let s_dot: workgroup [array; 1024]f32;
 
 	let tid = wg.thread.id.x;
@@ -114,18 +131,21 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let lt_split: u32 = split & 7;
 	let blk_split: u32 = split >> 3;
 
-	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let out_tile: u32 = wg.id.x * 4 + tile_slot;
+	let n_tiles: u32 = pc.n >> 4;
+	let tile_limit: u32 = INDEXED != 0 ? pc.reserved : n_tiles;
+	let valid = out_tile < tile_limit;
+	let n_tile: u32 = INDEXED != 0 ? (valid ? tile_ids[out_tile] : 0) : out_tile;
 	let row0: u32 = (n_tile << 4) + (pair << 1);
-	let n_tiles: u32 = b.pc.n >> 4;
-	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
-	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let tiles_per_block: u32 = pc.a8_block_size >> 4;
+	let n_blocks: u32 = pc.k / pc.a8_block_size;
 	let lt_step: u32 = 8 * n_tiles * fitq_decode::FQ5_WORDS;
 	let block_step: u32 = 2 * tiles_per_block * n_tiles * fitq_decode::FQ5_WORDS;
 	let a_block_step: u32 = (2 * tiles_per_block) << 2;
 
 	let weighted_dot = f32x2 { 0.0, 0.0 };
 
-	thread if row0 < b.pc.n {
+	thread if valid && row0 < pc.n {
 		let tile_base: u32 =
 			((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * fitq_decode::FQ5_WORDS;
 		let a_base: u32 = (blk_split * tiles_per_block + lt_split) << 2;
@@ -134,13 +154,13 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 			let tb = tile_base;
 			let ab = a_base;
 			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
-				let cw = fitq_fq5::decode_row_pair(&b.streams, tb, pair);
-				acc.x = fitq_fq5::dot_tile_row_i8_biased(cw.r0, &b.a_q, ab, acc.x);
-				acc.y = fitq_fq5::dot_tile_row_i8_biased(cw.r1, &b.a_q, ab, acc.y);
+				let cw = fitq_fq5::decode_row_pair(streams, tb, pair);
+				acc.x = fitq_fq5::dot_tile_row_i8_biased(cw.r0, a_q, ab, acc.x);
+				acc.y = fitq_fq5::dot_tile_row_i8_biased(cw.r1, a_q, ab, acc.y);
 				tb += lt_step;
 				ab += 8 << 2;
 			}
-			let sc = b.a_scales[blk];
+			let sc = a_scales[blk];
 			weighted_dot.x = std::fma(sc, acc.x as f32, weighted_dot.x);
 			weighted_dot.y = std::fma(sc, acc.y as f32, weighted_dot.y);
 			tile_base += block_step;
@@ -163,14 +183,31 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		}
 		let total_sum_a: f32 = 0.0;
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
-			total_sum_a = std::fma(b.a_scales[blk], b.a_sums[blk] as f32, total_sum_a);
+			total_sum_a = std::fma(a_scales[blk], a_sums[blk] as f32, total_sum_a);
 		}
-		let row = wg.id.x * 64 + tid;
-		thread if row < b.pc.n {
-			b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
-				total, total_sum_a, b.s_row[row], b.pc.unit, b.pc.centre - 128.0);
+		let out_tile_r = wg.id.x * 4 + tile_local;
+		let out_row = wg.id.x * 64 + tid;
+		let row_valid = out_tile_r < tile_limit;
+		let n_tile_r = INDEXED != 0 ? (row_valid ? tile_ids[out_tile_r] : 0) : out_tile_r;
+		let row = (n_tile_r << 4) + row_local;
+		thread if row_valid && row < pc.n {
+			output_data[pc.out_offset + out_row] = fitq_decode::factored_centre_epilogue(
+				total, total_sum_a, s_row[row], pc.unit, pc.centre - 128.0);
 		}
 	}
+}
+
+// One 512-lane workgroup covers four consecutive 16-row n-tiles (64 rows):
+// each wave reads two k-tiles across four contiguous tiles (160 B per k-tile),
+// and 8 row-pair lanes times 16 K splits (2 block phases x 8 tile phases).
+[[stage(.Compute), workgroup_size(512)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	gemv_core(b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data, &b.streams, 0);
+}
+
+[[stage(.Compute), workgroup_size(512)]]
+fn shortlist(b: Shortlist_Bindings) with (wg: std::WorkGroup) {
+	gemv_core(b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data, &b.tile_ids, 1);
 }
 
 fn matrix_rows(

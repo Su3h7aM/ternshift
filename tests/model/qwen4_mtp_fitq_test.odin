@@ -110,4 +110,26 @@ test_qwen4_mtp_fitq_block_supported_and_layout :: proc(t: ^testing.T) {
 	testing.expect_value(t, qwen4_mtp_fitq_index(&w), &borrowed)
 	w.fitq_owns_index = true
 	testing.expect_value(t, qwen4_mtp_fitq_index(&w), &w.fitq_owned_index)
+
+	// Tile-shifted shortlist deduplicates tokens within the same 16-row tile.
+	spec := Qwen4_Vk_Spec_State{
+		vocab                = 1024,
+		shortlist_tile_shift = 4,
+		shortlist_base       = 16,
+		shortlist_pin_cap    = 4,
+		shortlist            = make([]u32, 24),
+		shortlist_seen       = make([]u64, 2),
+		shortlist_hist       = make([]u32, 4),
+	}
+	defer {
+		delete(spec.shortlist)
+		delete(spec.shortlist_seen)
+		delete(spec.shortlist_hist)
+	}
+	qwen4_vk_spec_shortlist_fill_base(spec.shortlist, spec.shortlist_base)
+	// Tokens 320 and 335 are both in tile 20 (320 >> 4 == 20, 335 >> 4 == 20).
+	qwen4_vk_spec_shortlist_note(&spec, 320, pin = true)
+	qwen4_vk_spec_shortlist_note(&spec, 335, pin = true)
+	testing.expect_value(t, spec.shortlist_pin_n, 1)
+	testing.expect_value(t, spec.shortlist[spec.shortlist_base], u32(20))
 }

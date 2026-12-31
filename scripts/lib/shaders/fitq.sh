@@ -45,6 +45,13 @@ for code in fq1p75 fq2 fq2p5 fq3 fq5; do
       "$SBC_DIR/fitq_gemv_${code}.sbc" "$SBC_DIR/fitq_${code}.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"
   done
 done
+for code in fq3p5 fq4 fq4p5; do
+  enum_code=${code^^}
+  link_spv "fitq_gemv_shortlist_${code}.spv" --entry=shortlist_mid \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_gemv_sbcs[@]}"
+done
+link_spv "fitq_gemv_shortlist_fq5.spv" --entry=shortlist \
+  "$SBC_DIR/fitq_gemv_fq5.sbc" "$SBC_DIR/fitq_fq5.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"
 for code in fq2 fq2p5 fq3 fq5; do
   link_spv "fitq_gemv_${code}_batch.spv" --entry=batch \
     "$SBC_DIR/fitq_gemv_${code}.sbc" "$SBC_DIR/fitq_${code}.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/subgroups.sbc"

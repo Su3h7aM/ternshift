@@ -1015,7 +1015,7 @@ qwen4_mtp_vk_run_step :: proc(
 	}
 	logit_count := dims.vocab
 	if len(shortlist_ids) > 0 {
-		logit_count = len(shortlist_ids)
+		logit_count = len(shortlist_ids) * quant.FITQ_TILE_SIDE if state.fitq.enabled else len(shortlist_ids)
 	}
 	if logits_out != nil && len(logits_out) != logit_count {
 		return {}, .Invalid_Argument
@@ -1287,9 +1287,17 @@ qwen4_mtp_vk_run_step :: proc(
 	// The LM head, exact over the full vocabulary or over the shortlist.
 	shortlist_len := len(shortlist_ids)
 	if state.fitq.enabled {
-		shortlist_len = 0
-		logit_count = dims.vocab
-		qwen4_mtp_vk_fitq_record_head(state, &cmd)
+		if shortlist_len > 0 && vk.fitq_gemv_shortlist_supported(state.fitq.output.code) {
+			if !reuse_shortlist {
+				copy(mtp_host_u32(b.shortlist_ids, shortlist_len), shortlist_ids)
+			}
+			logit_count = shortlist_len * quant.FITQ_TILE_SIDE
+			qwen4_mtp_vk_fitq_record_head(state, &cmd, shortlist_len)
+		} else {
+			shortlist_len = 0
+			logit_count = dims.vocab
+			qwen4_mtp_vk_fitq_record_head(state, &cmd, 0)
+		}
 	} else if shortlist_len == 0 {
 		mtp_gemv(state, &cmd, state.output_dtype, mtp_whole(b.output), mtp_whole(b.head_vec), mtp_whole(b.logits), dims.vocab, width, 0)
 	} else {
@@ -1365,7 +1373,11 @@ qwen4_mtp_vk_run_step :: proc(
 		}
 		draft_token := argmax_index
 		if shortlist_len > 0 {
-			draft_token = i32(shortlist_ids[argmax_index])
+			if state.fitq.enabled {
+				draft_token = i32(shortlist_ids[argmax_index / quant.FITQ_TILE_SIDE]*quant.FITQ_TILE_SIDE + u32(argmax_index % quant.FITQ_TILE_SIDE))
+			} else {
+				draft_token = i32(shortlist_ids[argmax_index])
+			}
 		}
 		result = Qwen4_Mtp_Vk_Result{
 			draft_token  = draft_token,

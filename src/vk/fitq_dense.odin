@@ -169,14 +169,18 @@ Fitq_Dense_Attention_Out_Params :: struct {
 }
 
 Fitq_Dense_Head_Params :: struct {
-	width:    int,
-	x:        Buffer_Range,
-	in_signs: Buffer_Range,
-	a_q:      Buffer_Range,
-	a_scales: Buffer_Range,
-	a_sums:   Buffer_Range,
-	proj:     Fitq_Dense_Matrix,
-	out:      Buffer_Range,
+	width:      int,
+	x:          Buffer_Range,
+	in_signs:   Buffer_Range,
+	a_q:        Buffer_Range,
+	a_scales:   Buffer_Range,
+	a_sums:     Buffer_Range,
+	proj:       Fitq_Dense_Matrix,
+	out:        Buffer_Range,
+	// Optional tile-indexed shortlist (when `tile_count > 0`, computes only
+	// the 16-row tiles named in `tile_ids[:tile_count]`).
+	tile_ids:   Buffer_Range,
+	tile_count: int,
 }
 
 @(private)
@@ -801,7 +805,15 @@ cmd_fitq_dense_head :: proc(
 		return err
 	}
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.a_q, p.a_scales, p.a_sums})
-	if err := fitq_dense_packed_gemv(
+	if p.tile_count > 0 {
+		if err := fitq_runtime_dispatch_gemv_shortlist(
+			command, &rt.fitq, p.proj.code,
+			p.proj.streams, p.proj.s_row, p.a_q, p.a_scales, p.a_sums, p.out, p.tile_ids,
+			p.proj.n, p.proj.k, FITQ_DENSE_BLOCK, 0, p.tile_count, p.proj.unit, p.proj.centre,
+		); err != .None {
+			return err
+		}
+	} else if err := fitq_dense_packed_gemv(
 		command, rt, p.proj, p.a_q, p.a_scales, p.a_sums, p.out,
 	); err != .None {
 		return err
