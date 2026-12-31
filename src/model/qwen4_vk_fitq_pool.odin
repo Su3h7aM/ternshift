@@ -43,6 +43,8 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	expert_signs:    vk.Buffer, // device-local packed u32 sign_in bits (deduplicated)
 	uploaded:        []bool,
 	slot_owner:      []i32,
+	last_use:        []u64,
+	lru_tick:        u64,
 	pack_buf:           []u8,
 	promo_stage:        vk.Buffer,
 	stream_stage:       vk.Buffer, // Host_Visible GTT: up to 8 streamed expert records
@@ -319,6 +321,13 @@ qwen4_vk_fitq_pool_init :: proc(
 		o = -1
 	}
 	p.slot_owner = slot_owner
+	last_use, lu_err := make([]u64, total_experts, allocator, loc)
+	if lu_err != nil {
+		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+		return .Out_Of_Memory
+	}
+	p.last_use = last_use
+	p.lru_tick = 1
 
 	n_pools := len(p.residency.pools)
 	pool_bufs, pb_err := make([]vk.Buffer, n_pools, allocator, loc)
@@ -477,6 +486,7 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.pool_bufs, p.allocator, loc)
 	delete(p.uploaded, p.allocator, loc)
 	delete(p.slot_owner, p.allocator, loc)
+	delete(p.last_use, p.allocator, loc)
 	delete(p.pack_buf, p.allocator, loc)
 	vk.destroy_buffer(ctx, &p.expert_signs)
 	vk.destroy_buffer(ctx, &p.promo_stage)
@@ -500,6 +510,62 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.records, p.allocator, loc)
 	delete(p.meta, p.allocator, loc)
 	p^ = {}
+}
+
+@(private)
+qwen4_vk_fitq_pool_touch :: #force_inline proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool, flat: int) {
+	p.lru_tick += 1
+	p.last_use[flat] = p.lru_tick
+}
+
+// qwen4_vk_fitq_pool_lru_victim selects the least-recently-used slab in
+// `class` whose occupant was not touched at or after `min_safe_tick`.
+// Returns -1 if every slot in the class is pinned for the current token.
+@(private)
+qwen4_vk_fitq_pool_lru_victim :: proc "contextless" (
+	p: ^Qwen4_Vk_Fitq_Pool,
+	class: int,
+	min_safe_tick: u64,
+) -> int {
+	if class < 0 || class >= len(p.residency.pools) {
+		return -1
+	}
+	cls := &p.residency.pools[class]
+	best_slab := -1
+	best_tick := max(u64)
+	for s := cls.first; s < cls.first + cls.count; s += 1 {
+		owner := int(p.slot_owner[s])
+		if owner < 0 || owner >= len(p.last_use) {
+			return s
+		}
+		t := p.last_use[owner]
+		if t >= min_safe_tick {
+			continue
+		}
+		if t < best_tick {
+			best_tick = t
+			best_slab = s
+		}
+	}
+	return best_slab
+}
+
+// qwen4_vk_fitq_pool_install updates pool residency tables when moving `flat`
+// into `slab`, evicting the previous occupant cleanly.
+@(private)
+qwen4_vk_fitq_pool_install :: proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool, flat, slab: int) {
+	if old := int(p.slot_owner[slab]); old >= 0 && old < len(p.uploaded) {
+		p.uploaded[old] = false
+		p.residency.slab_for_expert[old] = -1
+	}
+	layer := flat / p.expert_count
+	eid := flat % p.expert_count
+	p.residency.slab_for_expert[flat] = i32(slab)
+	p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(eid)}
+	p.slot_owner[slab] = i32(flat)
+	p.uploaded[flat] = true
+	qwen4_vk_fitq_pool_touch(p, flat)
+	p.promotions += 1
 }
 
 @(private)

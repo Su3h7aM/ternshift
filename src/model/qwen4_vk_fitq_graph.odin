@@ -510,11 +510,15 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 	stream_eids: [8]int
 	stream_bytes: [8]u64
 	stream_total: [8]u64
+	token_start_tick := fp.lru_tick
+	_ = token_start_tick
 	for slot in 0 ..< top {
 		eid := int(executor.selected_ids_host[slot])
 		w := executor.selected_weights_host[slot]
 		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
 		if ok && n_hits < len(hits) {
+			flat := layer * fp.expert_count + eid
+			qwen4_vk_fitq_pool_touch(fp, flat)
 			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
@@ -764,32 +768,26 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 		for i in 0 ..< n_stream {
 			eid := stream_eids[i]
 			flat := layer * fp.expert_count + eid
-			if residency_record_access(&fp.residency, layer, eid, u64(pos)) == .Promoted {
-				slab := fp.residency.slab_for_expert[flat]
-				if slab < 0 || int(slab) >= len(fp.slot_owner) {
-					continue
-				}
-				if old := fp.slot_owner[slab]; old >= 0 && int(old) < len(fp.uploaded) {
-					fp.uploaded[old] = false
-				}
-				rec := &fp.records[flat]
-				cls := &fp.residency.pools[rec.class]
-				local := int(slab) - cls.first
-				slot_off := u64(local) * cls.stride
-				if !promo_recorded {
-					qwen4_vk_hybrid_barrier_all(command)
-					promo_recorded = true
-				}
-				region := vulkan.BufferCopy{
-					srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-					dstOffset = vulkan.DeviceSize(slot_off),
-					size      = vulkan.DeviceSize(stream_total[i]),
-				}
-				vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.pool_bufs[rec.class].handle, 1, &region)
-				fp.slot_owner[slab] = i32(flat)
-				fp.uploaded[flat] = true
-				fp.promotions += 1
+			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
+			rec := &fp.records[flat]
+			slab := qwen4_vk_fitq_pool_lru_victim(fp, rec.class, token_start_tick)
+			if slab < 0 {
+				continue
 			}
+			cls := &fp.residency.pools[rec.class]
+			local := slab - cls.first
+			slot_off := u64(local) * cls.stride
+			if !promo_recorded {
+				qwen4_vk_hybrid_barrier_all(command)
+				promo_recorded = true
+			}
+			region := vulkan.BufferCopy{
+				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
+				dstOffset = vulkan.DeviceSize(slot_off),
+				size      = vulkan.DeviceSize(stream_total[i]),
+			}
+			vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.pool_bufs[rec.class].handle, 1, &region)
+			qwen4_vk_fitq_pool_install(fp, flat, slab)
 		}
 	}
 	return n_misses, .None
@@ -830,11 +828,15 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	stream_eids: [8]int
 	stream_bytes: [8]u64
 	stream_total: [8]u64
+	token_start_tick := fp.lru_tick
+	_ = token_start_tick
 	for slot in 0 ..< top {
 		eid := int(executor.selected_ids_host[slot])
 		w := executor.selected_weights_host[slot]
 		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
 		if ok && n_hits < len(hits) {
+			flat := layer * fp.expert_count + eid
+			qwen4_vk_fitq_pool_touch(fp, flat)
 			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
@@ -1273,6 +1275,7 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 		qwen4_vk_hybrid_read_gpu_route(executor)
 	}
 
+	token_start_tick := fv.pool.lru_tick
 	cpu_miss_list: [160]struct{layer, eid: int}
 	n_cpu_miss_list := 0
 	cpu_partial_dirty := true
@@ -1421,43 +1424,52 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 
 		for item in cpu_miss_list[:n_cpu_miss_list] {
 			flat := item.layer * fp.expert_count + item.eid
-			if residency_record_access(&fp.residency, item.layer, item.eid, u64(pos)) == .Promoted {
-				slab := fp.residency.slab_for_expert[flat]
-				if slab < 0 || int(slab) >= len(fp.slot_owner) {
-					continue
-				}
-				// If this slab is already queued in the current batch, flush first
-				// so copies preserve eviction order.
-				for i in 0 ..< n_batch {
-					if batch_slab[i] == slab {
-						flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
-						n_batch = 0
-						break
-					}
-				}
-				if old := fp.slot_owner[slab]; old >= 0 && int(old) < len(fp.uploaded) {
-					fp.uploaded[old] = false
-				}
-				rec := &fp.records[flat]
-				cls := &fp.residency.pools[rec.class]
-				local := int(slab) - cls.first
-				slot_off := u64(local) * cls.stride
-				pair := weights.blocks[item.layer].fitq_experts[item.eid]
-				em := &fp.meta[flat]
-				s_off := u64(n_batch) * fp.stream_slot_stride
-				dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
-				qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em)
-				batch_dst_buf[n_batch] = &fp.pool_bufs[rec.class]
-				batch_dst_off[n_batch] = slot_off
-				batch_src_off[n_batch] = s_off
-				batch_size[n_batch] = rec.total
-				batch_slab[n_batch] = slab
-				batch_flat[n_batch] = i32(flat)
-				n_batch += 1
-				if n_batch >= max_batch {
+			_ = residency_record_access(&fp.residency, item.layer, item.eid, u64(pos))
+			if fp.uploaded[flat] {
+				qwen4_vk_fitq_pool_touch(fp, flat)
+				continue
+			}
+			rec := &fp.records[flat]
+			slab := qwen4_vk_fitq_pool_lru_victim(fp, rec.class, token_start_tick)
+			if slab < 0 {
+				continue
+			}
+			// If this slab is already queued in the current batch, flush first
+			// so copies preserve eviction order.
+			for i in 0 ..< n_batch {
+				if batch_slab[i] == i32(slab) {
 					flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
 					n_batch = 0
+					break
 				}
+			}
+			if old := int(fp.slot_owner[slab]); old >= 0 && old < len(fp.uploaded) {
+				fp.uploaded[old] = false
+				fp.residency.slab_for_expert[old] = -1
+			}
+			cls := &fp.residency.pools[rec.class]
+			local := slab - cls.first
+			slot_off := u64(local) * cls.stride
+			pair := weights.blocks[item.layer].fitq_experts[item.eid]
+			em := &fp.meta[flat]
+			s_off := u64(n_batch) * fp.stream_slot_stride
+			dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
+			qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em)
+			fp.slot_owner[slab] = i32(flat)
+			fp.uploaded[flat] = true
+			fp.residency.slab_for_expert[flat] = i32(slab)
+			fp.residency.slabs[slab] = {occupant = true, layer = i32(item.layer), expert = i32(item.eid)}
+			qwen4_vk_fitq_pool_touch(fp, flat)
+			batch_dst_buf[n_batch] = &fp.pool_bufs[rec.class]
+			batch_dst_off[n_batch] = slot_off
+			batch_src_off[n_batch] = s_off
+			batch_size[n_batch] = rec.total
+			batch_slab[n_batch] = i32(slab)
+			batch_flat[n_batch] = i32(flat)
+			n_batch += 1
+			if n_batch >= max_batch {
+				flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
+				n_batch = 0
 			}
 		}
 		if n_batch > 0 {
