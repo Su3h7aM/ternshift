@@ -303,8 +303,10 @@ qwen4_vk_verify_graph_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	vk.cmd_barrier_compute_to_indirect(&command)
 	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, &command, layer, tokens, true) or_return
 	first_chunk, chunk_count := qwen4_slab_layer_chunks(executor, layer)
+	end_chunk := min(first_chunk+chunk_count, len(graph.groups))
+	first_chunk = min(first_chunk, end_chunk)
 	slots_per_chunk := tokens*executor.weights.cfg.expert_used_count
-	groups := graph.groups[:min(chunk_count, len(graph.groups))]
+	groups := graph.groups[:end_chunk-first_chunk]
 	for &group, index in groups {
 		chunk := first_chunk+index
 		group = {chunk = chunk, first = chunk*slots_per_chunk, count = slots_per_chunk}
@@ -666,7 +668,10 @@ qwen4_vk_verify_graph_run :: proc(
 		}
 		graph.pending = &slots.experts
 		graph.submitted += 1
-		_, layer_chunks := qwen4_slab_layer_chunks(executor, layer)
+		first_chunk, layer_chunks := qwen4_slab_layer_chunks(executor, layer)
+		end_chunk := min(first_chunk+layer_chunks, len(graph.groups))
+		first_chunk = min(first_chunk, end_chunk)
+		layer_chunks = end_chunk-first_chunk
 		executor.counters.expert_dispatches += u64(2*layer_chunks)
 		if lookahead != nil {
 			qwen4_lookahead_plan(executor, &graph.moves, placement, layer) or_return

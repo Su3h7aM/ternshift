@@ -549,11 +549,15 @@ qwen4_slab_layer_chunks :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int)
 		if len(executor.slab_pool) > 0 {
 			return 0, len(executor.slab_pool)
 		}
-		return 0, max(1, (executor.residency.total_slabs+per_chunk-1)/per_chunk)
+		capacity := len(executor.residency.slabs)
+		if capacity <= 0 {
+			capacity = executor.residency.total_slabs
+		}
+		return 0, max(1, (capacity+per_chunk-1)/per_chunk)
 	}
 	pool := executor.residency.layer_pools[layer]
 	first = (pool.first+pool.bias)/per_chunk
-	count = max(1, (pool.count+per_chunk-1)/per_chunk)
+	count = max(1, pool.chunks)
 	return
 }
 

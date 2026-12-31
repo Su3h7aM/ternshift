@@ -406,3 +406,36 @@ test_qwen4_slab_budget :: proc(t: ^testing.T) {
 	testing.expect_value(t, manager3.total_slabs, 1)
 	testing.expect_value(t, manager3.pools[1].count, 1)
 }
+
+@(test)
+test_qwen4_slab_layer_chunks_cover_growth :: proc(t: ^testing.T) {
+	KB := QWEN4_SLAB_CLASS_BYTES
+	records: [16]Qwen4_Expert_Record
+	for index in 0 ..< 8 {
+		records[index] = slab_test_record(10*KB)
+		records[8+index] = slab_test_record(23*KB)
+	}
+	executor: Qwen4_Vk_Hybrid_Executor
+	executor.slab_stride = QWEN4_VK_HYBRID_SLAB_CHUNK_BYTES/4
+	manager := &executor.residency
+	if !testing.expect_value(t, slab_test_manager_init(manager, records[:], 2, 8, 4, 2*(10*KB+23*KB), expandable = true), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(manager)
+	testing.expect_value(t, qwen4_vk_hybrid_slabs_per_chunk(&executor), manager.slabs_per_chunk)
+	// A cached command keeps the range of a small pool. It must include every
+	// slab that the class can hold after the budget grows.
+	first, count: [2]int
+	for layer in 0 ..< 2 {
+		first[layer], count[layer] = qwen4_slab_layer_chunks(&executor, layer)
+		testing.expect(t, manager.layer_pools[layer].count < 8)
+	}
+	residency_shrink_to_budget(manager, RESIDENCY_HEADROOM_BYTES+8*(10*KB+23*KB))
+	for layer in 0 ..< 2 {
+		pool := manager.layer_pools[layer]
+		testing.expect_value(t, pool.count, 8)
+		last := (pool.first+pool.count-1+pool.bias)/manager.slabs_per_chunk
+		testing.expect_value(t, (pool.first+pool.bias)/manager.slabs_per_chunk, first[layer])
+		testing.expect(t, last < first[layer]+count[layer])
+	}
+}
