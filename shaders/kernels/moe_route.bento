@@ -7,7 +7,7 @@ feature RouteSpec {
 	Mode: RouteMode,
 	Fused: b8,
 	// Fused only: plan by matrix code (route_plan::plan_coded_tile). `chunks` is
-	// the number of codes and `stride_words` the workgroups of one activation row.
+	// the number of codes.
 	Coded: b8,
 	Gating: RouteGating,
 }
@@ -342,13 +342,15 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 			.layer = pc.layer,
 			.experts = pc.experts,
 			.top_k = pc.top_k,
+			.top_k_reciprocal = 0,
+			.tokens = 1,
 			.classes = pc.chunks,
 			.gate_groups = pc.gate_groups,
 			.down_groups = pc.down_groups,
-			.hidden_groups = pc.stride_words,
+			.readback_stride = 2 + 3 * pc.top_k,
 		};
 		route_plan::plan_coded_tile(
-			coded_pc, expert, weight_bits, residency, codes, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane,
+			coded_pc, expert, weight_bits, residency, codes, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane, false,
 		);
 		return;
 	}

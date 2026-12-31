@@ -447,20 +447,55 @@ qwen4_vk_fitq_record_lm_head :: proc(
 	return .None
 }
 
+// qwen4_vk_fitq_plan_groups are the workgroups of one gate/up and one down matrix.
+@(private)
+qwen4_vk_fitq_plan_groups :: proc(cfg: ^Qwen4_Config) -> [2]u32 {
+	rows := [2]int{2*cfg.expert_ff_len, cfg.embedding_length}
+	return {
+		u32((rows[0] + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
+		u32((rows[1] + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
+	}
+}
+
+// qwen4_vk_fitq_expert_plan gives the planned routed experts of a layer, for decode
+// (one token) and for a verify window. `output` gets one row for each token.
+@(private)
+qwen4_vk_fitq_expert_plan :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer, tokens: int, indirect, output: ^vk.Buffer,
+) -> (plan: vk.Fitq_Moe_Plan, scratch: vk.Fitq_Moe_Scratch) {
+	cfg := &executor.weights.cfg
+	fv := executor.fitq_vk
+	fp := &fv.pool
+	plan = {
+		pipelines = &fv.plan_pipelines, pools = fp.arena_chunks, table = &fp.moe_plan, indirect = indirect,
+		top_k = cfg.expert_used_count, tokens = tokens, width = cfg.embedding_length, hidden = cfg.expert_ff_len, block_size = fv.a8_block_size,
+		gate_codes = fp.layer_codes[layer][0], down_codes = fp.layer_codes[layer][1],
+		gate_up_out_signs = &fp.moe_gu_os, down_in_signs = &fp.moe_dn_is, down_out_signs = &fp.moe_dn_os,
+	}
+	scratch = {
+		a_q_in = {buffer = &fp.moe_aq_in}, a_scales_in = {buffer = &fp.moe_as_in}, a_sums_in = {buffer = &fp.moe_am_in},
+		gate_up_out = {buffer = &fp.moe_gu_out},
+		a_q_hidden = {buffer = &fp.moe_aq_h}, a_scales_hidden = {buffer = &fp.moe_as_h}, a_sums_hidden = {buffer = &fp.moe_am_h},
+		down_out = {buffer = &fp.moe_dn_out},
+		output = {buffer = output},
+	}
+	return
+}
+
 // qwen4_vk_fitq_route_params are the parameters of `moe_route_fused_coded`, which
 // writes a plan with a class for each matrix code.
 @(private)
 qwen4_vk_fitq_route_params :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> Qwen4_Vk_Decode_Route_Fused_Params {
 	cfg := &executor.weights.cfg
+	groups := qwen4_vk_fitq_plan_groups(cfg)
 	return {
 		experts      = u32(cfg.expert_count),
 		top_k        = u32(cfg.expert_used_count),
 		floor_bits   = transmute(u32)f32(cpu.QWEN4_MOE_RENORM_FLOOR),
 		layer        = u32(layer),
 		chunks       = vk.FITQ_MOE_PLAN_CLASSES,
-		stride_words = u32(cfg.expert_ff_len / executor.fitq_vk.a8_block_size),
-		gate_groups  = u32((2*cfg.expert_ff_len + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
-		down_groups  = u32((cfg.embedding_length + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
+		gate_groups  = groups[0],
+		down_groups  = groups[1],
 	}
 }
 
@@ -477,21 +512,9 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	fv := executor.fitq_vk
 	fp := &fv.pool
 	fl := &fv.layers[layer]
-	width, ff, bs := cfg.embedding_length, cfg.expert_ff_len, fv.a8_block_size
+	width, bs := cfg.embedding_length, fv.a8_block_size
 	input := qwen4_vk_fitq_buf_range(&executor.trunk_buffers.ffn_mixed, width, size_of(f32))
-	plan := vk.Fitq_Moe_Plan{
-		pipelines = &fv.plan_pipelines, pools = fp.arena_chunks, table = &fp.moe_plan, indirect = &executor.decode_graph.indirect,
-		top_k = cfg.expert_used_count, width = width, hidden = ff, block_size = bs,
-		gate_codes = fp.layer_codes[layer][0], down_codes = fp.layer_codes[layer][1],
-		gate_up_out_signs = &fp.moe_gu_os, down_in_signs = &fp.moe_dn_is, down_out_signs = &fp.moe_dn_os,
-	}
-	scratch := vk.Fitq_Moe_Scratch{
-		a_q_in = {buffer = &fp.moe_aq_in}, a_scales_in = {buffer = &fp.moe_as_in}, a_sums_in = {buffer = &fp.moe_am_in},
-		gate_up_out = {buffer = &fp.moe_gu_out},
-		a_q_hidden = {buffer = &fp.moe_aq_h}, a_scales_hidden = {buffer = &fp.moe_as_h}, a_sums_hidden = {buffer = &fp.moe_am_h},
-		down_out = {buffer = &fp.moe_dn_out},
-		output = {buffer = &executor.buffers.expert_outputs},
-	}
+	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, 1, &executor.decode_graph.indirect, &executor.buffers.expert_outputs)
 
 	// The shared gate and up can use the quantized input of the experts when the model
 	// rotates both in the same way.
@@ -553,36 +576,70 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	return qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
 }
 
-// qwen4_vk_fitq_account_routes counts the routes of a token and gives the missed
-// experts a place in the pool. The caller uploads them with qwen4_vk_fitq_pool_flush.
+// qwen4_vk_fitq_record_verify_experts records the planned experts of a verify window,
+// with the shared expert of the batch path. `moe_out_b` gets one row for each token.
 @(private)
-qwen4_vk_fitq_account_routes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, pos: int) {
+qwen4_vk_fitq_record_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer, tokens: int) -> Qwen4_Vk_Hybrid_Error {
+	check :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, err: vk.Vk_Error) -> Qwen4_Vk_Hybrid_Error {
+		return .None if err == .None else qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	cfg := &executor.weights.cfg
+	fv := executor.fitq_vk
+	batch := executor.batch
+	vk.cmd_trace_layer(command, layer)
+	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, tokens, &batch.verify_graph.indirect, &batch.moe_out_b)
+	check(executor, vk.cmd_fitq_rotate_quantize_a8(
+		command, &fv.rt, qwen4_vk_fitq_buf_range(&batch.ffn_mixed_b, tokens*cfg.embedding_length, size_of(f32)),
+		fv.pool.meta[layer*cfg.expert_count].gu_in_signs, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, cfg.embedding_length, tokens,
+	)) or_return
+	// Each projection of the shared expert ends with a barrier.
+	qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, command, layer, tokens, true) or_return
+	check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
+	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*cfg.shared_ff_len)
+	vk.cmd_barrier_compute(command)
+	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
+	vk.cmd_barrier_compute(command)
+	check(executor, vk.cmd_fitq_moe_plan_down(command, &plan, &scratch)) or_return
+	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, command, layer, tokens) or_return
+	return check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch))
+}
+
+// qwen4_vk_fitq_account_routes counts the routes of `tokens` tokens and gives the
+// missed experts a place in the pool. The caller uploads them with
+// qwen4_vk_fitq_pool_flush. `readback` has `stride` words for each layer, the expert
+// ids of the window from `ids_first`, and `places` the pool that the GPU planned with.
+@(private)
+qwen4_vk_fitq_account_routes :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, places: [^]i32, readback: []u32, stride, ids_first, tokens, pos: int,
+) -> (missed: u64) {
 	tracy.zone("qwen4.residency")
 	fp := &executor.fitq_vk.pool
 	top_k := executor.weights.cfg.expert_used_count
-	places := ([^]i32)(executor.decode_graph.residency.mapped)
 	// First all hits: they must not lose their place to a miss.
 	for place_misses in ([2]bool{false, true}) {
-		for _, layer in executor.decode_graph.layers {
-			result := qwen4_vk_decode_graph_readback(executor, layer)
-			if !place_misses {
-				misses := u64(result[0])
-				fp.hits += u64(top_k) - misses
-				fp.misses += misses
-				fp.cpu_misses += misses
-				qwen4_route_trace(executor.route_trace, layer, 1, result[2+2*top_k:])
-				for expert in result[2+2*top_k:] {
-					flat := layer*fp.expert_count + int(expert)
-					residency_record_stat(&fp.residency, layer, int(expert), u64(pos))
-					if places[flat] >= 0 {
-						qwen4_vk_fitq_pool_slot(fp, layer, int(expert))
+		if place_misses && executor.freeze_promotions {
+			break
+		}
+		for layer in 0 ..< fp.layer_count {
+			for id, index in readback[layer*stride + ids_first:][:tokens*top_k] {
+				expert := int(id)
+				resident := places[layer*fp.expert_count + expert] >= 0
+				if place_misses {
+					if !resident {
+						qwen4_vk_fitq_pool_place(fp, layer, expert)
 					}
+					continue
 				}
-			} else if !executor.freeze_promotions {
-				for slot in 0 ..< int(result[0]) {
-					qwen4_vk_fitq_pool_place(fp, layer, int(result[2+2*slot]))
+				residency_record_stat(&fp.residency, layer, expert, u64(pos + index/top_k))
+				if resident {
+					fp.hits += 1
+					qwen4_vk_fitq_pool_slot(fp, layer, expert)
+				} else {
+					missed += 1
 				}
 			}
 		}
 	}
+	fp.misses += missed
+	return
 }

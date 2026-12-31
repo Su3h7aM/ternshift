@@ -245,8 +245,7 @@ qwen4_vk_decode_graph_init :: proc(
 	}
 	graph.resident_groups = len(executor.slab_pool)
 	if executor.fitq_vk != nil {
-		// A group for each matrix code, and one for the activation dispatch.
-		group_count = vk.FITQ_MOE_PLAN_CLASSES + 1
+		group_count = vk.FITQ_MOE_PLAN_CLASSES // one for each matrix code
 	}
 	groups, groups_err := make([]Qwen4_Vk_Hybrid_Batched_Group, group_count, executor.allocator, loc)
 	if groups_err != nil {
@@ -1750,7 +1749,14 @@ qwen4_vk_decode_graph_run :: proc(
 		qwen4_vk_decode_graph_run_per_layer(executor, state, scratch, pool, pos, compute_logits, argmax) or_return
 	}
 	if fitq != nil {
-		qwen4_vk_fitq_account_routes(executor, pos)
+		stride := 2 + 3*executor.weights.cfg.expert_used_count
+		for layer in 0 ..< len(graph.layers) {
+			qwen4_route_trace(executor.route_trace, layer, 1, qwen4_vk_decode_graph_readback(executor, layer)[2 + 2*executor.weights.cfg.expert_used_count:])
+		}
+		fitq.pool.cpu_misses += qwen4_vk_fitq_account_routes(
+			executor, ([^]i32)(graph.residency.mapped), slice.from_ptr((^u32)(graph.route_readback.mapped), len(graph.layers)*stride),
+			stride, 2 + 2*executor.weights.cfg.expert_used_count, 1, pos,
+		)
 		qwen4_vk_decode_graph_wait(executor) or_return
 		qwen4_vk_fitq_pool_flush(&fitq.pool)
 		return .None

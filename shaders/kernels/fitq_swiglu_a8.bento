@@ -46,6 +46,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let splits = std::max(b.pc.gate_splits, 1);
 	let blocks = hidden >> 7;
 	let valid = block < blocks;
+	let sign_row = expert;
+	const if PlannedSpec.Planned {
+		sign_row = b.plan[b.pc.slots + expert].streams;
+		valid = valid && sign_row != 0xffffffff;
+	}
 	let block_base = block << 7;
 	let row_index = token * experts + expert;
 	let scale_h = 1.0 / std::sqrt(128.0);
@@ -71,10 +76,6 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let gate1_value = gate_h0 - gate_h1;
 	let up0_value = up_h0 + up_h1;
 	let up1_value = up_h0 - up_h1;
-	let sign_row = expert;
-	const if PlannedSpec.Planned {
-		sign_row = b.plan[b.pc.slots + expert].streams;
-	}
 	let gate_sign_base = sign_row * hidden2 + block_base;
 	let up_sign_base = sign_row * hidden2 + hidden + block_base;
 	let g0 = valid ? gate0_value * scale_h * fitq_dense_common::sign_at(&b.gate_up_signs, gate_sign_base + tid) : 0.0;

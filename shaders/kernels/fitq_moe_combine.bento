@@ -53,7 +53,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let valid = expert_slot < total;
 	let sign_row = expert_slot;
 	const if PlannedSpec.Planned {
-		sign_row = b.plan[b.pc.slots + (valid ? expert_slot : 0)].streams;
+		sign_row = b.plan[b.pc.slots + (valid ? token * total + expert_slot : 0)].streams;
 		valid = valid && sign_row != 0xffffffff;
 	}
 	let base = valid ? (token * total + expert_slot) * splits * width + block_base : 0;
@@ -73,7 +73,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		let shared_gate = 1.0 / (1.0 + std::exp2(-b.shared_gates[token] * 1.4426950408889634));
 		let weight = shared_gate;
 		const if PlannedSpec.Planned {
-			weight = std::uint_bits_to_float(b.plan[b.pc.slots + expert_slot].s_row);
+			weight = std::uint_bits_to_float(b.plan[b.pc.slots + token * total + expert_slot].s_row);
 		} else {
 			weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
 		}

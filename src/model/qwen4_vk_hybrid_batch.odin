@@ -6353,23 +6353,13 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 	if executor.fitq_vk != nil {
 		cfg := &executor.weights.cfg
 		width := cfg.embedding_length
-		ff := cfg.expert_ff_len
 		block := &executor.weights.blocks[job.layer]
-		cpu_state := Qwen4_State{allocator = context.temp_allocator}
-		if qwen4_fitq_scratch_init(&cpu_state, executor.weights) != .None {
-			job.ok = false
-			job.end = time.tick_now()
-			return
-		}
-		cpu_state.scratch.expert_outputs = make([]f32, cfg.expert_used_count * ff, context.temp_allocator)
-		cpu_state.scratch.expert_buf = make([]f32, ff, context.temp_allocator)
-		cpu_state.scratch.expert_down = make([]f32, width, context.temp_allocator)
 		tmp := make([]f32, width, context.temp_allocator)
 		// Group all missed experts per token into one call so e049d98e splits
 		// tiles across all CPU threads instead of waking the pool per expert.
 		top_k := cfg.expert_used_count
-		refs := make([]Qwen4_Moe_Cpu_Expert_Ref, len(batch.routes.entries), context.temp_allocator)
 		counts := make([]int, len(job.x)/width, context.temp_allocator)
+		refs := make([]Qwen4_Moe_Cpu_Expert_Ref, len(counts)*top_k, context.temp_allocator)
 		n_tok := len(counts)
 		for bucket in batch.routes.cpu_buckets {
 			for entry in batch.routes.entries[int(bucket.offset):][:int(bucket.count)] {
@@ -6386,7 +6376,7 @@ qwen4_vk_hybrid_batch_cpu_job :: proc(job: ^Qwen4_Vk_Hybrid_Batch_Cpu_Job) {
 				continue
 			}
 			qwen4_moe_cpu_run_decode_fitq(
-				tmp, executor.weights, &cpu_state, block,
+				tmp, executor.weights, executor.trunk_bind.state, block,
 				job.x[tok*width:][:width], refs[tok*top_k:][:counts[tok]], job.pool,
 			)
 			dst := out[tok*width:][:width]

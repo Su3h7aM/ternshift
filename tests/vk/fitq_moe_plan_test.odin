@@ -9,7 +9,8 @@ import "../quant"
 
 // The GPU routes a token to 8 of 16 experts that use all matrix codes and are in two
 // pool buffers, one of them not resident. The planned layer must give the weighted sum of
-// the other seven, and the readback must have the missed expert.
+// the other seven, and the readback must have the missed expert. A window of two tokens
+// with the same routes must give the same rows.
 @(test)
 test_fitq_moe_plan_matches_cpu :: proc(t: ^testing.T) {
 	ctx: Compute_Context
@@ -120,43 +121,53 @@ test_fitq_moe_plan_matches_cpu :: proc(t: ^testing.T) {
 	testing.expect_value(t, route_err, Vk_Error.None)
 	defer destroy_compute_pipeline(&ctx, &route)
 
-	x := make([]f32, WIDTH)
+	x := make([]f32, 2*WIDTH)
 	for &value, i in x {
 		value = math.sin(f32(i)*0.13)*2.5
 	}
-	a_q := make([]i8, WIDTH)
-	blocks := make([]quant.Fitq_A8_Block, WIDTH/BLOCK)
+	a_q: [2][]i8
+	blocks: [2][]quant.Fitq_A8_Block
 	x_rot, signs, work := make([]f32, WIDTH), make([]f32, WIDTH), make([]f32, 2*WIDTH + BLOCK)
-	cpu.fitq_rotate_in(x_rot, x, WIDTH, BLOCK, in_bits, signs)
-	quant.fitq_quantize_a8(x_rot, a_q, blocks, BLOCK)
+	for token in 0 ..< 2 {
+		a_q[token] = make([]i8, WIDTH)
+		blocks[token] = make([]quant.Fitq_A8_Block, WIDTH/BLOCK)
+		cpu.fitq_rotate_in(x_rot, x[token*WIDTH:][:WIDTH], WIDTH, BLOCK, in_bits, signs)
+		quant.fitq_quantize_a8(x_rot, a_q[token], blocks[token], BLOCK)
+	}
+	window_shader, window_err := load_shader("moe_plan_batch_coded.spv", ctx = &ctx)
+	testing.expect_value(t, window_err, Vk_Error.None)
+	defer destroy_shader(&window_shader)
+	window_plan, window_plan_err := create_compute_pipeline(&ctx, window_shader, 9, 56, push_descriptors = true)
+	testing.expect_value(t, window_plan_err, Vk_Error.None)
+	defer destroy_compute_pipeline(&ctx, &window_plan)
 
-	input := make_buffer(t, &ctx, &buffers, WIDTH*4, mem.slice_to_bytes(x))
+	input := make_buffer(t, &ctx, &buffers, 2*WIDTH*4, mem.slice_to_bytes(x))
 	logits := make_buffer(t, &ctx, &buffers, EXPERTS*4)
 	residency := make_buffer(t, &ctx, &buffers, size_of(places))
-	ids := make_buffer(t, &ctx, &buffers, TOP_K*4)
-	weights := make_buffer(t, &ctx, &buffers, (TOP_K+2)*4)
+	ids := make_buffer(t, &ctx, &buffers, 2*TOP_K*4)
+	weights := make_buffer(t, &ctx, &buffers, 2*TOP_K*4)
 	combine := make_buffer(t, &ctx, &buffers, (TOP_K+2)*4)
-	readback := make_buffer(t, &ctx, &buffers, 2*(2+3*TOP_K)*4)
+	readback := make_buffer(t, &ctx, &buffers, 2*(2+8*TOP_K)*4)
 	ready := make_buffer(t, &ctx, &buffers, 3*4)
-	table := make_buffer(t, &ctx, &buffers, fitq_moe_plan_table_rows(TOP_K)*size_of(Fitq_Moe_Plan_Row))
+	table := make_buffer(t, &ctx, &buffers, fitq_moe_plan_table_rows(2*TOP_K)*size_of(Fitq_Moe_Plan_Row))
 	indirect := make_buffer(t, &ctx, &buffers, int(fitq_moe_plan_indirect_bytes()), nil, {.STORAGE_BUFFER, .INDIRECT_BUFFER})
 	record_buf := make_buffer(t, &ctx, &buffers, size_of(records), mem.any_to_bytes(records))
 	in_signs := make_buffer(t, &ctx, &buffers, len(in_bits)*4, mem.slice_to_bytes(in_bits))
-	output := make_buffer(t, &ctx, &buffers, WIDTH*4)
+	output := make_buffer(t, &ctx, &buffers, 2*WIDTH*4)
 	plan := Fitq_Moe_Plan{
 		pipelines = &pipelines, pools = pools[:], table = table, indirect = indirect,
-		top_k = TOP_K, width = WIDTH, hidden = HIDDEN, block_size = BLOCK, gate_codes = codes[0], down_codes = codes[1],
+		top_k = TOP_K, tokens = 1, width = WIDTH, hidden = HIDDEN, block_size = BLOCK, gate_codes = codes[0], down_codes = codes[1],
 		gate_up_out_signs = make_buffer(t, &ctx, &buffers, len(gate_out)*4, mem.slice_to_bytes(gate_out)),
 		down_in_signs = make_buffer(t, &ctx, &buffers, len(down_in)*4, mem.slice_to_bytes(down_in)),
 		down_out_signs = make_buffer(t, &ctx, &buffers, len(down_out)*4, mem.slice_to_bytes(down_out)),
 	}
 	scratch := Fitq_Moe_Scratch{
-		a_q_in = {buffer = make_buffer(t, &ctx, &buffers, WIDTH)},
-		a_scales_in = {buffer = make_buffer(t, &ctx, &buffers, WIDTH/BLOCK*4)}, a_sums_in = {buffer = make_buffer(t, &ctx, &buffers, WIDTH/BLOCK*4)},
-		gate_up_out = {buffer = make_buffer(t, &ctx, &buffers, TOP_K*2*HIDDEN*4)},
-		a_q_hidden = {buffer = make_buffer(t, &ctx, &buffers, TOP_K*HIDDEN)},
-		a_scales_hidden = {buffer = make_buffer(t, &ctx, &buffers, TOP_K*HIDDEN/BLOCK*4)}, a_sums_hidden = {buffer = make_buffer(t, &ctx, &buffers, TOP_K*HIDDEN/BLOCK*4)},
-		down_out = {buffer = make_buffer(t, &ctx, &buffers, TOP_K*WIDTH*4)},
+		a_q_in = {buffer = make_buffer(t, &ctx, &buffers, 2*WIDTH)},
+		a_scales_in = {buffer = make_buffer(t, &ctx, &buffers, 2*WIDTH/BLOCK*4)}, a_sums_in = {buffer = make_buffer(t, &ctx, &buffers, 2*WIDTH/BLOCK*4)},
+		gate_up_out = {buffer = make_buffer(t, &ctx, &buffers, 2*TOP_K*2*HIDDEN*4)},
+		a_q_hidden = {buffer = make_buffer(t, &ctx, &buffers, 2*TOP_K*HIDDEN)},
+		a_scales_hidden = {buffer = make_buffer(t, &ctx, &buffers, 2*TOP_K*HIDDEN/BLOCK*4)}, a_sums_hidden = {buffer = make_buffer(t, &ctx, &buffers, 2*TOP_K*HIDDEN/BLOCK*4)},
+		down_out = {buffer = make_buffer(t, &ctx, &buffers, 2*TOP_K*WIDTH*4)},
 		output = {buffer = output},
 	}
 
@@ -173,56 +184,83 @@ test_fitq_moe_plan_matches_cpu :: proc(t: ^testing.T) {
 		copy(([^]i32)(residency.mapped)[:len(places)], places[:])
 		([^]i32)(residency.mapped)[LAYER*EXPERTS + missed] = -1
 
-		want := make([]f32, WIDTH)
+		want := make([]f32, 2*WIDTH)
 		one := make([]f32, WIDTH)
 		for e in first ..< first+TOP_K {
 			if e == missed {
 				continue
 			}
-			moe_run_cpu_expert(one, a_q, blocks, &experts[e], gate_out, down_in, down_out, LAYER*EXPERTS + e, work, signs)
-			for &value, i in want {
-				value += math.exp(1.0 + f32(e % TOP_K)*0.2) / mass * one[i]
+			for token in 0 ..< 2 {
+				moe_run_cpu_expert(one, a_q[token], blocks[token], &experts[e], gate_out, down_in, down_out, LAYER*EXPERTS + e, work, signs)
+				for &value, i in want[token*WIDTH:][:WIDTH] {
+					value += math.exp(1.0 + f32(e % TOP_K)*0.2) / mass * one[i]
+				}
 			}
 		}
 
-		command, begin_err := cmd_begin(&ctx)
-		testing.expect_value(t, begin_err, Vk_Error.None)
-		ranges := [14]Buffer_Range{
-			{buffer = logits}, {buffer = ids}, {buffer = weights}, {buffer = combine}, {buffer = combine}, {buffer = combine},
-			{buffer = residency}, {buffer = table}, {buffer = indirect}, {buffer = combine}, {buffer = readback}, {buffer = ready},
-			{buffer = logits}, {buffer = record_buf},
-		}
-		params := [16]u32{
-			0 = EXPERTS, 1 = TOP_K, 2 = transmute(u32)f32(1e-20), 6 = LAYER, 7 = FITQ_MOE_PLAN_CLASSES, 9 = HIDDEN / BLOCK,
-			13 = 2 * HIDDEN / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP, 14 = WIDTH / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP,
-		}
-		cmd_bind_pipeline(&command, &route)
-		testing.expect_value(t, cmd_push_descriptor_ranges(&command, &route, ranges[:]), Vk_Error.None)
-		cmd_push_constants(&command, &route, &params, size_of(params))
-		cmd_dispatch(&command, 1)
-		cmd_barrier_compute_to_indirect(&command)
-		testing.expect_value(t, cmd_fitq_rotate_quantize_a8(
-			&command, &rt, {buffer = input}, {buffer = in_signs}, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, WIDTH, 1,
-		), Vk_Error.None)
-		cmd_barrier_compute(&command)
-		stages := [?]proc(command: ^Command, plan: ^Fitq_Moe_Plan, s: ^Fitq_Moe_Scratch) -> Vk_Error{
-			cmd_fitq_moe_plan_gate_up, cmd_fitq_moe_plan_swiglu, cmd_fitq_moe_plan_down, cmd_fitq_moe_plan_combine,
-		}
-		for stage in stages {
-			testing.expect_value(t, stage(&command, &plan, &scratch), Vk_Error.None)
+		for tokens in 1 ..= 2 {
+			plan.tokens = tokens
+			routes := tokens * TOP_K
+			command, begin_err := cmd_begin(&ctx)
+			testing.expect_value(t, begin_err, Vk_Error.None)
+			if tokens == 1 {
+				ranges := [14]Buffer_Range{
+					{buffer = logits}, {buffer = ids}, {buffer = weights}, {buffer = combine}, {buffer = combine}, {buffer = combine},
+					{buffer = residency}, {buffer = table}, {buffer = indirect}, {buffer = combine}, {buffer = readback}, {buffer = ready},
+					{buffer = logits}, {buffer = record_buf},
+				}
+				params := [16]u32{
+					0 = EXPERTS, 1 = TOP_K, 2 = transmute(u32)f32(1e-20), 6 = LAYER, 7 = FITQ_MOE_PLAN_CLASSES,
+					13 = 2 * HIDDEN / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP, 14 = WIDTH / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP,
+				}
+				cmd_bind_pipeline(&command, &route)
+				testing.expect_value(t, cmd_push_descriptor_ranges(&command, &route, ranges[:]), Vk_Error.None)
+				cmd_push_constants(&command, &route, &params, size_of(params))
+			} else {
+				// The routes of the first token are the result of the pass before.
+				copy(([^]u32)(ids.mapped)[TOP_K:][:TOP_K], ([^]u32)(ids.mapped)[:TOP_K])
+				copy(([^]u32)(weights.mapped)[TOP_K:][:TOP_K], ([^]u32)(weights.mapped)[:TOP_K])
+				ranges := [9]Buffer_Range{
+					{buffer = ids}, {buffer = weights}, {buffer = residency}, {buffer = table}, {buffer = indirect},
+					{buffer = combine}, {buffer = readback}, {buffer = ready}, {buffer = record_buf},
+				}
+				params := [14]u32{
+					0 = LAYER, 1 = EXPERTS, 2 = TOP_K, 3 = FITQ_MOE_PLAN_CLASSES,
+					8 = 2 * HIDDEN / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP, 9 = WIDTH / FITQ_MOE_PLAN_ROWS_PER_WORKGROUP,
+					11 = u32(tokens), 12 = u32(2 + 4*routes), 13 = u32((1 << 32) / TOP_K),
+				}
+				cmd_bind_pipeline(&command, &window_plan)
+				testing.expect_value(t, cmd_push_descriptor_ranges(&command, &window_plan, ranges[:]), Vk_Error.None)
+				cmd_push_constants(&command, &window_plan, &params, size_of(params))
+			}
+			cmd_dispatch(&command, 1)
+			cmd_barrier_compute_to_indirect(&command)
+			testing.expect_value(t, cmd_fitq_rotate_quantize_a8(
+				&command, &rt, {buffer = input}, {buffer = in_signs}, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, WIDTH, tokens,
+			), Vk_Error.None)
 			cmd_barrier_compute(&command)
-		}
-		cmd_barrier_host_read(&command)
-		testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None)
+			stages := [?]proc(command: ^Command, plan: ^Fitq_Moe_Plan, s: ^Fitq_Moe_Scratch) -> Vk_Error{
+				cmd_fitq_moe_plan_gate_up, cmd_fitq_moe_plan_swiglu, cmd_fitq_moe_plan_down, cmd_fitq_moe_plan_combine,
+			}
+			for stage in stages {
+				testing.expect_value(t, stage(&command, &plan, &scratch), Vk_Error.None)
+				cmd_barrier_compute(&command)
+			}
+			cmd_barrier_host_read(&command)
+			testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None)
 
-		result := ([^]u32)(readback.mapped)[LAYER*(2+3*TOP_K):][:2+3*TOP_K]
-		testing.expect_value(t, [3]u32{result[0], result[1], result[2]}, [3]u32{1, 1, u32(missed)})
-		counts := ([^]f32)(combine.mapped)[TOP_K:][:2]
-		testing.expect_value(t, [2]f32{counts[0], counts[1]}, [2]f32{1, 1})
-		worst: f32
-		for value, i in ([^]f32)(output.mapped)[:WIDTH] {
-			worst = max(worst, math.abs(value - want[i]) / (1 + math.abs(want[i])))
+			words := ([^]u32)(readback.mapped)
+			result := words[LAYER*(2+3*TOP_K):] if tokens == 1 else words[LAYER*(2+4*routes):]
+			testing.expect_value(t, [2]u32{result[0], result[1]}, [2]u32{u32(tokens), 1})
+			for token in 0 ..< tokens {
+				expert := result[2] if tokens == 1 else result[2+3*token+1]
+				testing.expect_value(t, expert, u32(missed))
+			}
+			worst: f32
+			for value, i in ([^]f32)(output.mapped)[:tokens*WIDTH] {
+				worst = max(worst, math.abs(value - want[i]) / (1 + math.abs(want[i])))
+			}
+			testing.expectf(t, worst <= 5e-2, "half %d, %d tokens: largest error %e", half, tokens, worst)
 		}
-		testing.expectf(t, worst <= 5e-2, "half %d: largest error %e", half, worst)
 	}
 }

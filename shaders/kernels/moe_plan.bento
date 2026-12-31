@@ -3,6 +3,9 @@ import route_plan;
 
 feature PlanSpec {
 	Batch: b8,
+	// Batch only: plan by matrix code (route_plan::plan_coded_tile), at most 64
+	// routes. `chunks` is the number of codes.
+	Coded: b8,
 }
 
 [[layout(.Std430)]]
@@ -35,6 +38,8 @@ struct Bindings {
 	[[storage(5)]]   combine:          [array; _]u32,
 	[[storage(6)]]   readback:         [array; _]u32,
 	[[storage(7)]]   layer_ready:      [array; _]u32,
+	// Coded plan: the matrix codes and offsets of each expert.
+	[[storage(8)]]   codes:            [array; _]u32,
 }
 
 const INVALID: u32 = route_plan::INVALID;
@@ -48,6 +53,30 @@ fn tile_barrier() {
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let classes: workgroup [array; 64]u32;
 	let lane = wg.thread.id.x;
+	const if PlanSpec.Coded {
+		let routes = cs.pc.top_k * cs.pc.tokens;
+		let expert = INVALID;
+		let weight_bits: u32 = 0;
+		thread if lane < routes {
+			expert = cs.selected_ids[lane];
+			weight_bits = std::float_bits_to_uint(cs.selected_weights[lane]);
+		}
+		let coded_pc = route_plan::CodedPlanParams {
+			.layer = cs.pc.layer,
+			.experts = cs.pc.experts,
+			.top_k = cs.pc.top_k,
+			.top_k_reciprocal = cs.pc.top_k_reciprocal,
+			.tokens = cs.pc.tokens,
+			.classes = cs.pc.chunks,
+			.gate_groups = cs.pc.gate_groups,
+			.down_groups = cs.pc.down_groups,
+			.readback_stride = cs.pc.readback_stride,
+		};
+		route_plan::plan_coded_tile(
+			coded_pc, expert, weight_bits, &cs.residency, &cs.codes, &cs.expert_table, &cs.dispatches, &cs.combine, &cs.readback, &cs.layer_ready, &classes, lane, true,
+		);
+		return;
+	}
 	let route_count = cs.pc.top_k;
 	let miss_stride: u32 = 2;
 	let base = cs.pc.layer * (2 + 3 * route_count);

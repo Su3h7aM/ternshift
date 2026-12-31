@@ -34,6 +34,10 @@ Qwen4_Vk_Fitq_Expert_Meta :: struct {
 
 // Qwen4_Vk_Fitq_Pool owns the variable-size VRAM slab pool for FITQ 2.0 routed
 // experts and the scratch buffers required by `vk.fitq_moe_record_layer`.
+// QWEN4_VK_FITQ_PLAN_TOKENS is the largest window that a GPU plan has.
+@(private)
+QWEN4_VK_FITQ_PLAN_TOKENS :: 5
+
 @(private)
 FITQ_ARENA_GRANULE :: u64(64 * 1024)
 FITQ_ARENA_CHUNK_MAX_BYTES :: u64(1024 * 1024 * 1024)
@@ -99,7 +103,7 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	ring_flat:          [vk.TRANSFER_RING_MAX_SLOTS]i32,
 	ring_chunk:         [vk.TRANSFER_RING_MAX_SLOTS]i32,
 	ring_start_g:       [vk.TRANSFER_RING_MAX_SLOTS]u32,
-	// Activations of the planned layer (up to 8 routed experts), device-local.
+	// Activations of the planned layer, for each token of the largest window, device-local.
 	moe_aq_in:       vk.Buffer, // [width] i8
 	moe_as_in:       vk.Buffer, // [width / 128] f32
 	moe_am_in:       vk.Buffer, // [width / 128] i32
@@ -274,16 +278,17 @@ qwen4_vk_fitq_pool_init :: proc(
 		bytes:  u64,
 		kind:   vk.Buffer_Kind,
 	}
+	rows := u64(QWEN4_VK_FITQ_PLAN_TOKENS)
 	scratch := [?]Scratch{
-		{&p.moe_aq_in, w_u, .Device_Local},
-		{&p.moe_as_in, w_u / 128 * size_of(f32), .Device_Local},
-		{&p.moe_am_in, w_u / 128 * size_of(i32), .Device_Local},
-		{&p.moe_gu_out, max_hits * 2 * ff_u * size_of(f32), .Device_Local},
-		{&p.moe_aq_h, max_hits * ff_u, .Device_Local},
-		{&p.moe_as_h, max_hits * (ff_u / 128) * size_of(f32), .Device_Local},
-		{&p.moe_am_h, max_hits * (ff_u / 128) * size_of(i32), .Device_Local},
-		{&p.moe_dn_out, max_hits * w_u * size_of(f32), .Device_Local},
-		{&p.moe_plan, u64(vk.fitq_moe_plan_table_rows(cfg.expert_used_count) * size_of(vk.Fitq_Moe_Plan_Row)), .Device_Local},
+		{&p.moe_aq_in, rows * w_u, .Device_Local},
+		{&p.moe_as_in, rows * w_u / 128 * size_of(f32), .Device_Local},
+		{&p.moe_am_in, rows * w_u / 128 * size_of(i32), .Device_Local},
+		{&p.moe_gu_out, rows * max_hits * 2 * ff_u * size_of(f32), .Device_Local},
+		{&p.moe_aq_h, rows * max_hits * ff_u, .Device_Local},
+		{&p.moe_as_h, rows * max_hits * (ff_u / 128) * size_of(f32), .Device_Local},
+		{&p.moe_am_h, rows * max_hits * (ff_u / 128) * size_of(i32), .Device_Local},
+		{&p.moe_dn_out, rows * max_hits * w_u * size_of(f32), .Device_Local},
+		{&p.moe_plan, u64(vk.fitq_moe_plan_table_rows(QWEN4_VK_FITQ_PLAN_TOKENS * cfg.expert_used_count) * size_of(vk.Fitq_Moe_Plan_Row)), .Device_Local},
 		{&p.moe_gu_os, u64(total_experts) * 2 * ff_u / 8, .Device_Mapped},
 		{&p.moe_dn_is, u64(total_experts) * ff_u / 8, .Device_Mapped},
 		{&p.moe_dn_os, u64(total_experts) * w_u / 8, .Device_Mapped},

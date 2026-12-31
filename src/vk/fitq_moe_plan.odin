@@ -3,7 +3,7 @@ package vk
 import "../quant"
 
 // The FITQ 2.0 MoE layer of a plan that the GPU writes: `moe_route_fused_coded`
-// selects the experts and gives each matrix a row of the plan table, grouped by
+// (one token) or `moe_plan_batch_coded` (a verify window) gives each matrix a row of the plan table, grouped by
 // code. One recording then runs all routes of the layer: each code has one indirect
 // dispatch, and its rows select the pool buffer and the offsets of the matrix.
 // `route_plan::plan_coded_tile` describes the table.
@@ -59,7 +59,7 @@ Fitq_Moe_Plan :: struct {
 	pools:             []Buffer,
 	table:             ^Buffer,
 	indirect:          ^Buffer,
-	top_k:             int,
+	top_k, tokens:     int,
 	width, hidden:     int,
 	block_size:        int,
 	gate_codes:        Fitq_Code_Set,
@@ -70,14 +70,14 @@ Fitq_Moe_Plan :: struct {
 }
 
 // fitq_moe_plan_table_rows is the size of the plan table: gate/up and down rows for
-// each code, then one row for each slot.
-fitq_moe_plan_table_rows :: proc(top_k: int) -> int {
-	return (2*FITQ_MOE_PLAN_CLASSES + 1) * top_k
+// each code, then one row for each slot. A plan has at most 64 routes.
+fitq_moe_plan_table_rows :: proc(routes: int) -> int {
+	return (2*FITQ_MOE_PLAN_CLASSES + 1) * routes
 }
 
 // fitq_moe_plan_indirect_bytes is the size of the dispatch arguments of a plan.
 fitq_moe_plan_indirect_bytes :: proc() -> u64 {
-	return (2*FITQ_MOE_PLAN_CLASSES + 1) * 12
+	return 2*FITQ_MOE_PLAN_CLASSES * 12
 }
 
 fitq_moe_plan_pipelines_init :: proc(ctx: ^Compute_Context, p: ^Fitq_Moe_Plan_Pipelines, codes: Fitq_Code_Set) -> Vk_Error {
@@ -138,7 +138,7 @@ fitq_moe_plan_gemv :: proc(
 			k             = u32(k),
 			a8_block_size = u32(plan.block_size),
 			centre        = quant.FITQ_SPECS[code].centre,
-			table_base    = u32((first_class + int(code)) * plan.top_k),
+			table_base    = u32((first_class + int(code)) * plan.top_k * plan.tokens),
 			a_q_row_words = u32(k / 4),
 			out_stride    = u32(n),
 		}
@@ -167,11 +167,11 @@ cmd_fitq_moe_plan_swiglu :: proc(command: ^Command, plan: ^Fitq_Moe_Plan, s: ^Fi
 	}
 	cmd_push_descriptor_ranges(command, pipeline, ranges[:]) or_return
 	params := Fitq_Swiglu_A8_Params{
-		hidden = u32(plan.hidden), experts = u32(plan.top_k), gate_splits = 1,
-		slots = u32(2*FITQ_MOE_PLAN_CLASSES*plan.top_k),
+		hidden = u32(plan.hidden), experts = u32(plan.top_k*plan.tokens), gate_splits = 1,
+		slots = u32(2*FITQ_MOE_PLAN_CLASSES*plan.top_k*plan.tokens),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
-	cmd_dispatch_indirect(command, plan.indirect, FITQ_MOE_PLAN_CLASSES*24)
+	cmd_dispatch(command, u32(plan.hidden / plan.block_size), u32(plan.top_k*plan.tokens))
 	return .None
 }
 
@@ -193,9 +193,9 @@ cmd_fitq_moe_plan_combine :: proc(command: ^Command, plan: ^Fitq_Moe_Plan, s: ^F
 	cmd_push_descriptor_ranges(command, pipeline, ranges[:]) or_return
 	params := Fitq_Moe_Combine_Params{
 		width = u32(plan.width), experts = u32(plan.top_k), down_splits = 1,
-		slots = u32(2*FITQ_MOE_PLAN_CLASSES*plan.top_k),
+		slots = u32(2*FITQ_MOE_PLAN_CLASSES*plan.top_k*plan.tokens),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
-	cmd_dispatch(command, u32(plan.width / plan.block_size), 1)
+	cmd_dispatch(command, u32(plan.width / plan.block_size), u32(plan.tokens))
 	return .None
 }
