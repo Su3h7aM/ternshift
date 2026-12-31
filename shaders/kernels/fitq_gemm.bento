@@ -126,14 +126,7 @@ fn decode_row(
 			fitq_decode::decode_q3_word(states.w, 3),
 		};
 	} else const if CODE == .FQ2P5 {
-		let pair_index = r_local >> 1;
-		let s0 = (pair_index * 80 + 618) % 640;
-		let j0 = s0 >> 5;
-		let off = s0 & 31;
-		let pair = fitq_fq2p5::decode_row_pair(
-			streams, tile_base, j0, (j0 + 1) % 20, (j0 + 2) % 20, (j0 + 3) % 20,
-			off, 32 - off);
-		return (r_local & 1) == 0 ? pair.r0 : pair.r1;
+		return fitq_fq2p5::decode_tile_row(streams, tile_base, r_local);
 	} else const if CODE == .FQ3 {
 		let prev = (r_local + 15) & 15;
 		return fitq_fq3::decode_tile_row(
@@ -145,14 +138,11 @@ fn decode_row(
 	} else const if CODE == .FQ4P5 {
 		return fitq_fq4p5::decode_tile_row(streams, tile_base, r_local);
 	} else const if CODE == .FQ5 {
-		let pair = fitq_fq5::decode_row_pair(streams, tile_base, r_local >> 1);
-		return (r_local & 1) == 0 ? pair.r0 : pair.r1;
+		return fitq_fq5::decode_tile_row(streams, tile_base, r_local);
 	} else const if CODE == .FQ5P5 {
-		let pair = fitq_fq5p5::decode_row_pair(streams, tile_base, r_local >> 1);
-		return (r_local & 1) == 0 ? pair.r0 : pair.r1;
+		return fitq_fq5p5::decode_tile_row(streams, tile_base, r_local);
 	} else {
-		let pair = fitq_fq6::decode_row_pair(streams, tile_base, r_local >> 1);
-		return (r_local & 1) == 0 ? pair.r0 : pair.r1;
+		return fitq_fq6::decode_tile_row(streams, tile_base, r_local);
 	}
 }
 
@@ -169,11 +159,18 @@ fn decode_pair(
 ) -> Row_Pair {
 	const if CODE == .FQ2P5 {
 		let pair_index = r_local0 >> 1;
-		let s0 = (pair_index * 80 + 618) % 640;
+		let s_raw = pair_index * 80 + 618;
+		let s0 = std::select(s_raw >= 640, s_raw - 640, s_raw);
 		let j0 = s0 >> 5;
 		let off = s0 & 31;
+		let j1r = j0 + 1;
+		let j2r = j0 + 2;
+		let j3r = j0 + 3;
 		let p = fitq_fq2p5::decode_row_pair(
-			streams, tile_base, j0, (j0 + 1) % 20, (j0 + 2) % 20, (j0 + 3) % 20,
+			streams, tile_base, j0,
+			std::select(j1r >= 20, j1r - 20, j1r),
+			std::select(j2r >= 20, j2r - 20, j2r),
+			std::select(j3r >= 20, j3r - 20, j3r),
 			off, 32 - off);
 		return Row_Pair { .r0 = p.r0, .r1 = p.r1 };
 	} else const if CODE == .FQ3P5 {
@@ -316,62 +313,12 @@ fn stage_weights(
 		tile_w[slot + 5] = f32x2 { f2.z, f2.w };
 		tile_w[slot + 6] = f32x2 { f3.x, f3.y };
 		tile_w[slot + 7] = f32x2 { f3.z, f3.w };
-	}
-}
-
-fn stage_code_row(
-	tile_w: &workgroup [array; ROWS * ROW_SLOTS]f32x2,
-	row_slot: u32,
-	lt: u32,
-	cw: u32x4,
-) {
-	let f0 = unpack_code4_f32(cw.x);
-	let f1 = unpack_code4_f32(cw.y);
-	let f2 = unpack_code4_f32(cw.z);
-	let f3 = unpack_code4_f32(cw.w);
-	let slot = row_slot * ROW_SLOTS + (lt << 3);
-	tile_w[slot + 0] = f32x2 { f0.x, f0.y };
-	tile_w[slot + 1] = f32x2 { f0.z, f0.w };
-	tile_w[slot + 2] = f32x2 { f1.x, f1.y };
-	tile_w[slot + 3] = f32x2 { f1.z, f1.w };
-	tile_w[slot + 4] = f32x2 { f2.x, f2.y };
-	tile_w[slot + 5] = f32x2 { f2.z, f2.w };
-	tile_w[slot + 6] = f32x2 { f3.x, f3.y };
-	tile_w[slot + 7] = f32x2 { f3.z, f3.w };
-}
-
-fn stage_weights_pair(
-	tile_w: &workgroup [array; ROWS * ROW_SLOTS]f32x2,
-	streams: &storage [array; _]u32,
-	row_base: u32,
-	n: u32,
-	weight_offset: u32,
-	n_tiles: u32,
-	kt_base: u32,
-	slice_tiles: u32,
-	words: u32,
-	const CODE: Code,
-) with (wg: std::WorkGroup) {
-	let tid = wg.thread.id.x;
-	let tasks = slice_tiles << 5;
-	thread if tid < tasks {
-		let lt = tid >> 5;
-		let pair_slot = tid & 31;
-		let row0 = row_base + (pair_slot << 1);
-		let cw0 = u32x4 { 0, 0, 0, 0 };
-		let cw1 = u32x4 { 0, 0, 0, 0 };
-		thread if row0 < n {
-			let n_tile = row0 >> 4;
-			let r_local0 = row0 & 15;
-			let kt = kt_base + lt;
-			let tile_base = weight_offset + ((kt * n_tiles + n_tile) * words);
-			let pair = decode_pair(streams, tile_base, r_local0, CODE);
-			cw0 = pair.r0;
-			cw1 = pair.r1;
+	} else if slice_tiles == 1 && tid < 128 {
+		let row_slot = tid & 63;
+		let slot = row_slot * ROW_SLOTS + 8;
+		const for let i: u32 = 0; i < 8; i += 1 {
+			tile_w[slot + i] = f32x2 { 0.0, 0.0 };
 		}
-		let slot = pair_slot << 1;
-		stage_code_row(tile_w, slot, lt, cw0);
-		stage_code_row(tile_w, slot + 1, lt, cw1);
 	}
 }
 
@@ -388,31 +335,37 @@ fn stage_activations(
 	slice_tiles: u32,
 ) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
-	let token_local = tid >> 2;
-	let quarter = tid & 3;
+	let at = tid - 128;
+	let token_local = at >> 1;
+	let half = at & 1;
 	let token = token_tile + token_local;
-	let pairs = [array; 4]f32x2 {
-		f32x2 { 0.0, 0.0 },
-		f32x2 { 0.0, 0.0 },
-		f32x2 { 0.0, 0.0 },
-		f32x2 { 0.0, 0.0 },
+	let pairs = [array; 8]f32x2 {
+		f32x2 { 0.0, 0.0 }, f32x2 { 0.0, 0.0 },
+		f32x2 { 0.0, 0.0 }, f32x2 { 0.0, 0.0 },
+		f32x2 { 0.0, 0.0 }, f32x2 { 0.0, 0.0 },
+		f32x2 { 0.0, 0.0 }, f32x2 { 0.0, 0.0 },
 	};
-	if token < tokens && quarter * 8 < (slice_tiles << 4) {
+	if token < tokens && half * 16 < (slice_tiles << 4) {
 		let scale = a_scales[token * n_blocks + blk];
 		let scale4 = f32x4 { scale, scale, scale, scale };
-		let a = token * x_stride + (kt_base << 2) + (quarter << 1);
+		let a = token * x_stride + (kt_base << 2) + (half << 2);
 		let v0 = fitq_decode::unpack_i8x4_f32(a_q[a + 0]) * scale4;
 		let v1 = fitq_decode::unpack_i8x4_f32(a_q[a + 1]) * scale4;
+		let v2 = fitq_decode::unpack_i8x4_f32(a_q[a + 2]) * scale4;
+		let v3 = fitq_decode::unpack_i8x4_f32(a_q[a + 3]) * scale4;
 		pairs[0] = f32x2 { v0.x, v0.y };
 		pairs[1] = f32x2 { v0.z, v0.w };
 		pairs[2] = f32x2 { v1.x, v1.y };
 		pairs[3] = f32x2 { v1.z, v1.w };
+		pairs[4] = f32x2 { v2.x, v2.y };
+		pairs[5] = f32x2 { v2.z, v2.w };
+		pairs[6] = f32x2 { v3.x, v3.y };
+		pairs[7] = f32x2 { v3.z, v3.w };
 	}
-	let slot = token_local * ROW_SLOTS + (quarter << 2);
-	tile_x[slot + 0] = pairs[0];
-	tile_x[slot + 1] = pairs[1];
-	tile_x[slot + 2] = pairs[2];
-	tile_x[slot + 3] = pairs[3];
+	let slot = token_local * ROW_SLOTS + (half << 3);
+	const for let i: u32 = 0; i < 8; i += 1 {
+		tile_x[slot + i] = pairs[i];
+	}
 }
 
 fn fma_token_row(acc: f32x4, weight: f32x2, xx: f32x4, xy: f32x4) -> f32x4 {
@@ -458,11 +411,10 @@ fn accumulate_tile(
 	tile_x: &workgroup [array; TOKENS * ROW_SLOTS]f32x2,
 	row_group: u32,
 	token_group: u32,
-	ksteps: u32,
 	const LIVE: u32,
 ) -> Acc4 {
 	let acc = acc_in;
-	for let kstep: u32 = 0; kstep < ksteps; kstep += 1 {
+	const for let kstep: u32 = 0; kstep < 16; kstep += 1 {
 		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		const for let col: u32 = 0; col < LIVE; col += 1 {
@@ -512,32 +464,25 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		for let batch_base: u32 = 0; batch_base < tiles_per_block; batch_base += STAGE_TILES {
 			let slice_tiles = std::min(STAGE_TILES, tiles_per_block - batch_base);
 			let kt_base = blk * tiles_per_block + batch_base;
-			const if FitqMultiSpec.Code == .FQ2P5 || FitqMultiSpec.Code == .FQ3P5 ||
-			        FitqMultiSpec.Code == .FQ4 || FitqMultiSpec.Code == .FQ4P5 ||
-			        FitqMultiSpec.Code == .FQ5 || FitqMultiSpec.Code == .FQ5P5 ||
-			        FitqMultiSpec.Code == .FQ6 {
-				stage_weights_pair(
-					&tile_w, &b.streams, row_base, n, b.pc.weight_offset, n_tiles,
-					kt_base, slice_tiles, words, FitqMultiSpec.Code);
-			} else {
+			thread if tid < 128 {
 				stage_weights(
 					&tile_w, &b.streams, row_base, n, b.pc.weight_offset, n_tiles,
 					kt_base, slice_tiles, words, zero, FitqMultiSpec.Code);
+			} else {
+				stage_activations(
+					&tile_x, &b.a_q, &b.a_scales, token_tile, tokens, n_blocks,
+					blk, x_stride, kt_base, slice_tiles);
 			}
-			stage_activations(
-				&tile_x, &b.a_q, &b.a_scales, token_tile, tokens, n_blocks,
-				blk, x_stride, kt_base, slice_tiles);
 			subgroups::wg_barrier();
 
-			let ksteps = slice_tiles << 3;
 			if remaining > 48 {
-				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, ksteps, 4);
+				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, 4);
 			} else if remaining > 32 {
-				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, ksteps, 3);
+				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, 3);
 			} else if remaining > 16 {
-				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, ksteps, 2);
+				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, 2);
 			} else if token_group < remaining {
-				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, ksteps, 1);
+				acc = accumulate_tile(acc, &tile_w, &tile_x, row_group, token_group, 1);
 			}
 			subgroups::wg_barrier();
 		}
@@ -580,6 +525,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 [[stage(.Compute), workgroup_size(256)]]
 fn small(b: Bindings) with (wg: std::WorkGroup) {
 	small_entry(b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data, 4);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn small8(b: Bindings) with (wg: std::WorkGroup) {
+	small_entry(b.pc, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data, 8);
 }
 
 [[stage(.Compute), workgroup_size(256)]]
@@ -626,6 +576,8 @@ fn small_pair(
 	let row0 = row_base + (pair_slot << 1);
 	let n = pc.n;
 	let tokens = pc.tokens;
+	let token_tile = wg.id.y * MAX_TOKENS;
+	let local_tokens = std::min(MAX_TOKENS, tokens - token_tile);
 	let n_tiles = n >> 4;
 	let tiles_per_block = pc.a8_block_size >> 4;
 	let n_blocks = pc.k / pc.a8_block_size;
@@ -658,11 +610,11 @@ fn small_pair(
 						let tile_local = w >> 2;
 						let word_in_tile = w & 3;
 						let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-						if token < tokens && tile_local < chunk_tiles {
+						if token < local_tokens && tile_local < chunk_tiles {
 							let kt = blk * tiles_per_block + chunk_first + tile_local;
-							let scale = a_scales[token * n_blocks + blk];
+							let scale = a_scales[(token_tile + token) * n_blocks + blk];
 							value = fitq_decode::unpack_i8x4_f32(
-								a_q[token * x_stride + (kt << 2) + word_in_tile])
+								a_q[(token_tile + token) * x_stride + (kt << 2) + word_in_tile])
 								* f32x4 { scale, scale, scale, scale };
 						}
 						act[tile_local * ACT_STRIDE + token * 4 + word_in_tile] = value;
@@ -685,7 +637,7 @@ fn small_pair(
 						let w12 = unpack_code4_f32(pair.r1.z);
 						let w13 = unpack_code4_f32(pair.r1.w);
 						const for let col: u32 = 0; col < MAX_TOKENS; col += 1 {
-							if col < tokens {
+							if col < local_tokens {
 								let ab = tile_local * ACT_STRIDE + col * 4;
 								let x0 = act[ab + 0];
 								let x1 = act[ab + 1];
@@ -711,9 +663,10 @@ fn small_pair(
 					let pair = decode_two_rows(
 						streams, tile_base, r_local0, zero, FitqMultiSpec.Code);
 					const for let col: u32 = 0; col < MAX_TOKENS; col += 1 {
-						if col < tokens {
-							let a = col * x_stride + (kt << 2);
-							let scale = a_scales[col * n_blocks + blk];
+						if col < local_tokens {
+							let token = token_tile + col;
+							let a = token * x_stride + (kt << 2);
+							let scale = a_scales[token * n_blocks + blk];
 							const if FitqMultiSpec.Code == .FQ2P5 || FitqMultiSpec.Code == .FQ5 ||
 							        FitqMultiSpec.Code == .FQ5P5 || FitqMultiSpec.Code == .FQ6 {
 								let af0 = fitq_decode::unpack_i8x4_f32(a_q[a + 0]);
@@ -746,8 +699,9 @@ fn small_pair(
 			scratch[(split * 4 + col) * ROWS + (pair_slot << 1)] = weighted0[group * 4 + col];
 			scratch[(split * 4 + col) * ROWS + (pair_slot << 1) + 1] = weighted1[group * 4 + col];
 		}
-		let token = group * 4 + col_local;
-		if out_row_slot == 0 && token < tokens {
+		let local_token = group * 4 + col_local;
+		let token = token_tile + local_token;
+		if out_row_slot == 0 && local_token < local_tokens {
 			let sum_a: f32 = 0.0;
 			for let blk: u32 = 0; blk < n_blocks; blk += 1 {
 				let idx = token * n_blocks + blk;
@@ -757,7 +711,7 @@ fn small_pair(
 		}
 		subgroups::wg_barrier();
 		let row = row_base + out_row_slot;
-		if token < tokens && row < n {
+		if local_token < local_tokens && row < n {
 			let total = scratch[(0 * 4 + col_local) * ROWS + out_row_slot]
 				+ scratch[(1 * 4 + col_local) * ROWS + out_row_slot]
 				+ scratch[(2 * 4 + col_local) * ROWS + out_row_slot]
@@ -795,6 +749,8 @@ fn small_single(
 	let row = row_base + row_slot;
 	let n = pc.n;
 	let tokens = pc.tokens;
+	let token_tile = wg.id.y * MAX_TOKENS;
+	let local_tokens = std::min(MAX_TOKENS, tokens - token_tile);
 	let n_tiles = n >> 4;
 	let tiles_per_block = pc.a8_block_size >> 4;
 	let n_blocks = pc.k / pc.a8_block_size;
@@ -823,10 +779,10 @@ fn small_single(
 						let tile_local = w >> 2;
 						let word_in_tile = w & 3;
 						let value = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-						if token < tokens && tile_local < chunk_tiles {
+						if token < local_tokens && tile_local < chunk_tiles {
 							let kt = blk * tiles_per_block + chunk_first + tile_local;
 							value = fitq_decode::unpack_i8x4_f32(
-								a_q[token * x_stride + (kt << 2) + word_in_tile]);
+								a_q[(token_tile + token) * x_stride + (kt << 2) + word_in_tile]);
 						}
 						act[tile_local * ACT_STRIDE + token * 4 + word_in_tile] = value;
 					}
@@ -843,13 +799,13 @@ fn small_single(
 						let w2 = unpack_code4_f32(cw.z);
 						let w3 = unpack_code4_f32(cw.w);
 						const for let col: u32 = 0; col < MAX_TOKENS; col += 1 {
-							if col < tokens {
+							if col < local_tokens {
 								let ab = tile_local * ACT_STRIDE + col * 4;
 								let x0 = act[ab + 0];
 								let x1 = act[ab + 1];
 								let x2 = act[ab + 2];
 								let x3 = act[ab + 3];
-								let scale = a_scales[col * n_blocks + blk];
+								let scale = a_scales[(token_tile + col) * n_blocks + blk];
 								let d = dot_row_f32x4(w0, w1, w2, w3, x0, x1, x2, x3);
 								weighted[col] = std::fma(scale, d, weighted[col]);
 							}
@@ -867,9 +823,10 @@ fn small_single(
 					let tile_base = pc.weight_offset + ((kt * n_tiles + n_tile) * words);
 					let cw = decode_row(streams, tile_base, r_local, zero, FitqMultiSpec.Code);
 					const for let col: u32 = 0; col < MAX_TOKENS; col += 1 {
-						if col < tokens {
-							let a = col * x_stride + (kt << 2);
-							let scale = a_scales[col * n_blocks + blk];
+						if col < local_tokens {
+							let token = token_tile + col;
+							let a = token * x_stride + (kt << 2);
+							let scale = a_scales[token * n_blocks + blk];
 							const if FitqMultiSpec.Code == .FQ2P5 || FitqMultiSpec.Code == .FQ5 ||
 							        FitqMultiSpec.Code == .FQ5P5 || FitqMultiSpec.Code == .FQ6 {
 								let af0 = fitq_decode::unpack_i8x4_f32(a_q[a + 0]);
@@ -896,8 +853,9 @@ fn small_single(
 		const for let col: u32 = 0; col < 4; col += 1 {
 			scratch[(split * 4 + col) * ROWS + row_slot] = weighted[group * 4 + col];
 		}
-		let token = group * 4 + col_local;
-		if out_row_slot == 0 && token < tokens {
+		let local_token = group * 4 + col_local;
+		let token = token_tile + local_token;
+		if out_row_slot == 0 && local_token < local_tokens {
 			let sum_a: f32 = 0.0;
 			for let blk: u32 = 0; blk < n_blocks; blk += 1 {
 				let idx = token * n_blocks + blk;
@@ -907,7 +865,7 @@ fn small_single(
 		}
 		subgroups::wg_barrier();
 		let out_row = row_base + out_row_slot;
-		if token < tokens && out_row < n {
+		if local_token < local_tokens && out_row < n {
 			let total = scratch[(0 * 4 + col_local) * ROWS + out_row_slot]
 				+ scratch[(1 * 4 + col_local) * ROWS + out_row_slot]
 				+ scratch[(2 * 4 + col_local) * ROWS + out_row_slot]

@@ -539,15 +539,18 @@ bench_fitq_code :: proc(
 	vk.upload_bytes(ctx, &multi_sums_buf, mem.slice_to_bytes(multi_a_sums))
 
 	small_pipe, small_err := vk.create_fitq_multi_small_pipeline(ctx, code)
+	small8_pipe, small8_err := vk.create_fitq_multi_small8_pipeline(ctx, code)
 	small16_pipe, small16_err := vk.create_fitq_multi_small16_pipeline(ctx, code)
 	gemm_pipe, gemm_err := vk.create_fitq_multi_pipeline(ctx, code)
-	if small_err != .None || small16_err != .None || gemm_err != .None {
-		fmt.printf("  %-8s multi pipeline failed: small=%s small16=%s gemm=%s\n",
+	if small_err != .None || small8_err != .None || small16_err != .None || gemm_err != .None {
+		fmt.printf("  %-8s multi pipeline failed: small=%s small8=%s small16=%s gemm=%s\n",
 			spec.name, vk.vk_error_string(small_err),
-			vk.vk_error_string(small16_err), vk.vk_error_string(gemm_err))
+			vk.vk_error_string(small8_err), vk.vk_error_string(small16_err),
+			vk.vk_error_string(gemm_err))
 		return
 	}
 	defer vk.destroy_compute_pipeline(ctx, &small_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &small8_pipe)
 	defer vk.destroy_compute_pipeline(ctx, &small16_pipe)
 	defer vk.destroy_compute_pipeline(ctx, &gemm_pipe)
 	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{
@@ -564,6 +567,9 @@ bench_fitq_code :: proc(
 		plan: vk.Fitq_Multi_Plan
 		if m <= 4 {
 			multi_params, plan = vk.fitq_multi_small_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		} else if m <= 8 {
+			multi_params, plan = vk.fitq_multi_small8_params(
 				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
 		} else if m <= 16 {
 			multi_params, plan = vk.fitq_multi_small16_params(
@@ -582,6 +588,8 @@ bench_fitq_code :: proc(
 			multi_params.out_offset = u32((dispatch_index & 1) * m * n)
 			if m <= 4 {
 				_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
+			} else if m <= 8 {
+				_ = vk.cmd_fitq_multi_small8(&cmd, &small8_pipe, code, ranges[:], multi_params, plan)
 			} else if m <= 16 {
 				_ = vk.cmd_fitq_multi_small16(
 					&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
@@ -596,6 +604,9 @@ bench_fitq_code :: proc(
 				multi_params.out_offset = u32((dispatch_index & 1) * m * n)
 				if m <= 4 {
 					_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
+				} else if m <= 8 {
+					_ = vk.cmd_fitq_multi_small8(
+						&cmd, &small8_pipe, code, ranges[:], multi_params, plan)
 				} else if m <= 16 {
 					_ = vk.cmd_fitq_multi_small16(
 						&cmd, &small16_pipe, code, ranges[:], multi_params, plan)

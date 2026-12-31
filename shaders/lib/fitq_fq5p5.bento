@@ -12,6 +12,65 @@ export struct Row_Pair {
 	r1: u32x4,
 }
 
+// Decodes one row (`r_local`) from a 44-word fq5p5 tile into 4 packed u8x4
+// code words (`3*coarse + 4*fine`).
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+) -> u32x4 {
+	let pair = r_local >> 1;
+	let odd = (r_local & 1) != 0;
+	let s0_raw = (pair << 5) + (pair << 4) + 366;
+	let s0 = s0_raw >= 384 ? s0_raw - 384 : s0_raw;
+	let j0 = s0 >> 5;
+	let off = s0 & 31;
+	let rsh = 32 - off;
+	let j1 = j0 == 11 ? 0 : j0 + 1;
+	let j2 = j0 >= 10 ? j0 - 10 : j0 + 2;
+	let j3 = j0 >= 9 ? j0 - 9 : j0 + 3;
+	let w0 = streams[tile_base + j0];
+	let w1 = streams[tile_base + j1];
+	let w2 = streams[tile_base + j2];
+	let w3 = streams[tile_base + j3];
+
+	let a = (w0 << off) | (w1 >> rsh);
+	let b = (w1 << off) | (w2 >> rsh);
+	let c = (w2 << off) | (w3 >> rsh);
+	let t0 = (a << 8) | (b >> 24);
+	let t1 = (a << 16) | (b >> 16);
+	let t2 = (a << 24) | (b >> 8);
+	let t3 = (b << 8) | (c >> 24);
+
+	let x0 = std::select(odd, t1 & 0x00FFFFFF, a >> 8);
+	let x1 = std::select(odd, (t2 >> 2) & 0x00FFFFFF, std::bitfield_extract(a, 2, 24));
+	let x2 = std::select(odd, std::bitfield_extract(b, 4, 24), (t0 >> 4) & 0x00FFFFFF);
+	let x3 = std::select(odd, (t3 >> 6) & 0x00FFFFFF, (t1 >> 6) & 0x00FFFFFF);
+
+	let fb = tile_base + 12 + pair * 4;
+	let u0 = streams[fb];
+	let u1 = streams[fb + 1];
+	let u2 = streams[fb + 2];
+	let u3 = streams[fb + 3];
+	let ua = std::select(odd, u2, u0);
+	let ub = std::select(odd, u3, u1);
+	let f0 = (ua << 2) & 0x3C3C3C3C;
+	let f1 = (ua >> 2) & 0x3C3C3C3C;
+	let f2 = (ub << 2) & 0x3C3C3C3C;
+	let f3 = (ub >> 2) & 0x3C3C3C3C;
+
+	let c0 = fitq_decode::decode_q3_word(x0, 0);
+	let c1 = fitq_decode::decode_q3_word(x1, 1);
+	let c2 = fitq_decode::decode_q3_word(x2, 2);
+	let c3 = fitq_decode::decode_q3_word(x3, 3);
+	return u32x4 {
+		c0 + (c0 << 1) + f0,
+		c1 + (c1 << 1) + f1,
+		c2 + (c2 << 1) + f2,
+		c3 + (c3 << 1) + f3,
+	};
+}
+
 // Decodes one pair of consecutive rows (`2*pair`, `2*pair + 1`) from a 44-word
 // fq5p5 tile into 4+4 packed u8x4 code words (`3*coarse + 4*fine`).
 export fn decode_row_pair(

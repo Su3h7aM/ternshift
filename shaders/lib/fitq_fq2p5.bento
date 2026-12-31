@@ -11,6 +11,41 @@ export struct Row_Pair {
 	r1: u32x4,
 }
 
+// Decodes one row (`r_local`) from a 20-word fq2p5 tile into 4 packed Q3
+// code words, without decoding its neighbour row.
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+) -> u32x4 {
+	let pair_index = r_local >> 1;
+	let s_raw = pair_index * 80 + 618;
+	let s0 = std::select(s_raw >= 640, s_raw - 640, s_raw);
+	let j0 = s0 >> 5;
+	let off = s0 & 31;
+	let rsh = 32 - off;
+	let j1 = j0 + 1;
+	let j2 = j0 + 2;
+	let j3 = j0 + 3;
+	let odd = (r_local & 1) != 0;
+	let wa = std::select(odd, streams[tile_base + std::select(j1 >= 20, j1 - 20, j1)],
+		streams[tile_base + j0]);
+	let wb = std::select(odd, streams[tile_base + std::select(j2 >= 20, j2 - 20, j2)],
+		streams[tile_base + std::select(j1 >= 20, j1 - 20, j1)]);
+	let wc = std::select(odd, streams[tile_base + std::select(j3 >= 20, j3 - 20, j3)],
+		streams[tile_base + std::select(j2 >= 20, j2 - 20, j2)]);
+	let u0 = (wa << off) | (wb >> rsh);
+	let u1 = (wb << off) | (wc >> rsh);
+	let x0 = std::select(odd, (u0 << 8) | (u1 >> 24), u0);
+	let x1 = std::select(odd, (u1 << 8) | ((wc << off) >> 24), u1);
+	return u32x4 {
+		fitq_decode::decode_q3_word(x0, 0),
+		fitq_decode::decode_q3_word((x0 << 10) | (x1 >> 22), 1),
+		fitq_decode::decode_q3_word((x0 << 20) | (x1 >> 12), 2),
+		fitq_decode::decode_q3_word((x0 << 30) | (x1 >> 2), 3),
+	};
+}
+
 // Decodes one pair of consecutive rows (`r_local0`, `r_local0 + 1`) from a
 // 20-word fq2p5 tile into 4+4 packed Q3 code words using 4 contiguous loads
 // and branchless shifts (`off0` is 10 for even `r_group` or 26 for odd).

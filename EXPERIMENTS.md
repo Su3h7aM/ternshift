@@ -23,6 +23,36 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - fq2p5 128-lane two-tile 104.6 us (gate 67.4 against 58.7 us); fq5 256-lane 105.0 us; fq2 128-lane 97.8 us; four gate splits 98.1 us; two down splits 105.3 us; one batch dispatch for each expert 100 to 104 us.
 - Why: grouped code dispatches already fill the phase wave; smaller workgroups add reduction and wave overhead, and a down split halves k while it doubles partial-sum traffic. Retry if: a code group has fewer workgroups than CUs, or the GPU has more CU capacity per wave.
 
+### FITQ 2.0 prefill: transposed LDS layout (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, 4096x4096 M=67: `fq2p5` 14.0 to 14.6 us/tok and `fq3` 11.4 to 13.4 us/tok; reverted.
+- Why: RADV still emitted `ds_read_b64` instead of `ds_read_b128`, and the new layout added address math and bank conflicts.
+- Retry if: RADV emits `ds_read_b128`, or a new layout removes bank conflicts.
+
+### FITQ 2.0 small16: two 8-token workgroups for each row tile (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, M=16, 4096x4096: `fq2p5` 13.4 to 14.6 us/tok and `fq3` 12.5 to 14.7 us/tok; reverted.
+- Why: two waves run for each row tile and each wave decodes the same weights.
+- Retry if: a row tile has sufficient workgroups, or token tiles share the weight decode.
+
+### FITQ 2.0 small16: unconditional token loop in the staged path (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, M=16, 4096x4096: removing `if col < local_tokens` raised VGPRs from 84 to 128, lowered occupancy to 2 subgroups/SIMD, and regressed.
+- Why: the token loop holds all 16 token values in registers.
+- Retry if: VGPRs stay below 85, or the device has more VGPRs per SIMD.
+
+### FITQ 2.0 small8: use the pair path for all codes (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, 4096x4096 M=8: routing non-pair `fq3` to `small_pair` changed the median from 15.25 to 15.75 us/tok; kept `small_single`.
+- Why: `small_pair` uses 32 row pairs and 8 K splits, which does not help codes that decode one row at a time.
+- Retry if: the layer-2 libraries have pair decoders for the non-pair codes.
+
+### FITQ 2.0 prefill: block-128 specialization (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, 4096x4096 M=67: `batch_count = tiles_per_block >> 1` and `[[assume(block_size == 128)]]` gave no gain and stayed within noise; reverted.
+- Why: the block loop overhead is small relative to tile decode and FMA work.
+- Retry if: measurements show loop overhead in a larger shape or a smaller block size.
+
+### FITQ 2.0 small16: 8-split pair path for `fq3` (`fitq_gemm.bento`)
+- 2026-12, microbenchmark, RX 580, M=16, 4096x4096: `fq3` 12.4 to 17.9 us/tok; reverted.
+- Why: the pair path uses more VGPRs and reads staged activations for both rows, which lowers occupancy.
+- Retry if: a pair path for `fq3` keeps occupancy at 3 subgroups/SIMD or does not repeat activation reads.
+
 ### 8-bit row GEMV: A8 integer and FP32-unpacked forms (`fitq_gemv_row_i8.bento`)
 - 2026-12, microbenchmark, RX 580: A16 5.51/8.38/2.29/37.03 us at 256x8192 / 8192x256 / 2048x512 / 2048x4096; A8 integer 7.39/11.01/4.05/38.21 us; A8 FP32-unpacked 7.72/11.15/4.26/38.56 us. A16 also removes the quantizer pass.
 - Why: gfx803 has no `dp4a_s8`; integer `dot4_add_i8` uses quarter-rate multiply, and A8 FP32-unpacked adds the quantizer pass. Retry if: the target has accelerated `dp4a_s8` or activation traffic dominates weight traffic.

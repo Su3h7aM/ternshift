@@ -6,6 +6,7 @@ FITQ_MULTI_BINDING_COUNT :: 6
 FITQ_MULTI_ROWS_PER_WORKGROUP :: 64
 FITQ_MULTI_TOKENS_PER_WORKGROUP :: 64
 FITQ_MULTI_SMALL_MAX_TOKENS :: 4
+FITQ_MULTI_SMALL8_MAX_TOKENS :: 8
 FITQ_MULTI_SMALL16_MAX_TOKENS :: 16
 
 // Fitq_Multi_Params matches `Params` in `shaders/kernels/fitq_gemm.bento`.
@@ -69,6 +70,25 @@ fitq_multi_small_shaders := [quant.Fitq_Code]string{
 }
 
 @(rodata)
+fitq_multi_small8_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_m8_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_m8_fq0p75.spv",
+	.FQ1    = "fitq_gemm_m8_fq1.spv",
+	.FQ1P25 = "fitq_gemm_m8_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_m8_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_m8_fq1p75.spv",
+	.FQ2    = "fitq_gemm_m8_fq2.spv",
+	.FQ2P5  = "fitq_gemm_m8_fq2p5.spv",
+	.FQ3    = "fitq_gemm_m8_fq3.spv",
+	.FQ3P5  = "fitq_gemm_m8_fq3p5.spv",
+	.FQ4    = "fitq_gemm_m8_fq4.spv",
+	.FQ4P5  = "fitq_gemm_m8_fq4p5.spv",
+	.FQ5    = "fitq_gemm_m8_fq5.spv",
+	.FQ5P5  = "fitq_gemm_m8_fq5p5.spv",
+	.FQ6    = "fitq_gemm_m8_fq6.spv",
+}
+
+@(rodata)
 fitq_multi_small16_shaders := [quant.Fitq_Code]string{
 	.FQ0P5  = "fitq_gemm_m16_fq0p5.spv",
 	.FQ0P75 = "fitq_gemm_m16_fq0p75.spv",
@@ -99,6 +119,10 @@ fitq_multi_small16_shader_name :: proc(code: quant.Fitq_Code) -> string {
 	return fitq_multi_small16_shaders[code]
 }
 
+fitq_multi_small8_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small8_shaders[code]
+}
+
 @(private)
 fitq_multi_check_shape :: proc(n, k, block_size, tokens: int) {
 	ensure(n > 0 && n % quant.FITQ_TILE_SIDE == 0, "FITQ multi n must be a positive multiple of 16")
@@ -122,6 +146,19 @@ fitq_multi_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan
 fitq_multi_small_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
 	fitq_multi_check_shape(n, k, block_size, tokens)
 	ensure(tokens <= FITQ_MULTI_SMALL_MAX_TOKENS, "FITQ small-M supports at most 4 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_ROWS_PER_WORKGROUP - 1) / FITQ_MULTI_ROWS_PER_WORKGROUP),
+		y = 1,
+	}
+	return
+}
+
+// fitq_multi_small8_plan sizes one small-row prefill dispatch of 1 to 8 token
+// columns.
+fitq_multi_small8_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL8_MAX_TOKENS,
+		"FITQ small-M8 supports at most 8 tokens")
 	plan = Fitq_Multi_Plan {
 		x = u32((n + FITQ_MULTI_ROWS_PER_WORKGROUP - 1) / FITQ_MULTI_ROWS_PER_WORKGROUP),
 		y = 1,
@@ -208,6 +245,28 @@ fitq_multi_small16_params :: proc(
 	return
 }
 
+fitq_multi_small8_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small8_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
 create_fitq_multi_pipeline :: proc(
 	ctx: ^Compute_Context,
 	code: quant.Fitq_Code,
@@ -242,6 +301,19 @@ create_fitq_multi_small16_pipeline :: proc(
 	err: Vk_Error,
 ) {
 	shader := load_shader(fitq_multi_small16_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small8_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small8_shader_name(code), ctx = ctx) or_return
 	defer destroy_shader(&shader)
 	return create_loaded_compute_pipeline(
 		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
@@ -352,7 +424,23 @@ cmd_fitq_multi_small :: proc(
 	params: Fitq_Multi_Params,
 	plan: Fitq_Multi_Plan,
 ) -> Vk_Error {
-	if params.tokens > FITQ_MULTI_SMALL_MAX_TOKENS {
+	if params.tokens > FITQ_MULTI_SMALL_MAX_TOKENS || plan.y != 1 {
+		return .Invalid_Buffer_Size
+	}
+	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
+}
+
+// cmd_fitq_multi_small8 records one small-row dispatch of at most 8 token
+// columns.
+cmd_fitq_multi_small8 :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	code: quant.Fitq_Code,
+	ranges: []Buffer_Range,
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) -> Vk_Error {
+	if params.tokens > FITQ_MULTI_SMALL8_MAX_TOKENS || plan.y != 1 {
 		return .Invalid_Buffer_Size
 	}
 	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
@@ -368,7 +456,7 @@ cmd_fitq_multi_small16 :: proc(
 	params: Fitq_Multi_Params,
 	plan: Fitq_Multi_Plan,
 ) -> Vk_Error {
-	if params.tokens > FITQ_MULTI_SMALL16_MAX_TOKENS {
+	if params.tokens > FITQ_MULTI_SMALL16_MAX_TOKENS || plan.y != 1 {
 		return .Invalid_Buffer_Size
 	}
 	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)

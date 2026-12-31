@@ -20,15 +20,19 @@ export struct Row_Pos {
 }
 
 export fn row_pos(r_local: u32) -> Row_Pos {
-	let s0 = (40 * r_local + 618) % 640;
+	let s_raw = 40 * r_local + 618;
+	let s0 = std::select(s_raw >= 640, s_raw - 640, s_raw);
 	let j = s0 >> 5;
 	let off = s0 & 31;
+	let j1 = j + 1;
+	let j2 = j + 2;
+	let j3 = j + 3;
 	return Row_Pos {
 		.r_local = r_local,
 		.j0 = j,
-		.j1 = (j + 1) % 20,
-		.j2 = (j + 2) % 20,
-		.j3 = (j + 3) % 20,
+		.j1 = std::select(j1 >= 20, j1 - 20, j1),
+		.j2 = std::select(j2 >= 20, j2 - 20, j2),
+		.j3 = std::select(j3 >= 20, j3 - 20, j3),
 		.off = off,
 		.rsh = 32 - off,
 	};

@@ -21,14 +21,17 @@ export struct Row_Pos {
 // row_pos returns the loop-invariant 12-word ring position for tile row
 // `r_local` (step t = 4*r_local + q starts at bit (24*r_local + 366 + 6*q)).
 export fn row_pos(r_local: u32) -> Row_Pos {
-	let s0 = (24 * r_local + 366) % 384;
+	let s_raw = 24 * r_local + 366;
+	let s0 = std::select(s_raw >= 384, s_raw - 384, s_raw);
 	let j = s0 >> 5;
 	let off = s0 & 31;
+	let j1 = j + 1;
+	let j2 = j + 2;
 	return Row_Pos {
 		.r_local = r_local,
 		.j0 = j,
-		.j1 = (j + 1) % 12,
-		.j2 = (j + 2) % 12,
+		.j1 = std::select(j1 >= 12, j1 - 12, j1),
+		.j2 = std::select(j2 >= 12, j2 - 12, j2),
 		.off = off,
 		.rsh = 32 - off,
 	};

@@ -12,6 +12,49 @@ export struct Row_Pair {
 	r1: u32x4,
 }
 
+// Decodes one row (`r_local`) from a 48-word fq6 tile into 4 packed u8x4
+// code words (`3*coarse + 4*fine`).
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+) -> u32x4 {
+	let pair = r_local >> 1;
+	let r0 = pair << 1;
+	let odd = (r_local & 1) != 0;
+	let wm = streams[tile_base + ((r0 + 15) & 15)];
+	let w0 = streams[tile_base + r0];
+	let w1 = streams[tile_base + r0 + 1];
+	let wa = std::select(odd, w0, wm);
+	let wb = std::select(odd, w1, w0);
+	let s0 = (wa << 8) | (wb >> 24);
+	let s1 = (wa << 16) | (wb >> 16);
+	let s2 = (wa << 24) | (wb >> 8);
+
+	let fb = tile_base + 16 + pair * 4;
+	let u0 = streams[fb];
+	let u1 = streams[fb + 1];
+	let u2 = streams[fb + 2];
+	let u3 = streams[fb + 3];
+	let ua = std::select(odd, u2, u0);
+	let ub = std::select(odd, u3, u1);
+	let f0 = (ua << 2) & 0x3C3C3C3C;
+	let f1 = (ua >> 2) & 0x3C3C3C3C;
+	let f2 = (ub << 2) & 0x3C3C3C3C;
+	let f3 = (ub >> 2) & 0x3C3C3C3C;
+
+	let c0 = fitq_decode::decode_q4_word(s0, 0);
+	let c1 = fitq_decode::decode_q4_word(s1, 1);
+	let c2 = fitq_decode::decode_q4_word(s2, 2);
+	let c3 = fitq_decode::decode_q4_word(wb, 3);
+	return u32x4 {
+		c0 + (c0 << 1) + f0,
+		c1 + (c1 << 1) + f1,
+		c2 + (c2 << 1) + f2,
+		c3 + (c3 << 1) + f3,
+	};
+}
+
 // Decodes one pair of consecutive rows (`2*pair`, `2*pair + 1`) from a 48-word
 // fq6 tile into 4+4 packed u8x4 code words (`3*coarse + 4*fine`).
 export fn decode_row_pair(
