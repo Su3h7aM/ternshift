@@ -1226,6 +1226,8 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 		qwen4_vk_hybrid_read_gpu_route(executor)
 	}
 
+	cpu_miss_list: [160]struct{layer, eid: int}
+	n_cpu_miss_list := 0
 	cpu_partial_dirty := true
 	for layer in 0 ..< n_layers {
 		last := layer + 1 == n_layers
@@ -1260,6 +1262,12 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 
 		next_slot := &fv.tail_cmd if last else &fv.dense_cmds[layer+1]
 		if n_miss > 0 {
+			for m in 0 ..< n_miss {
+				if n_cpu_miss_list < len(cpu_miss_list) {
+					cpu_miss_list[n_cpu_miss_list] = {layer = layer, eid = fv.expert_refs[m].expert_id}
+					n_cpu_miss_list += 1
+				}
+			}
 			// Submit GPU resident+shared FIRST, then run CPU misses while GPU executes!
 			if sub_err := vk.cmd_submit_reuse(&executor.ctx, &fv.moe_cmd); sub_err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
@@ -1294,6 +1302,119 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 			if qwen4_router_on_gpu(executor.router_mode) {
 				qwen4_vk_hybrid_read_gpu_route(executor)
 			}
+		}
+	}
+
+	// Record accesses and promote hot CPU misses after the token finishes
+	// (GPU is idle, so pool_bufs can be updated without racing in-flight MoE work).
+	// Batch up to 8 promotions directly into `fp.stream_stage` and one `moe_cmd` submit
+	// to avoid per-expert pack_buf double-copy and synchronous round trips.
+	fp := &fv.pool
+	if n_cpu_miss_list > 0 && fp.stream_stage.handle != 0 && fp.stream_slot_stride > 0 {
+		max_batch := min(8, int(fp.stream_stage.size / fp.stream_slot_stride))
+		batch_dst_buf: [8]^vk.Buffer
+		batch_dst_off: [8]u64
+		batch_src_off: [8]u64
+		batch_size:    [8]u64
+		batch_slab:    [8]i32
+		batch_flat:    [8]i32
+		n_batch := 0
+
+		flush_promo_batch :: proc(
+			ctx: ^vk.Compute_Context,
+			fv: ^Qwen4_Vk_Fitq,
+			fp: ^Qwen4_Vk_Fitq_Pool,
+			batch_dst_buf: []^vk.Buffer,
+			batch_dst_off: []u64,
+			batch_src_off: []u64,
+			batch_size:    []u64,
+			batch_slab:    []i32,
+			batch_flat:    []i32,
+			n: int,
+		) {
+			if n <= 0 {
+				return
+			}
+			cmd, b_err := vk.cmd_begin_reuse(ctx, &fv.moe_cmd)
+			if b_err != .None {
+				for i in 0 ..< n {
+					fp.slot_owner[batch_slab[i]] = -1
+					fp.uploaded[batch_flat[i]] = false
+				}
+				return
+			}
+			for i in 0 ..< n {
+				region := vulkan.BufferCopy{
+					srcOffset = vulkan.DeviceSize(batch_src_off[i]),
+					dstOffset = vulkan.DeviceSize(batch_dst_off[i]),
+					size      = vulkan.DeviceSize(batch_size[i]),
+				}
+				vulkan.CmdCopyBuffer(cmd.buffer, fp.stream_stage.handle, batch_dst_buf[i].handle, 1, &region)
+			}
+			if sub_err := vk.cmd_end_and_submit_reuse_sync(ctx, &cmd, &fv.moe_cmd); sub_err != .None {
+				for i in 0 ..< n {
+					fp.slot_owner[batch_slab[i]] = -1
+					fp.uploaded[batch_flat[i]] = false
+				}
+				return
+			}
+			if vk.cmd_wait_reuse(ctx, &fv.moe_cmd) != .None {
+				for i in 0 ..< n {
+					fp.slot_owner[batch_slab[i]] = -1
+					fp.uploaded[batch_flat[i]] = false
+				}
+				return
+			}
+			for i in 0 ..< n {
+				fp.slot_owner[batch_slab[i]] = batch_flat[i]
+				fp.uploaded[batch_flat[i]] = true
+				fp.promotions += 1
+			}
+		}
+
+		for item in cpu_miss_list[:n_cpu_miss_list] {
+			flat := item.layer * fp.expert_count + item.eid
+			if residency_record_access(&fp.residency, item.layer, item.eid, u64(pos)) == .Promoted {
+				slab := fp.residency.slab_for_expert[flat]
+				if slab < 0 || int(slab) >= len(fp.slot_owner) {
+					continue
+				}
+				// If this slab is already queued in the current batch, flush first
+				// so copies preserve eviction order.
+				for i in 0 ..< n_batch {
+					if batch_slab[i] == slab {
+						flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
+						n_batch = 0
+						break
+					}
+				}
+				if old := fp.slot_owner[slab]; old >= 0 && int(old) < len(fp.uploaded) {
+					fp.uploaded[old] = false
+				}
+				rec := &fp.records[flat]
+				cls := &fp.residency.pools[rec.class]
+				local := int(slab) - cls.first
+				slot_off := u64(local) * cls.stride
+				pair := weights.blocks[item.layer].fitq_experts[item.eid]
+				em := &fp.meta[flat]
+				s_off := u64(n_batch) * fp.stream_slot_stride
+				dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
+				qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em)
+				batch_dst_buf[n_batch] = &fp.pool_bufs[rec.class]
+				batch_dst_off[n_batch] = slot_off
+				batch_src_off[n_batch] = s_off
+				batch_size[n_batch] = rec.total
+				batch_slab[n_batch] = slab
+				batch_flat[n_batch] = i32(flat)
+				n_batch += 1
+				if n_batch >= max_batch {
+					flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
+					n_batch = 0
+				}
+			}
+		}
+		if n_batch > 0 {
+			flush_promo_batch(&executor.ctx, fv, fp, batch_dst_buf[:], batch_dst_off[:], batch_src_off[:], batch_size[:], batch_slab[:], batch_flat[:], n_batch)
 		}
 	}
 	return .None
