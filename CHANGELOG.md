@@ -29,6 +29,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 - A Tracy trace plots the routed experts of each Qwen4 verify round, divided into resident GPU experts and CPU misses, the CPU miss slots, the CPU miss time and the verify layer count (`moe.verify_*`). `mise run trace --report FILE experts` prints them.
 - Qwen4 on Vulkan dispatches the routed experts of a layer only over the slab chunks of its slab layout class, not over every chunk of the expert pool. On an RX 580 with Qwen4-35B-A3B Q3_K_XXS, an M=4 verify round drops from 489 to 89 expert dispatches, and the routed expert kernels take 10.8 to 9.6 ms per round in a pair of traces. Four paired runs measured 53.7 against 52.8 ms for an M=4 round (noise). The tokens do not change.
 
+### Fixed
+
+- Qwen4 FITQ 2.0 on Vulkan could stop with `Qwen4 decode failed: Vulkan operation failed (ok)` at the first generated token: the runtimes and the promotion thread kept the address of an executor that init had moved. Init now builds the executor in place.
+
 ## 26.12.29
 
 ### Added

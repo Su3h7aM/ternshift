@@ -1159,11 +1159,14 @@ qwen4_vk_hybrid_init :: proc(
 		return .Invalid_Argument
 	}
 
-	built: Qwen4_Vk_Hybrid_Executor
+	// Build in place: the FITQ runtimes and the promotion thread keep the address
+	// of the context, so the executor must not move.
+	executor^ = {}
+	built := executor
 	built.allocator = allocator
 	built.weights = weights
 	built.freeze_promotions = options.freeze_promotions
-	qwen4_vk_hybrid_parse_gemv_lanes(&built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
+	qwen4_vk_hybrid_parse_gemv_lanes(built, os.get_env("TERNSHIFT_QWEN4_GEMV_LANES", context.temp_allocator))
 	built.decode_spin_disabled = os.get_env("TERNSHIFT_QWEN4_DECODE_SPIN", context.temp_allocator) == "0"
 	built.gemv_split_disabled = os.get_env("TERNSHIFT_QWEN4_GEMV_SPLIT", context.temp_allocator) == "0"
 	built.router_bf16 = options.router_bf16 || os.get_env("TERNSHIFT_QWEN4_ROUTER_BF16", context.temp_allocator) == "1"
@@ -1185,8 +1188,10 @@ qwen4_vk_hybrid_init :: proc(
 	built.profile_path = options.profile_path
 	built.hadamard_enabled = weights.cfg.hadamard.enabled
 	defer if err != .None {
-		executor.last_vk_error = built.last_vk_error
-		qwen4_vk_hybrid_destroy(&built, loc)
+		last_vk_error := executor.last_vk_error
+		qwen4_vk_hybrid_destroy(executor, loc)
+		executor^ = {}
+		executor.last_vk_error = last_vk_error
 	}
 
 	if vk_err := vk.vk_init_with_options(&built.ctx, {
@@ -1201,47 +1206,47 @@ qwen4_vk_hybrid_init :: proc(
 		return .Unsupported_Device
 	}
 	if built.weights.is_fitq {
-		if fitq_err := qwen4_vk_fitq_init(&built, weights, options, allocator, loc, init_pool = false); fitq_err != .None {
+		if fitq_err := qwen4_vk_fitq_init(built, weights, options, allocator, loc, init_pool = false); fitq_err != .None {
 			return fitq_err
 		}
 	}
-	if !qwen4_vk_hybrid_weights_supported(&built) {
+	if !qwen4_vk_hybrid_weights_supported(built) {
 		return .Unsupported_Weights
 	}
 
-	if layout_err := qwen4_vk_hybrid_prepare_layout(&built, options, loc); layout_err != .None {
+	if layout_err := qwen4_vk_hybrid_prepare_layout(built, options, loc); layout_err != .None {
 		return layout_err
 	}
 	if built.router_mode == .Q8_0_Host {
-		if quantized_err := qwen4_vk_hybrid_init_quantized_router(&built, loc); quantized_err != .None {
+		if quantized_err := qwen4_vk_hybrid_init_quantized_router(built, loc); quantized_err != .None {
 			return quantized_err
 		}
 	}
-	if pipeline_err := qwen4_vk_hybrid_load_pipelines(&built); pipeline_err != .None {
+	if pipeline_err := qwen4_vk_hybrid_load_pipelines(built); pipeline_err != .None {
 		return pipeline_err
 	}
 	if built.trunk_enabled {
-		qwen4_vk_hybrid_batch_warm_pipelines(&built)
+		qwen4_vk_hybrid_batch_warm_pipelines(built)
 	}
-	if buffer_err := qwen4_vk_hybrid_allocate_buffers(&built, loc); buffer_err != .None {
+	if buffer_err := qwen4_vk_hybrid_allocate_buffers(built, loc); buffer_err != .None {
 		return buffer_err
 	}
-	if upload_err := qwen4_vk_hybrid_upload_dense_weights(&built); upload_err != .None {
+	if upload_err := qwen4_vk_hybrid_upload_dense_weights(built); upload_err != .None {
 		return upload_err
 	}
 	if built.trunk_enabled {
-		if trunk_err := qwen4_vk_hybrid_upload_trunk_weights(&built); trunk_err != .None {
+		if trunk_err := qwen4_vk_hybrid_upload_trunk_weights(built); trunk_err != .None {
 			return trunk_err
 		}
 	}
-	if descriptor_err := qwen4_vk_hybrid_create_descriptor_pool(&built); descriptor_err != .None {
+	if descriptor_err := qwen4_vk_hybrid_create_descriptor_pool(built); descriptor_err != .None {
 		return descriptor_err
 	}
-	if descriptor_err := qwen4_vk_hybrid_create_descriptors(&built); descriptor_err != .None {
+	if descriptor_err := qwen4_vk_hybrid_create_descriptors(built); descriptor_err != .None {
 		return descriptor_err
 	}
 	if built.weights.is_fitq && built.fitq_vk != nil {
-		if pool_err := qwen4_vk_fitq_pool_init_standalone(&built, weights, options, allocator, loc); pool_err != .None {
+		if pool_err := qwen4_vk_fitq_pool_init_standalone(built, weights, options, allocator, loc); pool_err != .None {
 			return pool_err
 		}
 	}
@@ -1252,14 +1257,14 @@ qwen4_vk_hybrid_init :: proc(
 			limit = QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN
 		}
 		if ring_err := vk.transfer_ring_init(&built.ctx, &built.promotion_ring, built.slab_stride, max(vk.TRANSFER_RING_SLOTS, limit)); ring_err == .Device_Lost {
-			return qwen4_vk_hybrid_vk_failure(&built, ring_err)
+			return qwen4_vk_hybrid_vk_failure(built, ring_err)
 		} else if ring_err == .None {
 			built.decode_max_promotions_per_token = limit
 		}
 	}
 	if built.residency_profile != nil &&
 	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
-		qwen4_vk_hybrid_preload_from_profile(&built)
+		qwen4_vk_hybrid_preload_from_profile(built)
 	}
 
 	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
@@ -1294,7 +1299,6 @@ qwen4_vk_hybrid_init :: proc(
 		}
 	}
 
-	executor^ = built
 	return .None
 }
 
