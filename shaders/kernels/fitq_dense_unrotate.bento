@@ -1,0 +1,66 @@
+module fitq_dense_unrotate;
+
+import std;
+import fitq_dense_common;
+
+[[layout(.Std430)]]
+struct Params {
+	rows:         u32,
+	scale:        f32,
+	mode:         u32,
+	perm_heads:   u32,
+	perm_stride:  u32,
+	perm_start:   u32,
+	reserved:     u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] input_data: [array; _]f32,
+	[[storage(1)]] signs: [array; _]u32,
+	[[storage(2)]] output_data: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let block = wg.id.x * 2 + (tid >> 5);
+	let lane = tid & 31;
+	let blocks = b.pc.rows >> 7;
+	let active = block < blocks;
+	let col_base = block << 7;
+	let dest_block = block;
+	thread if b.pc.perm_heads != 0 && block >= b.pc.perm_start {
+		let local = block - b.pc.perm_start;
+		dest_block = b.pc.perm_start + (local % b.pc.perm_stride) * b.pc.perm_heads + local / b.pc.perm_stride;
+	}
+	let dest_base = dest_block << 7;
+
+	let i = col_base + (lane << 2);
+	let v = f32x4 {
+		active ? b.input_data[i + 0] : 0.0,
+		active ? b.input_data[i + 1] : 0.0,
+		active ? b.input_data[i + 2] : 0.0,
+		active ? b.input_data[i + 3] : 0.0,
+	};
+	let h = fitq_dense_common::hadamard128_4(v, lane);
+	thread if active {
+		let scale_h = b.pc.scale / std::sqrt(128.0);
+		let o0 = h.x * scale_h * fitq_dense_common::sign_at(&b.signs, i + 0);
+		let o1 = h.y * scale_h * fitq_dense_common::sign_at(&b.signs, i + 1);
+		let o2 = h.z * scale_h * fitq_dense_common::sign_at(&b.signs, i + 2);
+		let o3 = h.w * scale_h * fitq_dense_common::sign_at(&b.signs, i + 3);
+		let out_base = dest_base + (lane << 2);
+		if b.pc.mode != 0 {
+			b.output_data[out_base + 0] = b.output_data[out_base + 0] + o0;
+			b.output_data[out_base + 1] = b.output_data[out_base + 1] + o1;
+			b.output_data[out_base + 2] = b.output_data[out_base + 2] + o2;
+			b.output_data[out_base + 3] = b.output_data[out_base + 3] + o3;
+		} else {
+			b.output_data[out_base + 0] = o0;
+			b.output_data[out_base + 1] = o1;
+			b.output_data[out_base + 2] = o2;
+			b.output_data[out_base + 3] = o3;
+		}
+	}
+}

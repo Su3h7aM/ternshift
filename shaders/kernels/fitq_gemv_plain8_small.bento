@@ -1,0 +1,77 @@
+module fitq_gemv_plain8_small;
+
+import std;
+
+[[layout(.Std430)]]
+struct Params {
+	n:          u32,
+	k:          u32,
+	out_offset: u32,
+	lanes_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32x4,
+	[[storage(1)]] row_scales: [array; _]f32,
+	[[storage(2)]] x: [array; _]f32x4,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
+fn unpack_u8_f32(w: u32) -> f32x4 {
+	return f32x4 {
+		(w & 0xFF) as f32,
+		std::bitfield_extract(w, 8, 8) as f32,
+		std::bitfield_extract(w, 16, 8) as f32,
+		std::bitfield_extract(w, 24, 8) as f32,
+	};
+}
+
+fn dot4(a: f32x4, b: f32x4) -> f32 {
+	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
+}
+
+fn reduce_sum_f32_8(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 4);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 2);
+	return r1 + std::simdgroup_shuffle_xor(r1, 1);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let subrow = tid >> 3;
+	let lane8 = tid & 7;
+	let row0 = wg.id.x * 32 + subrow * 4;
+	let chunks = b.pc.k >> 7;
+	let chunks_per_row = b.pc.k >> 4;
+	let sx: f32 = 0.0;
+	let acc: [array; 4]f32;
+	acc[0] = 0.0;
+	acc[1] = 0.0;
+	acc[2] = 0.0;
+	acc[3] = 0.0;
+	for let c: u32 = 0; c < chunks; c += 1 {
+		let chunk = lane8 + (c << 3);
+		let w = chunk << 2;
+		let x0 = b.x[w + 0];
+		let x1 = b.x[w + 1];
+		let x2 = b.x[w + 2];
+		let x3 = b.x[w + 3];
+		sx += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
+			x2.x + x2.y + x2.z + x2.w + x3.x + x3.y + x3.z + x3.w;
+		const for let r: u32 = 0; r < 4; r += 1 {
+			let row = std::min(row0 + r, b.pc.n - 1);
+			let q = b.weights[row * chunks_per_row + chunk];
+			acc[r] += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
+				dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
+		}
+	}
+	let total_x = reduce_sum_f32_8(sx);
+	const for let r: u32 = 0; r < 4; r += 1 {
+		let s = reduce_sum_f32_8(acc[r]) - 128.0 * total_x;
+		thread if lane8 == 0 && row0 + r < b.pc.n {
+			b.output_data[b.pc.out_offset + row0 + r] = b.row_scales[row0 + r] * s;
+		}
+	}
+}

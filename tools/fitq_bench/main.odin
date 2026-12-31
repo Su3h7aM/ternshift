@@ -999,11 +999,14 @@ main :: proc() {
 	}
 	only_row8 := false
 	only_moe := false
+	only_dense := false
 	for arg in os.args[1:] {
 		if arg == "--row8" {
 			only_row8 = true
 		} else if arg == "--moe" {
 			only_moe = true
+		} else if arg == "--dense" {
+			only_dense = true
 		}
 	}
 	if only_moe {
@@ -1013,6 +1016,12 @@ main :: proc() {
 			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ2P5_CASE)
 			bench_fitq_moe_layer(&ctx, 1, 2, 1, MOE_FQ3_CASE)
 			bench_q3k_moe_layer(&ctx)
+		}
+		return
+	}
+	if only_dense {
+		if has_vk {
+			bench_dense_section(&ctx)
 		}
 		return
 	}

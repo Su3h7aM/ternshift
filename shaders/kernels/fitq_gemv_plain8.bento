@@ -1,0 +1,76 @@
+module fitq_gemv_plain8;
+
+import std;
+
+[[layout(.Std430)]]
+struct Params {
+	n:          u32,
+	k:          u32,
+	out_offset: u32,
+	lanes_log2: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32,
+	[[storage(1)]] row_scales: [array; _]f32,
+	[[storage(2)]] x: [array; _]f32x4,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
+fn unpack_u8_f32(w: u32) -> f32x4 {
+	return f32x4 {
+		(w & 0xFF) as f32,
+		std::bitfield_extract(w, 8, 8) as f32,
+		std::bitfield_extract(w, 16, 8) as f32,
+		std::bitfield_extract(w, 24, 8) as f32,
+	};
+}
+
+fn reduce_sum_f32_32(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let group = (wg.id.x << 1) + (tid >> 5);
+	let lane = tid & 31;
+	let row0 = group * 2;
+	let words = b.pc.k >> 2;
+	let r0 = std::min(row0, b.pc.n - 1);
+	let r1 = std::min(row0 + 1, b.pc.n - 1);
+	let base0 = r0 * words;
+	let base1 = r1 * words;
+
+	let a0 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let a1 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let sx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let steps = words >> 8;
+	for let step: u32 = 0; step < steps; step += 1 {
+		const for let j: u32 = 0; j < 8; j += 1 {
+			let w = (step << 8) + (j << 5) + lane;
+			let xv = b.x[w];
+			sx = sx + xv;
+			a0 = std::fma(unpack_u8_f32(b.weights[base0 + w]), xv, a0);
+			a1 = std::fma(unpack_u8_f32(b.weights[base1 + w]), xv, a1);
+		}
+	}
+	for let w: u32 = (steps << 8) + lane; w < words; w += 32 {
+		let xv = b.x[w];
+		sx = sx + xv;
+		a0 = std::fma(unpack_u8_f32(b.weights[base0 + w]), xv, a0);
+		a1 = std::fma(unpack_u8_f32(b.weights[base1 + w]), xv, a1);
+	}
+	let sum_x = reduce_sum_f32_32(sx.x + sx.y + sx.z + sx.w);
+	let s0 = reduce_sum_f32_32(a0.x + a0.y + a0.z + a0.w) - 128.0 * sum_x;
+	let s1 = reduce_sum_f32_32(a1.x + a1.y + a1.z + a1.w) - 128.0 * sum_x;
+	thread if lane == 0 {
+		thread if row0 < b.pc.n { b.output_data[b.pc.out_offset + row0] = b.row_scales[r0] * s0; }
+		thread if row0 + 1 < b.pc.n { b.output_data[b.pc.out_offset + row0 + 1] = b.row_scales[r1] * s1; }
+	}
+}

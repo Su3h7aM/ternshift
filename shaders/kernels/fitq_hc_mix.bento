@@ -1,0 +1,113 @@
+module fitq_hc_mix;
+
+import std;
+import fitq_dense_common;
+
+[[layout(.Std430)]]
+struct Params {
+	width:       u32,
+	inv_streams: f32,
+	streams:     u32,
+	reserved:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] up_raw:       [array; _]f32x4,
+	[[storage(1)]] up_out_signs: [array; _]u32,
+	[[storage(2)]] normed:       [array; _]f32x4,
+	[[storage(3)]] mixed_out:    [array; _]f32x4,
+	[[storage(4)]] block_inject: [array; _]u32,
+	[[storage(5)]] inject_logits: [array; _]f32,
+}
+
+fn sigmoid4(v: f32x4) -> f32x4 {
+	return f32x4 {
+		1.0 / (1.0 + std::exp2(-v.x * 1.4426950408889634)),
+		1.0 / (1.0 + std::exp2(-v.y * 1.4426950408889634)),
+		1.0 / (1.0 + std::exp2(-v.z * 1.4426950408889634)),
+		1.0 / (1.0 + std::exp2(-v.w * 1.4426950408889634)),
+	};
+}
+
+[[stage(.Compute), workgroup_size(128)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let width_words = b.pc.width >> 2;
+	let mix_groups = width_words >> 5;
+	let scratch: workgroup [array; 128]f32;
+	let red: workgroup [array; 2]f32;
+
+	workgroup if wg.id.x >= mix_groups {
+		let row = wg.id.x - mix_groups;
+		let hidden = b.pc.width * 4;
+		let words = b.pc.width;
+		let total: f32 = 0.0;
+		let chunks = words >> 7;
+		let quads = chunks >> 2;
+		for let q: u32 = 0; q < quads; q += 1 {
+			const for let j: u32 = 0; j < 4; j += 1 {
+				let w = (((q << 2) + j) << 7) + tid;
+				let value = b.normed[w];
+				let bf = fitq_dense_common::bf16x4_at(&b.block_inject, row * hidden + (w << 2));
+				total += value.x * bf.x + value.y * bf.y + value.z * bf.z + value.w * bf.w;
+			}
+		}
+		for let w: u32 = (quads << 9) + tid; w < words; w += 128 {
+			let value = b.normed[w];
+			let bf = fitq_dense_common::bf16x4_at(&b.block_inject, row * hidden + (w << 2));
+			total += value.x * bf.x + value.y * bf.y + value.z * bf.z + value.w * bf.w;
+		}
+		scratch[tid] = total;
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		let group64 = tid >> 6;
+		let lane64 = tid & 63;
+		let v = scratch[group64 * 64 + lane64];
+		let r0 = v + std::simdgroup_shuffle_xor(v, 32);
+		let r1 = r0 + std::simdgroup_shuffle_xor(r0, 16);
+		let r2 = r1 + std::simdgroup_shuffle_xor(r1, 8);
+		let r3 = r2 + std::simdgroup_shuffle_xor(r2, 4);
+		let r4 = r3 + std::simdgroup_shuffle_xor(r3, 2);
+		let sum = r4 + std::simdgroup_shuffle_xor(r4, 1);
+		thread if lane64 == 0 {
+			red[group64] = sum;
+		}
+		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+		thread if tid == 0 {
+			b.inject_logits[row] = (red[0] + red[1]) * b.pc.inv_streams;
+		}
+		return;
+	}
+
+	let stream = tid >> 5;
+	let lane = tid & 31;
+	let block = wg.id.x;
+	let data: workgroup [array; 128]f32x4;
+	let wpos = stream * width_words + block * 32 + lane;
+	let v = b.up_raw[wpos];
+	let h = fitq_dense_common::hadamard128_4(v, lane);
+	let scale = 1.0 / std::sqrt(128.0);
+	let sg = fitq_dense_common::signs4(&b.up_out_signs, wpos << 2);
+	data[stream * 32 + lane] = f32x4 {
+		h.x * scale * sg.x, h.y * scale * sg.y, h.z * scale * sg.z, h.w * scale * sg.w,
+	};
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	thread if tid < 32 {
+		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let s: u32 = 0; s < 4; s += 1 {
+			let gate = data[s * 32 + lane];
+			let g = sigmoid4(gate);
+			let norm = b.normed[s * width_words + block * 32 + lane];
+			acc = f32x4 {
+				std::fma(norm.x, g.x, acc.x),
+				std::fma(norm.y, g.y, acc.y),
+				std::fma(norm.z, g.z, acc.z),
+				std::fma(norm.w, g.w, acc.w),
+			};
+		}
+		b.mixed_out[block * 32 + lane] = f32x4 {
+			acc.x * b.pc.inv_streams, acc.y * b.pc.inv_streams,
+			acc.z * b.pc.inv_streams, acc.w * b.pc.inv_streams,
+		};
+	}
+}

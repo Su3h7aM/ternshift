@@ -1,0 +1,55 @@
+module fitq_dense_rotate;
+
+import std;
+import fitq_dense_common;
+
+[[layout(.Std430)]]
+struct Params {
+	k:           u32,
+	rows:        u32,
+	perm_heads:  u32,
+	perm_stride: u32,
+	perm_start:  u32,
+	reserved:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] x: [array; _]f32,
+	[[storage(1)]] signs: [array; _]u32,
+	[[storage(2)]] output_data: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let block = wg.id.x * 2 + (tid >> 5);
+	let lane = tid & 31;
+	let row = wg.id.y;
+	let blocks = b.pc.k >> 7;
+	let active = row < b.pc.rows && block < blocks;
+	let col_base = block << 7;
+	let source_block = block;
+	thread if b.pc.perm_heads != 0 && block >= b.pc.perm_start {
+		let local = block - b.pc.perm_start;
+		source_block = b.pc.perm_start + (local % b.pc.perm_stride) * b.pc.perm_heads + local / b.pc.perm_stride;
+	}
+	let source_base = row * b.pc.k + (source_block << 7);
+
+	let i = col_base + (lane << 2);
+	let v = f32x4 {
+		active ? b.x[source_base + (lane << 2) + 0] * fitq_dense_common::sign_at(&b.signs, i + 0) : 0.0,
+		active ? b.x[source_base + (lane << 2) + 1] * fitq_dense_common::sign_at(&b.signs, i + 1) : 0.0,
+		active ? b.x[source_base + (lane << 2) + 2] * fitq_dense_common::sign_at(&b.signs, i + 2) : 0.0,
+		active ? b.x[source_base + (lane << 2) + 3] * fitq_dense_common::sign_at(&b.signs, i + 3) : 0.0,
+	};
+	let h = fitq_dense_common::hadamard128_4(v, lane);
+	thread if active {
+		let scale_h = 1.0 / std::sqrt(128.0);
+		let out_base = row * b.pc.k + col_base + (lane << 2);
+		b.output_data[out_base + 0] = h.x * scale_h;
+		b.output_data[out_base + 1] = h.y * scale_h;
+		b.output_data[out_base + 2] = h.z * scale_h;
+		b.output_data[out_base + 3] = h.w * scale_h;
+	}
+}

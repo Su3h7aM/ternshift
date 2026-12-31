@@ -1,0 +1,118 @@
+module fitq_dense_common;
+
+import std;
+
+// Shared helpers for the FITQ 2.0 dense decode kernels. A 128-wide Hadamard
+// block lives in 32 lanes with four consecutive values per lane. The two low
+// bits finish in registers and the five high bits use subgroup shuffles, so
+// the transform needs no workgroup barrier.
+
+export fn sign_at(signs: &storage [array; _]u32, index: u32) -> f32 {
+	let word = signs[index >> 5];
+	return ((word >> (index & 31)) & 1) != 0 ? -1.0 : 1.0;
+}
+
+fn shuffle_stage(value: f32, lane: u32, mask: u32) -> f32 {
+	let other = std::simdgroup_shuffle_xor(value, mask);
+	return (lane & mask) == 0 ? value + other : other - value;
+}
+
+// Input is four consecutive values at `lane * 4` of one 128-wide block.
+export fn hadamard128_4(v: f32x4, lane: u32) -> f32x4 {
+	let w0 = v.x + v.y;
+	let w1 = v.x - v.y;
+	let w2 = v.z + v.w;
+	let w3 = v.z - v.w;
+	let u = f32x4 { w0 + w2, w1 + w3, w0 - w2, w1 - w3 };
+	let u1 = f32x4 {
+		shuffle_stage(u.x, lane, 1), shuffle_stage(u.y, lane, 1),
+		shuffle_stage(u.z, lane, 1), shuffle_stage(u.w, lane, 1),
+	};
+	let u2 = f32x4 {
+		shuffle_stage(u1.x, lane, 2), shuffle_stage(u1.y, lane, 2),
+		shuffle_stage(u1.z, lane, 2), shuffle_stage(u1.w, lane, 2),
+	};
+	let u3 = f32x4 {
+		shuffle_stage(u2.x, lane, 4), shuffle_stage(u2.y, lane, 4),
+		shuffle_stage(u2.z, lane, 4), shuffle_stage(u2.w, lane, 4),
+	};
+	let u4 = f32x4 {
+		shuffle_stage(u3.x, lane, 8), shuffle_stage(u3.y, lane, 8),
+		shuffle_stage(u3.z, lane, 8), shuffle_stage(u3.w, lane, 8),
+	};
+	return f32x4 {
+		shuffle_stage(u4.x, lane, 16), shuffle_stage(u4.y, lane, 16),
+		shuffle_stage(u4.z, lane, 16), shuffle_stage(u4.w, lane, 16),
+	};
+}
+
+export fn reduce_max_32(v: f32) -> f32 {
+	let r0 = std::max(v, std::simdgroup_shuffle_xor(v, 16));
+	let r1 = std::max(r0, std::simdgroup_shuffle_xor(r0, 8));
+	let r2 = std::max(r1, std::simdgroup_shuffle_xor(r1, 4));
+	let r3 = std::max(r2, std::simdgroup_shuffle_xor(r2, 2));
+	return std::max(r3, std::simdgroup_shuffle_xor(r3, 1));
+}
+
+export fn reduce_sum_i32_32(v: i32) -> i32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+export fn reduce_sum_f32_32(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+export fn bf16_at(weights: &storage [array; _]u32, index: u32) -> f32 {
+	let word = weights[index >> 1];
+	let bits = (index & 1) == 0 ? (word << 16) : (word & 0xFFFF0000);
+	return std::uint_bits_to_float(bits);
+}
+
+export fn reduce_sum_f32_8(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 4);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 2);
+	return r1 + std::simdgroup_shuffle_xor(r1, 1);
+}
+
+export fn signs4(signs: &storage [array; _]u32, index: u32) -> f32x4 {
+	let word = signs[index >> 5];
+	let shift = index & 31;
+	return f32x4 {
+		((word >> shift) & 1) != 0 ? -1.0 : 1.0,
+		((word >> (shift + 1)) & 1) != 0 ? -1.0 : 1.0,
+		((word >> (shift + 2)) & 1) != 0 ? -1.0 : 1.0,
+		((word >> (shift + 3)) & 1) != 0 ? -1.0 : 1.0,
+	};
+}
+
+export fn bf16x4_at(weights: &storage [array; _]u32, index: u32) -> f32x4 {
+	let w0 = weights[index >> 1];
+	let w1 = weights[(index >> 1) + 1];
+	return f32x4 {
+		std::uint_bits_to_float(w0 << 16),
+		std::uint_bits_to_float(w0 & 0xFFFF0000),
+		std::uint_bits_to_float(w1 << 16),
+		std::uint_bits_to_float(w1 & 0xFFFF0000),
+	};
+}
+
+export fn dot4(a: f32x4, b: f32x4) -> f32 {
+	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
+}
+
+export fn reduce_sum_f32_64(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 32);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 16);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 8);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 4);
+	let r4 = r3 + std::simdgroup_shuffle_xor(r3, 2);
+	return r4 + std::simdgroup_shuffle_xor(r4, 1);
+}
