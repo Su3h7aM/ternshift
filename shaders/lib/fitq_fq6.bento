@@ -1,0 +1,85 @@
+module fitq_fq6;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq6` (Q4+4f, V=4, L=32,
+// kS_c=8, f_bits=4, sc=3, delta=4, W=48). Shared by decode (GEMV) and prefill
+// (GEMM) kernels.
+
+export struct Row_Pair {
+	r0: u32x4,
+	r1: u32x4,
+}
+
+// Decodes one pair of consecutive rows (`2*pair`, `2*pair + 1`) from a 48-word
+// fq6 tile into 4+4 packed u8x4 code words (`3*coarse + 4*fine`).
+export fn decode_row_pair(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	pair: u32,
+) -> Row_Pair {
+	let r0 = pair << 1;
+	let wm = streams[tile_base + ((r0 + 15) & 15)];
+	let w0 = streams[tile_base + r0];
+	let w1 = streams[tile_base + r0 + 1];
+
+	let s00 = (wm << 8) | (w0 >> 24);
+	let s01 = (wm << 16) | (w0 >> 16);
+	let s02 = (wm << 24) | (w0 >> 8);
+	let s10 = (w0 << 8) | (w1 >> 24);
+	let s11 = (w0 << 16) | (w1 >> 16);
+	let s12 = (w0 << 24) | (w1 >> 8);
+
+	let fb = tile_base + 16 + pair * 4;
+	let u0 = streams[fb];
+	let u1 = streams[fb + 1];
+	let u2 = streams[fb + 2];
+	let u3 = streams[fb + 3];
+	let f00 = (u0 << 2) & 0x3C3C3C3C;
+	let f01 = (u0 >> 2) & 0x3C3C3C3C;
+	let f02 = (u1 << 2) & 0x3C3C3C3C;
+	let f03 = (u1 >> 2) & 0x3C3C3C3C;
+	let f10 = (u2 << 2) & 0x3C3C3C3C;
+	let f11 = (u2 >> 2) & 0x3C3C3C3C;
+	let f12 = (u3 << 2) & 0x3C3C3C3C;
+	let f13 = (u3 >> 2) & 0x3C3C3C3C;
+
+	let c00 = fitq_decode::decode_q4_word(s00, 0);
+	let c01 = fitq_decode::decode_q4_word(s01, 1);
+	let c02 = fitq_decode::decode_q4_word(s02, 2);
+	let c03 = fitq_decode::decode_q4_word(w0, 3);
+	let c04 = fitq_decode::decode_q4_word(s10, 0);
+	let c05 = fitq_decode::decode_q4_word(s11, 1);
+	let c06 = fitq_decode::decode_q4_word(s12, 2);
+	let c07 = fitq_decode::decode_q4_word(w1, 3);
+
+	return Row_Pair {
+		.r0 = u32x4 {
+			c00 + (c00 << 1) + f00,
+			c01 + (c01 << 1) + f01,
+			c02 + (c02 << 1) + f02,
+			c03 + (c03 << 1) + f03,
+		},
+		.r1 = u32x4 {
+			c04 + (c04 << 1) + f10,
+			c05 + (c05 << 1) + f11,
+			c06 + (c06 << 1) + f12,
+			c07 + (c07 << 1) + f13,
+		},
+	};
+}
+
+export fn dot_tile_row_f32(
+	cw: u32x4,
+	af0: f32x4,
+	af1: f32x4,
+	af2: f32x4,
+	af3: f32x4,
+	acc: f32,
+) -> f32 {
+	let r = fitq_decode::dot4_u8_f32_fma(cw.x, af0, acc);
+	r = fitq_decode::dot4_u8_f32_fma(cw.y, af1, r);
+	r = fitq_decode::dot4_u8_f32_fma(cw.z, af2, r);
+	return fitq_decode::dot4_u8_f32_fma(cw.w, af3, r);
+}

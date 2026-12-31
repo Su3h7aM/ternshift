@@ -1,0 +1,116 @@
+module fitq_fq3p5;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq3p5` (Q2+2f, V=4,
+// L=24, kS_c=6, f_bits=2, delta=4, W=28). Shared by decode and prefill.
+
+export const WORDS: u32 = 28;
+export const COARSE_WORDS: u32 = 12;
+
+export struct Row_Pos {
+	r_local: u32,
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	off: u32,
+	rsh: u32,
+}
+
+// row_pos returns the loop-invariant 12-word ring position for tile row
+// `r_local` (step t = 4*r_local + q starts at bit (24*r_local + 366 + 6*q)).
+export fn row_pos(r_local: u32) -> Row_Pos {
+	let s0 = (24 * r_local + 366) % 384;
+	let j = s0 >> 5;
+	let off = s0 & 31;
+	return Row_Pos {
+		.r_local = r_local,
+		.j0 = j,
+		.j1 = (j + 1) % 12,
+		.j2 = (j + 2) % 12,
+		.off = off,
+		.rsh = 32 - off,
+	};
+}
+
+fn row_codes(u0: u32, u1: u32, wf: u32) -> u32x4 {
+	return u32x4 {
+		fitq_decode::decode_q2_word(u0 >> 8, 0) + fitq_decode::fine_2bit_delta(wf, 0),
+		fitq_decode::decode_q2_word((u0 >> 2) & 0x00FFFFFF, 1) + fitq_decode::fine_2bit_delta(wf, 1),
+		fitq_decode::decode_q2_word(std::bitfield_insert(u1 >> 28, u0, 4, 24) & 0x00FFFFFF, 2) + fitq_decode::fine_2bit_delta(wf, 2),
+		fitq_decode::decode_q2_word(std::bitfield_insert(u1 >> 22, u0, 10, 22) & 0x00FFFFFF, 3) + fitq_decode::fine_2bit_delta(wf, 3),
+	};
+}
+
+fn row1_codes(u0: u32, u1: u32, w2: u32, off: u32, wf: u32) -> u32x4 {
+	return u32x4 {
+		fitq_decode::decode_q2_word(std::bitfield_insert(u1 >> 16, u0, 16, 16) & 0x00FFFFFF, 0) + fitq_decode::fine_2bit_delta(wf, 0),
+		fitq_decode::decode_q2_word(std::bitfield_insert(u1 >> 10, u0, 22, 10) & 0x00FFFFFF, 1) + fitq_decode::fine_2bit_delta(wf, 1),
+		fitq_decode::decode_q2_word((u1 >> 4) & 0x00FFFFFF, 2) + fitq_decode::fine_2bit_delta(wf, 2),
+		fitq_decode::decode_q2_word(std::bitfield_insert((w2 >> (30 - off)) & 3, u1, 2, 30) & 0x00FFFFFF, 3) + fitq_decode::fine_2bit_delta(wf, 3),
+	};
+}
+
+export struct Row_Pair {
+	r0: u32x4,
+	r1: u32x4,
+}
+
+// decode_tile_row decodes one row (16 weights = 4 packed u8x4 words) of a
+// 28-word fq3p5 tile.
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+) -> u32x4 {
+	return decode_tile_row_at(streams, tile_base, row_pos(r_local));
+}
+
+// decode_tile_row_at decodes one tile row with a precomputed ring position.
+export fn decode_tile_row_at(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	pos: Row_Pos,
+) -> u32x4 {
+	let w0 = streams[tile_base + pos.j0];
+	let w1 = streams[tile_base + pos.j1];
+	let w2 = streams[tile_base + pos.j2];
+	let u0 = (w0 << pos.off) | (w1 >> pos.rsh);
+	let u1 = (w1 << pos.off) | (w2 >> pos.rsh);
+	return row_codes(u0, u1, streams[tile_base + COARSE_WORDS + pos.r_local]);
+}
+
+// decode_row_pair decodes two consecutive rows (`pos.r_local` even) with
+// three shared coarse loads and two fine loads.
+export fn decode_row_pair(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	pos: Row_Pos,
+) -> Row_Pair {
+	let w0 = streams[tile_base + pos.j0];
+	let w1 = streams[tile_base + pos.j1];
+	let w2 = streams[tile_base + pos.j2];
+	let u0 = (w0 << pos.off) | (w1 >> pos.rsh);
+	let u1 = (w1 << pos.off) | (w2 >> pos.rsh);
+	let f0 = streams[tile_base + COARSE_WORDS + pos.r_local];
+	let f1 = streams[tile_base + COARSE_WORDS + pos.r_local + 1];
+	return Row_Pair {
+		.r0 = row_codes(u0, u1, f0),
+		.r1 = row1_codes(u0, u1, w2, pos.off, f1),
+	};
+}
+
+// dot_tile_row_i8 accumulates the signed-i8 dot product of one decoded row
+// against 4 packed i8x4 activations starting at `a_base`.
+export fn dot_tile_row_i8(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+) -> i32 {
+	let r = fitq_decode::dot4_u8_i8_i32(cw.x, a_q[a_base + 0], acc);
+	r = fitq_decode::dot4_u8_i8_i32(cw.y, a_q[a_base + 1], r);
+	r = fitq_decode::dot4_u8_i8_i32(cw.z, a_q[a_base + 2], r);
+	return fitq_decode::dot4_u8_i8_i32(cw.w, a_q[a_base + 3], r);
+}

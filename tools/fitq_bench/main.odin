@@ -1,6 +1,6 @@
-// Focused microbenchmark for FITQ 2.0 `fq2p5` and `fq3` against Ternshift
-// Q2_K, Q3_K and Q4_K GEMV kernels. It uses synthetic deterministic weights in
-// memory and reads no model files. Run with:
+// Focused microbenchmark for all 15 FITQ 2.0 GEMV kernels (`fq0p5`..`fq6`)
+// against Ternshift Q2_K, Q3_K and Q4_K GEMV kernels. It uses synthetic
+// deterministic weights in memory and reads no model files. Run with:
 //   odin run tools/fitq_bench -o:speed -define:TERNSHIFT_RUNTIME_SHADERS=true
 package main
 
@@ -244,7 +244,7 @@ bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq
 		a_sums[b] = a_blocks[b].sum
 	}
 
-	shader_name := "fitq_gemv_fq2p5.spv" if code == .FQ2P5 else "fitq_gemv_fq3.spv"
+	shader_name := vk.fitq_gemv_shader_name(code)
 	pipeline, set, pipe_err := vk.create_fitq_gemv_pipeline(ctx, shader_name)
 	if pipe_err != .None {
 		fmt.printf("  %-8s pipeline failed: %s\n", spec.name, vk.vk_error_string(pipe_err))
@@ -279,13 +279,7 @@ bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq
 	defer vk.destroy_timestamp_queries(ctx, &queries)
 
 	bufs := [6]^vk.Buffer{&streams_buf, &s_row_buf, &a_q_buf, &a_scales_buf, &a_sums_buf, &out_buf}
-	params: vk.Fitq_Gemv_Params
-	groups: u32
-	if code == .FQ2P5 {
-		params, groups = vk.fitq_gemv_fq2p5_params(n, k, block_size, 0, spec.default_unit, spec.centre)
-	} else {
-		params, groups = vk.fitq_gemv_fq3_params(n, k, block_size, 0, spec.default_unit, spec.centre)
-	}
+	params, groups := vk.fitq_gemv_params(code, n, k, block_size, 0, spec.default_unit, spec.centre)
 
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
@@ -296,21 +290,13 @@ bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq
 	vk.cmd_bind_buffers(&cmd, set, bufs[:])
 	for i in 0 ..< BENCH_WARMUP {
 		params.out_offset = u32(i * n)
-		if code == .FQ2P5 {
-			vk.cmd_fitq_gemv_fq2p5(&cmd, &pipeline, params, groups)
-		} else {
-			vk.cmd_fitq_gemv_fq3(&cmd, &pipeline, params, groups)
-		}
+		vk.cmd_fitq_gemv(&cmd, &pipeline, code, params, groups)
 	}
 	for pass in 0 ..< BENCH_PASSES {
 		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
 		for i in 0 ..< shape.iters {
 			params.out_offset = u32((BENCH_WARMUP + pass * shape.iters + i) * n)
-			if code == .FQ2P5 {
-				vk.cmd_fitq_gemv_fq2p5(&cmd, &pipeline, params, groups)
-			} else {
-				vk.cmd_fitq_gemv_fq3(&cmd, &pipeline, params, groups)
-			}
+			vk.cmd_fitq_gemv(&cmd, &pipeline, code, params, groups)
 		}
 		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
 	}
@@ -347,8 +333,9 @@ bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq
 
 bench_shape :: proc(ctx: ^vk.Compute_Context, has_vk: bool, shape: Bench_Shape) {
 	fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
-	bench_fitq_code(ctx, has_vk, .FQ2P5, shape)
-	bench_fitq_code(ctx, has_vk, .FQ3, shape)
+	for code in quant.Fitq_Code {
+		bench_fitq_code(ctx, has_vk, code, shape)
+	}
 	if !has_vk {
 		return
 	}

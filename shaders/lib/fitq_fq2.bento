@@ -1,0 +1,36 @@
+module fitq_fq2;
+
+import std;
+import fitq_decode;
+
+// Workload-agnostic FITQ 2.0 `fq2` tile decode/dot library (Q3, 16 words/tile,
+// kS_c=8, L=32, centre 22.5). Shared by decode GEMV and future prefill GEMM.
+
+// Four fq2 row states from adjacent words `prev = tile[(r + 15) & 15]` and
+// `cur = tile[r]`. Constant shifts let ACO emit `v_alignbit_b32` directly.
+export fn window_row(prev: u32, cur: u32) -> u32x4 {
+	return u32x4 {
+		(prev << 8) | (cur >> 24),
+		(prev << 16) | (cur >> 16),
+		(prev << 24) | (cur >> 8),
+		cur,
+	};
+}
+
+// One fq2 k-tile row dot (16 elements) at tile word offset `t` and activation
+// word offset `a`.
+export fn row_dot(
+	streams: &storage [array; _]u32,
+	a_q: &storage [array; _]u32,
+	t: u32,
+	a: u32,
+	r_local: u32,
+	tile_prev: u32,
+	acc: i32,
+) -> i32 {
+	let states = window_row(streams[t + tile_prev], streams[t + r_local]);
+	acc = std::dot4_add_i8(fitq_decode::decode_q3_word(states.x, 0), a_q[a + 0], acc);
+	acc = std::dot4_add_i8(fitq_decode::decode_q3_word(states.y, 1), a_q[a + 1], acc);
+	acc = std::dot4_add_i8(fitq_decode::decode_q3_word(states.z, 2), a_q[a + 2], acc);
+	return std::dot4_add_i8(fitq_decode::decode_q3_word(states.w, 3), a_q[a + 3], acc);
+}

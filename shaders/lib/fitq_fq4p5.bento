@@ -1,0 +1,104 @@
+module fitq_fq4p5;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq4p5` (Q3+2f, V=4,
+// L=32, kS_c=10, f_bits=2, delta=4, W=36). Shared by decode and prefill.
+
+export const WORDS: u32 = 36;
+export const COARSE_WORDS: u32 = 20;
+
+export struct Row_Pos {
+	r_local: u32,
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	j3: u32,
+	off: u32,
+	rsh: u32,
+}
+
+export fn row_pos(r_local: u32) -> Row_Pos {
+	let s0 = (40 * r_local + 618) % 640;
+	let j = s0 >> 5;
+	let off = s0 & 31;
+	return Row_Pos {
+		.r_local = r_local,
+		.j0 = j,
+		.j1 = (j + 1) % 20,
+		.j2 = (j + 2) % 20,
+		.j3 = (j + 3) % 20,
+		.off = off,
+		.rsh = 32 - off,
+	};
+}
+
+fn row_codes(u0: u32, u1: u32, wf: u32) -> u32x4 {
+	return u32x4 {
+		fitq_decode::decode_q3_word(u0, 0) + fitq_decode::fine_2bit_delta(wf, 0),
+		fitq_decode::decode_q3_word(std::bitfield_insert(u1 >> 22, u0, 10, 22), 1) + fitq_decode::fine_2bit_delta(wf, 1),
+		fitq_decode::decode_q3_word(std::bitfield_insert(u1 >> 12, u0, 20, 12), 2) + fitq_decode::fine_2bit_delta(wf, 2),
+		fitq_decode::decode_q3_word(std::bitfield_insert(u1 >> 2, u0, 30, 2), 3) + fitq_decode::fine_2bit_delta(wf, 3),
+	};
+}
+
+export struct Row_Pair {
+	r0: u32x4,
+	r1: u32x4,
+}
+
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	r_local: u32,
+) -> u32x4 {
+	return decode_tile_row_at(streams, tile_base, row_pos(r_local));
+}
+
+export fn decode_tile_row_at(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	pos: Row_Pos,
+) -> u32x4 {
+	let w0 = streams[tile_base + pos.j0];
+	let w1 = streams[tile_base + pos.j1];
+	let w2 = streams[tile_base + pos.j2];
+	let u0 = (w0 << pos.off) | (w1 >> pos.rsh);
+	let u1 = (w1 << pos.off) | (w2 >> pos.rsh);
+	return row_codes(u0, u1, streams[tile_base + COARSE_WORDS + pos.r_local]);
+}
+
+export fn decode_row_pair(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	pos: Row_Pos,
+) -> Row_Pair {
+	let w0 = streams[tile_base + pos.j0];
+	let w1 = streams[tile_base + pos.j1];
+	let w2 = streams[tile_base + pos.j2];
+	let w3 = streams[tile_base + pos.j3];
+	let u0 = (w0 << pos.off) | (w1 >> pos.rsh);
+	let u1 = (w1 << pos.off) | (w2 >> pos.rsh);
+	let u2 = (w2 << pos.off) | (w3 >> pos.rsh);
+	let r1a = (u1 << 8) | (u2 >> 24);
+	let r1b = (u2 << 8) | ((w3 << pos.off) >> 24);
+	let f0 = streams[tile_base + COARSE_WORDS + pos.r_local];
+	let f1 = streams[tile_base + COARSE_WORDS + pos.r_local + 1];
+	return Row_Pair {
+		.r0 = row_codes(u0, u1, f0),
+		.r1 = row_codes(r1a, r1b, f1),
+	};
+}
+
+export fn dot_tile_row_i8(
+	cw: u32x4,
+	a_q: &storage [array; _]u32,
+	a_base: u32,
+	acc: i32,
+) -> i32 {
+	let r = fitq_decode::dot4_u8_i8_i32(cw.x, a_q[a_base + 0], acc);
+	r = fitq_decode::dot4_u8_i8_i32(cw.y, a_q[a_base + 1], r);
+	r = fitq_decode::dot4_u8_i8_i32(cw.z, a_q[a_base + 2], r);
+	return fitq_decode::dot4_u8_i8_i32(cw.w, a_q[a_base + 3], r);
+}

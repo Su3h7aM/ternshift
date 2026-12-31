@@ -1,0 +1,102 @@
+import std;
+import fitq_decode;
+import fitq_fq6;
+import subgroups;
+
+[[layout(.Std430)]]
+struct Params {
+	n: u32,
+	k: u32,
+	a8_block_size: u32,
+	unit: f32,
+	centre: f32,
+	out_offset: u32,
+	reserved: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+}
+
+// One 1024-lane workgroup covers four consecutive 16-row n-tiles (64 rows):
+// each wave reads two k-tiles across four contiguous tiles (192 B per k-tile),
+// and 8 row-pair lanes times 32 K splits (4 block phases x 8 tile phases).
+[[stage(.Compute), workgroup_size(1024)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 2048]f32;
+
+	let tid = wg.thread.id.x;
+	let pair: u32 = tid & 7;
+	let tile_slot: u32 = (tid >> 3) & 3;
+	let split: u32 = tid >> 5;
+	let lt_split: u32 = split & 7;
+	let blk_split: u32 = split >> 3;
+
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row0: u32 = (n_tile << 4) + (pair << 1);
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let lt_step: u32 = 8 * n_tiles * fitq_decode::FQ6_WORDS;
+	let block_step: u32 = 4 * tiles_per_block * n_tiles * fitq_decode::FQ6_WORDS;
+	let a_block_step: u32 = (4 * tiles_per_block) << 2;
+
+	let weighted_dot = f32x2 { 0.0, 0.0 };
+
+	thread if row0 < b.pc.n {
+		let tile_base: u32 =
+			((blk_split * tiles_per_block + lt_split) * n_tiles + n_tile) * fitq_decode::FQ6_WORDS;
+		let a_base: u32 = (blk_split * tiles_per_block + lt_split) << 2;
+		for let blk: u32 = blk_split; blk < n_blocks; blk += 4 {
+			let acc = f32x2 { 0.0, 0.0 };
+			let tb = tile_base;
+			let ab = a_base;
+			for let lt: u32 = lt_split; lt < tiles_per_block; lt += 8 {
+				let cw = fitq_fq6::decode_row_pair(&b.streams, tb, pair);
+				let af0 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 0]);
+				let af1 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 1]);
+				let af2 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 2]);
+				let af3 = fitq_decode::unpack_i8x4_f32(b.a_q[ab + 3]);
+				acc.x = fitq_fq6::dot_tile_row_f32(cw.r0, af0, af1, af2, af3, acc.x);
+				acc.y = fitq_fq6::dot_tile_row_f32(cw.r1, af0, af1, af2, af3, acc.y);
+				tb += lt_step;
+				ab += 8 << 2;
+			}
+			let sc = b.a_scales[blk];
+			weighted_dot.x = std::fma(sc, acc.x, weighted_dot.x);
+			weighted_dot.y = std::fma(sc, acc.y, weighted_dot.y);
+			tile_base += block_step;
+			a_base += a_block_step;
+		}
+	}
+
+	s_dot[tid * 2 + 0] = weighted_dot.x;
+	s_dot[tid * 2 + 1] = weighted_dot.y;
+	subgroups::wg_barrier();
+
+	thread if tid < 64 {
+		let tile_local = tid >> 4;
+		let row_local = tid & 15;
+		let pair_row = row_local >> 1;
+		let comp = row_local & 1;
+		let total: f32 = 0.0;
+		for let s: u32 = 0; s < 32; s += 1 {
+			total += s_dot[(s * 32 + tile_local * 8 + pair_row) * 2 + comp];
+		}
+		let total_sum_a: f32 = 0.0;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			total_sum_a = std::fma(b.a_scales[blk], b.a_sums[blk] as f32, total_sum_a);
+		}
+		let row = wg.id.x * 64 + tid;
+		thread if row < b.pc.n {
+			b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+				total, total_sum_a, b.s_row[row], b.pc.unit, b.pc.centre);
+		}
+	}
+}

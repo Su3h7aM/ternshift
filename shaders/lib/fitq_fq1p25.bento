@@ -1,0 +1,64 @@
+module fitq_fq1p25;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq1p25` (Q2, V=8, L=32,
+// kS_c=10, f_bits=0, W=10). Shared by decode (GEMV) and prefill (GEMM) kernels.
+
+export struct Row_Geom {
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	off0: u32,
+	off1: u32,
+	carry: u32,
+	k0a: u32,
+	k1a: u32,
+	k0b: u32,
+	k1b: u32,
+}
+
+export fn row_geom(r_local: u32) -> Row_Geom {
+	let s = r_local * 20 + 298;
+	let s0 = s >= 320 ? s - 320 : s;
+	let j0 = s0 >> 5;
+	let off0 = s0 & 31;
+	let t1 = off0 + 10;
+	let phase0 = (r_local << 1) & 3;
+	let phase1 = phase0 + 1;
+	let j1 = j0 == 9 ? 0 : j0 + 1;
+	let j2 = j1 == 9 ? 0 : j1 + 1;
+	return Row_Geom {
+		.j0 = j0,
+		.j1 = j1,
+		.j2 = j2,
+		.off0 = off0,
+		.off1 = t1 & 31,
+		.carry = t1 >> 5,
+		.k0a = fitq_decode::k0_dynamic(phase0),
+		.k1a = fitq_decode::k1_dynamic(phase0),
+		.k0b = fitq_decode::k0_dynamic(phase1),
+		.k1b = fitq_decode::k1_dynamic(phase1),
+	};
+}
+
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	g: Row_Geom,
+) -> u32x4 {
+	let w0 = streams[tile_base + g.j0];
+	let w1 = streams[tile_base + g.j1];
+	let w2 = streams[tile_base + g.j2];
+	let st0 = fitq_decode::funnel32(w0, w1, g.off0);
+	let p0 = g.carry != 0 ? w1 : w0;
+	let p1 = g.carry != 0 ? w2 : w1;
+	let st1 = fitq_decode::window32(p0, p1, g.off1);
+	return u32x4 {
+		fitq_decode::nibble_sum(st0 * g.k0a),
+		fitq_decode::nibble_sum(st0 * g.k1a),
+		fitq_decode::nibble_sum(st1 * g.k0b),
+		fitq_decode::nibble_sum(st1 * g.k1b),
+	};
+}

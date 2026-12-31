@@ -91,6 +91,26 @@ test_fq2p5_decode_and_input_major_layout :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_fitq_extract_window_l24 :: proc(t: ^testing.T) {
+	words: [12]u32
+	seed := u32(0x13579BDF)
+	for &w in words {
+		seed = seed * 1664525 + 1013904223
+		w = seed
+	}
+	for step in 0 ..< 64 {
+		got := fitq_extract_window(words[:], step, 6, 24)
+		s0 := ((step + 1) * 6 + 384 - 24) % 384
+		want: u32
+		for bit in 0 ..< 24 {
+			pos := (s0 + bit) % 384
+			want = (want << 1) | ((words[pos >> 5] >> uint(31 - (pos & 31))) & 1)
+		}
+		testing.expect_value(t, got, want)
+	}
+}
+
+@(test)
 test_fq2p5_a8_and_factored_centre_dot :: proc(t: ^testing.T) {
 	// Verify ties-to-even rounding and 1e-8 floor in block A8 quantization.
 	zero_src: [16]f32

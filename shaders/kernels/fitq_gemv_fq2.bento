@@ -1,0 +1,100 @@
+import std;
+import fitq_decode;
+import fitq_fq2;
+import subgroups;
+
+[[layout(.Std430)]]
+struct Params {
+	n: u32,
+	k: u32,
+	a8_block_size: u32,
+	unit: f32,
+	centre: f32,
+	out_offset: u32,
+	reserved: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+}
+
+// One 256-lane workgroup covers four 16-row n-tiles (64 rows). Lanes are laid
+// out as `split = tid >> 6` (0..3) and `slot = tid & 63`, where slot addresses
+// four 16-row tiles. The four splits handle every fourth k-tile of an A8 block.
+[[stage(.Compute), workgroup_size(256)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let split: u32 = tid >> 6;
+	let slot: u32 = tid & 63;
+	let tile_slot: u32 = slot >> 4;
+	let r_local: u32 = slot & 15;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row: u32 = n_tile * 16 + r_local;
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tile_prev: u32 = (r_local + 15) & 15;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+
+	let tile_stride: u32 = n_tiles * fitq_decode::FQ2_WORDS;
+	let block_stride: u32 = tiles_per_block * tile_stride;
+	let lt_stride: u32 = tile_stride << 2;
+
+	let weighted_dot: f32 = 0.0;
+
+	thread if row < b.pc.n {
+		let tile_off: u32 = (split * n_tiles + n_tile) * fitq_decode::FQ2_WORDS;
+		let a_off: u32 = split << 2;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			let acc: i32 = 0;
+			if tiles_per_block >= 8 {
+				acc = fitq_fq2::row_dot(&b.streams, &b.a_q, tile_off, a_off, r_local, tile_prev, acc);
+				acc = fitq_fq2::row_dot(&b.streams, &b.a_q, tile_off + lt_stride, a_off + 16, r_local, tile_prev, acc);
+				let t: u32 = tile_off + (lt_stride << 1);
+				let a: u32 = a_off + 32;
+				for let lt: u32 = split + 8; lt < tiles_per_block; lt += 4 {
+					acc = fitq_fq2::row_dot(&b.streams, &b.a_q, t, a, r_local, tile_prev, acc);
+					t += lt_stride;
+					a += 16;
+				}
+			} else {
+				let t: u32 = tile_off;
+				let a: u32 = a_off;
+				for let lt: u32 = split; lt < tiles_per_block; lt += 4 {
+					acc = fitq_fq2::row_dot(&b.streams, &b.a_q, t, a, r_local, tile_prev, acc);
+					t += lt_stride;
+					a += 16;
+				}
+			}
+			weighted_dot = std::fma(b.a_scales[blk], acc as f32, weighted_dot);
+			tile_off += block_stride;
+			a_off += tiles_per_block << 2;
+		}
+	}
+
+	s_dot[tid] = weighted_dot;
+	subgroups::wg_barrier();
+
+	thread if split == 0 && row < b.pc.n {
+		let base = tile_slot * 16 + r_local;
+		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
+		let total_sum_a: f32 = 0.0;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			total_sum_a = std::fma(b.a_scales[blk], b.a_sums[blk] as f32, total_sum_a);
+		}
+		b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total_dot,
+			total_sum_a,
+			b.s_row[row],
+			b.pc.unit,
+			b.pc.centre,
+		);
+	}
+}

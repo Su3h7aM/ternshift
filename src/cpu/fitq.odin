@@ -2,7 +2,7 @@ package cpu
 
 import "../quant"
 
-// FITQ 2.0 rotation and CPU reference kernels for `fq2p5` and `fq3`.
+// FITQ 2.0 rotation and CPU reference kernels.
 
 // fitq_unpack_signs writes an LSB-first packed sign bitvector (`bit 1 = -1.0`)
 // into `dst`.
@@ -111,6 +111,36 @@ fitq_gemv_rows :: proc(
 		yt := y[token*mat.n:(token+1)*mat.n]
 		fitq_gemv(mat, xt, yt, x_rot, a_q, a_blocks, work[:mat.n], sign_scratch)
 	}
+}
+
+// fitq_gemv_fq1p75 runs the full CPU reference path for FITQ 2.0 `fq1p75`.
+fitq_gemv_fq1p75 :: proc(
+	mat: ^quant.Fitq_Matrix,
+	x: []f32,
+	y: []f32,
+	x_rot: []f32,
+	a_q: []i8,
+	a_blocks: []quant.Fitq_A8_Block,
+	y_rot: []f32 = nil,
+	sign_scratch: []f32 = nil,
+) {
+	assert(mat != nil && mat.code == .FQ1P75)
+	fitq_gemv(mat, x, y, x_rot, a_q, a_blocks, y_rot, sign_scratch)
+}
+
+// fitq_gemv_fq2 runs the full CPU reference path for FITQ 2.0 `fq2`.
+fitq_gemv_fq2 :: proc(
+	mat: ^quant.Fitq_Matrix,
+	x: []f32,
+	y: []f32,
+	x_rot: []f32,
+	a_q: []i8,
+	a_blocks: []quant.Fitq_A8_Block,
+	y_rot: []f32 = nil,
+	sign_scratch: []f32 = nil,
+) {
+	assert(mat != nil && mat.code == .FQ2)
+	fitq_gemv(mat, x, y, x_rot, a_q, a_blocks, y_rot, sign_scratch)
 }
 
 // fitq_gemv_fq2p5 runs the full CPU reference path for FITQ 2.0 `fq2p5`.

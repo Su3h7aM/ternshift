@@ -1,0 +1,52 @@
+module fitq_fq1p75;
+
+import std;
+import fitq_decode;
+
+// Workload-agnostic FITQ 2.0 `fq1p75` tile decode/dot library (Q2, 14 words/tile,
+// kS_c=7, L=32, centre 15.0). Shared by decode GEMV and future prefill GEMM.
+
+// Base bit offset of fq1p75 row `r_local` in the 14-word (448-bit) ring.
+export fn window_base(r_local: u32) -> u32 {
+	let raw = r_local * 28 + 423;
+	return raw >= 448 ? raw - 448 : raw;
+}
+
+// Four fq1p75 row states (kS_c=7, L=32, 14-word ring) from three words starting
+// at `j0` and base bit offset `off` (never 0). `z` is a uniform runtime zero
+// so ACO folds the 7-bit funnels to `v_alignbit_b32`.
+export fn window_row(w0: u32, w1: u32, w2: u32, off: u32, z: u32) -> u32x4 {
+	let c = 32 - off;
+	let u0 = (c & 31) != 0 ? ((w0 << (32 - c)) | (w1 >> c)) : w1;
+	let u1 = (c & 31) != 0 ? ((w1 << (32 - c)) | (w2 >> c)) : w2;
+	let c1 = 25 + z;
+	let c2 = 18 + z;
+	let c3 = 11 + z;
+	return u32x4 {
+		u0,
+		(c1 & 31) != 0 ? ((u0 << (32 - c1)) | (u1 >> c1)) : u1,
+		(c2 & 31) != 0 ? ((u0 << (32 - c2)) | (u1 >> c2)) : u1,
+		(c3 & 31) != 0 ? ((u0 << (32 - c3)) | (u1 >> c3)) : u1,
+	};
+}
+
+// One fq1p75 k-tile row dot (16 elements) at tile word offset `t` and
+// activation word offset `a`.
+export fn row_dot(
+	streams: &storage [array; _]u32,
+	a_q: &storage [array; _]u32,
+	t: u32,
+	a: u32,
+	j0: u32,
+	j1: u32,
+	j2: u32,
+	off: u32,
+	z: u32,
+	acc: i32,
+) -> i32 {
+	let states = window_row(streams[t + j0], streams[t + j1], streams[t + j2], off, z);
+	acc = std::dot4_add_i8(fitq_decode::decode_q2_word(states.x, 0), a_q[a + 0], acc);
+	acc = std::dot4_add_i8(fitq_decode::decode_q2_word(states.y, 1), a_q[a + 1], acc);
+	acc = std::dot4_add_i8(fitq_decode::decode_q2_word(states.z, 2), a_q[a + 2], acc);
+	return std::dot4_add_i8(fitq_decode::decode_q2_word(states.w, 3), a_q[a + 3], acc);
+}

@@ -1,0 +1,42 @@
+module fitq_fq0p5;
+
+import std;
+import fitq_decode;
+
+// Layer 2 workload-agnostic base library for FITQ 2.0 `fq0p5` (V16_LIN, V=16,
+// L=32, kS_c=8, f_bits=0, W=4). Shared by decode (GEMV) and prefill (GEMM).
+
+export struct Row_Geom {
+	j0: u32,
+	j1: u32,
+	off: u32,
+	k0: u32,
+}
+
+export fn row_geom(r_local: u32) -> Row_Geom {
+	let s0 = ((r_local << 3) + 104) & 127;
+	let j0 = s0 >> 5;
+	return Row_Geom {
+		.j0 = j0,
+		.j1 = (j0 + 1) & 3,
+		.off = s0 & 31,
+		.k0 = fitq_decode::k0_dynamic(r_local & 3),
+	};
+}
+
+export fn decode_tile_row(
+	streams: &storage [array; _]u32,
+	tile_base: u32,
+	g: Row_Geom,
+) -> u32x4 {
+	let w0 = streams[tile_base + g.j0];
+	let w1 = streams[tile_base + g.j1];
+	let state = fitq_decode::window32(w0, w1, g.off);
+	let a = state * g.k0;
+	return u32x4 {
+		fitq_decode::decode_v16_lin_quad(a, 0),
+		fitq_decode::decode_v16_lin_quad(a, 1),
+		fitq_decode::decode_v16_lin_quad(a, 2),
+		fitq_decode::decode_v16_lin_quad(a, 3),
+	};
+}

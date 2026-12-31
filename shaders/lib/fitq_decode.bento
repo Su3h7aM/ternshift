@@ -57,9 +57,35 @@ export fn k1(phase: u32) -> u32 {
 	return 0x6764AA37;
 }
 
+// Branchless hash-key selects for per-lane phases (avoids divergent branches).
+export fn k0_dynamic(phase: u32) -> u32 {
+	let p = phase & 3;
+	let lo: u32 = (p & 1) == 0 ? 0xA4B0A0D3 : 0x56A38BFB;
+	let hi: u32 = (p & 1) == 0 ? 0x67BC822D : 0xED744423;
+	return std::select((p & 2) == 0, lo, hi);
+}
+
+export fn k1_dynamic(phase: u32) -> u32 {
+	let p = phase & 3;
+	let lo: u32 = (p & 1) == 0 ? 0xCA260199 : 0xE0A3BAE7;
+	let hi: u32 = (p & 1) == 0 ? 0x30541CA5 : 0x6764AA37;
+	return std::select((p & 2) == 0, lo, hi);
+}
+
 // Canonical input-major `[K/16, N/16, W]` tile offset in u32 words.
 export fn tile_offset(k_tile: u32, n_tile: u32, n_tiles: u32, words_per_tile: u32) -> u32 {
 	return (k_tile * n_tiles + n_tile) * words_per_tile;
+}
+
+// 32-bit MSB-first circular window starting at bit `off` of `w0`, continuing
+// into `w1`. `off` is in 0..31.
+export fn window32(w0: u32, w1: u32, off: u32) -> u32 {
+	return std::select(off == 0, w0, (w0 << off) | (w1 >> ((32 - off) & 31)));
+}
+
+// Funnel shift for windows whose start offset is known to be non-zero (1..31).
+export fn funnel32(w0: u32, w1: u32, off: u32) -> u32 {
+	return (w0 << off) | (w1 >> (32 - off));
 }
 
 // Generic L-bit MSB-first circular window from a `coarse_words`-word ring.
@@ -86,6 +112,20 @@ export fn extract_window(
 		res = res >> (32 - l);
 	}
 	return res;
+}
+
+// Specialized L=24, kS_c=6 MSB-first window from a 12-word (384-bit) ring at
+// bit offset `s0` (0..383).
+export fn window_l24_ks6(streams: &storage [array; _]u32, tile_base: u32, s0: u32) -> u32 {
+	let j = s0 >> 5;
+	let off = s0 & 31;
+	let w0 = streams[tile_base + j];
+	let res = w0;
+	thread if off != 0 {
+		let w1 = streams[tile_base + ((j + 1) % 12)];
+		res = (w0 << off) | (w1 >> (32 - off));
+	}
+	return res >> 8;
 }
 
 // Specialized 20-word (640-bit) circular window for fq2p5 / fq4p5 (kS_c=10, L=32).
@@ -167,6 +207,15 @@ export fn fine_2bit_word(word: u32, step_mod4: u32) -> u32 {
 	return (word >> (step_mod4 << 1)) & 0x03030303;
 }
 
+// Planar 2-bit fine contribution (`delta * f`, delta=4) for one phase (0..3)
+// of a fine word. Byte lane 3's phase-3 bits must not be lost to a pre-shift.
+export fn fine_2bit_delta(word: u32, phase: u32) -> u32 {
+	thread if phase == 0 { return (word << 2) & 0x0C0C0C0C; }
+	thread if phase == 1 { return word & 0x0C0C0C0C; }
+	thread if phase == 2 { return (word >> 2) & 0x0C0C0C0C; }
+	return (word >> 4) & 0x0C0C0C0C;
+}
+
 export fn fine_3bit_word(u0: u32, u1: u32, u2: u32, step_mod8: u32) -> u32 {
 	thread if step_mod8 == 0 { return u0 & 0x07070707; }
 	thread if step_mod8 == 1 { return (u0 >> 3) & 0x07070707; }
@@ -228,6 +277,20 @@ export fn dot4_u8_i8_f32(cw: u32, aq: u32) -> f32 {
 	return dot4_u8_i8_fma(cw, aq, 0.0);
 }
 
+// Signed-i8 dot-accumulate for unsigned codes in 0..127 (`fq3p5`, `fq4`,
+// `fq4p5`). The packed q bytes are already valid non-negative signed i8.
+export fn dot4_u8_i8_i32(cw: u32, aq: u32, acc: i32) -> i32 {
+	return std::dot4_add_i8(cw, aq, acc);
+}
+
+// Signed-i8 dot product of one decoded 4-word row against 4 packed i8x4
+// activations starting at `a_base`.
+export fn dot_row_i8(cw: u32x4, a_q: &storage [array; _]u32, a_base: u32, acc: i32) -> i32 {
+	let r = std::dot4_add_i8(cw.x, a_q[a_base + 0], acc);
+	r = std::dot4_add_i8(cw.y, a_q[a_base + 1], r);
+	r = std::dot4_add_i8(cw.z, a_q[a_base + 2], r);
+	return std::dot4_add_i8(cw.w, a_q[a_base + 3], r);
+}
 // Signed-i8 dot-accumulate for unsigned codes exceeding 127 (`fq5`, `fq5p5`,
 // `fq6`). Flips bit 7 (`q - 128`); caller passes `centre - 128.0` to epilogue.
 export fn dot4_u8_i8_biased(cw: u32, aq: u32, acc: i32) -> i32 {
