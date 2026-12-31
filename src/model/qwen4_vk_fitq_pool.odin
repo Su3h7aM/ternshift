@@ -3,6 +3,9 @@ package model
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:sync"
+import "core:thread"
+import "core:time"
 import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
@@ -34,6 +37,13 @@ Qwen4_Vk_Fitq_Expert_Meta :: struct {
 // Qwen4_Vk_Fitq_Pool owns the variable-size VRAM slab pool for FITQ 2.0 routed
 // experts and the scratch buffers required by `vk.fitq_moe_record_layer`.
 @(private)
+Qwen4_Vk_Fitq_Promo_Item :: struct {
+	layer: int,
+	eid:   int,
+	flat:  int,
+}
+
+@(private)
 Qwen4_Vk_Fitq_Pool :: struct {
 	allocator:       mem.Allocator,
 	residency:       Residency_Manager,
@@ -43,6 +53,9 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	expert_signs:    vk.Buffer, // device-local packed u32 sign_in bits (deduplicated)
 	uploaded:        []bool,
 	slot_owner:      []i32,
+	slot_in_flight:  []bool,
+	slot_in_use_pos: []u64,
+	expert_in_flight: []bool,
 	last_use:        []u64,
 	lru_tick:        u64,
 	pack_buf:           []u8,
@@ -50,6 +63,19 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	stream_stage:       vk.Buffer, // Host_Visible GTT: up to 8 streamed expert records
 	stream_dev:         vk.Buffer, // Device_Local: up to 8 streamed expert records
 	stream_slot_stride: u64,
+	// Async promotion worker (dedicated transfer queue, off critical path).
+	promo_ring:         vk.Transfer_Ring,
+	promo_ctx:          ^vk.Compute_Context,
+	promo_weights:      ^Qwen4_Weights,
+	promo_mu:           sync.Mutex,
+	promo_cond:         sync.Cond,
+	promo_thread:       ^thread.Thread,
+	promo_stop:         bool,
+	promo_cur_pos:      u64,
+	promo_q:            [256]Qwen4_Vk_Fitq_Promo_Item,
+	promo_head:         int,
+	promo_tail:         int,
+	ring_flat:          [vk.TRANSFER_RING_MAX_SLOTS]i32,
 	// Scratch buffers for `vk.fitq_moe_record_layer` (up to 8 routed experts).
 	moe_x:           vk.Buffer, // Host_Visible: [width] f32
 	moe_aq_in:       vk.Buffer, // Device_Local: [width] i8
@@ -328,6 +354,25 @@ qwen4_vk_fitq_pool_init :: proc(
 	}
 	p.last_use = last_use
 	p.lru_tick = 1
+	cap_slots := max(p.residency.total_capacity, 1)
+	sif, sif_err := make([]bool, cap_slots, allocator, loc)
+	siu, siu_err := make([]u64, cap_slots, allocator, loc)
+	eif, eif_err := make([]bool, total_experts, allocator, loc)
+	if sif_err != nil || siu_err != nil || eif_err != nil {
+		delete(sif, allocator, loc)
+		delete(siu, allocator, loc)
+		delete(eif, allocator, loc)
+		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+		return .Out_Of_Memory
+	}
+	p.slot_in_flight = sif
+	p.slot_in_use_pos = siu
+	p.expert_in_flight = eif
+	p.promo_ctx = ctx
+	p.promo_weights = weights
+	for &rf in p.ring_flat {
+		rf = -1
+	}
 
 	n_pools := len(p.residency.pools)
 	pool_bufs, pb_err := make([]vk.Buffer, n_pools, allocator, loc)
@@ -454,6 +499,12 @@ qwen4_vk_fitq_pool_init :: proc(
 		f64(fv.vram_bytes - fv.weight_buf.size - fv.signs_buf.size - fv.hc_norms_buf.size)/(1024*1024),
 		f64(total_pool_bytes)/(1024*1024),
 		p.resident, total_experts, n_pools)
+	if pack_cap > 0 && ctx.has_dedicated_transfer && ctx.caps.timeline_semaphore &&
+	   vk.transfer_ring_init(ctx, &p.promo_ring, pack_cap, vk.TRANSFER_RING_MAX_SLOTS) == .None {
+		if t := thread.create_and_start_with_data(rawptr(p), qwen4_vk_fitq_promo_worker); t != nil {
+			p.promo_thread = t
+		}
+	}
 	return .None
 }
 
@@ -474,6 +525,19 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	if p == nil {
 		return
 	}
+	if p.promo_thread != nil {
+		sync.mutex_lock(&p.promo_mu)
+		p.promo_stop = true
+		sync.cond_broadcast(&p.promo_cond)
+		sync.mutex_unlock(&p.promo_mu)
+		thread.join(p.promo_thread)
+		thread.destroy(p.promo_thread)
+		p.promo_thread = nil
+	}
+	if p.promo_ring.timeline != 0 {
+		_ = vk.transfer_ring_wait(ctx, &p.promo_ring)
+		_ = vk.transfer_ring_destroy(ctx, &p.promo_ring)
+	}
 	if p.hits + p.misses > 0 {
 		total_acc := p.hits + p.misses
 		fmt.eprintfln("fitq-vk: expert cache hits=%d misses=%d (streamed=%d cpu=%d miss_rate=%.1f%%) promotions=%d",
@@ -486,6 +550,9 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.pool_bufs, p.allocator, loc)
 	delete(p.uploaded, p.allocator, loc)
 	delete(p.slot_owner, p.allocator, loc)
+	delete(p.slot_in_flight, p.allocator, loc)
+	delete(p.slot_in_use_pos, p.allocator, loc)
+	delete(p.expert_in_flight, p.allocator, loc)
 	delete(p.last_use, p.allocator, loc)
 	delete(p.pack_buf, p.allocator, loc)
 	vk.destroy_buffer(ctx, &p.expert_signs)
@@ -526,6 +593,7 @@ qwen4_vk_fitq_pool_lru_victim :: proc "contextless" (
 	p: ^Qwen4_Vk_Fitq_Pool,
 	class: int,
 	min_safe_tick: u64,
+	cur_pos: u64 = 0,
 ) -> int {
 	if class < 0 || class >= len(p.residency.pools) {
 		return -1
@@ -534,6 +602,12 @@ qwen4_vk_fitq_pool_lru_victim :: proc "contextless" (
 	best_slab := -1
 	best_tick := max(u64)
 	for s := cls.first; s < cls.first + cls.count; s += 1 {
+		if len(p.slot_in_flight) > s && p.slot_in_flight[s] {
+			continue
+		}
+		if cur_pos > 0 && len(p.slot_in_use_pos) > s && p.slot_in_use_pos[s] >= cur_pos {
+			continue
+		}
 		owner := int(p.slot_owner[s])
 		if owner < 0 || owner >= len(p.last_use) {
 			return s
@@ -548,6 +622,134 @@ qwen4_vk_fitq_pool_lru_victim :: proc "contextless" (
 		}
 	}
 	return best_slab
+}
+
+@(private)
+qwen4_vk_fitq_promo_enqueue :: proc(p: ^Qwen4_Vk_Fitq_Pool, layer, eid, flat: int) {
+	if p.promo_thread == nil {
+		return
+	}
+	sync.mutex_lock(&p.promo_mu)
+	next := (p.promo_tail + 1) % len(p.promo_q)
+	if next != p.promo_head {
+		p.promo_q[p.promo_tail] = {layer = layer, eid = eid, flat = flat}
+		p.promo_tail = next
+		sync.cond_signal(&p.promo_cond)
+	}
+	sync.mutex_unlock(&p.promo_mu)
+}
+
+@(private)
+qwen4_vk_fitq_promo_retire :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
+	completed, err := vk.transfer_ring_poll(p.promo_ctx, &p.promo_ring)
+	if err != .None {
+		return
+	}
+	for p.promo_ring.retired < completed {
+		ring_slot := int(p.promo_ring.retired % u64(p.promo_ring.slots))
+		slab, ready := vk.transfer_ring_retire(p.promo_ctx, &p.promo_ring, completed)
+		if !ready {
+			break
+		}
+		flat := int(p.ring_flat[ring_slot])
+		p.ring_flat[ring_slot] = -1
+		sync.mutex_lock(&p.promo_mu)
+		if slab >= 0 && slab < len(p.slot_in_flight) {
+			p.slot_in_flight[slab] = false
+		}
+		if flat >= 0 && flat < len(p.expert_in_flight) {
+			p.expert_in_flight[flat] = false
+			layer := flat / p.expert_count
+			eid := flat % p.expert_count
+			p.residency.slab_for_expert[flat] = i32(slab)
+			p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(eid)}
+			p.slot_owner[slab] = i32(flat)
+			p.uploaded[flat] = true
+			qwen4_vk_fitq_pool_touch(p, flat)
+			p.promotions += 1
+		}
+		sync.mutex_unlock(&p.promo_mu)
+	}
+}
+
+@(private)
+qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
+	p := (^Qwen4_Vk_Fitq_Pool)(data)
+	for {
+		qwen4_vk_fitq_promo_retire(p)
+
+		sync.mutex_lock(&p.promo_mu)
+		for p.promo_head == p.promo_tail && !p.promo_stop {
+			if p.promo_ring.retired < p.promo_ring.submitted {
+				sync.mutex_unlock(&p.promo_mu)
+				time.sleep(50 * time.Microsecond)
+				qwen4_vk_fitq_promo_retire(p)
+				sync.mutex_lock(&p.promo_mu)
+				continue
+			}
+			sync.cond_wait(&p.promo_cond, &p.promo_mu)
+		}
+		if p.promo_head == p.promo_tail && p.promo_stop {
+			sync.mutex_unlock(&p.promo_mu)
+			return
+		}
+		item := p.promo_q[p.promo_head]
+		p.promo_head = (p.promo_head + 1) % len(p.promo_q)
+		sync.mutex_unlock(&p.promo_mu)
+
+		for vk.transfer_ring_available(&p.promo_ring) == 0 {
+			qwen4_vk_fitq_promo_retire(p)
+			if vk.transfer_ring_available(&p.promo_ring) == 0 {
+				time.sleep(50 * time.Microsecond)
+			}
+		}
+
+		flat := item.flat
+		rec := &p.records[flat]
+		sync.mutex_lock(&p.promo_mu)
+		if p.uploaded[flat] || p.expert_in_flight[flat] {
+			sync.mutex_unlock(&p.promo_mu)
+			continue
+		}
+		slab := qwen4_vk_fitq_pool_lru_victim(p, rec.class, max(u64), p.promo_cur_pos)
+		if slab < 0 {
+			sync.mutex_unlock(&p.promo_mu)
+			continue
+		}
+		if old := int(p.slot_owner[slab]); old >= 0 && old < len(p.uploaded) {
+			p.uploaded[old] = false
+			p.residency.slab_for_expert[old] = -1
+		}
+		p.slot_owner[slab] = -1
+		p.slot_in_flight[slab] = true
+		p.expert_in_flight[flat] = true
+		sync.mutex_unlock(&p.promo_mu)
+
+		staging := vk.transfer_ring_staging(&p.promo_ring)
+		if staging == nil {
+			sync.mutex_lock(&p.promo_mu)
+			p.slot_in_flight[slab] = false
+			p.expert_in_flight[flat] = false
+			sync.mutex_unlock(&p.promo_mu)
+			continue
+		}
+		dst_slice := (cast([^]u8)staging)[:rec.total]
+		pair := p.promo_weights.blocks[item.layer].fitq_experts[item.eid]
+		qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, &p.meta[flat])
+
+		cls := &p.residency.pools[rec.class]
+		local := slab - cls.first
+		slot_off := u64(local) * cls.stride
+		ring_slot := int(p.promo_ring.submitted % u64(p.promo_ring.slots))
+		p.ring_flat[ring_slot] = i32(flat)
+		if vk.transfer_ring_submit(p.promo_ctx, &p.promo_ring, &p.pool_bufs[rec.class], slot_off, slab, item.layer, rec.total) != .None {
+			p.ring_flat[ring_slot] = -1
+			sync.mutex_lock(&p.promo_mu)
+			p.slot_in_flight[slab] = false
+			p.expert_in_flight[flat] = false
+			sync.mutex_unlock(&p.promo_mu)
+		}
+	}
 }
 
 // qwen4_vk_fitq_pool_install updates pool residency tables when moving `flat`
@@ -574,6 +776,23 @@ qwen4_vk_fitq_pool_slot :: proc(
 	layer, expert: int,
 ) -> (buf: ^vk.Buffer, slot_off: u64, em: ^Qwen4_Vk_Fitq_Expert_Meta, resident: bool) {
 	flat := layer * p.expert_count + expert
+	if p.promo_thread != nil {
+		sync.mutex_lock(&p.promo_mu)
+		defer sync.mutex_unlock(&p.promo_mu)
+		if !p.uploaded[flat] || p.expert_in_flight[flat] {
+			return nil, 0, nil, false
+		}
+		slab := p.residency.slab_for_expert[flat]
+		if slab < 0 || p.slot_in_flight[slab] {
+			return nil, 0, nil, false
+		}
+		p.slot_in_use_pos[slab] = p.promo_cur_pos
+		qwen4_vk_fitq_pool_touch(p, flat)
+		rec := &p.records[flat]
+		cls := &p.residency.pools[rec.class]
+		local := int(slab) - cls.first
+		return &p.pool_bufs[rec.class], u64(local) * cls.stride, &p.meta[flat], true
+	}
 	if !p.uploaded[flat] {
 		return nil, 0, nil, false
 	}
