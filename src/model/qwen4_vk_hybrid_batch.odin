@@ -548,6 +548,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	// Row-cost budget of one sliced QSA submission (see
 	// `qwen4_vk_hybrid_qsa_slice_rows`); zero until the first prefill.
 	qsa_slice_work:  u64,
+	fitq_batch:      ^Qwen4_Vk_Fitq_Batch,
 	// Token-major activation graph.
 	res_b:          vk.Buffer,
 	normed_down_b:  vk.Buffer,
@@ -910,6 +911,8 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		vk.transfer_stream_destroy(&executor.ctx, &batch.offload_stream)
 		vk.descriptor_arena_destroy(&executor.ctx, &batch.descriptors)
 		qwen4_vk_hybrid_verify_state_destroy(executor, &batch.verify_state)
+		qwen4_vk_fitq_batch_destroy(&executor.ctx, batch.fitq_batch)
+		batch.fitq_batch = nil
 		// Only owning buffers are destroyed here: the phase-aliased buffers
 		// share their owner's handle (see alloc_buffers) and must not be
 		// freed twice.
@@ -2224,8 +2227,8 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return low_err
 			}
 			batch.hc_down_low[set_index] = low_set
-			inj_offset := u64(low)*row_bytes
-			if inj_offset > 0 && inj_offset < mixer.down_w.size {
+			inj_offset := u64(0) if executor.fitq_vk != nil else u64(low)*row_bytes
+			if (executor.fitq_vk != nil && mixer.down_w.size > 0) || (inj_offset > 0 && inj_offset < mixer.down_w.size) {
 				inj_set, inj_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.down_k, mixer.down_w, inj_offset, &batch.normed_down_b, &batch.inject_b)
 				if inj_err != .None {
 					return inj_err
@@ -2616,6 +2619,11 @@ qwen4_vk_hybrid_batch_ensure :: proc(
 	}
 	if built_err = qwen4_vk_hybrid_batch_alloc_buffers(executor, batch, state); built_err != .None {
 		return built_err
+	}
+	if executor.fitq_vk != nil {
+		if built_err = qwen4_vk_fitq_batch_alloc_dense(executor, batch, batch.max_tokens); built_err != .None {
+			return built_err
+		}
 	}
 	cfg := &executor.weights.cfg
 	max_tok := batch.max_tokens
@@ -6760,31 +6768,54 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	split_gdn := should_split
 	if block.has_ple {
 		vk.cmd_trace_phase(command, "ple")
-		qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
+		if executor.fitq_vk != nil {
+			qwen4_vk_fitq_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
+		} else {
+			qwen4_vk_hybrid_batch_record_ple(executor, batch, command, layer, tokens, snap) or_return
+		}
 	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	vk.cmd_trace_phase(command, "hc-mix")
 	attn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, false)
-	attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, attn_mixer, tokens)
-	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, attn_mixer, tokens, inject = attn_inject) or_return
+	if executor.fitq_vk != nil {
+		fl := &executor.fitq_vk.layers[layer]
+		attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject
+		qwen4_vk_fitq_batch_record_premix(executor, batch, command, attn_mixer, fl.hc_attn_down, fl.hc_attn_up, &batch.attn_mixed_b, tokens, inject = attn_inject) or_return
+	} else {
+		attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, attn_mixer, tokens)
+		qwen4_vk_hybrid_batch_record_premix(executor, batch, command, attn_mixer, tokens, inject = attn_inject) or_return
+	}
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	switch block.kind {
 	case .Recurrent:
 		vk.cmd_trace_phase(command, "gdn")
-		qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
+		if executor.fitq_vk != nil {
+			qwen4_vk_fitq_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
+		} else {
+			qwen4_vk_hybrid_batch_record_gdn(executor, batch, command, layer, tokens, snap, split_gdn, trunk_submitted, dense_slot) or_return
+		}
 	case .Full_Attention, .Mtp:
-		qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
+		if executor.fitq_vk != nil {
+			qwen4_vk_fitq_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
+		} else {
+			qwen4_vk_hybrid_batch_record_qsa(executor, batch, command, layer, start_pos, tokens, split_dense, trunk_submitted, dense_slot) or_return
+		}
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_split_dense(executor, command, split_outer, trunk_submitted, dense_slot, layer) or_return
 	vk.cmd_trace_phase(command, "hc-mix")
 	ffn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, true)
-	ffn_inject := ffn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, ffn_mixer, tokens)
-	if !ffn_inject {
-		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2], 1, tokens)
-		vk.cmd_barrier_compute(command)
+	if executor.fitq_vk != nil {
+		fl := &executor.fitq_vk.layers[layer]
+		qwen4_vk_fitq_batch_record_premix(executor, batch, command, ffn_mixer, fl.hc_ffn_down, fl.hc_ffn_up, &batch.ffn_mixed_b, tokens, inject = ffn_mixer.has_inject) or_return
+	} else {
+		ffn_inject := ffn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, ffn_mixer, tokens)
+		if !ffn_inject {
+			qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, command, batch.hc_post[layer*2], 1, tokens)
+			vk.cmd_barrier_compute(command)
+		}
+		qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens, inject = ffn_inject) or_return
 	}
-	qwen4_vk_hybrid_batch_record_premix(executor, batch, command, ffn_mixer, tokens, inject = ffn_inject) or_return
 	vk.cmd_trace_phase(command, "moe-route")
 	if qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) {
 		qwen4_vk_hybrid_batch_record_route(executor, batch, command, layer, tokens) or_return
