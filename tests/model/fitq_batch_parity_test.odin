@@ -265,9 +265,9 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 			qkv_r := vk.Buffer_Range{buffer = &batch.fitq_batch.gdn_qkv, size = u64(tokens * qkv_n) * size_of(f32)}
 			z_r := vk.Buffer_Range{buffer = &batch.fitq_batch.gdn_z, size = u64(tokens * v_dim) * size_of(f32)}
 			testing.expect(t, qwen4_vk_fitq_batch_quantize_rows(&executor.ctx, &cmd, &fv.rt, batch.fitq_batch, act_r, fl0.attn_qkv.in_signs_packed, width, tokens, fl0.attn_qkv.rot_in, fv.a8_block_size) == .None)
-			testing.expect(t, qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, batch.fitq_batch, fl0.attn_qkv, qkv_r, tokens, fv.a8_block_size, 0, 0, 1.0, false, perm_qkv) == .None)
+			testing.expect(t, qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, batch.fitq_batch, fl0.attn_qkv, qkv_r, tokens, fv.a8_block_size, 0, 1.0, false, perm_qkv) == .None)
 			vk.cmd_barrier_compute_buffers(&cmd, {&batch.fitq_batch.y})
-			testing.expect(t, qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, batch.fitq_batch, fl0.attn_z, z_r, tokens, fv.a8_block_size, 0, 0, 1.0, false, perm_v) == .None)
+			testing.expect(t, qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, &cmd, batch.fitq_batch, fl0.attn_z, z_r, tokens, fv.a8_block_size, 0, 1.0, false, perm_v) == .None)
 			testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)
 			// Compare single-token qkv+z on last token via dense_gdn_in.
 			cmd, _ = vk.cmd_begin(&executor.ctx)
@@ -526,6 +526,9 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 					fmt.printfln("one chunk: forced=%v count=%d cos=%.6f kld=%.6f top1=%v", forced, count, c, kld, rt == bt)
 				}
 				testing.expectf(t, c >= (forced ? 0.999 : 0.98), "last row forced=%v count=%d: cos=%.6f kld=%.6f", forced, count, c, kld)
+				// The decode graph continues from the state of the batch path.
+				_, next_err := qwen4_vk_hybrid_forward_token(&weights, &l_state, &executor.batch.scratch, nil, &executor, toks[0], count, true)
+				testing.expectf(t, next_err == .None, "decode after the batch: %v", next_err)
 			}
 			fitq_batch_force_route_ids = nil
 			fitq_batch_force_route_weights = nil

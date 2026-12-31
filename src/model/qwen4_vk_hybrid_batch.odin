@@ -3107,7 +3107,7 @@ qwen4_vk_hybrid_batch_resident_gemm_min :: proc(
 	layer: int,
 ) -> int {
 	if qwen4_vk_hybrid_batch_sdma_active(batch) {
-		if _, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer); grouped {
+		if _, grouped_min := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer); grouped_min > 0 {
 			return QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
 		}
 	}
@@ -4529,12 +4529,9 @@ qwen4_vk_hybrid_batch_record_gpu_bucket :: proc(
 	ff := cfg.expert_ff_len
 	count := int(bucket.count)
 	slab := int(bucket.slab_index)
-	if fitq := executor.fitq_vk; fitq != nil {
-		buffer, offset, _, resident := qwen4_vk_fitq_pool_slot(&fitq.pool, layer, int(bucket.expert_id))
-		if !resident {
-			return .Invalid_Argument
-		}
-		return qwen4_vk_fitq_batch_record_bucket(executor, batch, command, layer, bucket, buffer, offset, gpu_offset)
+	if executor.fitq_vk != nil {
+		chunk, offset := qwen4_vk_hybrid_batch_expert_home(executor, layer, bucket)
+		return qwen4_vk_fitq_batch_record_wave(executor, batch, command, layer, {{bucket, gpu_offset, chunk, offset}}, offloaded = false)
 	}
 	if count <= 0 || slab < 0 || slab >= len(batch.slab_gate) {
 		return .Invalid_Argument
@@ -4948,9 +4945,8 @@ qwen4_vk_hybrid_batch_record_scratch_bucket :: proc(
 	gpu_offset: int,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if executor.fitq_vk != nil {
-		return qwen4_vk_fitq_batch_record_bucket(
-			executor, batch, command, layer, bucket, &batch.offload_scratch, u64(scratch_slot)*executor.slab_stride, gpu_offset,
-		)
+		entry := Qwen4_Vk_Hybrid_Grouped_Entry{bucket, gpu_offset, 0, u64(scratch_slot)*executor.slab_stride}
+		return qwen4_vk_fitq_batch_record_wave(executor, batch, command, layer, {entry}, offloaded = true)
 	}
 	block := &executor.weights.blocks[layer]
 	width := executor.weights.cfg.embedding_length
@@ -5494,12 +5490,16 @@ Qwen4_Vk_Hybrid_Grouped_Kernels :: struct {
 	gate, up, down: Qwen4_Vk_Hybrid_Gemv,
 }
 
-// qwen4_vk_hybrid_batch_grouped_kernels reports whether `layer`'s resident
-// GEMM buckets can run as grouped dispatches.
+// qwen4_vk_hybrid_batch_grouped_kernels gives the smallest bucket that can run in a
+// grouped wave of `layer`, or 0 when no bucket can. Smaller buckets keep the
+// per-bucket path, which may pick GEMV-M for them. FITQ has a kernel for each size.
 @(private)
 qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer: int,
-) -> (kernels: Qwen4_Vk_Hybrid_Grouped_Kernels, ok: bool) {
+) -> (kernels: Qwen4_Vk_Hybrid_Grouped_Kernels, min_rows: int) {
+	if executor.fitq_vk != nil {
+		return {}, 1
+	}
 	if batch.grouped_disabled || qwen4_vk_lora_layer_expert_active(&executor.lora, layer) ||
 	   len(batch.grouped_sets) == 0 || batch.grouped_tiles.mapped == nil ||
 	   batch.row_ids_b.mapped == nil {
@@ -5514,20 +5514,20 @@ qwen4_vk_hybrid_batch_grouped_kernels :: proc(
 	   !qwen4_vk_hybrid_batch_expert_gemm_capable(batch.grouped_pipes[:], gate, up, down, cfg.embedding_length, cfg.expert_ff_len) {
 		return
 	}
-	return {gate, up, down}, true
+	return {gate, up, down}, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1
 }
 
 // qwen4_vk_hybrid_batch_grouped_eligible reports whether `bucket` runs in a
-// grouped wave instead of the per-bucket path. Buckets of up to MAX_VERIFY rows
-// keep the per-bucket path, which may pick GEMV-M for them; grouped waves only
-// replace GEMM buckets, so the result stays bit-identical to the per-bucket path.
+// grouped wave instead of the per-bucket path. Grouped waves only replace GEMM
+// buckets, so the result stays bit-identical to the per-bucket path.
 @(private)
 qwen4_vk_hybrid_batch_grouped_eligible :: proc(
 	bucket: Qwen4_Route_Bucket,
-	grouped, promoted, batched_resident: bool,
+	grouped_min: int,
+	promoted, batched_resident: bool,
 	resident_gemm_min, wave_cap: int,
 ) -> bool {
-	if !grouped || bucket.promoted != promoted || bucket.count <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || int(bucket.count) > wave_cap {
+	if grouped_min == 0 || bucket.promoted != promoted || int(bucket.count) < grouped_min || int(bucket.count) > wave_cap {
 		return false
 	}
 	return promoted || !(batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min))
@@ -5537,12 +5537,12 @@ qwen4_vk_hybrid_batch_grouped_eligible :: proc(
 // `bucket` in a grouped wave, so the per-bucket loop must skip it.
 @(private)
 qwen4_vk_hybrid_batch_grouped_done :: proc(
-	bucket: Qwen4_Route_Bucket, grouped, batched_resident: bool, resident_gemm_min, max_tokens: int, low_priority: bool,
+	bucket: Qwen4_Route_Bucket, grouped_min: int, batched_resident: bool, resident_gemm_min, max_tokens: int, low_priority: bool,
 	max_wave_rows := 0,
 ) -> bool {
 	perf_cap := max_wave_rows > 0 ? min(max_tokens, max_wave_rows) : max_tokens
 	wave_cap := low_priority ? QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS : perf_cap
-	return qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped, false, batched_resident, resident_gemm_min, wave_cap)
+	return qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped_min, false, batched_resident, resident_gemm_min, wave_cap)
 }
 
 // qwen4_vk_hybrid_batch_grouped_token_tiles splits a bucket of `count` rows into
@@ -5576,6 +5576,31 @@ Qwen4_Vk_Hybrid_Grouped_Entry :: struct {
 	offset:     u64,
 }
 
+// qwen4_vk_hybrid_batch_expert_home is the buffer and the offset of a resident expert.
+@(private)
+qwen4_vk_hybrid_batch_expert_home :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, bucket: Qwen4_Route_Bucket,
+) -> (chunk: int, offset: u64) {
+	if fitq := executor.fitq_vk; fitq != nil {
+		flat := layer*fitq.pool.expert_count + int(bucket.expert_id) // The split pinned it.
+		return int(fitq.pool.expert_chunk[flat]), u64(fitq.pool.expert_start_g[flat])*FITQ_ARENA_GRANULE
+	}
+	slab := &executor.slabs[int(bucket.slab_index)]
+	return slab.chunk, slab.offset
+}
+
+// qwen4_vk_hybrid_batch_padded_rows is the number of rows that the kernels compute
+// for a bucket of `count` rows.
+@(private)
+qwen4_vk_hybrid_batch_padded_rows :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, count: int) -> int {
+	unit := QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+	if executor.fitq_vk != nil && count <= vk.FITQ_MULTI_SMALL16_MAX_TOKENS {
+		unit = count <= vk.FITQ_MULTI_SMALL_MAX_TOKENS ? vk.FITQ_MULTI_SMALL_MAX_TOKENS :
+			count <= vk.FITQ_MULTI_SMALL8_MAX_TOKENS ? vk.FITQ_MULTI_SMALL8_MAX_TOKENS : vk.FITQ_MULTI_SMALL16_MAX_TOKENS
+	}
+	return qwen4_vk_hybrid_batch_ceil(count, unit)*unit
+}
+
 // qwen4_vk_hybrid_batch_record_grouped_wave records a wave of resident
 // buckets as grouped GEMMs: gather all their rows into `moe_in_b`, then per
 // slab chunk one gate, one up and (after SwiGLU) one down dispatch whose tile
@@ -5585,14 +5610,21 @@ Qwen4_Vk_Hybrid_Grouped_Entry :: struct {
 qwen4_vk_hybrid_batch_record_grouped_wave :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
-	layout: ^Qwen4_Slab_Layout,
 	command: ^vk.Command,
 	slot_layer: int,
 	slot: int,
 	wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
 	kernels: Qwen4_Vk_Hybrid_Grouped_Kernels,
-	sets: [][3][2]vulkan.DescriptorSet,
+	offloaded: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_batch_record_wave(executor, batch, command, slot_layer, wave, offloaded)
+	}
+	layout := qwen4_layer_slab(executor, slot_layer)
+	sets := batch.grouped_sets[:len(executor.slab_pool)]
+	if offloaded {
+		layout, sets = &executor.scratch_layout, batch.grouped_sets[len(executor.slab_pool):]
+	}
 	cfg := &executor.weights.cfg
 	width := cfg.embedding_length
 	ff := cfg.expert_ff_len
@@ -5733,6 +5765,7 @@ qwen4_vk_hybrid_batch_offload_wave :: proc(
 	wave: []Qwen4_Vk_Hybrid_Grouped_Entry, buckets: []Qwen4_Route_Bucket,
 	first, gpu_offset, scratch_slots, max_tokens, ff, width: int, stride: u64,
 	max_tiles := QWEN4_VK_HYBRID_GROUPED_MAX_TILES,
+	grouped_min := QWEN4_VK_HYBRID_BATCH_MAX_VERIFY+1,
 ) -> (count, rows: int) {
 	limit := min(len(wave), len(buckets)-first, scratch_slots/2)
 	tile_limit := min(max_tiles > 0 ? max_tiles : QWEN4_VK_HYBRID_GROUPED_MAX_TILES, QWEN4_VK_HYBRID_GROUPED_MAX_TILES)
@@ -5740,7 +5773,7 @@ qwen4_vk_hybrid_batch_offload_wave :: proc(
 	for count < limit {
 		bucket := buckets[first+count]
 		size := int(bucket.count)
-		if size <= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY || rows+size > max_tokens {
+		if size < grouped_min || rows+size > max_tokens {
 			break
 		}
 		gate, down := qwen4_vk_hybrid_batch_grouped_bucket_tiles(size, ff, width)
@@ -5763,7 +5796,7 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 	layer: int,
 	gpu_buckets: []Qwen4_Route_Bucket,
 	grouped_kernels: Qwen4_Vk_Hybrid_Grouped_Kernels,
-	wave_cap: int,
+	grouped_min, wave_cap: int,
 	max_tiles: int,
 	promoted, batched_resident: bool,
 	resident_gemm_min: int,
@@ -5788,18 +5821,18 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 			count := int(entry.bucket.count)
 			g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(count, ff, width)
 			rows += count
-			padded_rows += qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+			padded_rows += qwen4_vk_hybrid_batch_padded_rows(executor, count)
 			gate_tiles += g
 			down_tiles += d
 		}
 		eligible := false
 		if !flush {
 			bucket := gpu_buckets[bucket_index]
-			eligible = qwen4_vk_hybrid_batch_grouped_eligible(bucket, true, promoted, batched_resident, resident_gemm_min, wave_cap)
+			eligible = qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped_min, promoted, batched_resident, resident_gemm_min, wave_cap)
 			if eligible {
 				count := int(bucket.count)
 				g, d := qwen4_vk_hybrid_batch_grouped_bucket_tiles(count, ff, width)
-				add_padded := qwen4_vk_hybrid_batch_ceil(count, QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS)*QWEN4_VK_HYBRID_BATCH_GEMM_TILE_TOKENS
+				add_padded := qwen4_vk_hybrid_batch_padded_rows(executor, count)
 				fits := qwen4_vk_hybrid_batch_grouped_wave_fits(
 					len(wave), rows, padded_rows, gate_tiles, down_tiles,
 					count, add_padded, g, d,
@@ -5822,7 +5855,7 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 					&batch.row_ids_b, &batch.grouped_tiles,
 				})
 			}
-			qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, qwen4_layer_slab(executor, layer), &command, layer, slot_index^, wave[:], grouped_kernels, batch.grouped_sets[:len(executor.slab_pool)]) or_return
+			qwen4_vk_hybrid_batch_record_grouped_wave(executor, batch, &command, layer, slot_index^, wave[:], grouped_kernels, offloaded = false) or_return
 			if err := vk.cmd_end_and_submit_reuse_sync(&executor.ctx, &command, slot, wait_sem^, wait_val^); err != .None {
 				return qwen4_vk_hybrid_vk_failure(executor, err)
 			}
@@ -5839,8 +5872,8 @@ qwen4_vk_hybrid_batch_submit_grouped_waves :: proc(
 		}
 		bucket := gpu_buckets[bucket_index]
 		if eligible {
-			slab := &executor.slabs[int(bucket.slab_index)]
-			append(&wave, Qwen4_Vk_Hybrid_Grouped_Entry{bucket, gpu_offset, slab.chunk, slab.offset})
+			chunk, offset := qwen4_vk_hybrid_batch_expert_home(executor, layer, bucket)
+			append(&wave, Qwen4_Vk_Hybrid_Grouped_Entry{bucket, gpu_offset, chunk, offset})
 		}
 		gpu_offset += int(bucket.count)
 		bucket_index += 1
@@ -5923,13 +5956,13 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	// grouped GEMM waves when the layer's kernels allow it; the rest keep the
 	// per-bucket dispatches below.
 	work_limit := low_priority ? QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_TILES_LOW : QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS
-	grouped_kernels, grouped := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer)
+	grouped_kernels, grouped_min := qwen4_vk_hybrid_batch_grouped_kernels(executor, batch, layer)
 	wave_cap, max_tiles := qwen4_vk_hybrid_batch_grouped_limits(batch, low_priority)
-	if grouped {
+	if grouped_min > 0 {
 		no_wait_sem: vulkan.Semaphore
 		no_wait_val: u64
 		qwen4_vk_hybrid_batch_submit_grouped_waves(
-			executor, batch, layer, gpu_buckets, grouped_kernels, wave_cap, max_tiles,
+			executor, batch, layer, gpu_buckets, grouped_kernels, grouped_min, wave_cap, max_tiles,
 			false, batched_resident, resident_gemm_min, &slot_index, last_experts,
 			&no_wait_sem, &no_wait_val, &seed,
 		) or_return
@@ -5940,7 +5973,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		for bucket_index < len(gpu_buckets) {
 			bucket := gpu_buckets[bucket_index]
 			if bucket.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(bucket, resident_gemm_min)) ||
-			   (qwen4_vk_hybrid_batch_grouped_done(bucket, grouped, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap)) {
+			   (qwen4_vk_hybrid_batch_grouped_done(bucket, grouped_min, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap)) {
 				gpu_offset += int(bucket.count)
 				bucket_index += 1
 				continue
@@ -5966,7 +5999,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			for bucket_index < len(gpu_buckets) && recorded < QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS {
 				cur := gpu_buckets[bucket_index]
 				if cur.promoted || (batched_resident && qwen4_vk_hybrid_batch_group_resident_bucket(cur, resident_gemm_min)) ||
-				   qwen4_vk_hybrid_batch_grouped_done(cur, grouped, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap) {
+				   qwen4_vk_hybrid_batch_grouped_done(cur, grouped_min, batched_resident, resident_gemm_min, batch.max_tokens, low_priority, wave_cap) {
 					gpu_offset += int(cur.count)
 					bucket_index += 1
 					continue
@@ -6001,9 +6034,9 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	if seed.promotion > 0 {
 		wait_sem := stream.transfer_timeline
 		wait_val := seed.promotion
-		if grouped {
+		if grouped_min > 0 {
 			qwen4_vk_hybrid_batch_submit_grouped_waves(
-				executor, batch, layer, gpu_buckets, grouped_kernels, wave_cap, max_tiles,
+				executor, batch, layer, gpu_buckets, grouped_kernels, grouped_min, wave_cap, max_tiles,
 				true, batched_resident, resident_gemm_min, &slot_index, last_experts,
 				&wait_sem, &wait_val,
 			) or_return
@@ -6012,7 +6045,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		bucket_index := 0
 		for bucket_index < len(gpu_buckets) {
 			bucket := gpu_buckets[bucket_index]
-			if !bucket.promoted || qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped, true, batched_resident, resident_gemm_min, wave_cap) {
+			if !bucket.promoted || qwen4_vk_hybrid_batch_grouped_eligible(bucket, grouped_min, true, batched_resident, resident_gemm_min, wave_cap) {
 				gpu_offset += int(bucket.count)
 				bucket_index += 1
 				continue
@@ -6025,7 +6058,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 			recorded := 0
 			for bucket_index < len(gpu_buckets) && recorded < QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_BUCKETS {
 				cur := gpu_buckets[bucket_index]
-				if !cur.promoted || qwen4_vk_hybrid_batch_grouped_eligible(cur, grouped, true, batched_resident, resident_gemm_min, wave_cap) {
+				if !cur.promoted || qwen4_vk_hybrid_batch_grouped_eligible(cur, grouped_min, true, batched_resident, resident_gemm_min, wave_cap) {
 					gpu_offset += int(cur.count)
 					bucket_index += 1
 					continue
@@ -6057,7 +6090,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		return .None
 	}
 	group_sz := scratch_slots >= 4 ? 2 : 1
-	group_offloads := grouped && len(batch.grouped_sets) > len(executor.slab_pool)
+	group_offloads := grouped_min > 0 && (executor.fitq_vk != nil || len(batch.grouped_sets) > len(executor.slab_pool))
 	gpu_offset := resident_entries
 	for idx := 0; idx < len(offload_buckets); {
 		wave: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS/2]Qwen4_Vk_Hybrid_Grouped_Entry
@@ -6065,7 +6098,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		if group_offloads {
 			wave_count, wave_rows = qwen4_vk_hybrid_batch_offload_wave(
 				wave[:], offload_buckets, idx, gpu_offset, scratch_slots,
-				low_priority ? min(wave_cap, QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS) : wave_cap, cfg.expert_ff_len, width, executor.slab_stride, max_tiles,
+				low_priority ? min(wave_cap, QWEN4_VK_HYBRID_BATCH_EXPERT_GROUP_ROWS) : wave_cap, cfg.expert_ff_len, width, executor.slab_stride, max_tiles, grouped_min,
 			)
 		}
 		max_n := min(group_sz, len(offload_buckets)-idx)
@@ -6098,7 +6131,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 		qwen4_vk_hybrid_barrier_all(&command)
 		if wave_count > 0 {
 			qwen4_vk_hybrid_batch_record_grouped_wave(
-				executor, batch, &executor.scratch_layout, &command, layer, slot_index, wave[:wave_count], grouped_kernels, batch.grouped_sets[len(executor.slab_pool):],
+				executor, batch, &command, layer, slot_index, wave[:wave_count], grouped_kernels, offloaded = true,
 			) or_return
 			gpu_offset += wave_rows
 		}

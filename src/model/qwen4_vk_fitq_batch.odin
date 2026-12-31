@@ -12,6 +12,7 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	max_rows:  int,
 	max_k:     int,
 	max_n:     int,
+	row_align: int, // rows between buckets of a wave start at a multiple of this
 
 	gemm:          [quant.Fitq_Code]vk.Compute_Pipeline,
 	gemm_ok:       [quant.Fitq_Code]bool,
@@ -309,9 +310,63 @@ qwen4_vk_fitq_batch_quantize_rows :: proc(
 	return .None
 }
 
-// qwen4_vk_fitq_batch_gemm_packed dispatches the packed-code FITQ GEMM for
-// `rows` pre-quantized activations stored in `fb.a_q/a_scales/a_sums`, and
-// unrotates into `dst_r` when `rot_out > 1`. Scratch (`y`) is shared across
+// qwen4_vk_fitq_batch_record_gemm dispatches the packed-code FITQ GEMM for `rows`
+// quantized activations, which start at row `first_row` of `fb.a_q/a_scales/a_sums`.
+// It writes rotated rows to `dst_r`.
+qwen4_vk_fitq_batch_record_gemm :: proc(
+	ctx: ^vk.Compute_Context,
+	command: ^vk.Command,
+	fb: ^Qwen4_Vk_Fitq_Batch,
+	ref: Qwen4_Vk_Fitq_Ref,
+	dst_r: vk.Buffer_Range,
+	rows, first_row, block_size: int,
+	out_offset := 0,
+) -> Qwen4_Vk_Hybrid_Error {
+	if rows <= 0 || first_row < 0 || ref.n <= 0 || ref.k <= 0 {
+		return .Invalid_Argument
+	}
+	qwen4_vk_fitq_batch_check_scratch(fb, first_row + rows, ref.k, 0) or_return
+	pipe, tier, p_err := qwen4_vk_fitq_batch_ensure_gemm(ctx, fb, ref.code, rows)
+	if p_err != .None {
+		return .Vulkan
+	}
+	spec := quant.FITQ_SPECS[ref.code]
+	aq_r, as_r, am_r := qwen4_vk_fitq_batch_a8_ranges(fb, ref.k, rows, first_row, block_size)
+	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{ref.weights_range, ref.s_row_range, aq_r, as_r, am_r, dst_r}
+	params: vk.Fitq_Multi_Params
+	plan: vk.Fitq_Multi_Plan
+	vk_err: vk.Vk_Error
+	switch tier {
+	case 4:
+		params, plan = vk.fitq_multi_small_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		vk_err = vk.cmd_fitq_multi_small(command, pipe, ref.code, ranges[:], params, plan)
+	case 8:
+		params, plan = vk.fitq_multi_small8_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		vk_err = vk.cmd_fitq_multi_small8(command, pipe, ref.code, ranges[:], params, plan)
+	case 16:
+		params, plan = vk.fitq_multi_small16_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		vk_err = vk.cmd_fitq_multi_small16(command, pipe, ref.code, ranges[:], params, plan)
+	case:
+		params, plan = vk.fitq_multi_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		vk_err = vk.cmd_fitq_multi(command, pipe, ref.code, ranges[:], params, plan)
+	}
+	return .None if vk_err == .None else .Vulkan
+}
+
+@(private)
+qwen4_vk_fitq_batch_a8_ranges :: proc(
+	fb: ^Qwen4_Vk_Fitq_Batch, k, rows, first_row, block_size: int,
+) -> (values, scales, sums: vk.Buffer_Range) {
+	blocks := u64(k / block_size) * size_of(f32)
+	#assert(size_of(f32) == size_of(i32))
+	values = {buffer = &fb.a_q, offset = u64(first_row) * u64(k), size = u64(rows) * u64(k)}
+	scales = {buffer = &fb.a_scales, offset = u64(first_row) * blocks, size = u64(rows) * blocks}
+	sums = {buffer = &fb.a_sums, offset = u64(first_row) * blocks, size = u64(rows) * blocks}
+	return
+}
+
+// qwen4_vk_fitq_batch_gemm_packed runs the GEMM for the first `rows` quantized rows
+// and removes the output rotation when `rot_out > 1`. Scratch (`y`) is shared across
 // calls; insert a compute barrier before reusing `fb` if `rot_out > 1`.
 // Requires `qwen4_vk_fitq_batch_alloc_scratch` before recording.
 qwen4_vk_fitq_batch_gemm_packed :: proc(
@@ -321,72 +376,47 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 	ref: Qwen4_Vk_Fitq_Ref,
 	dst_r: vk.Buffer_Range,
 	rows, block_size: int,
-	weight_offset: int = 0,
 	out_offset: int = 0,
 	scale: f32 = 1.0,
 	accumulate: bool = false,
 	perm_out: Qwen4_Vk_Fitq_Perm = {},
 ) -> Qwen4_Vk_Hybrid_Error {
-	n := ref.n
-	k := ref.k
-	if rows <= 0 || n <= 0 || k <= 0 {
-		return .Invalid_Argument
+	if ref.rot_out <= 1 {
+		return qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, ref, dst_r, rows, 0, block_size, out_offset)
 	}
-	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n if ref.rot_out > 1 else 0) or_return
-	nb := k / block_size
-	aq_r := vk.Buffer_Range{buffer = &fb.a_q, size = u64(rows) * u64(k)}
-	as_r := vk.Buffer_Range{buffer = &fb.a_scales, size = u64(rows) * u64(nb) * size_of(f32)}
-	am_r := vk.Buffer_Range{buffer = &fb.a_sums, size = u64(rows) * u64(nb) * size_of(i32)}
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, ref.k, ref.n) or_return
+	y_r := vk.Buffer_Range{buffer = &fb.y, size = u64(rows) * u64(ref.n) * size_of(f32)}
+	qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, ref, y_r, rows, 0, block_size) or_return
+	qwen4_vk_fitq_barrier_bufs(command, {&fb.y})
+	out_target := dst_r
+	if out_offset > 0 {
+		out_target.offset += u64(out_offset) * size_of(f32)
+		out_target.size -= u64(out_offset) * size_of(f32)
+	}
+	return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out)
+}
 
-	need_unrot := ref.rot_out > 1
-	y_r := vk.Buffer_Range{buffer = &fb.y, size = u64(rows) * u64(n) * size_of(f32)} if need_unrot else dst_r
-	y_off := 0 if need_unrot else out_offset
-
-	pipe, tier, p_err := qwen4_vk_fitq_batch_ensure_gemm(ctx, fb, ref.code, rows)
+@(private)
+qwen4_vk_fitq_batch_record_unrotate :: proc(
+	ctx: ^vk.Compute_Context,
+	command: ^vk.Command,
+	fb: ^Qwen4_Vk_Fitq_Batch,
+	ref: Qwen4_Vk_Fitq_Ref,
+	src_r, dst_r: vk.Buffer_Range,
+	rows: int,
+	scale: f32 = 1.0,
+	accumulate := false,
+	perm: Qwen4_Vk_Fitq_Perm = {},
+) -> Qwen4_Vk_Hybrid_Error {
+	pipe, p_err := qwen4_vk_fitq_batch_ensure_unrotate(ctx, fb)
 	if p_err != .None {
 		return .Vulkan
 	}
-	spec := quant.FITQ_SPECS[ref.code]
-	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{
-		ref.weights_range, ref.s_row_range, aq_r, as_r, am_r, y_r,
-	}
-	params: vk.Fitq_Multi_Params
-	plan: vk.Fitq_Multi_Plan
-	vk_err: vk.Vk_Error
-	switch tier {
-	case 4:
-		params, plan = vk.fitq_multi_small_params(n, k, block_size, rows, y_off, weight_offset, ref.unit, spec.centre)
-		vk_err = vk.cmd_fitq_multi_small(command, pipe, ref.code, ranges[:], params, plan)
-	case 8:
-		params, plan = vk.fitq_multi_small8_params(n, k, block_size, rows, y_off, weight_offset, ref.unit, spec.centre)
-		vk_err = vk.cmd_fitq_multi_small8(command, pipe, ref.code, ranges[:], params, plan)
-	case 16:
-		params, plan = vk.fitq_multi_small16_params(n, k, block_size, rows, y_off, weight_offset, ref.unit, spec.centre)
-		vk_err = vk.cmd_fitq_multi_small16(command, pipe, ref.code, ranges[:], params, plan)
-	case:
-		params, plan = vk.fitq_multi_params(n, k, block_size, rows, y_off, weight_offset, ref.unit, spec.centre)
-		vk_err = vk.cmd_fitq_multi(command, pipe, ref.code, ranges[:], params, plan)
-	}
-	if vk_err != .None {
+	if err := vk.cmd_fitq_unrotate_m(
+		command, pipe, src_r, ref.out_signs_packed, dst_r,
+		ref.n, rows, scale, accumulate, perm.heads, perm.stride, perm.start,
+	); err != .None {
 		return .Vulkan
-	}
-	if need_unrot {
-		qwen4_vk_fitq_barrier_bufs(command, {&fb.y})
-		unrot_pipe, u_err := qwen4_vk_fitq_batch_ensure_unrotate(ctx, fb)
-		if u_err != .None {
-			return .Vulkan
-		}
-		out_target := dst_r
-		if out_offset > 0 {
-			out_target.offset += u64(out_offset) * size_of(f32)
-			out_target.size -= u64(out_offset) * size_of(f32)
-		}
-		if err := vk.cmd_fitq_unrotate_m(
-			command, unrot_pipe, y_r, ref.out_signs_packed, out_target,
-			n, rows, scale, accumulate, perm_out.heads, perm_out.stride, perm_out.start,
-		); err != .None {
-			return .Vulkan
-		}
 	}
 	return .None
 }
@@ -452,21 +482,12 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 		}
 		if need_unrot {
 			qwen4_vk_fitq_barrier_bufs(command, {&fb.y})
-			unrot_pipe, u_err := qwen4_vk_fitq_batch_ensure_unrotate(ctx, fb)
-			if u_err != .None {
-				return .Vulkan
-			}
 			out_target := dst_r
 			if out_offset > 0 {
 				out_target.offset += u64(out_offset) * size_of(f32)
 				out_target.size -= u64(out_offset) * size_of(f32)
 			}
-			if err := vk.cmd_fitq_unrotate_m(
-				command, unrot_pipe, y_r, ref.out_signs_packed, out_target,
-				n, rows, scale, accumulate, perm_out.heads, perm_out.stride, perm_out.start,
-			); err != .None {
-				return .Vulkan
-			}
+			return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out)
 		}
 		return .None
 	}
@@ -477,7 +498,7 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 		) or_return
 	}
 	return qwen4_vk_fitq_batch_gemm_packed(
-		ctx, command, fb, ref, dst_r, rows, block_size, 0, out_offset, scale, accumulate, perm_out,
+		ctx, command, fb, ref, dst_r, rows, block_size, out_offset, scale, accumulate, perm_out,
 	)
 }
 
@@ -511,7 +532,11 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 		batch.fitq_batch = fb
 	}
 	fb := batch.fitq_batch
-	qwen4_vk_fitq_batch_alloc_scratch(&executor.ctx, fb, max_tokens, max_k, max_n) or_return
+	// The shortest scratch row is the scales of one down input.
+	shortest := cfg.expert_ff_len / executor.fitq_vk.a8_block_size * size_of(f32)
+	fb.row_align = qwen4_vk_hybrid_batch_ceil(max(int(executor.ctx.caps.min_storage_buffer_offset_alignment), 1), shortest)
+	scratch_rows := max_tokens + QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH*(fb.row_align-1)
+	qwen4_vk_fitq_batch_alloc_scratch(&executor.ctx, fb, scratch_rows, max_k, max_n) or_return
 	ensure_buf := proc(ctx: ^vk.Compute_Context, buf: ^vk.Buffer, bytes: u64) -> Qwen4_Vk_Hybrid_Error {
 		if bytes == 0 || (buf.handle != 0 && buf.size >= bytes) {
 			return .None
@@ -534,7 +559,7 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 	ensure_buf(&executor.ctx, &fb.moe_aq_all, u64(max_tokens) * u64(width)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_as_all, u64(max_tokens) * u64((width+127)/128) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_am_all, u64(max_tokens) * u64((width+127)/128) * size_of(i32)) or_return
-	ensure_buf(&executor.ctx, &fb.moe_gu_out, u64(max_tokens) * u64(2*ff) * size_of(f32)) or_return
+	ensure_buf(&executor.ctx, &fb.moe_gu_out, u64(scratch_rows) * u64(2*ff) * size_of(f32)) or_return
 
 	ensure_host := proc(ctx: ^vk.Compute_Context, buf: ^vk.Buffer, bytes: u64) -> Qwen4_Vk_Hybrid_Error {
 		if bytes == 0 || (buf.handle != 0 && buf.size >= bytes) {
@@ -711,42 +736,68 @@ qwen4_vk_fitq_batch_record_expert_input :: proc(
 	return .None
 }
 
-// qwen4_vk_fitq_batch_record_bucket runs one expert, which is in `weights` at
-// `slot_off`, for the token rows of `bucket`. It writes them from row `gpu_offset`
-// of `batch.moe_out_b`.
-qwen4_vk_fitq_batch_record_bucket :: proc(
+// qwen4_vk_fitq_batch_record_wave runs the buckets of a wave together, one stage after
+// the other: gather, gate and up, SwiGLU, down, unrotate. Each bucket has its own rows
+// in the scratch buffers, so only the stages need barriers. The experts are in the pool,
+// or in the offload scratch when `offloaded`.
+qwen4_vk_fitq_batch_record_wave :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	command: ^vk.Command,
 	layer: int,
-	bucket: Qwen4_Route_Bucket,
-	weights: ^vk.Buffer,
-	slot_off: u64,
-	gpu_offset: int,
+	wave: []Qwen4_Vk_Hybrid_Grouped_Entry,
+	offloaded: bool,
 ) -> Qwen4_Vk_Hybrid_Error {
 	cfg := &executor.weights.cfg
 	fv := executor.fitq_vk
 	fb := batch.fitq_batch
+	ctx := &executor.ctx
 	width := cfg.embedding_length
 	ff := cfg.expert_ff_len
 	bs := fv.a8_block_size
-	count := int(bucket.count)
-	flat := layer*cfg.expert_count + int(bucket.expert_id)
-	em := &fv.pool.meta[flat]
-	if count <= 0 || count > fb.max_rows {
-		return .Invalid_Argument
-	}
-	swiglu, pipe_err := qwen4_vk_fitq_batch_ensure_swiglu(&executor.ctx, fb)
+	row_bytes := u64(width) * size_of(f32)
+	gate_up_bytes := u64(2*ff) * size_of(f32)
+	swiglu, pipe_err := qwen4_vk_fitq_batch_ensure_swiglu(ctx, fb)
 	if pipe_err != .None {
 		return .Vulkan
 	}
 
-	// The bucket before this one can still read the scratch rows.
+	Bucket :: struct {
+		em:                  ^Qwen4_Vk_Fitq_Expert_Meta,
+		weights:             ^vk.Buffer,
+		offset:              u64,
+		flat, first, count:  int,
+		output:              u64,
+	}
+	buckets: [QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH]Bucket = ---
+	if len(wave) > len(buckets) {
+		return .Invalid_Argument
+	}
+	rows := 0
+	for entry, index in wave {
+		flat := layer*cfg.expert_count + int(entry.bucket.expert_id)
+		buckets[index] = {
+			em      = &fv.pool.meta[flat],
+			weights = &batch.offload_scratch if offloaded else &fv.pool.arena_chunks[entry.chunk],
+			offset  = entry.offset,
+			flat    = flat,
+			first   = rows,
+			count   = int(entry.bucket.count),
+			output  = u64(entry.gpu_offset) * row_bytes,
+		}
+		// The first row of a bucket is also the offset of its descriptors.
+		rows = qwen4_vk_hybrid_batch_ceil(rows + int(entry.bucket.count), fb.row_align) * fb.row_align
+	}
+	if rows == 0 || rows > fb.max_rows {
+		return .Invalid_Argument
+	}
+	active := buckets[:len(wave)]
+
+	// The wave before this one can still use the scratch rows.
 	vk.cmd_barrier_buffers(
 		command, {&fb.a_q, &fb.a_scales, &fb.a_sums, &fb.moe_aq_all, &fb.moe_as_all, &fb.moe_am_all},
 		{.SHADER_READ, .SHADER_WRITE}, {.TRANSFER_READ, .TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.TRANSFER},
 	)
-	entries := batch.routes.entries[int(bucket.offset):][:count]
 	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
 	pairs := [3]struct {src, dst: ^vk.Buffer, row_bytes: u64}{
 		{&fb.moe_aq_all, &fb.a_q, u64(width)},
@@ -754,13 +805,17 @@ qwen4_vk_fitq_batch_record_bucket :: proc(
 		{&fb.moe_am_all, &fb.a_sums, u64(width / bs) * size_of(i32)},
 	}
 	{
-		vk.gpu_zone(command.ctx, command.buffer, "copy.moe_gather", u64(count) * u64(width + 8*width/bs))
+		vk.gpu_zone(command.ctx, command.buffer, "copy.moe_gather", u64(rows) * u64(width + 8*width/bs))
 		for pair in pairs {
-			for entry, row in entries {
-				regions[row] = {
-					vulkan.DeviceSize(pair.src.base + u64(entry.token_idx)*pair.row_bytes),
-					vulkan.DeviceSize(pair.dst.base + u64(row)*pair.row_bytes),
-					vulkan.DeviceSize(pair.row_bytes),
+			count := 0
+			for entry, index in wave {
+				for route, row in batch.routes.entries[int(entry.bucket.offset):][:int(entry.bucket.count)] {
+					regions[count] = {
+						vulkan.DeviceSize(pair.src.base + u64(route.token_idx)*pair.row_bytes),
+						vulkan.DeviceSize(pair.dst.base + u64(active[index].first+row)*pair.row_bytes),
+						vulkan.DeviceSize(pair.row_bytes),
+					}
+					count += 1
 				}
 			}
 			vulkan.CmdCopyBuffer(command.buffer, pair.src.handle, pair.dst.handle, u32(count), &regions[0])
@@ -768,57 +823,60 @@ qwen4_vk_fitq_batch_record_bucket :: proc(
 	}
 	qwen4_vk_fitq_barrier_bufs(command, {&fb.a_q, &fb.a_scales, &fb.a_sums})
 
-	gate_up := Qwen4_Vk_Fitq_Ref{
-		kind          = .Packed,
-		code          = em.gu_code,
-		n             = 2 * ff,
-		k             = width,
-		unit          = em.gu_unit,
-		rot_in        = 128,
-		rot_out       = 1, // fitq_swiglu_a8 removes the rotation.
-		weights_range = {buffer = weights, offset = slot_off + em.gu_streams_off, size = em.gu_streams_size},
-		s_row_range   = {buffer = weights, offset = slot_off + em.gu_srow_off, size = em.gu_srow_size},
+	for b in active {
+		em := b.em
+		gate_up := Qwen4_Vk_Fitq_Ref{
+			kind = .Packed, code = em.gu_code, n = 2 * ff, k = width, unit = em.gu_unit,
+			weights_range = {buffer = b.weights, offset = b.offset + em.gu_streams_off, size = em.gu_streams_size},
+			s_row_range   = {buffer = b.weights, offset = b.offset + em.gu_srow_off, size = em.gu_srow_size},
+		}
+		out_r := vk.Buffer_Range{buffer = &fb.moe_gu_out, offset = u64(b.first) * gate_up_bytes, size = u64(b.count) * gate_up_bytes}
+		qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, gate_up, out_r, b.count, b.first, bs) or_return
 	}
-	gate_up_r := vk.Buffer_Range{buffer = &fb.moe_gu_out, size = u64(count * 2 * ff) * size_of(f32)}
-	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, gate_up, gate_up_r, count, bs) or_return
 	vk.cmd_barrier_compute(command)
 
 	sign_range :: proc(buffer: ^vk.Buffer, stride, flat: int) -> vk.Buffer_Range {
 		return {buffer = buffer, offset = u64(flat * stride), size = u64(stride)}
 	}
-	ranges := [6]vk.Buffer_Range{
-		gate_up_r,
-		sign_range(&fb.moe_gu_os, fb.moe_gu_os_stride, flat),
-		sign_range(&fb.moe_dn_is, fb.moe_dn_is_stride, flat),
-		{buffer = &fb.a_q, size = u64(count * ff)},
-		{buffer = &fb.a_scales, size = u64(count * (ff / bs)) * size_of(f32)},
-		{buffer = &fb.a_sums, size = u64(count * (ff / bs)) * size_of(i32)},
-	}
+	// This stage removes the rotation of gate and up, and rotates and quantizes for down.
 	vk.cmd_bind_pipeline(command, swiglu)
-	if err := vk.cmd_push_descriptor_ranges(command, swiglu, ranges[:]); err != .None {
-		return .Vulkan
-	}
 	params := vk.Fitq_Swiglu_A8_Params{hidden = u32(ff), experts = 1, gate_splits = 1}
 	vk.cmd_push_constants(command, swiglu, &params, size_of(params))
-	vk.cmd_dispatch(command, u32(ff / 128), 1, u32(count))
+	for b in active {
+		aq_r, as_r, am_r := qwen4_vk_fitq_batch_a8_ranges(fb, ff, b.count, b.first, bs)
+		ranges := [6]vk.Buffer_Range{
+			{buffer = &fb.moe_gu_out, offset = u64(b.first) * gate_up_bytes, size = u64(b.count) * gate_up_bytes},
+			sign_range(&fb.moe_gu_os, fb.moe_gu_os_stride, b.flat),
+			sign_range(&fb.moe_dn_is, fb.moe_dn_is_stride, b.flat),
+			aq_r, as_r, am_r,
+		}
+		if err := vk.cmd_push_descriptor_ranges(command, swiglu, ranges[:]); err != .None {
+			return .Vulkan
+		}
+		vk.cmd_dispatch(command, u32(ff / 128), 1, u32(b.count))
+	}
 	vk.cmd_barrier_compute(command)
 
-	down := Qwen4_Vk_Fitq_Ref{
-		kind             = .Packed,
-		code             = em.dn_code,
-		n                = width,
-		k                = ff,
-		unit             = em.dn_unit,
-		rot_in           = 128,
-		rot_out          = 128,
-		weights_range    = {buffer = weights, offset = slot_off + em.dn_streams_off, size = em.dn_streams_size},
-		s_row_range      = {buffer = weights, offset = slot_off + em.dn_srow_off, size = em.dn_srow_size},
-		out_signs_packed = sign_range(&fb.moe_dn_os, fb.moe_dn_os_stride, flat),
+	down_ref :: proc(fb: ^Qwen4_Vk_Fitq_Batch, b: Bucket, width, ff: int) -> Qwen4_Vk_Fitq_Ref {
+		return {
+			kind = .Packed, code = b.em.dn_code, n = width, k = ff, unit = b.em.dn_unit,
+			weights_range    = {buffer = b.weights, offset = b.offset + b.em.dn_streams_off, size = b.em.dn_streams_size},
+			s_row_range      = {buffer = b.weights, offset = b.offset + b.em.dn_srow_off, size = b.em.dn_srow_size},
+			out_signs_packed = sign_range(&fb.moe_dn_os, fb.moe_dn_os_stride, b.flat),
+		}
 	}
-	row_bytes := u64(width) * size_of(f32)
-	out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = u64(gpu_offset) * row_bytes, size = u64(count) * row_bytes}
-	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, down, out_r, count, bs) or_return
+	for b in active {
+		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
+		qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, down_ref(fb, b, width, ff), y_r, b.count, b.first, bs) or_return
+	}
 	vk.cmd_barrier_compute(command)
+	for b in active {
+		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
+		out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = b.output, size = u64(b.count) * row_bytes}
+		qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, down_ref(fb, b, width, ff), y_r, out_r, b.count) or_return
+	}
+	vk.cmd_barrier_compute(command)
+	executor.counters.prefill_grouped_gemm_rows += u64(rows)
 	return .None
 }
 
