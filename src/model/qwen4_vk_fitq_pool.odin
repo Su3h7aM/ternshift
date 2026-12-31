@@ -2,6 +2,7 @@ package model
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
@@ -277,6 +278,7 @@ qwen4_vk_fitq_pool_init :: proc(
 		per_chunk  = 16,
 		expandable = false,
 	}
+	has_profile := false
 	use_profile: ^Residency_Profile = nil
 	if options.residency_profile != nil && len(options.residency_profile.scores) == total_experts {
 		nonzero := 0
@@ -285,6 +287,9 @@ qwen4_vk_fitq_pool_init :: proc(
 				nonzero += 1
 			}
 		}
+		if nonzero > 0 {
+			has_profile = true
+		}
 		if nonzero >= total_experts / 2 {
 			use_profile = options.residency_profile
 		}
@@ -292,6 +297,9 @@ qwen4_vk_fitq_pool_init :: proc(
 	if r_err := residency_manager_init(&p.residency, layout, n_layers, n_experts, allocator, loc, packing, use_profile); r_err != .None {
 		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
 		return .Residency_Init_Failed
+	}
+	if has_profile {
+		_ = residency_profile_seed_table(&p.residency, options.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT)
 	}
 
 	uploaded, up_err := make([]bool, total_experts, allocator, loc)
@@ -357,32 +365,64 @@ qwen4_vk_fitq_pool_init :: proc(
 					vk.destroy_buffer(ctx, &ss)
 				}
 			}
-			for layer in 0 ..< n_layers {
-				block := &weights.blocks[layer]
-				for expert in 0 ..< n_experts {
-					flat := layer * n_experts + expert
-					rec := &p.records[flat]
-					cls := &p.residency.pools[rec.class]
-					if cls.next >= cls.first + cls.count {
-						continue
-					}
-					slab := cls.next
-					cls.next += 1
-					local := slab - cls.first
-					slot_off := u64(local) * cls.stride
-					pair := block.fitq_experts[expert]
-					em := &p.meta[flat]
-					qwen4_vk_fitq_pack_expert(p.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-					if c_err := qwen4_vk_fitq_stage_copy(ctx, &p.pool_bufs[rec.class], staging, p.pack_buf[:rec.total], slot_off); c_err != .None {
-						qwen4_vk_fitq_pool_destroy(ctx, p, loc)
-						return .Vulkan
-					}
-					p.residency.slab_for_expert[flat] = i32(slab)
-					p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(expert)}
-					p.slot_owner[slab] = i32(flat)
-					p.uploaded[flat] = true
-					p.resident += 1
+			// Order preload by heat/byte from the saved profile when available;
+			// otherwise round-robin across layers so every layer starts balanced.
+			order := make([]int, total_experts, context.temp_allocator)
+			if has_profile {
+				for flat in 0 ..< total_experts {
+					order[flat] = flat
 				}
+				scores := options.residency_profile.scores
+				recs := p.records
+				Sort_Ctx :: struct {
+					scores: []f32,
+					recs:   []Qwen4_Expert_Record,
+				}
+				sc := Sort_Ctx{scores, recs}
+				context.user_ptr = &sc
+				slice.sort_by(order, proc(a, b: int) -> bool {
+					ctx := (^Sort_Ctx)(context.user_ptr)
+					ra := f64(ctx.scores[a]) / f64(max(ctx.recs[a].total, 1))
+					rb := f64(ctx.scores[b]) / f64(max(ctx.recs[b].total, 1))
+					if ra != rb {
+						return ra > rb
+					}
+					return a < b
+				})
+			} else {
+				idx := 0
+				for expert in 0 ..< n_experts {
+					for layer in 0 ..< n_layers {
+						order[idx] = layer * n_experts + expert
+						idx += 1
+					}
+				}
+			}
+			for flat in order {
+				layer := flat / n_experts
+				expert := flat % n_experts
+				block := &weights.blocks[layer]
+				rec := &p.records[flat]
+				cls := &p.residency.pools[rec.class]
+				if cls.next >= cls.first + cls.count {
+					continue
+				}
+				slab := cls.next
+				cls.next += 1
+				local := slab - cls.first
+				slot_off := u64(local) * cls.stride
+				pair := block.fitq_experts[expert]
+				em := &p.meta[flat]
+				qwen4_vk_fitq_pack_expert(p.pack_buf[:rec.total], pair.gate_up, pair.down, em)
+				if c_err := qwen4_vk_fitq_stage_copy(ctx, &p.pool_bufs[rec.class], staging, p.pack_buf[:rec.total], slot_off); c_err != .None {
+					qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+					return .Vulkan
+				}
+				p.residency.slab_for_expert[flat] = i32(slab)
+				p.residency.slabs[slab] = {occupant = true, layer = i32(layer), expert = i32(expert)}
+				p.slot_owner[slab] = i32(flat)
+				p.uploaded[flat] = true
+				p.resident += 1
 			}
 		}
 	}

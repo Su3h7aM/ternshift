@@ -1387,8 +1387,9 @@ qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	if profile == nil || executor.profile_path == "" || executor.freeze_promotions || residency_profile_disk_cache_disabled() {
 		return
 	}
+	mgr := &executor.fitq_vk.pool.residency if executor.fitq_vk != nil else &executor.residency
 	residency_profile_record_tokens(profile, executor.decode_tokens)
-	_, _ = residency_profile_flush(executor.profile_path, profile, &executor.residency)
+	_, _ = residency_profile_flush(executor.profile_path, profile, mgr)
 }
 
 // qwen4_vk_hybrid_last_vk_error reports the Vulkan failure behind the last
@@ -1414,6 +1415,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 			return err
 		}
 		if executor.fitq_vk != nil {
+			qwen4_vk_hybrid_save_residency_profile(executor)
 			qwen4_vk_fitq_destroy(executor, loc)
 		} else {
 			qwen4_vram_log_fdinfo("vk", always = true)
@@ -1522,7 +1524,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	}
 	delete(executor.hadamard_signs, executor.allocator, loc)
 	executor.hadamard_signs = nil
-	if !executor.freeze_promotions {
+	if !executor.freeze_promotions && (executor.weights == nil || !executor.weights.is_fitq) {
 		qwen4_vk_hybrid_save_residency_profile(executor)
 	}
 	residency_manager_destroy(&executor.residency, loc)
