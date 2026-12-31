@@ -11,6 +11,7 @@ Do not invent algorithms from scratch when a spec, ISA manual, or open-source ke
 
 - Always search `EXPERIMENTS.md` before optimizing a kernel (`rg -i -A4 '<kernel_or_tech>' EXPERIMENTS.md`).
 - Never download multi-GB model weights just to plan kernel priority. Inspect only the small model manifest JSON to rank formats and tensor shapes by byte volume and tensor count.
+- Search the web for each new technique, not only the sources in the table: papers (arXiv), driver and ISA documents, and recent commits of other engines. Read the primary source, not only the search summary.
 - Verify every paper or external kernel technique against the target GPU's actual capability flags before implementing it.
 - Cite primary sources (spec file, ISA doc, repo path, or commit) for every formula, constant, or hardware throughput claim.
 
