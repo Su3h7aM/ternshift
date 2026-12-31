@@ -13,13 +13,12 @@ struct Params {
 
 struct Bindings {
 	[[immediate(0)]] pc: Params,
-	[[storage(0)]] down_partials:  [array; _]f32,
-	[[storage(1)]] down_scales:    [array; _]f32,
-	[[storage(2)]] down_out_signs: [array; _]u32,
-	[[storage(3)]] up_in_signs:    [array; _]u32,
-	[[storage(4)]] up_weights:     [array; _]u32x4,
-	[[storage(5)]] up_scales:      [array; _]f32,
-	[[storage(6)]] up_raw:         [array; _]f32,
+	[[storage(0)]] down_raw:       [array; _]f32,
+	[[storage(1)]] down_out_signs: [array; _]u32,
+	[[storage(2)]] up_in_signs:    [array; _]u32,
+	[[storage(3)]] up_weights:     [array; _]u32x4,
+	[[storage(4)]] up_scales:      [array; _]f32,
+	[[storage(5)]] up_raw:         [array; _]f32,
 }
 
 fn silu4(v: f32x4) -> f32x4 {
@@ -50,7 +49,7 @@ fn reduce8(v: f32) -> f32 {
 	return r1 + std::simdgroup_shuffle_xor(r1, 1);
 }
 
-[[stage(.Compute), workgroup_size(64)]]
+[[stage(.Compute), workgroup_size(128)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
 	let group = tid >> 5;
@@ -59,37 +58,17 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let x_up: workgroup [array; 256]f32x4;
 
 	let blocks = b.pc.low_rank >> 7;
-	let passes = (blocks + 1) >> 1;
+	let passes = (blocks + 7) >> 3;
 	for let pass: u32 = 0; pass < passes; pass += 1 {
-		let block = pass * 2 + group;
+		let block = (pass << 3) + group;
 		let active = block < blocks;
 		let wpos = active ? (block << 5) + lane : 0;
 		let base = wpos << 2;
-		let s0 = b.down_scales[base + 0];
-		let s1 = b.down_scales[base + 1];
-		let s2 = b.down_scales[base + 2];
-		let s3 = b.down_scales[base + 3];
-		let p00 = b.down_partials[0 * b.pc.low_rank + base + 0];
-		let p01 = b.down_partials[0 * b.pc.low_rank + base + 1];
-		let p02 = b.down_partials[0 * b.pc.low_rank + base + 2];
-		let p03 = b.down_partials[0 * b.pc.low_rank + base + 3];
-		let p10 = b.down_partials[1 * b.pc.low_rank + base + 0];
-		let p11 = b.down_partials[1 * b.pc.low_rank + base + 1];
-		let p12 = b.down_partials[1 * b.pc.low_rank + base + 2];
-		let p13 = b.down_partials[1 * b.pc.low_rank + base + 3];
-		let p20 = b.down_partials[2 * b.pc.low_rank + base + 0];
-		let p21 = b.down_partials[2 * b.pc.low_rank + base + 1];
-		let p22 = b.down_partials[2 * b.pc.low_rank + base + 2];
-		let p23 = b.down_partials[2 * b.pc.low_rank + base + 3];
-		let p30 = b.down_partials[3 * b.pc.low_rank + base + 0];
-		let p31 = b.down_partials[3 * b.pc.low_rank + base + 1];
-		let p32 = b.down_partials[3 * b.pc.low_rank + base + 2];
-		let p33 = b.down_partials[3 * b.pc.low_rank + base + 3];
 		let v = f32x4 {
-			(p00 + p10 + p20 + p30) * s0,
-			(p01 + p11 + p21 + p31) * s1,
-			(p02 + p12 + p22 + p32) * s2,
-			(p03 + p13 + p23 + p33) * s3,
+			b.down_raw[base + 0],
+			b.down_raw[base + 1],
+			b.down_raw[base + 2],
+			b.down_raw[base + 3],
 		};
 		let h = fitq_dense_common::hadamard128_4(v, lane);
 		let sg = fitq_dense_common::signs4(&b.down_out_signs, wpos << 2);
@@ -113,15 +92,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 
 	let subrow = tid >> 3;
 	let lane8 = tid & 7;
-	let row0 = wg.id.x * 32 + subrow * 4;
+	let row = wg.id.x * 16 + subrow;
 	let chunks = b.pc.low_rank >> 7;
 	let chunks_per_row = b.pc.low_rank >> 4;
 	let sx: f32 = 0.0;
-	let acc: [array; 4]f32;
-	acc[0] = 0.0;
-	acc[1] = 0.0;
-	acc[2] = 0.0;
-	acc[3] = 0.0;
+	let acc: f32 = 0.0;
 	for let c: u32 = 0; c < chunks; c += 1 {
 		let chunk = lane8 + (c << 3);
 		let w = chunk << 2;
@@ -131,18 +106,14 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let x3 = x_up[w + 3];
 		sx += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
 			x2.x + x2.y + x2.z + x2.w + x3.x + x3.y + x3.z + x3.w;
-		const for let r: u32 = 0; r < 4; r += 1 {
-			let row = std::min(row0 + r, b.pc.hidden - 1);
-			let q = b.up_weights[row * chunks_per_row + chunk];
-			acc[r] += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
-				dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
-		}
+		let r = std::min(row, b.pc.hidden - 1);
+		let q = b.up_weights[r * chunks_per_row + chunk];
+		acc += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
+			dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
 	}
 	let total_x = reduce8(sx);
-	const for let r: u32 = 0; r < 4; r += 1 {
-		let s = reduce8(acc[r]) - 128.0 * total_x;
-		thread if lane8 == 0 && row0 + r < b.pc.hidden {
-			b.up_raw[row0 + r] = b.up_scales[row0 + r] * s;
-		}
+	let s = reduce8(acc) - 128.0 * total_x;
+	thread if lane8 == 0 && row < b.pc.hidden {
+		b.up_raw[row] = b.up_scales[row] * s;
 	}
 }

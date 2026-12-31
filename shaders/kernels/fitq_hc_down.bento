@@ -4,17 +4,18 @@ import std;
 
 [[layout(.Std430)]]
 struct Params {
-	streams:  u32,
-	width:    u32,
+	hidden:   u32,
 	low_rank: u32,
 	reserved: u32,
+	pad:      f32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc: Params,
-	[[storage(0)]] x_rot:         [array; _]f32x4,
-	[[storage(1)]] down_weights:  [array; _]u32x4,
-	[[storage(2)]] down_partials: [array; _]f32,
+	[[storage(0)]] x_rot:        [array; _]f32x4,
+	[[storage(1)]] down_weights: [array; _]u32x4,
+	[[storage(2)]] down_scales:  [array; _]f32,
+	[[storage(3)]] down_raw:     [array; _]f32,
 }
 
 fn unpack_u8_f32(w: u32) -> f32x4 {
@@ -30,61 +31,68 @@ fn dot4(a: f32x4, b: f32x4) -> f32 {
 	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
 }
 
-fn reduce64(v: f32) -> f32 {
-	let r0 = v + std::simdgroup_shuffle_xor(v, 32);
-	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 16);
-	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 8);
-	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 4);
-	let r4 = r3 + std::simdgroup_shuffle_xor(r3, 2);
-	return r4 + std::simdgroup_shuffle_xor(r4, 1);
+fn reduce_warp(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
 }
 
-[[stage(.Compute), workgroup_size(256)]]
+fn reduce16(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 8);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 4);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 2);
+	return r2 + std::simdgroup_shuffle_xor(r2, 1);
+}
+
+[[stage(.Compute), workgroup_size(512)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
-	let hidden = b.pc.streams * b.pc.width;
-	let width_words = b.pc.width >> 2;
-	let row_groups = b.pc.low_rank >> 4;
-	let stream = wg.id.x / row_groups;
-	let base_word = stream * width_words;
-	let chunks = width_words >> 2;
-	let tile: workgroup [array; 512]f32x4;
-	for let w: u32 = tid; w < width_words; w += 256 {
-		let plane = w & 3;
-		let chunk = w >> 2;
-		tile[plane * chunks + chunk] = b.x_rot[base_word + w];
-	}
-	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-
-	let wave = tid >> 6;
-	let lane = tid & 63;
-	let row_base = (wg.id.x % row_groups) * 16 + wave * 4;
-	let total_chunks = hidden >> 4;
-	let stream_chunks = base_word >> 2;
-	let acc: [array; 4]f32;
+	let warp = tid >> 5;
+	let lane = tid & 31;
+	let chunks = b.pc.hidden >> 4;
+	let row_base = wg.id.x * 4;
+	let scratch: workgroup [array; 80]f32;
+	let acc: [array; 5]f32;
 	acc[0] = 0.0;
 	acc[1] = 0.0;
 	acc[2] = 0.0;
 	acc[3] = 0.0;
-	let sx: f32 = 0.0;
-	for let c: u32 = lane; c < chunks; c += 64 {
-		let x0 = tile[0 * chunks + c];
-		let x1 = tile[1 * chunks + c];
-		let x2 = tile[2 * chunks + c];
-		let x3 = tile[3 * chunks + c];
-		sx += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
+	acc[4] = 0.0;
+	for let c: u32 = tid; c < chunks; c += 512 {
+		let w = c << 2;
+		let x0 = b.x_rot[w + 0];
+		let x1 = b.x_rot[w + 1];
+		let x2 = b.x_rot[w + 2];
+		let x3 = b.x_rot[w + 3];
+		acc[4] += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w +
 			x2.x + x2.y + x2.z + x2.w + x3.x + x3.y + x3.z + x3.w;
 		const for let r: u32 = 0; r < 4; r += 1 {
-			let q = b.down_weights[(row_base + r) * total_chunks + stream_chunks + c];
+			let row = std::min(row_base + r, b.pc.low_rank - 1);
+			let q = b.down_weights[row * chunks + c];
 			acc[r] += dot4(unpack_u8_f32(q.x), x0) + dot4(unpack_u8_f32(q.y), x1) +
 				dot4(unpack_u8_f32(q.z), x2) + dot4(unpack_u8_f32(q.w), x3);
 		}
 	}
-	let total_x = reduce64(sx);
-	const for let r: u32 = 0; r < 4; r += 1 {
-		let dot = reduce64(acc[r]) - 128.0 * total_x;
+	const for let r: u32 = 0; r < 5; r += 1 {
+		let s = reduce_warp(acc[r]);
 		thread if lane == 0 {
-			b.down_partials[stream * b.pc.low_rank + row_base + r] = dot;
+			scratch[warp * 5 + r] = s;
 		}
+	}
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let w16 = lane & 15;
+	let v0 = reduce16(scratch[w16 * 5 + 0]);
+	let v1 = reduce16(scratch[w16 * 5 + 1]);
+	let v2 = reduce16(scratch[w16 * 5 + 2]);
+	let v3 = reduce16(scratch[w16 * 5 + 3]);
+	let total_x = reduce16(scratch[w16 * 5 + 4]);
+	thread if warp == 0 && lane == 0 {
+		let row = row_base;
+		if row + 0 < b.pc.low_rank { b.down_raw[row + 0] = b.down_scales[row + 0] * (v0 - 128.0 * total_x); }
+		if row + 1 < b.pc.low_rank { b.down_raw[row + 1] = b.down_scales[row + 1] * (v1 - 128.0 * total_x); }
+		if row + 2 < b.pc.low_rank { b.down_raw[row + 2] = b.down_scales[row + 2] * (v2 - 128.0 * total_x); }
+		if row + 3 < b.pc.low_rank { b.down_raw[row + 3] = b.down_scales[row + 3] * (v3 - 128.0 * total_x); }
 	}
 }

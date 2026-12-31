@@ -1,6 +1,5 @@
 package vk
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:testing"
@@ -411,8 +410,6 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	for value, index in want_logits {
 		want_logits32[index] = f32(value)
 	}
-	fmt.printf("logits gpu=%.5f %.5f %.5f %.5f cpu=%.5f %.5f %.5f %.5f\n", got_logits[0],got_logits[1],got_logits[2],got_logits[3],want_logits32[0],want_logits32[1],want_logits32[2],want_logits32[3])
-	fmt.printf("mixed gpu=%.5f ke=%.5f ke=%.5f cpu=%.5f ke=%.5f ke=%.5f\n", got_mixed[0],got_mixed[1],got_mixed[2],want_mixed[0],want_mixed[1],want_mixed[2])
 	fd_expect_close(t, "hc inject logits", got_logits, want_logits32)
 	fd_expect_close(t, "hc mixed", got_mixed, want_mixed)
 }

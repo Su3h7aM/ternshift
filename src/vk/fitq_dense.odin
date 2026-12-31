@@ -57,10 +57,10 @@ Fitq_Dense_HC_Prep_Params :: struct #packed {
 #assert(size_of(Fitq_Dense_HC_Prep_Params) == 16)
 
 Fitq_Dense_HC_Down_Params :: struct #packed {
-	streams:  u32,
-	width:    u32,
+	hidden:   u32,
 	low_rank: u32,
-	eps:      f32,
+	reserved: u32,
+	pad:      f32,
 }
 
 #assert(size_of(Fitq_Dense_HC_Down_Params) == 16)
@@ -529,51 +529,39 @@ cmd_fitq_dense_hc :: proc(
 		eps      = p.eps,
 	}
 	cmd_push_constants(command, prep_pipe, &prep_params, size_of(prep_params))
-	cmd_dispatch(command, u32(hidden / FITQ_DENSE_BLOCK))
+	cmd_dispatch(command, u32(p.streams * ((p.width / FITQ_DENSE_BLOCK + 7) / 8)))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.normed, p.x_down_rot})
 	if p.stage == 1 { return .None }
 
 	down_pipe, down_err := fitq_dense_ensure(
-		rt, .HC_Down, FITQ_DENSE_HC_DOWN_SHADER, 3, u32(size_of(Fitq_Dense_HC_Down_Params)),
+		rt, .HC_Down, FITQ_DENSE_HC_DOWN_SHADER, 4, u32(size_of(Fitq_Dense_HC_Down_Params)),
 	)
 	if down_err != .None {
 		return down_err
 	}
 	cmd_bind_pipeline(command, down_pipe)
-	down_ranges := [3]Buffer_Range{p.x_down_rot, p.down_weights, p.down_partials}
+	down_ranges := [4]Buffer_Range{p.x_down_rot, p.down_weights, p.down_scales, p.down_partials}
 	if push_err := cmd_push_descriptor_ranges(command, down_pipe, down_ranges[:]); push_err != .None {
 		return push_err
 	}
 	down_params := Fitq_Dense_HC_Down_Params {
-		streams  = u32(p.streams),
-		width    = u32(p.width),
+		hidden   = u32(hidden),
 		low_rank = u32(p.low_rank),
-		eps      = p.eps,
 	}
 	cmd_push_constants(command, down_pipe, &down_params, size_of(down_params))
-	cmd_dispatch(command, u32(p.streams * (p.low_rank / 16)))
+	cmd_dispatch(command, u32(p.low_rank / 4))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.down_partials})
 	if p.stage == 2 { return .None }
-	if p.stage == 5 {
-		cmd_bind_pipeline(command, down_pipe)
-		if push_err := cmd_push_descriptor_ranges(command, down_pipe, down_ranges[:]); push_err != .None {
-			return push_err
-		}
-		cmd_push_constants(command, down_pipe, &down_params, size_of(down_params))
-		cmd_dispatch(command, u32(p.streams * (p.low_rank / 16)))
-		fitq_dense_barrier_ranges(command, []Buffer_Range{p.down_partials})
-		return .None
-	}
 
 	up_pipe, up_err := fitq_dense_ensure(
-		rt, .HC_Up, FITQ_DENSE_HC_UP_SHADER, 7, u32(size_of(Fitq_Dense_HC_Up_Params)),
+		rt, .HC_Up, FITQ_DENSE_HC_UP_SHADER, 6, u32(size_of(Fitq_Dense_HC_Up_Params)),
 	)
 	if up_err != .None {
 		return up_err
 	}
 	cmd_bind_pipeline(command, up_pipe)
-	up_ranges := [7]Buffer_Range {
-		p.down_partials, p.down_scales, p.down_out_signs, p.up_in_signs,
+	up_ranges := [6]Buffer_Range {
+		p.down_partials, p.down_out_signs, p.up_in_signs,
 		p.up_weights, p.up_scales, p.up_raw,
 	}
 	if push_err := cmd_push_descriptor_ranges(command, up_pipe, up_ranges[:]); push_err != .None {
@@ -585,7 +573,7 @@ cmd_fitq_dense_hc :: proc(
 		inv_streams = inv_streams,
 	}
 	cmd_push_constants(command, up_pipe, &up_params, size_of(up_params))
-	cmd_dispatch(command, u32((hidden + 31) / 32))
+	cmd_dispatch(command, u32((hidden + 15) / 16))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.up_raw})
 	if p.stage == 3 { return .None }
 

@@ -20,44 +20,49 @@ struct Bindings {
 	[[storage(4)]] x_down_rot:    [array; _]f32x4,
 }
 
-[[stage(.Compute), workgroup_size(32)]]
+[[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
-	let lane = wg.thread.id.x;
-	let hidden = b.pc.streams * b.pc.width;
-	let blocks = hidden >> 7;
-	let block = wg.id.x;
+	let tid = wg.thread.id.x;
+	let group = tid >> 5;
+	let lane = tid & 31;
 	let words = b.pc.width >> 2;
-	let stream = block / (b.pc.width >> 7);
+	let blocks = b.pc.width >> 7;
+	let wgs_per_stream = (blocks + 7) >> 3;
+	let stream = wg.id.x / wgs_per_stream;
+	let block_base = (wg.id.x % wgs_per_stream) << 3;
 	let base = stream * words;
+	let scratch: workgroup [array; 8]f32;
 	let sum: f32 = 0.0;
-	let chunks = words >> 7;
-	for let c: u32 = 0; c < chunks; c += 1 {
-		let w = base + (c << 7) + lane;
-		let a = b.residual[w];
-		let b2 = b.residual[w + 32];
-		let c2 = b.residual[w + 64];
-		let d = b.residual[w + 96];
-		sum += fitq_dense_common::dot4(a, a) + fitq_dense_common::dot4(b2, b2) +
-			fitq_dense_common::dot4(c2, c2) + fitq_dense_common::dot4(d, d);
+	for let w: u32 = tid; w < words; w += 256 {
+		let value = b.residual[base + w];
+		sum += fitq_dense_common::dot4(value, value);
 	}
-	for let w: u32 = base + (chunks << 7) + lane; w < base + words; w += 32 {
-		let a = b.residual[w];
-		sum += fitq_dense_common::dot4(a, a);
+	let warp_sum = fitq_dense_common::reduce_sum_f32_32(sum);
+	thread if lane == 0 {
+		scratch[group] = warp_sum;
 	}
-	let inv = std::inverse_sqrt(fitq_dense_common::reduce_sum_f32_32(sum) / (b.pc.width as f32) + b.pc.eps);
-	let wpos = (block << 5) + lane;
-	let i = wpos << 2;
-	let x = b.residual[wpos];
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let total = scratch[0] + scratch[1] + scratch[2] + scratch[3] +
+		scratch[4] + scratch[5] + scratch[6] + scratch[7];
+	let inv = std::inverse_sqrt(total / (b.pc.width as f32) + b.pc.eps);
+	let scale_h = 1.0 / std::sqrt(128.0);
+	let block = block_base + group;
+	let active = block < blocks;
+	let w = active ? (block << 5) + lane : 0;
+	let global_word = stream * words + w;
+	let i = global_word << 2;
+	let x = b.residual[global_word];
 	let nw = fitq_dense_common::bf16x4_at(&b.norm_weight, i);
 	let n = f32x4 {
 		x.x * nw.x * inv, x.y * nw.y * inv, x.z * nw.z * inv, x.w * nw.w * inv,
 	};
-	thread if block < blocks {
-		b.normed[wpos] = n;
-		let sg = fitq_dense_common::signs4(&b.down_in_signs, i);
-		let signed = f32x4 { n.x * sg.x, n.y * sg.y, n.z * sg.z, n.w * sg.w };
-		let h = fitq_dense_common::hadamard128_4(signed, lane);
-		let scale_h = 1.0 / std::sqrt(128.0);
-		b.x_down_rot[wpos] = f32x4 { h.x * scale_h, h.y * scale_h, h.z * scale_h, h.w * scale_h };
+	let sg = fitq_dense_common::signs4(&b.down_in_signs, i);
+	let signed = f32x4 { n.x * sg.x, n.y * sg.y, n.z * sg.z, n.w * sg.w };
+	let h = fitq_dense_common::hadamard128_4(signed, lane);
+	thread if active {
+		b.normed[global_word] = n;
+		b.x_down_rot[global_word] = f32x4 {
+			h.x * scale_h, h.y * scale_h, h.z * scale_h, h.w * scale_h,
+		};
 	}
 }
