@@ -4,72 +4,148 @@ import std;
 import fitq_dense_common;
 import fitq_plain8;
 
-// The down projection for a window of TOKENS rows. The build script sets TOKENS: each
-// weight word is read one time for all rows.
-// Dispatch grid: (low_rank / 4, 1, 1).
+// First pass of the FITQ hyper-connection mixer, for a window of TOKENS rows (the build
+// script sets TOKENS). A workgroup has one stream of the residual, four channels in each
+// lane. It adds the output of the block before, rotates the stream, and projects it with
+// 16 weight rows, so the projection needs no pass and no barrier before it. The rows
+// after `low_rank` are the four inject rows (BF16), which read the stream not rotated.
+// The projection is linear: the inverse RMS of the stream scales its sums at the end.
+// The residual stays as it is, because other workgroups read it: `injected` gets the new
+// values, and the up pass stores them.
+// Dispatch grid: (streams, low_rank / 16 + 1, 1).
 
 [[layout(.Std430)]]
 struct Params {
-	hidden:   u32,
+	width:    u32,
 	low_rank: u32,
-	reserved: u32,
-	pad:      f32,
+	inject:   u32,
+	eps:      f32,
+	// The block output still has its output rotation, and each stream removes it.
+	rotated:  u32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc: Params,
-	[[storage(0)]] x_rot:        [array; _]f32x4,
-	[[storage(1)]] down_weights: [array; _]u32x4,
-	[[storage(2)]] down_scales:  [array; _]f32,
-	[[storage(3)]] down_raw:     [array; _]f32,
+	[[storage(0)]] residual:      [array; _]f32x4,
+	[[storage(1)]] norm_weight:   [array; _]u32,
+	[[storage(2)]] in_signs:      [array; _]u32,
+	[[storage(3)]] weights:       [array; _]u32,
+	[[storage(4)]] scales:        [array; _]f32,
+	[[storage(5)]] block_inject:  [array; _]u32,
+	[[storage(6)]] block_output:  [array; _]f32x4,
+	[[storage(7)]] inject_logits: [array; _]f32,
+	[[storage(8)]] block_signs:   [array; _]u32,
+	[[storage(9)]] injected:      [array; _]f32x4,
+	// See `hc_partial_words`.
+	[[storage(10)]] partials:     [array; _]u32,
 }
+
+const ROWS: u32 = 16;
 
 [[stage(.Compute), workgroup_size(512)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
 	let warp = tid >> 5;
 	let lane = tid & 31;
-	let chunks = b.pc.hidden >> 4;
-	let row_base = wg.id.x * 4;
-	let scratch: workgroup [array; 80 * TOKENS]f32;
-	let acc: [array; 5 * TOKENS]f32;
-	const for let i: u32 = 0; i < 5 * TOKENS; i += 1 {
-		acc[i] = 0.0;
-	}
-	for let c: u32 = tid; c < chunks; c += 512 {
-		let q: [array; 4]u32x4;
-		const for let r: u32 = 0; r < 4; r += 1 {
-			q[r] = b.down_weights[std::min(row_base + r, b.pc.low_rank - 1) * chunks + c];
-		}
-		const for let t: u32 = 0; t < TOKENS; t += 1 {
-			let w = (t * chunks + c) << 2;
-			let x0 = b.x_rot[w + 0];
-			let x1 = b.x_rot[w + 1];
-			let x2 = b.x_rot[w + 2];
-			let x3 = b.x_rot[w + 3];
-			acc[t * 5 + 4] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
-				fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
-			const for let r: u32 = 0; r < 4; r += 1 {
-				acc[t * 5 + r] += fitq_plain8::dot_word(q[r].x, x0) + fitq_plain8::dot_word(q[r].y, x1) +
-					fitq_plain8::dot_word(q[r].z, x2) + fitq_plain8::dot_word(q[r].w, x3);
+	let width = b.pc.width;
+	let low_rank = b.pc.low_rank;
+	let words = width >> 2;
+	let stream = wg.id.x;
+	let first_row = wg.id.y * ROWS;
+	let active = tid < words;
+	let w = stream * words + (active ? tid : 0);
+	let logits = first_row >= low_rank;
+	let sums: workgroup [array; 16 * ROWS * TOKENS]f32;
+	let squares: workgroup [array; 16 * TOKENS]f32;
+
+	// The weights come first: they load while the lanes make the input.
+	let q: [array; ROWS]u32;
+	workgroup if logits {
+		const for let r: u32 = 0; r < ROWS; r += 1 {
+			const if r < 8 {
+				q[r] = b.block_inject[((r >> 1) * width + w) * 2 + (r & 1)];
+			} else {
+				q[r] = 0;
 			}
 		}
+	} else {
+		const for let r: u32 = 0; r < ROWS; r += 1 {
+			q[r] = b.weights[(first_row + r) * width + w];
+		}
 	}
-	const for let i: u32 = 0; i < 5 * TOKENS; i += 1 {
-		let s = fitq_dense_common::reduce_sum_f32_32(acc[i]);
+	let norm = fitq_dense_common::bf16x4_at(&b.norm_weight, w << 2);
+	let signs = fitq_dense_common::signs4(&b.in_signs, w << 2);
+
+	const for let t: u32 = 0; t < TOKENS; t += 1 {
+		let x = b.residual[t * width + w];
+		if b.pc.inject != 0 {
+			let gate = 2.0 * fitq_dense_common::sigmoid(b.inject_logits[t * 4 + stream]);
+			let y = b.block_output[t * words + (active ? tid : 0)];
+			if b.pc.rotated != 0 {
+				y = fitq_dense_common::hadamard128_4(y, lane) *
+					fitq_dense_common::signs4(&b.block_signs, (active ? tid : 0) << 2);
+				gate *= fitq_dense_common::HADAMARD_SCALE;
+			}
+			x = x + y * gate;
+		}
+		thread if active && first_row == 0 {
+			b.injected[t * width + w] = x;
+		}
+		let square = active ? fitq_dense_common::dot4(x, x) : 0.0;
+		let n = x * norm;
+		let acc: [array; ROWS]f32;
+		workgroup if logits {
+			const for let r: u32 = 0; r < ROWS; r += 1 {
+				const if r < 4 {
+					let v = fitq_dense_common::dot4(fitq_dense_common::bf16x4(q[r * 2], q[r * 2 + 1]), n);
+					acc[r] = active ? v : 0.0;
+				} else {
+					acc[r] = 0.0;
+				}
+			}
+		} else {
+			let h = fitq_dense_common::hadamard128_4(n * signs, lane);
+			let offset = 128.0 * fitq_plain8::sum4(h);
+			const for let r: u32 = 0; r < ROWS; r += 1 {
+				let v = fitq_plain8::dot_word(q[r], h) - offset;
+				acc[r] = active ? v : 0.0;
+			}
+		}
+		let half = fitq_dense_common::reduce_scatter_16(acc, lane);
+		let sum = half + std::simdgroup_shuffle_xor(half, 16);
+		let square_sum = fitq_dense_common::reduce_sum_f32_32(square);
+		thread if lane < ROWS {
+			sums[(warp * TOKENS + t) * ROWS + lane] = sum;
+		}
 		thread if lane == 0 {
-			scratch[warp * 5 * TOKENS + i] = s;
+			squares[warp * TOKENS + t] = square_sum;
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	let part = (lane & 15) * 5 * TOKENS;
-	const for let t: u32 = 0; t < TOKENS; t += 1 {
-		let total_x = fitq_dense_common::reduce_sum_f32_16(scratch[part + t * 5 + 4]);
-		const for let r: u32 = 0; r < 4; r += 1 {
-			let v = fitq_dense_common::reduce_sum_f32_16(scratch[part + t * 5 + r]);
-			let row = row_base + r;
-			thread if tid == 0 && row < b.pc.low_rank {
-				b.down_raw[t * b.pc.low_rank + row] = fitq_plain8::finish_dot(v, total_x, b.down_scales[row]);
+
+	let token = tid >> 4;
+	let row = first_row + (tid & 15);
+	thread if token < TOKENS {
+		let base = token * fitq_dense_common::hc_partial_words(low_rank);
+		let sum: f32 = 0.0;
+		let total: f32 = 0.0;
+		const for let g: u32 = 0; g < 16; g += 1 {
+			sum += sums[(g * TOKENS + token) * ROWS + (tid & 15)];
+			total += squares[g * TOKENS + token];
+		}
+		let inv = std::inverse_sqrt(total / (width as f32) + b.pc.eps);
+		if row < low_rank {
+			b.partials[base + row * 4 + stream] =
+				std::float_bits_to_uint(sum * inv * b.scales[row] * fitq_dense_common::HADAMARD_SCALE);
+		} else if row < low_rank + 4 {
+			b.partials[base + row * 4 + stream] = std::float_bits_to_uint(sum * inv);
+		}
+		if first_row == 0 {
+			if row == 0 {
+				b.partials[base + (low_rank + 4) * 4 + stream] = std::float_bits_to_uint(inv);
+			}
+			if stream == 0 {
+				b.partials[base + (low_rank + 5) * 4 + (tid & 15)] = 0;
 			}
 		}
 	}

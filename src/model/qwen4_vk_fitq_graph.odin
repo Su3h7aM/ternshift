@@ -165,7 +165,7 @@ qwen4_vk_fitq_mixed_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: in
 
 // qwen4_vk_fitq_record_hc_premix records an HC pre-mix for FITQ layers via
 // the fused `vk.cmd_fitq_dense_hc` sequence (packed u32 signs, BF16 norms with
-// +1.0 offset, fused down+up+mix+inject_logits).
+// +1.0 offset, two dispatches).
 @(private)
 qwen4_vk_fitq_record_hc_premix :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -210,10 +210,8 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 		up_scales      = up_ref.s_row_range,
 		up_in_signs    = up_ref.in_signs_packed,
 		up_out_signs   = up_ref.out_signs_packed,
-		normed         = qwen4_vk_fitq_buf_range(&tb.normed_mix, hidden, size_of(f32)),
-		x_down_rot     = qwen4_vk_fitq_buf_range(&fv.rot_buf, hidden, size_of(f32)),
-		down_partials  = qwen4_vk_fitq_buf_range(&fv.hc_partials_buf, streams * low_rank, size_of(f32)),
-		up_raw         = qwen4_vk_fitq_buf_range(&fv.y_buf, hidden, size_of(f32)),
+		injected       = qwen4_vk_fitq_buf_range(&tb.normed_mix, hidden, size_of(f32)),
+		down_partials  = {buffer = &fv.hc_partials_buf},
 		mixed_out      = qwen4_vk_fitq_buf_range(mixed_buf, width, size_of(f32)),
 		inject_logits  = qwen4_vk_fitq_range(&tb.proj, u64(low_rank) * size_of(f32), u64(streams) * size_of(f32)),
 	}
@@ -226,10 +224,8 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 	if batch != nil {
 		fb := batch.fitq_batch
 		params.residual = {buffer = &batch.res_b}
-		params.normed = {buffer = &batch.normed_mix_b}
-		params.x_down_rot = {buffer = &batch.normed_down_b}
+		params.injected = {buffer = &batch.normed_mix_b}
 		params.down_partials = {buffer = &batch.proj_low_b}
-		params.up_raw = {buffer = &batch.gate_b}
 		params.inject_logits = {buffer = &batch.inject_b}
 		if kind == .Attn {
 			params.mixed_out, block_output = {buffer = &batch.attn_mixed_b}, &batch.moe_layer_b

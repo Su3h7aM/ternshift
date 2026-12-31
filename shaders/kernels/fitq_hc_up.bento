@@ -4,112 +4,197 @@ import std;
 import fitq_dense_common;
 import fitq_plain8;
 
-// Unrotation, SiLU and rotation of the low-rank row, then the up projection, for a window
-// of TOKENS rows. The build script sets TOKENS.
-// Dispatch grid: (hidden / 16, 1, 1).
+// Second pass of the FITQ hyper-connection mixer, for a window of TOKENS rows (the build
+// script sets TOKENS). A workgroup adds the partial sums of the four streams, applies the
+// SiLU between the two rotations in workgroup memory, and projects one 128-channel block
+// of one stream. It then removes the rotation of its gates and multiplies the normalized
+// residual by them. The last of the four workgroups of a block, found with an atomic
+// counter, adds the streams: this needs no dispatch and no barrier for the mix. The
+// method comes from the AMD FidelityFX Single Pass Downsampler.
+// `quantize`: the last workgroup also rotates and quantizes the mixed row for the
+// projections that read it.
+// Dispatch grid: (streams * width / 128, 1, 1).
 
 [[layout(.Std430)]]
 struct Params {
+	width:       u32,
 	low_rank:    u32,
-	hidden:      u32,
 	inv_streams: f32,
-	reserved:    u32,
+	inject:      u32,
+	quantize:    u32,
 }
 
 struct Bindings {
 	[[immediate(0)]] pc: Params,
-	[[storage(0)]] down_raw:       [array; _]f32,
+	// See `hc_partial_words`.
+	[[storage(0)]] partials:       [array; _]u32,
 	[[storage(1)]] down_out_signs: [array; _]u32,
-	[[storage(2)]] up_in_signs:    [array; _]u32,
-	[[storage(3)]] up_weights:     [array; _]u32x4,
-	[[storage(4)]] up_scales:      [array; _]f32,
-	[[storage(5)]] up_raw:         [array; _]f32,
+	[[storage(2)]] in_signs:       [array; _]u32,
+	[[storage(3)]] weights:        [array; _]u32x4,
+	[[storage(4)]] scales:         [array; _]f32,
+	[[storage(5)]] out_signs:      [array; _]u32,
+	[[storage(6)]] norm_weight:    [array; _]u32,
+	// The residual of the down pass, as the bits of f32: atomic loads and stores of u32 need
+	// no device feature. The gated values replace it.
+	[[storage(7)]] injected:       [array; _]u32,
+	[[storage(8)]] residual:       [array; _]f32,
+	[[storage(9)]] mixed_out:      [array; _]f32x4,
+	[[storage(10)]] inject_logits: [array; _]f32,
+	[[storage(11)]] next_signs:    [array; _]u32,
+	[[storage(12)]] a_q:           [array; _]u32,
+	[[storage(13)]] a_scales:      [array; _]f32,
+	[[storage(14)]] a_sums:        [array; _]i32,
 }
 
-fn silu4(v: f32x4) -> f32x4 {
-	return f32x4 {
-		v.x / (1.0 + std::exp2(-v.x * 1.4426950408889634)),
-		v.y / (1.0 + std::exp2(-v.y * 1.4426950408889634)),
-		v.z / (1.0 + std::exp2(-v.z * 1.4426950408889634)),
-		v.w / (1.0 + std::exp2(-v.w * 1.4426950408889634)),
-	};
+const DISPATCH_MEMORY: u32 = std::ACQUIRE_RELEASE | std::STORAGE_MEMORY;
+
+fn partial_sum(partials: &storage [array; _]u32, base: u32) -> f32 {
+	return std::uint_bits_to_float(partials[base]) + std::uint_bits_to_float(partials[base + 1]) +
+		std::uint_bits_to_float(partials[base + 2]) + std::uint_bits_to_float(partials[base + 3]);
 }
 
-[[stage(.Compute), workgroup_size(128)]]
+[[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tid = wg.thread.id.x;
-	let group = tid >> 5;
+	let warp = tid >> 5;
 	let lane = tid & 31;
-	let scale_h = 1.0 / std::sqrt(128.0);
-	let x_up: workgroup [array; 256 * TOKENS]f32x4;
+	let width = b.pc.width;
+	let low_rank = b.pc.low_rank;
+	let stream = wg.id.x & 3;
+	let block = wg.id.x >> 2;
+	let first_row = stream * width + (block << 7);
+	let chunks = low_rank >> 4;
+	let part_words = fitq_dense_common::hc_partial_words(low_rank);
+	let x_up: workgroup [array; 64 * TOKENS]f32x4;
+	let parts: workgroup [array; 256 * TOKENS]f32x4;
 
-	let blocks = b.pc.low_rank >> 7;
-	let passes = (blocks + 7) >> 3;
-	for let pass: u32 = 0; pass < passes; pass += 1 {
-		let block = (pass << 3) + group;
-		let active = block < blocks;
-		let wpos = active ? (block << 5) + lane : 0;
-		const for let t: u32 = 0; t < TOKENS; t += 1 {
-			let base = t * b.pc.low_rank + (wpos << 2);
-			let v = f32x4 {
-				b.down_raw[base + 0],
-				b.down_raw[base + 1],
-				b.down_raw[base + 2],
-				b.down_raw[base + 3],
-			};
-			let h = fitq_dense_common::hadamard128_4(v, lane);
-			let sg = fitq_dense_common::signs4(&b.down_out_signs, wpos << 2);
-			let scaled = f32x4 {
-				h.x * scale_h * sg.x * b.pc.inv_streams,
-				h.y * scale_h * sg.y * b.pc.inv_streams,
-				h.z * scale_h * sg.z * b.pc.inv_streams,
-				h.w * scale_h * sg.w * b.pc.inv_streams,
-			};
-			let mid = silu4(scaled);
-			let sg2 = fitq_dense_common::signs4(&b.up_in_signs, wpos << 2);
-			let signed = f32x4 { mid.x * sg2.x, mid.y * sg2.y, mid.z * sg2.z, mid.w * sg2.w };
-			let up = fitq_dense_common::hadamard128_4(signed, lane);
-			thread if active {
-				x_up[t * 256 + wpos] = f32x4 {
-					up.x * scale_h, up.y * scale_h, up.z * scale_h, up.w * scale_h,
-				};
-			}
+	// A lane has the rows `lane + 32 * i` of the block: the index bits of a Hadamard
+	// transform can have any order, and each load touches all memory channels. The weights
+	// come first: they load while the lanes make the input.
+	let q: [array; 8]u32x4;
+	const for let c: u32 = 0; c < 2; c += 1 {
+		let chunk = std::min(warp + c * 8, chunks - 1);
+		const for let i: u32 = 0; i < 4; i += 1 {
+			q[c * 4 + i] = b.weights[(first_row + i * 32 + lane) * chunks + chunk];
+		}
+	}
+
+	const PASSES: u32 = (2 * TOKENS + 7) / 8;
+	const for let pass: u32 = 0; pass < PASSES; pass += 1 {
+		let job = pass * 8 + warp;
+		let valid = job < 2 * TOKENS && (job & 1) < (low_rank >> 7);
+		let slot = (job & 1) * 32 + lane;
+		let base = valid ? (job >> 1) * part_words + slot * 16 : 0;
+		let v: f32x4;
+		const for let j: u32 = 0; j < 4; j += 1 {
+			v[j] = partial_sum(&b.partials, base + j * 4);
+		}
+		let index = valid ? slot << 2 : 0;
+		let mid = fitq_dense_common::hadamard128_4(v, lane) *
+			fitq_dense_common::signs4(&b.down_out_signs, index) *
+			(fitq_dense_common::HADAMARD_SCALE * b.pc.inv_streams);
+		let h = fitq_dense_common::hadamard128_4(
+			mid * fitq_dense_common::sigmoid4(mid) * fitq_dense_common::signs4(&b.in_signs, index), lane,
+		);
+		thread if job < 2 * TOKENS {
+			x_up[(job >> 1) * 64 + slot] = valid ? h : f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
-	let subrow = tid >> 3;
-	let lane8 = tid & 7;
-	let row = wg.id.x * 16 + subrow;
-	let chunks = b.pc.low_rank >> 7;
-	let chunks_per_row = b.pc.low_rank >> 4;
-	let sx: [array; TOKENS]f32;
-	let acc: [array; TOKENS]f32;
 	const for let t: u32 = 0; t < TOKENS; t += 1 {
-		sx[t] = 0.0;
-		acc[t] = 0.0;
-	}
-	for let c: u32 = 0; c < chunks; c += 1 {
-		let chunk = lane8 + (c << 3);
-		let r = std::min(row, b.pc.hidden - 1);
-		let q = b.up_weights[r * chunks_per_row + chunk];
-		const for let t: u32 = 0; t < TOKENS; t += 1 {
-			let w = t * 256 + (chunk << 2);
-			let x0 = x_up[w + 0];
-			let x1 = x_up[w + 1];
-			let x2 = x_up[w + 2];
-			let x3 = x_up[w + 3];
-			sx[t] += fitq_plain8::sum4(x0) + fitq_plain8::sum4(x1) +
-				fitq_plain8::sum4(x2) + fitq_plain8::sum4(x3);
-			acc[t] += fitq_plain8::dot_word(q.x, x0) + fitq_plain8::dot_word(q.y, x1) +
-				fitq_plain8::dot_word(q.z, x2) + fitq_plain8::dot_word(q.w, x3);
+		let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		let sum: f32 = 0.0;
+		const for let c: u32 = 0; c < 2; c += 1 {
+			let base = t * 64 + (warp + c * 8) * 4;
+			const for let k: u32 = 0; k < 4; k += 1 {
+				let x = x_up[base + k];
+				sum += fitq_plain8::sum4(x);
+				const for let i: u32 = 0; i < 4; i += 1 {
+					acc[i] += fitq_plain8::dot_word(q[c * 4 + i][k], x);
+				}
+			}
 		}
+		let offset = 128.0 * sum;
+		parts[t * 256 + tid] = acc - f32x4 { offset, offset, offset, offset };
 	}
-	const for let t: u32 = 0; t < TOKENS; t += 1 {
-		let total_x = fitq_dense_common::reduce_sum_f32_8(sx[t]);
-		let s = fitq_dense_common::reduce_sum_f32_8(acc[t]);
-		thread if lane8 == 0 && row < b.pc.hidden {
-			b.up_raw[t * b.pc.hidden + row] = fitq_plain8::finish_dot(s, total_x, b.up_scales[row]);
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+
+	// Group `t` of 32 lanes completes row `t` of the window.
+	let live = warp < TOKENS;
+	if std::simdgroup_any(live) {
+		let token = live ? warp : 0;
+		let part_base = token * part_words;
+		let row_base = token * width * 4;
+		let raw = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+		const for let p: u32 = 0; p < 8; p += 1 {
+			raw = raw + parts[token * 256 + p * 32 + lane];
+		}
+		const for let i: u32 = 0; i < 4; i += 1 {
+			raw[i] = raw[i] * b.scales[first_row + i * 32 + lane];
+		}
+		// The two rotations have a scale of 1 / sqrt(128) each.
+		let logit = fitq_dense_common::hadamard128_4(raw, lane) * (1.0 / 128.0);
+		let inv = std::uint_bits_to_float(b.partials[part_base + (low_rank + 4) * 4 + stream]);
+		const for let i: u32 = 0; i < 4; i += 1 {
+			let row = first_row + i * 32 + lane;
+			let gate = fitq_dense_common::sigmoid(logit[i] * fitq_dense_common::sign_at(&b.out_signs, row));
+			let norm = fitq_dense_common::bf16_at(&b.norm_weight, row);
+			let value = std::uint_bits_to_float(b.injected[row_base + row]);
+			thread if live {
+				if b.pc.inject != 0 {
+					b.residual[row_base + row] = value;
+				}
+				std::atomic_store(
+					&b.injected[row_base + row], std::float_bits_to_uint(value * norm * inv * gate), .Dispatch, 0,
+				);
+			}
+		}
+		thread if live && wg.id.x == 0 && lane < 4 {
+			b.inject_logits[token * 4 + lane] =
+				partial_sum(&b.partials, part_base + (low_rank + lane) * 4) * b.pc.inv_streams;
+		}
+
+		// Why the last workgroup sees the values of the other three (Vulkan memory model,
+		// Synchronizes-With and Release Sequence). `.Dispatch` is the SPIR-V scope Device, so
+		// the four workgroups are in one memory scope, and the semantics are acquire and
+		// release of storage buffers. The barrier before the counter releases the stores of
+		// all lanes. The barrier after it acquires them: each atomic add continues the
+		// release sequence of the adds before it, so the add that returns 3 synchronizes with
+		// all of them. The counter can thus be relaxed. The gated values use atomic stores and
+		// loads, which are available and visible in their scope: a usual load could read an
+		// old line of the L1 cache of this compute unit.
+		std::barrier(.Simdgroup, .Dispatch, DISPATCH_MEMORY);
+		let before: u32 = 0;
+		thread if live && lane == 0 {
+			before = std::atomic_add(&b.partials[part_base + (low_rank + 5) * 4 + block], 1 as u32, .Dispatch, 0);
+		}
+		std::barrier(.Simdgroup, .Dispatch, DISPATCH_MEMORY);
+		let last = fitq_dense_common::reduce_sum_i32_32(before as i32) == 3;
+		if std::simdgroup_any(last) {
+			let first = (block << 7) + (lane << 2);
+			let mixed: f32x4;
+			const for let j: u32 = 0; j < 4; j += 1 {
+				let sum: f32 = 0.0;
+				const for let s: u32 = 0; s < 4; s += 1 {
+					sum += std::uint_bits_to_float(
+						std::atomic_load(&b.injected[row_base + s * width + first + j], .Dispatch, 0),
+					);
+				}
+				mixed[j] = sum * b.pc.inv_streams;
+			}
+			thread if last {
+				b.mixed_out[(token * width + first) >> 2] = mixed;
+			}
+			if b.pc.quantize != 0 {
+				let r = fitq_dense_common::hadamard128_4(
+					mixed * fitq_dense_common::signs4(&b.next_signs, first), lane,
+				);
+				fitq_dense_common::quantize_block(
+					r * fitq_dense_common::HADAMARD_SCALE, &b.a_q, &b.a_scales, &b.a_sums,
+					token * (width >> 7) + block, lane, last ? 1 : 0,
+				);
+			}
 		}
 	}
 }

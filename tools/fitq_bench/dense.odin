@@ -687,10 +687,8 @@ dense_bench_fitq_hc_impl :: proc(
 	down_out_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0x5A)
 	up_in_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0xA5)
 	up_out_signs := dense_device_buffer(ctx, (DENSE_HC_HIDDEN / 32) * 4, 0x5A)
-	normed := dense_scratch(ctx, DENSE_HC_HIDDEN * 4)
-	x_down_rot := dense_scratch(ctx, DENSE_HC_HIDDEN * 4)
-	down_partials := dense_scratch(ctx, DENSE_HC_STREAMS * DENSE_HC_LOW_RANK * 4)
-	up_raw := dense_scratch(ctx, DENSE_HC_HIDDEN * 4)
+	injected := dense_scratch(ctx, DENSE_HC_HIDDEN * 4)
+	down_partials := dense_scratch(ctx, vk.fitq_dense_hc_partial_words(DENSE_HC_LOW_RANK) * 4)
 	mixed_out := dense_scratch(ctx, DENSE_WIDTH * 4)
 	inject_logits := dense_scratch(ctx, DENSE_HC_STREAMS * 4)
 	defer vk.destroy_buffer(ctx, &residual)
@@ -704,10 +702,8 @@ dense_bench_fitq_hc_impl :: proc(
 	defer vk.destroy_buffer(ctx, &down_out_signs)
 	defer vk.destroy_buffer(ctx, &up_in_signs)
 	defer vk.destroy_buffer(ctx, &up_out_signs)
-	defer vk.destroy_buffer(ctx, &normed)
-	defer vk.destroy_buffer(ctx, &x_down_rot)
+	defer vk.destroy_buffer(ctx, &injected)
 	defer vk.destroy_buffer(ctx, &down_partials)
-	defer vk.destroy_buffer(ctx, &up_raw)
 	defer vk.destroy_buffer(ctx, &mixed_out)
 	defer vk.destroy_buffer(ctx, &inject_logits)
 	state := Dense_Fitq_HC_State {
@@ -732,10 +728,8 @@ dense_bench_fitq_hc_impl :: proc(
 			up_scales = dense_range(&up_scales),
 			up_in_signs = dense_range(&up_in_signs),
 			up_out_signs = dense_range(&up_out_signs),
-			normed = dense_range(&normed),
-			x_down_rot = dense_range(&x_down_rot),
+			injected = dense_range(&injected),
 			down_partials = dense_range(&down_partials),
-			up_raw = dense_range(&up_raw),
 			mixed_out = dense_range(&mixed_out),
 			inject_logits = dense_range(&inject_logits),
 			stage = stage,
@@ -1204,9 +1198,9 @@ bench_dense_section :: proc(ctx: ^vk.Compute_Context) {
 			barrier, rot_ok ? "" : "failed ", rot_us)
 	}
 
-	for stage in ([4]u32{1, 2, 3, 4}) {
-		hc_s, hc_s_ok := dense_bench_fitq_hc_stage(ctx, &rt, stage)
-		fmt.printf("  HC FITQ stage %d: %s%.2f us\n", stage, hc_s_ok ? "" : "failed ", hc_s)
+	{
+		hc_s, hc_s_ok := dense_bench_fitq_hc_stage(ctx, &rt, 1)
+		fmt.printf("  HC FITQ down pass: %s%.2f us\n", hc_s_ok ? "" : "failed ", hc_s)
 	}
 	hc_fitq, hc_ok := dense_bench_fitq_hc(ctx, &rt)
 	if !hc_ok {

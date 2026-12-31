@@ -28,8 +28,8 @@ Qwen4_Vk_Fitq_Layer :: struct {
 	hc_attn_up:        Qwen4_Vk_Fitq_Ref,
 	hc_ffn_down:       Qwen4_Vk_Fitq_Ref,
 	hc_ffn_up:         Qwen4_Vk_Fitq_Ref,
-	hc_attn_norm_bf16: vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_prep)
-	hc_ffn_norm_bf16:  vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_prep)
+	hc_attn_norm_bf16: vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_down)
+	hc_ffn_norm_bf16:  vk.Buffer_Range, // BF16 with +1.0 offset applied (fitq_hc_down)
 	// Recurrent Gated DeltaNet.
 	attn_qkv:     Qwen4_Vk_Fitq_Ref,
 	attn_z:       Qwen4_Vk_Fitq_Ref,
@@ -370,7 +370,7 @@ qwen4_vk_fitq_init :: proc(
 	streams := cfg.hc_count * emb
 	hc_norm_stride := qwen4_vk_fitq_align_up(u64(streams) * size_of(u16), fv.align)
 	hc_norms_total := max(u64(256), u64(len(weights.blocks)) * 2 * hc_norm_stride)
-	hc_partials_total := max(u64(256), u64(cfg.hc_count * cfg.hc_low_rank) * size_of(f32))
+	hc_partials_total := max(u64(256), u64(vk.fitq_dense_hc_partial_words(cfg.hc_low_rank)) * size_of(f32))
 	qk_dim := 2 * cfg.head_count * cfg.ssm_state_size
 	v_dim := cfg.ssm_time_step_rank * cfg.ssm_state_size
 	idx_q := cfg.indexer_head_count * cfg.indexer_key_length

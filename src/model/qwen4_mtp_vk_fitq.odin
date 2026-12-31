@@ -389,7 +389,7 @@ qwen4_mtp_vk_fitq_upload :: proc(
 	max_k := max(dims.hidden, max(dims.width, max(dims.n_heads*dims.head_dim, dims.shared_ff)))
 	max_y := max(dims.vocab, max(2*dims.n_heads*dims.head_dim, max(dims.hidden, dims.idx_heads*dims.idx_dim+dims.idx_dim)))
 	nb_max := (max_k + f.a8_block_size - 1) / f.a8_block_size
-	mtp_alloc(state, &f.hc_partials_buf, u64(dims.streams*dims.low_rank)*size_of(f32), .Device_Local)
+	mtp_alloc(state, &f.hc_partials_buf, u64(vk.fitq_dense_hc_partial_words(dims.low_rank))*size_of(f32), .Device_Local)
 	mtp_alloc(state, &f.fc_embed_out, u64(dims.width)*size_of(f32), .Device_Local)
 	mtp_alloc(state, &f.zeros_4, 4*size_of(f32), .Staging)
 	mtp_alloc(state, &f.rot_buf, u64(max_k)*size_of(f32), .Device_Local)
@@ -696,10 +696,8 @@ qwen4_mtp_vk_fitq_record_hc_premix :: proc(
 		up_scales      = up_ref.s_row_range,
 		up_in_signs    = up_ref.in_signs_packed,
 		up_out_signs   = up_ref.out_signs_packed,
-		normed         = qwen4_vk_fitq_buf_range(normed_buf, hidden, size_of(f32)),
-		x_down_rot     = qwen4_vk_fitq_buf_range(&f.rot_buf, hidden, size_of(f32)),
-		down_partials  = qwen4_vk_fitq_buf_range(&f.hc_partials_buf, dims.streams * dims.low_rank, size_of(f32)),
-		up_raw         = qwen4_vk_fitq_buf_range(&f.y_buf, hidden, size_of(f32)),
+		injected       = qwen4_vk_fitq_buf_range(normed_buf, hidden, size_of(f32)),
+		down_partials  = {buffer = &f.hc_partials_buf},
 		mixed_out      = qwen4_vk_fitq_buf_range(mixed_buf, dims.width, size_of(f32)),
 		inject_logits  = qwen4_vk_fitq_range(raw_buf, u64(dims.low_rank)*size_of(f32), u64(dims.streams)*size_of(f32)),
 	}

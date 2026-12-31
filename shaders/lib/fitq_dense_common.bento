@@ -7,6 +7,25 @@ import std;
 // bits finish in registers and the five high bits use subgroup shuffles, so
 // the transform needs no workgroup barrier.
 
+// 1 / sqrt(128), the scale of one block-128 Hadamard transform.
+export const HADAMARD_SCALE: f32 = 0.08838834764831845;
+
+export fn sigmoid(v: f32) -> f32 {
+	return 1.0 / (1.0 + std::exp2(-v * 1.4426950408889634));
+}
+
+export fn sigmoid4(v: f32x4) -> f32x4 {
+	return f32x4 { sigmoid(v.x), sigmoid(v.y), sigmoid(v.z), sigmoid(v.w) };
+}
+
+// Words of the partial results of one row of a hyper-connection mixer, from its down pass
+// to its up pass: four stream sums for each low-rank row and for each of the four inject
+// rows, the inverse RMS of each stream, then 16 counters of finished streams, one for
+// each block of 128 channels. The same as `fitq_dense_hc_partial_words` of the host.
+export fn hc_partial_words(low_rank: u32) -> u32 {
+	return (low_rank + 9) * 4;
+}
+
 export fn sign_at(signs: &storage [array; _]u32, index: u32) -> f32 {
 	let word = signs[index >> 5];
 	return ((word >> (index & 31)) & 1) != 0 ? -1.0 : 1.0;
@@ -101,8 +120,10 @@ export fn signs4(signs: &storage [array; _]u32, index: u32) -> f32x4 {
 }
 
 export fn bf16x4_at(weights: &storage [array; _]u32, index: u32) -> f32x4 {
-	let w0 = weights[index >> 1];
-	let w1 = weights[(index >> 1) + 1];
+	return bf16x4(weights[index >> 1], weights[(index >> 1) + 1]);
+}
+
+export fn bf16x4(w0: u32, w1: u32) -> f32x4 {
 	return f32x4 {
 		std::uint_bits_to_float(w0 << 16),
 		std::uint_bits_to_float(w0 & 0xFFFF0000),
@@ -125,6 +146,21 @@ export fn reduce_scatter_32(values: [array; 32]f32, lane: u32) -> f32 {
 	let v = values;
 	const for let shift: u32 = 0; shift < 5; shift += 1 {
 		const HALF: u32 = 16 >> shift;
+		let upper = (lane & HALF) != 0;
+		const for let i: u32 = 0; i < HALF; i += 1 {
+			let keep = upper ? v[i + HALF] : v[i];
+			let send = upper ? v[i] : v[i + HALF];
+			v[i] = keep + std::simdgroup_shuffle_xor(send, HALF);
+		}
+	}
+	return v[0];
+}
+
+// The same for 16 values and groups of 16 lanes.
+export fn reduce_scatter_16(values: [array; 16]f32, lane: u32) -> f32 {
+	let v = values;
+	const for let shift: u32 = 0; shift < 4; shift += 1 {
+		const HALF: u32 = 8 >> shift;
 		let upper = (lane & HALF) != 0;
 		const for let i: u32 = 0; i < HALF; i += 1 {
 			let keep = upper ? v[i + HALF] : v[i];

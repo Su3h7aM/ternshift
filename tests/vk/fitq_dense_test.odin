@@ -310,10 +310,9 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	up_s_buf := fd_upload_f32(&ctx, up_scales)
 	up_in_buf := fd_upload_words(&ctx, up_in_bits)
 	up_out_buf := fd_upload_words(&ctx, up_out_bits)
-	normed_buf := fd_alloc(&ctx, hidden * 4)
-	x_down_buf := fd_alloc(&ctx, hidden * 4)
-	down_partials_buf := fd_alloc(&ctx, streams * low_rank * 4)
-	up_raw_buf := fd_alloc(&ctx, hidden * 4)
+	injected_buf := fd_alloc(&ctx, hidden * 4)
+	partial_words := fitq_dense_hc_partial_words(low_rank)
+	down_partials_buf := fd_alloc(&ctx, partial_words * 4)
 	mixed_buf := fd_alloc(&ctx, width * 4)
 	logits_buf := fd_upload_f32(&ctx, last_logits[:])
 	defer destroy_buffer(&ctx, &residual_buf)
@@ -327,10 +326,8 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	defer destroy_buffer(&ctx, &up_s_buf)
 	defer destroy_buffer(&ctx, &up_in_buf)
 	defer destroy_buffer(&ctx, &up_out_buf)
-	defer destroy_buffer(&ctx, &normed_buf)
-	defer destroy_buffer(&ctx, &x_down_buf)
+	defer destroy_buffer(&ctx, &injected_buf)
 	defer destroy_buffer(&ctx, &down_partials_buf)
-	defer destroy_buffer(&ctx, &up_raw_buf)
 	defer destroy_buffer(&ctx, &mixed_buf)
 	defer destroy_buffer(&ctx, &logits_buf)
 
@@ -352,10 +349,8 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		up_scales       = fd_range(&up_s_buf),
 		up_in_signs     = fd_range(&up_in_buf),
 		up_out_signs    = fd_range(&up_out_buf),
-		normed          = fd_range(&normed_buf),
-		x_down_rot      = fd_range(&x_down_buf),
+		injected        = fd_range(&injected_buf),
 		down_partials   = fd_range(&down_partials_buf),
-		up_raw          = fd_range(&up_raw_buf),
 		mixed_out       = fd_range(&mixed_buf),
 		inject_logits   = fd_range(&logits_buf),
 		block_output    = fd_range(&block_buf),
@@ -471,7 +466,7 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 
 	// Each row of a window must be equal to the same row alone.
 	rows :: FITQ_DENSE_MAX_WINDOW
-	sizes := [?]int{hidden, width, streams, hidden, hidden, low_rank, hidden, width, width / 4, width / 128, width / 128}
+	sizes := [?]int{hidden, width, streams, hidden, partial_words, width, width / 4, width / 128, width / 128}
 	values: [len(sizes)][]f32
 	defer for value in values { delete(value) }
 	for size, index in sizes {
@@ -482,8 +477,8 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	}
 	bind :: proc(params: ^Fitq_Dense_HC_Params, buffers: []Buffer) {
 		targets := [?]^Buffer_Range{
-			&params.residual, &params.block_output, &params.inject_logits, &params.normed, &params.x_down_rot,
-			&params.down_partials, &params.up_raw, &params.mixed_out, &params.a_q, &params.a_scales, &params.a_sums,
+			&params.residual, &params.block_output, &params.inject_logits, &params.injected,
+			&params.down_partials, &params.mixed_out, &params.a_q, &params.a_scales, &params.a_sums,
 		}
 		for target, index in targets {
 			target^ = fd_range(&buffers[index])
@@ -513,7 +508,7 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 			testing.expect_value(t, cmd_err, .None)
 			testing.expect_value(t, cmd_fitq_dense_hc(&cmd, &rt, params), .None)
 			testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
-			for output in ([?]struct{name: string, index: int}{{"residual", 0}, {"logits", 2}, {"mixed", 7}, {"A8 scales", 9}}) {
+			for output in ([?]struct{name: string, index: int}{{"residual", 0}, {"logits", 2}, {"mixed", 5}, {"A8 scales", 7}}) {
 				size := sizes[output.index]
 				got := fd_download_f32(t, &ctx, &window[output.index], tokens * size)
 				defer delete(got)
