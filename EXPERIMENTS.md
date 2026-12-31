@@ -222,7 +222,12 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: `g4` spills VGPRs on Polaris10, and `ROWS=1` launches 4x more workgroups that re-read each activation line 4x.
 - Retry if: a GPU has more VGPRs per SIMD or a larger L1 cache.
 
-## Prefill, expert upload
+## Prefill, expert uploads
+
+### Keep the missed FITQ experts of a prefill chunk in the VRAM pool (`qwen4_vk_fitq_pool.odin`, `qwen4_vk_hybrid_batch_moe_split`)
+- 2026-12, FITQ2 `run`, evicting only experts that the chunk before did not use: prompts of 452, 1355 and 4924 tokens at 149, 193 and 167 tok/s against 149, 194 and 168; the first 15 decode tokens about 5% faster, 127 tokens equal. The pool misses of these 15 tokens fell from 22% to 14%.
+- Why: the uploads run on the transfer queue beside the compute, thus fewer uploads do not make a chunk shorter. The decode promotes its own misses in its first tokens.
+- Retry if: the GPU waits for uploads in a trace, because the expert kernels are faster or the PCIe bus is slower.
 
 ### Parallel expert staging on the transfer queue (`qwen4_vk_hybrid_batch_prestage_offload_wave`)
 - 2026-12, FITQ2 2.75bpw plain prefill, 4 alternating pairs, mean: pp1355 143.6 to 144.3 tok/s, pp452 127.4 to 127.9; the ranges overlap. Staging used 8 threads, but its wall time went only from 2014 to 1632 ms and its CPU time became 3965 ms.
