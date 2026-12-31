@@ -282,6 +282,22 @@ mul24_mad24 :: proc(t: ^testing.T) {
 	testing.expect(t, instr_has_opcode(emitted, 132))
 	testing.expect(t, instr_has_opcode(emitted, 128))
 
+	// Unwrap BITCAST over UBFE(8) and accept BAND(0xff) / small literal consts.
+	ub := ir.builder_emit(&b, .UBFE, types.u32, {ir.Value_Id(900), ir.Literal_Operand(0), ir.Literal_Operand(8)})
+	ub_val := ir.inst_get(fn, ub).result
+	bc := ir.builder_emit(&b, .BITCAST, types.i32, {types.u32, ub_val})
+	bc_val := ir.inst_get(fn, bc).result
+	msk := ir.builder_emit(&b, .BAND, types.i32, {ir.Value_Id(901), ir.Literal_Operand(0xff)})
+	msk_val := ir.inst_get(fn, msk).result
+	ctx.values[bc_val] = 905
+	ctx.values[msk_val] = 906
+	start = len(writer.functions)
+	testing.expect(t, emit_instruction(&ctx, ir.Inst{op = .IMAD24, type = types.i32, result = 21}, {bc_val, msk_val, ir.Value_Id(902)}))
+	emitted = writer.functions[start:]
+	testing.expect(t, !instr_has_opcode(emitted, 202))
+	testing.expect(t, instr_has_opcode(emitted, 132))
+	testing.expect(t, instr_has_opcode(emitted, 128))
+
 	for t_id, idx in ([]ir.Type_Id{types.i32, types.vec4_u32}) {
 		start = len(writer.functions)
 		mad_inst := ir.Inst{op = .IMAD, type = t_id, result = ir.Value_Id(30 + idx)}

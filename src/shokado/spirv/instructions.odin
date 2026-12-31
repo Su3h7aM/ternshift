@@ -1857,20 +1857,82 @@ broadcast_binary_operands :: proc(
 
 @(private)
 is_24bit_operand :: proc(ctx: ^Emit_Context, operand: ir.Operand, signed: bool) -> bool {
+	if c, is_const := operand.(ir.Const_Id); is_const {
+		constant := ir.const_get(&ctx.module.constants, c)
+		lit, is_lit := constant.value.(ir.Literal)
+		if !is_lit || len(lit.lanes) == 0 {return false}
+		for lane in lit.lanes {
+			if signed {
+				v := i32(u32(lane))
+				if v < -(1 << 23) || v > (1 << 23) - 1 {return false}
+			} else {
+				if u32(lane) > 0x00ffffff {return false}
+			}
+		}
+		return true
+	}
 	if ctx.function == nil {return false}
-	val, is_val := operand.(ir.Value_Id)
-	if !is_val {return false}
-	def := ir.inst_get(ctx.function, ir.value_get(ctx.function, val).inst)
-	if def == nil {return false}
-	ops, ok := ir.inst_operands(ctx.function, def^)
-	if !ok || len(ops) != 3 {return false}
-	count, count_ok := literal_word(ctx, ops[2])
-	if !count_ok {return false}
-	#partial switch def.op {
-	case .IBFE:
-		return signed && count <= 24
-	case .UBFE:
-		return count <= (23 if signed else 24)
+	cur := operand
+	for depth := 0; depth < 8; depth += 1 {
+		val, is_val := cur.(ir.Value_Id)
+		if !is_val {return false}
+		def := ir.inst_get(ctx.function, ir.value_get(ctx.function, val).inst)
+		if def == nil {return false}
+		ops, ok := ir.inst_operands(ctx.function, def^)
+		if !ok {return false}
+		#partial switch def.op {
+		case .BITCAST:
+			if len(ops) == 2 {
+				cur = ops[1]
+				continue
+			}
+			return false
+		case .CONVERT:
+			if len(ops) == 2 {
+				if src_t, is_t := ops[0].(ir.Type_Id); is_t {
+					if sc, sc_ok := scalar_of_type(&ctx.module.types, src_t); sc_ok {
+						info := ir.scalar_info(sc)
+						if info.class == .Sint && info.bits <= 24 && signed {return true}
+						if info.class == .Uint && info.bits <= (23 if signed else 24) {return true}
+					}
+				}
+			}
+			return false
+		case .IBFE:
+			if len(ops) == 3 {
+				if count, count_ok := literal_word(ctx, ops[2]); count_ok {
+					return signed && count <= 24
+				}
+			}
+			return false
+		case .UBFE:
+			if len(ops) == 3 {
+				if count, count_ok := literal_word(ctx, ops[2]); count_ok {
+					return count <= (23 if signed else 24)
+				}
+			}
+			return false
+		case .BAND:
+			if len(ops) == 2 {
+				limit: u32 = 0x007fffff if signed else 0x00ffffff
+				for idx in 0 ..< 2 {
+					if m, m_ok := literal_word(ctx, ops[idx]); m_ok && u32(m) <= limit {return true}
+				}
+			}
+			return false
+		case .USHR:
+			if len(ops) == 2 {
+				need: u64 = 9 if signed else 8
+				if sh, sh_ok := literal_word(ctx, ops[1]); sh_ok && sh >= need {return true}
+			}
+			return false
+		case .ISHR:
+			if len(ops) == 2 && signed {
+				if sh, sh_ok := literal_word(ctx, ops[1]); sh_ok && sh >= 8 {return true}
+			}
+			return false
+		}
+		return false
 	}
 	return false
 }
