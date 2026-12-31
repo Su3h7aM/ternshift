@@ -7,8 +7,6 @@ import "core:thread"
 import "core:time"
 import "vendor:vulkan"
 import quant "../quant"
-import tensor "../tensor"
-import tracy "../tracy"
 import vk "../vk"
 
 // Qwen4_Vk_Fitq_Expert_Meta holds within-slot offsets and FITQ metadata for
@@ -55,9 +53,11 @@ Qwen4_Vk_Fitq_Arena_Seg :: struct {
 
 @(private)
 Qwen4_Vk_Fitq_Promo_Item :: struct {
-	layer: int,
-	eid:   int,
-	flat:  int,
+	layer:   int,
+	eid:     int,
+	flat:    int,
+	chunk:   int,
+	start_g: u32,
 }
 
 @(private)
@@ -82,9 +82,6 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	lru_tick:        u64,
 	pack_buf:           []u8,
 	promo_stage:        vk.Buffer,
-	stream_stage:       vk.Buffer, // Host_Visible GTT: up to 8 streamed expert records
-	stream_dev:         vk.Buffer, // Device_Local: up to 8 streamed expert records
-	stream_slot_stride: u64,
 	// Async promotion worker (dedicated transfer queue, off critical path).
 	promo_ring:         vk.Transfer_Ring,
 	promo_ctx:          ^vk.Compute_Context,
@@ -98,31 +95,32 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	promo_q:            [256]Qwen4_Vk_Fitq_Promo_Item,
 	promo_head:         int,
 	promo_tail:         int,
+	promo_ready:        int, // the worker takes the items before this one
 	ring_flat:          [vk.TRANSFER_RING_MAX_SLOTS]i32,
 	ring_chunk:         [vk.TRANSFER_RING_MAX_SLOTS]i32,
 	ring_start_g:       [vk.TRANSFER_RING_MAX_SLOTS]u32,
-	// Scratch buffers for `vk.fitq_moe_record_layer` (up to 8 routed experts).
-	moe_x:           vk.Buffer, // Host_Visible: [width] f32
-	moe_aq_in:       vk.Buffer, // Device_Local: [width] i8
-	moe_as_in:       vk.Buffer, // Device_Local: [width/128] f32
-	moe_am_in:       vk.Buffer, // Device_Local: [width/128] i32
-	moe_gu_out:      vk.Buffer, // Device_Local: [8 * 2 * ff] f32
-	moe_aq_h:        vk.Buffer, // Device_Local: [8 * ff] i8
-	moe_as_h:        vk.Buffer, // Device_Local: [8 * ff/128] f32
-	moe_am_h:        vk.Buffer, // Device_Local: [8 * ff/128] i32
-	moe_dn_out:      vk.Buffer, // Device_Local: [8 * width] f32
-	moe_weights:     vk.Buffer, // Host_Visible: [8] f32
-	moe_gu_os:       vk.Buffer, // Host_Visible: packed u32 gate_up out_signs for hits
-	moe_dn_is:       vk.Buffer, // Host_Visible: packed u32 down in_signs for hits
-	moe_dn_os:       vk.Buffer, // Host_Visible: packed u32 down out_signs for hits
-	moe_out:         vk.Buffer, // Readback: [width] f32
+	// Activations of the planned layer (up to 8 routed experts), device-local.
+	moe_aq_in:       vk.Buffer, // [width] i8
+	moe_as_in:       vk.Buffer, // [width / 128] f32
+	moe_am_in:       vk.Buffer, // [width / 128] i32
+	moe_gu_out:      vk.Buffer, // [8 * 2 * ff] f32
+	moe_aq_h:        vk.Buffer, // [8 * ff] i8
+	moe_as_h:        vk.Buffer, // [8 * ff/128] f32
+	moe_am_h:        vk.Buffer, // [8 * ff/128] i32
+	moe_dn_out:      vk.Buffer, // [8 * width] f32
+	// What a GPU plan reads of each expert of the model, a row for each [layer][expert].
+	moe_gu_os:       vk.Buffer, // packed gate_up out_signs
+	moe_dn_is:       vk.Buffer, // packed down in_signs
+	moe_dn_os:       vk.Buffer, // packed down out_signs
+	moe_codes:       vk.Buffer, // vk.Fitq_Moe_Plan_Codes
+	moe_plan:        vk.Buffer, // vk.Fitq_Moe_Plan_Row, written by the planner
+	layer_codes:     [][2]vk.Fitq_Code_Set, // codes of gate_up and down
 	layer_count:     int,
 	expert_count:    int,
 	resident:        int,
 	vram_bytes:      u64,
 	hits:            u64,
 	misses:          u64,
-	streamed:        u64,
 	cpu_misses:      u64,
 	promotions:      u64,
 }
@@ -269,31 +267,56 @@ qwen4_vk_fitq_pool_init :: proc(
 	// Allocate fused MoE scratch buffers once before querying remaining VRAM.
 	w_u := u64(width)
 	ff_u := u64(ff)
-	e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14: vk.Vk_Error
-	p.moe_x, e1 = vk.create_buffer(ctx, w_u * size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
-	p.moe_aq_in, e2 = vk.create_buffer(ctx, w_u, .Device_Local, {.STORAGE_BUFFER})
-	p.moe_as_in, e3 = vk.create_buffer(ctx, max(u64(4), (w_u / 128) * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_am_in, e4 = vk.create_buffer(ctx, max(u64(4), (w_u / 128) * size_of(i32)), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_gu_out, e5 = vk.create_buffer(ctx, max_hits * 2 * ff_u * size_of(f32), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_aq_h, e6 = vk.create_buffer(ctx, max_hits * ff_u, .Device_Local, {.STORAGE_BUFFER})
-	p.moe_as_h, e7 = vk.create_buffer(ctx, max(u64(4), max_hits * (ff_u / 128) * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_am_h, e8 = vk.create_buffer(ctx, max(u64(4), max_hits * (ff_u / 128) * size_of(i32)), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_dn_out, e9 = vk.create_buffer(ctx, max_hits * w_u * size_of(f32), .Device_Local, {.STORAGE_BUFFER})
-	p.moe_weights, e10 = vk.create_buffer(ctx, max_hits * size_of(f32), .Host_Visible, {.STORAGE_BUFFER})
-	p.moe_gu_os, e11 = vk.create_buffer(ctx, max(u64(16), max_hits * 2 * ff_u / 8), .Host_Visible, {.STORAGE_BUFFER})
-	p.moe_dn_is, e12 = vk.create_buffer(ctx, max(u64(16), max_hits * ff_u / 8), .Host_Visible, {.STORAGE_BUFFER})
-	p.moe_dn_os, e13 = vk.create_buffer(ctx, max(u64(16), max_hits * w_u / 8), .Host_Visible, {.STORAGE_BUFFER})
-	p.moe_out, e14 = vk.create_buffer(ctx, w_u * size_of(f32), .Readback, {.STORAGE_BUFFER})
-	if e1 != .None || e2 != .None || e3 != .None || e4 != .None || e5 != .None || e6 != .None || e7 != .None ||
-	   e8 != .None || e9 != .None || e10 != .None || e11 != .None || e12 != .None || e13 != .None || e14 != .None {
+	Scratch :: struct {
+		buffer: ^vk.Buffer,
+		bytes:  u64,
+		kind:   vk.Buffer_Kind,
+	}
+	scratch := [?]Scratch{
+		{&p.moe_aq_in, w_u, .Device_Local},
+		{&p.moe_as_in, w_u / 128 * size_of(f32), .Device_Local},
+		{&p.moe_am_in, w_u / 128 * size_of(i32), .Device_Local},
+		{&p.moe_gu_out, max_hits * 2 * ff_u * size_of(f32), .Device_Local},
+		{&p.moe_aq_h, max_hits * ff_u, .Device_Local},
+		{&p.moe_as_h, max_hits * (ff_u / 128) * size_of(f32), .Device_Local},
+		{&p.moe_am_h, max_hits * (ff_u / 128) * size_of(i32), .Device_Local},
+		{&p.moe_dn_out, max_hits * w_u * size_of(f32), .Device_Local},
+		{&p.moe_plan, u64(vk.fitq_moe_plan_table_rows(cfg.expert_used_count) * size_of(vk.Fitq_Moe_Plan_Row)), .Device_Local},
+		{&p.moe_gu_os, u64(total_experts) * 2 * ff_u / 8, .Device_Mapped},
+		{&p.moe_dn_is, u64(total_experts) * ff_u / 8, .Device_Mapped},
+		{&p.moe_dn_os, u64(total_experts) * w_u / 8, .Device_Mapped},
+		{&p.moe_codes, u64(total_experts * size_of(vk.Fitq_Moe_Plan_Codes)), .Device_Mapped},
+	}
+	for item in scratch {
+		buffer, buffer_err := vk.create_buffer(ctx, item.bytes, item.kind, {.STORAGE_BUFFER})
+		if buffer_err != .None {
+			qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+			return .Vulkan
+		}
+		item.buffer^ = buffer
+	}
+	layer_codes, codes_err := make([][2]vk.Fitq_Code_Set, n_layers, allocator, loc)
+	if codes_err != nil {
 		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
-		return .Vulkan
+		return .Out_Of_Memory
+	}
+	p.layer_codes = layer_codes
+	plan_codes := ([^]vk.Fitq_Moe_Plan_Codes)(p.moe_codes.mapped)
+	for &em, flat in meta {
+		copy(qwen4_vk_fitq_sign_row(&p.moe_gu_os, total_experts, flat), em.gu_out_bits)
+		copy(qwen4_vk_fitq_sign_row(&p.moe_dn_is, total_experts, flat), em.dn_in_bits)
+		copy(qwen4_vk_fitq_sign_row(&p.moe_dn_os, total_experts, flat), em.dn_out_bits)
+		plan_codes[flat] = {
+			gate_streams = u32(em.gu_streams_off / 4), gate_s_row = u32(em.gu_srow_off / 4), gate_unit = em.gu_unit,
+			down_streams = u32(em.dn_streams_off / 4), down_s_row = u32(em.dn_srow_off / 4), down_unit = em.dn_unit,
+			codes = u32(em.gu_code) | u32(em.dn_code) << 8,
+		}
+		p.layer_codes[flat / n_experts] |= {{em.gu_code}, {em.dn_code}}
 	}
 
 	// The plan of the executor has the KV caches, the batch workspace and the other
-	// dense buffers. Add what only FITQ has: its dense weights, the signs, the slots
-	// of the streamed experts, and the slots of the offload tier of a prefill, which
-	// have the size of the largest expert.
+	// dense buffers. Add what only FITQ has: its dense weights, the signs, and the
+	// slots of the offload tier of a prefill, which have the size of the largest expert.
 	max_rec: u64
 	address_bytes: u64
 	for rec in records {
@@ -301,7 +324,7 @@ qwen4_vk_fitq_pool_init :: proc(
 		address_bytes += (rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE * FITQ_ARENA_GRANULE
 	}
 	executor.scratch_layout.slab_stride = qwen4_vk_fitq_align_up(max_rec, align)
-	slots := max_hits + u64(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride))
+	slots := u64(qwen4_vk_hybrid_batch_offload_scratch_slots(executor.slab_stride))
 	manager := &executor.residency
 	manager.dense_bytes = saturating_add(manager.dense_bytes, fv.vram_bytes + sign_total + slots * executor.slab_stride)
 	reserved := qwen4_vram_reserved_bytes(manager)
@@ -388,7 +411,12 @@ qwen4_vk_fitq_pool_init :: proc(
 		total_pool_bytes = (min(address_bytes, follow.total_bytes) + block - 1) / block * block
 	}
 	// Allocate global 64 KiB-granule arena in <= 1 GiB chunks (respects maxStorageBufferRange).
-	n_chunks := int((total_pool_bytes + FITQ_ARENA_CHUNK_MAX_BYTES - 1) / FITQ_ARENA_CHUNK_MAX_BYTES)
+	// A GPU plan can bind only so many of them, thus a large pool has larger chunks.
+	chunk_max := max(FITQ_ARENA_CHUNK_MAX_BYTES, qwen4_vk_fitq_align_up(total_pool_bytes/vk.FITQ_MOE_PLAN_POOLS + 1, FITQ_ARENA_GRANULE))
+	if limit := u64(ctx.caps.max_storage_buffer_range); limit != 0 {
+		chunk_max = min(chunk_max, limit / FITQ_ARENA_GRANULE * FITQ_ARENA_GRANULE)
+	}
+	n_chunks := min(int((total_pool_bytes + chunk_max - 1) / chunk_max), vk.FITQ_MOE_PLAN_POOLS)
 	if total_pool_bytes > 0 && n_chunks > 0 {
 		arena_chunks, ac_err := make([]vk.Buffer, n_chunks, allocator, loc)
 		arena_segs, as_err := make([][dynamic]Qwen4_Vk_Fitq_Arena_Seg, n_chunks, allocator, loc)
@@ -426,7 +454,7 @@ qwen4_vk_fitq_pool_init :: proc(
 		rem := total_pool_bytes
 		actual_total: u64 = 0
 		for ci in 0 ..< n_chunks {
-			chunk_bytes := min(rem, FITQ_ARENA_CHUNK_MAX_BYTES)
+			chunk_bytes := min(rem, chunk_max)
 			chunk_bytes = (chunk_bytes / FITQ_ARENA_GRANULE) * FITQ_ARENA_GRANULE
 			if chunk_bytes == 0 {
 				break
@@ -473,16 +501,6 @@ qwen4_vk_fitq_pool_init :: proc(
 			p.pack_buf = pack_buf
 			if ps, ps_err := vk.create_buffer(ctx, pack_cap, .Staging, {.TRANSFER_SRC}); ps_err == .None {
 				p.promo_stage = ps
-			}
-			p.stream_slot_stride = qwen4_vk_fitq_align_up(pack_cap, align)
-			stream_bytes := max_hits * p.stream_slot_stride
-			if ss, ss_err := vk.create_buffer(ctx, stream_bytes, .Staging, {.TRANSFER_SRC}); ss_err == .None {
-				if sd, sd_err := vk.create_buffer(ctx, stream_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); sd_err == .None {
-					p.stream_stage = ss
-					p.stream_dev = sd
-				} else {
-					vk.destroy_buffer(ctx, &ss)
-				}
 			}
 			// Order preload by heat/byte from the saved profile when available;
 			// otherwise round-robin across layers so every layer starts balanced.
@@ -616,22 +634,13 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.pack_buf, p.allocator, loc)
 	vk.destroy_buffer(ctx, &p.expert_signs)
 	vk.destroy_buffer(ctx, &p.promo_stage)
-	vk.destroy_buffer(ctx, &p.stream_stage)
-	vk.destroy_buffer(ctx, &p.stream_dev)
-	vk.destroy_buffer(ctx, &p.moe_x)
-	vk.destroy_buffer(ctx, &p.moe_aq_in)
-	vk.destroy_buffer(ctx, &p.moe_as_in)
-	vk.destroy_buffer(ctx, &p.moe_am_in)
-	vk.destroy_buffer(ctx, &p.moe_gu_out)
-	vk.destroy_buffer(ctx, &p.moe_aq_h)
-	vk.destroy_buffer(ctx, &p.moe_as_h)
-	vk.destroy_buffer(ctx, &p.moe_am_h)
-	vk.destroy_buffer(ctx, &p.moe_dn_out)
-	vk.destroy_buffer(ctx, &p.moe_weights)
-	vk.destroy_buffer(ctx, &p.moe_gu_os)
-	vk.destroy_buffer(ctx, &p.moe_dn_is)
-	vk.destroy_buffer(ctx, &p.moe_dn_os)
-	vk.destroy_buffer(ctx, &p.moe_out)
+	for buffer in ([?]^vk.Buffer{
+		&p.moe_aq_in, &p.moe_as_in, &p.moe_am_in, &p.moe_gu_out, &p.moe_aq_h, &p.moe_as_h, &p.moe_am_h, &p.moe_dn_out,
+		&p.moe_gu_os, &p.moe_dn_is, &p.moe_dn_os, &p.moe_codes, &p.moe_plan,
+	}) {
+		vk.destroy_buffer(ctx, buffer)
+	}
+	delete(p.layer_codes, p.allocator, loc)
 	residency_manager_destroy(&p.residency, loc)
 	delete(p.records, p.allocator, loc)
 	delete(p.meta, p.allocator, loc)
@@ -644,17 +653,68 @@ qwen4_vk_fitq_pool_touch :: #force_inline proc "contextless" (p: ^Qwen4_Vk_Fitq_
 	p.last_use[flat] = p.lru_tick
 }
 
+// qwen4_vk_fitq_sign_row is the row of expert `flat` in a sign buffer of all experts.
 @(private)
-qwen4_vk_fitq_promo_enqueue :: proc(p: ^Qwen4_Vk_Fitq_Pool, layer, eid, flat: int) {
-	if p.promo_thread == nil {
+qwen4_vk_fitq_sign_row :: proc(buffer: ^vk.Buffer, experts, flat: int) -> []u8 {
+	stride := int(buffer.size) / experts
+	return ([^]u8)(buffer.mapped)[flat*stride:][:stride]
+}
+
+// qwen4_vk_fitq_pool_place gives an expert a place in the pool for
+// qwen4_vk_fitq_pool_flush. It takes the place of experts that this epoch did not
+// use, and the residency snapshots after it do not have these.
+@(private)
+qwen4_vk_fitq_pool_place :: proc(p: ^Qwen4_Vk_Fitq_Pool, layer, eid: int) {
+	flat := layer*p.expert_count + eid
+	need_g := u32((p.records[flat].total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
+	sync.mutex_lock(&p.promo_mu)
+	defer sync.mutex_unlock(&p.promo_mu)
+	next := (p.promo_tail + 1) % len(p.promo_q)
+	if p.uploaded[flat] || p.expert_in_flight[flat] || next == p.promo_head || p.promo_stage.handle == 0 {
 		return
 	}
-	sync.mutex_lock(&p.promo_mu)
-	next := (p.promo_tail + 1) % len(p.promo_q)
-	if next != p.promo_head {
-		p.promo_q[p.promo_tail] = {layer = layer, eid = eid, flat = flat}
+	chunk, start_g, ok := qwen4_vk_fitq_arena_alloc(p, need_g, flat, p.promo_cur_epoch, mark_inflight = true)
+	if ok {
+		p.promo_q[p.promo_tail] = {layer, eid, flat, chunk, start_g}
 		p.promo_tail = next
+	}
+}
+
+// qwen4_vk_fitq_pool_flush starts the uploads of the placed experts. Call it only when
+// no submission reads the pool: the uploads write over the experts they replace.
+@(private)
+qwen4_vk_fitq_pool_flush :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
+	if p.promo_ready == p.promo_tail {
+		return
+	}
+	if p.promo_thread != nil {
+		sync.mutex_lock(&p.promo_mu)
+		p.promo_ready = p.promo_tail
 		sync.cond_signal(&p.promo_cond)
+		sync.mutex_unlock(&p.promo_mu)
+		return
+	}
+	for p.promo_head != p.promo_tail {
+		item := p.promo_q[p.promo_head]
+		p.promo_head = (p.promo_head + 1) % len(p.promo_q)
+		packed := p.pack_buf[:p.records[item.flat].total]
+		pair := p.promo_weights.blocks[item.layer].fitq_experts[item.eid]
+		qwen4_vk_fitq_pack_expert(packed, pair.gate_up, pair.down, &p.meta[item.flat])
+		copied := qwen4_vk_fitq_stage_copy(p.promo_ctx, &p.arena_chunks[item.chunk], &p.promo_stage, packed, u64(item.start_g)*FITQ_ARENA_GRANULE) == .None
+		qwen4_vk_fitq_arena_clear_inflight(p, item.chunk, item.start_g, item.flat, copied)
+	}
+	p.promo_ready = p.promo_tail
+}
+
+// qwen4_vk_fitq_pool_snapshot writes the place of each expert for the GPU planner:
+// chunk << 16 | granule, or -1 for an expert that is not in the pool.
+@(private)
+qwen4_vk_fitq_pool_snapshot :: proc(p: ^Qwen4_Vk_Fitq_Pool, mapped: rawptr) {
+	places := ([^]i32)(mapped)
+	sync.mutex_lock(&p.promo_mu)
+	for uploaded, flat in p.uploaded {
+		resident := uploaded && !p.expert_in_flight[flat]
+		places[flat] = p.expert_chunk[flat]<<16 | i32(p.expert_start_g[flat]) if resident else -1
 	}
 	sync.mutex_unlock(&p.promo_mu)
 }
@@ -669,7 +729,7 @@ qwen4_vk_fitq_pool_drain :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
 	}
 	for {
 		sync.mutex_lock(&p.promo_mu)
-		idle := p.promo_head == p.promo_tail && !p.promo_busy
+		idle := p.promo_head == p.promo_ready && !p.promo_busy
 		sync.mutex_unlock(&p.promo_mu)
 		if idle {
 			return
@@ -1014,7 +1074,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 
 		sync.mutex_lock(&p.promo_mu)
 		p.promo_busy = false
-		for p.promo_head == p.promo_tail && !p.promo_stop {
+		for p.promo_head == p.promo_ready && !p.promo_stop {
 			if p.promo_ring.retired < p.promo_ring.submitted {
 				sync.mutex_unlock(&p.promo_mu)
 				time.sleep(50 * time.Microsecond)
@@ -1024,7 +1084,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 			}
 			sync.cond_wait(&p.promo_cond, &p.promo_mu)
 		}
-		if p.promo_head == p.promo_tail && p.promo_stop {
+		if p.promo_head == p.promo_ready && p.promo_stop {
 			sync.mutex_unlock(&p.promo_mu)
 			return
 		}
@@ -1042,18 +1102,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 
 		flat := item.flat
 		rec := &p.records[flat]
-		need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-		sync.mutex_lock(&p.promo_mu)
-		if p.uploaded[flat] || p.expert_in_flight[flat] {
-			sync.mutex_unlock(&p.promo_mu)
-			continue
-		}
-		chunk, start_g, ok := qwen4_vk_fitq_arena_alloc(p, need_g, flat, p.promo_cur_epoch, mark_inflight = true)
-		sync.mutex_unlock(&p.promo_mu)
-		if !ok {
-			continue
-		}
-
+		chunk, start_g := item.chunk, item.start_g
 		staging := vk.transfer_ring_staging(&p.promo_ring)
 		if staging == nil {
 			sync.mutex_lock(&p.promo_mu)
@@ -1109,183 +1158,4 @@ qwen4_vk_fitq_pool_slot :: proc(
 	}
 	assert(p.expert_len_g[flat] > 0, "FITQ arena resident expert has zero length")
 	return &p.arena_chunks[ci], u64(p.expert_start_g[flat]) * FITQ_ARENA_GRANULE, &p.meta[flat], true
-}
-
-@(private)
-Fitq_Vk_Hit :: struct {
-	expert_id: int,
-	weight:    f32,
-	buf:       ^vk.Buffer,
-	slot_off:  u64,
-	em:        ^Qwen4_Vk_Fitq_Expert_Meta,
-}
-
-// qwen4_vk_fitq_moe_run dispatches all VRAM-resident experts on the GPU via
-// `vk.fitq_moe_record_layer` (packed u32 signs, fused SwiGLU+A8, fused combine)
-// and overlaps all CPU AVX2 misses while the GPU executes.
-@(private)
-qwen4_vk_fitq_moe_run :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	weights: ^Qwen4_Weights,
-	state: ^Qwen4_State,
-	block: ^Qwen4_Block_Weights,
-	layer, pos: int,
-	top: int,
-	pool: ^tensor.Thread_Pool,
-) -> Qwen4_Vk_Hybrid_Error {
-	fv := executor.fitq_vk
-	fp := &fv.pool
-	ctx := &executor.ctx
-	cfg := &weights.cfg
-	s := &state.scratch
-	width := cfg.embedding_length
-	ff := cfg.expert_ff_len
-
-	hits: [8]Fitq_Vk_Hit
-	n_hits := 0
-	n_misses := 0
-	for slot in 0 ..< top {
-		eid := s.experts[slot]
-		w := s.expert_weights[slot]
-		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
-		if ok && n_hits < len(hits) {
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
-			n_hits += 1
-			fp.hits += 1
-		} else {
-			fv.expert_refs[n_misses] = {expert_id = eid, weight = w}
-			n_misses += 1
-			fp.misses += 1
-		}
-	}
-
-	qwen4_moe_cpu_clear(s.routed[:width])
-
-	gpu_submitted := false
-	command: vk.Command
-	if n_hits > 0 {
-		tracy.zone("qwen4.vk_fitq_moe_hits")
-		gu_os_bytes := (2 * ff) / 8
-		dn_is_bytes := ff / 8
-		dn_os_bytes := width / 8
-		mem.copy(fp.moe_x.mapped, raw_data(s.mixed[:width]), width * size_of(f32))
-		wt_dst := (cast([^]f32)fp.moe_weights.mapped)[:n_hits]
-		gu_os_dst := (cast([^]u8)fp.moe_gu_os.mapped)[:n_hits * gu_os_bytes]
-		dn_is_dst := (cast([^]u8)fp.moe_dn_is.mapped)[:n_hits * dn_is_bytes]
-		dn_os_dst := (cast([^]u8)fp.moe_dn_os.mapped)[:n_hits * dn_os_bytes]
-
-		moe_experts: [8]vk.Fitq_Moe_Expert
-		for i in 0 ..< n_hits {
-			h := hits[i]
-			wt_dst[i] = h.weight
-			copy(gu_os_dst[i * gu_os_bytes : (i + 1) * gu_os_bytes], h.em.gu_out_bits[:gu_os_bytes])
-			copy(dn_is_dst[i * dn_is_bytes : (i + 1) * dn_is_bytes], h.em.dn_in_bits[:dn_is_bytes])
-			copy(dn_os_dst[i * dn_os_bytes : (i + 1) * dn_os_bytes], h.em.dn_out_bits[:dn_os_bytes])
-			moe_experts[i] = vk.Fitq_Moe_Expert{
-				gate_code    = h.em.gu_code,
-				gate_streams = {buffer = h.buf, offset = h.slot_off + h.em.gu_streams_off, size = h.em.gu_streams_size},
-				gate_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.gu_srow_off, size = h.em.gu_srow_size},
-				gate_unit    = h.em.gu_unit,
-				down_code    = h.em.dn_code,
-				down_streams = {buffer = h.buf, offset = h.slot_off + h.em.dn_streams_off, size = h.em.dn_streams_size},
-				down_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.dn_srow_off, size = h.em.dn_srow_size},
-				down_unit    = h.em.dn_unit,
-			}
-		}
-
-		moe_layer := vk.Fitq_Moe_Layer{
-			width             = width,
-			hidden            = ff,
-			block_size        = 128,
-			experts           = moe_experts[:n_hits],
-			has_shared        = false,
-			gate_splits       = 1,
-			down_splits       = 1,
-			gate_up_in_signs  = hits[0].em.gu_in_signs,
-			gate_up_out_signs = {buffer = &fp.moe_gu_os, offset = 0, size = u64(n_hits * gu_os_bytes)},
-			down_in_signs     = {buffer = &fp.moe_dn_is, offset = 0, size = u64(n_hits * dn_is_bytes)},
-			down_out_signs    = {buffer = &fp.moe_dn_os, offset = 0, size = u64(n_hits * dn_os_bytes)},
-		}
-		moe_scratch := vk.Fitq_Moe_Scratch{
-			x               = {buffer = &fp.moe_x, offset = 0, size = fp.moe_x.size},
-			a_q_in          = {buffer = &fp.moe_aq_in, offset = 0, size = fp.moe_aq_in.size},
-			a_scales_in     = {buffer = &fp.moe_as_in, offset = 0, size = fp.moe_as_in.size},
-			a_sums_in       = {buffer = &fp.moe_am_in, offset = 0, size = fp.moe_am_in.size},
-			gate_up_out     = {buffer = &fp.moe_gu_out, offset = 0, size = u64(n_hits * 2 * ff * size_of(f32))},
-			a_q_hidden      = {buffer = &fp.moe_aq_h, offset = 0, size = u64(n_hits * ff)},
-			a_scales_hidden = {buffer = &fp.moe_as_h, offset = 0, size = u64(n_hits * (ff / 128) * size_of(f32))},
-			a_sums_hidden   = {buffer = &fp.moe_am_h, offset = 0, size = u64(n_hits * (ff / 128) * size_of(i32))},
-			down_out        = {buffer = &fp.moe_dn_out, offset = 0, size = u64(n_hits * width * size_of(f32))},
-			route_weights   = {buffer = &fp.moe_weights, offset = 0, size = u64(n_hits * size_of(f32))},
-			shared_gates    = {buffer = &fp.moe_weights, offset = 0, size = u64(size_of(f32))},
-			residual        = {buffer = &fp.moe_x, offset = 0, size = fp.moe_x.size},
-			output          = {buffer = &fp.moe_out, offset = 0, size = fp.moe_out.size},
-		}
-
-		begin_err: vk.Vk_Error
-		command, begin_err = vk.cmd_begin_reuse(ctx, &fv.cmd_res)
-		if begin_err != .None {
-			executor.last_vk_error = begin_err
-			return .Vulkan
-		}
-		if rec_err := vk.fitq_moe_record_layer(&command, &fv.rt, &moe_layer, &moe_scratch, 1, false); rec_err != .None {
-			executor.last_vk_error = rec_err
-			return .Vulkan
-		}
-		vk.cmd_barrier_host_read(&command)
-		if sub_err := vk.cmd_end_and_submit_reuse_sync(ctx, &command, &fv.cmd_res); sub_err != .None {
-			executor.last_vk_error = sub_err
-			return .Vulkan
-		}
-		gpu_submitted = true
-	}
-
-	// Overlap CPU AVX2 misses with the in-flight GPU `fitq_moe_record_layer`!
-	if n_misses > 0 {
-		tracy.zone("qwen4.vk_fitq_moe_misses")
-		qwen4_moe_cpu_run_decode_fitq(s.expert_down[:width], weights, state, block, s.mixed, fv.expert_refs[:n_misses], pool)
-	}
-
-	if gpu_submitted {
-		if wait_err := vk.cmd_wait_reuse(ctx, &fv.cmd_res); wait_err != .None {
-			executor.last_vk_error = wait_err
-			return .Vulkan
-		}
-		gpu_out := (cast([^]f32)fp.moe_out.mapped)[:width]
-		copy(s.routed[:width], gpu_out)
-	}
-	if n_misses > 0 {
-		for j in 0 ..< width {
-			s.routed[j] += s.expert_down[j]
-		}
-		// Promote missed experts into the global 64 KiB arena via the single slot API.
-		if fp.promo_stage.handle != 0 && len(fp.pack_buf) > 0 {
-			for m in 0 ..< n_misses {
-				eid := fv.expert_refs[m].expert_id
-				flat := layer * fp.expert_count + eid
-				residency_record_stat(&fp.residency, layer, eid, u64(pos))
-				if fp.promo_thread != nil {
-					qwen4_vk_fitq_promo_enqueue(fp, layer, eid, flat)
-					continue
-				}
-				if fp.uploaded[flat] {
-					continue
-				}
-				rec := &fp.records[flat]
-				need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-				ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = true)
-				if !ok {
-					continue
-				}
-				slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-				pair := block.fitq_experts[eid]
-				em := &fp.meta[flat]
-				qwen4_vk_fitq_pack_expert(fp.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-				ok_copy := qwen4_vk_fitq_stage_copy(ctx, &fp.arena_chunks[ci], &fp.promo_stage, fp.pack_buf[:rec.total], slot_off) == .None
-				qwen4_vk_fitq_arena_clear_inflight(fp, ci, start_g, flat, ok_copy)
-			}
-		}
-	}
-	return .None
 }

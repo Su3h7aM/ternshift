@@ -1,11 +1,8 @@
 package model
 
-import "core:math"
-import "core:slice"
-import "core:sync"
 import "vendor:vulkan"
+import cpu "../cpu"
 import quant "../quant"
-import tensor "../tensor"
 import tracy "../tracy"
 import vk "../vk"
 
@@ -17,38 +14,6 @@ qwen4_vk_fitq_range :: #force_inline proc "contextless" (buf: ^vk.Buffer, off, s
 @(private)
 qwen4_vk_fitq_buf_range :: #force_inline proc "contextless" (buf: ^vk.Buffer, elems: int, elem_size: u64) -> vk.Buffer_Range {
 	return vk.Buffer_Range{buffer = buf, offset = 0, size = u64(elems) * elem_size}
-}
-
-// qwen4_vk_fitq_cmd_reorder_v_heads copies `nv` head blocks of `elem_bytes`
-// bytes from `src+src_off` to `dst+dst_off`, applying either the grouped->tiled
-// V-head permutation (`inverse == false`) or its inverse (`inverse == true`).
-@(private)
-qwen4_vk_fitq_cmd_reorder_v_heads :: proc(
-	command: ^vk.Command,
-	src: ^vk.Buffer, src_off: u64,
-	dst: ^vk.Buffer, dst_off: u64,
-	nk, nv: int,
-	elem_bytes: u64,
-	inverse: bool,
-) {
-	v_per_k := nv / nk
-	regions := make([]vulkan.BufferCopy, nv, context.temp_allocator)
-	idx := 0
-	for vki in 0 ..< v_per_k {
-		for kh in 0 ..< nk {
-			grouped := kh * v_per_k + vki
-			tiled := vki * nk + kh
-			sh := tiled if inverse else grouped
-			dh := grouped if inverse else tiled
-			regions[idx] = vulkan.BufferCopy{
-				srcOffset = vulkan.DeviceSize(src_off + u64(sh) * elem_bytes),
-				dstOffset = vulkan.DeviceSize(dst_off + u64(dh) * elem_bytes),
-				size      = vulkan.DeviceSize(elem_bytes),
-			}
-			idx += 1
-		}
-	}
-	vulkan.CmdCopyBuffer(command.buffer, src.handle, dst.handle, u32(nv), raw_data(regions))
 }
 
 @(private)
@@ -482,954 +447,142 @@ qwen4_vk_fitq_record_lm_head :: proc(
 	return .None
 }
 
-// qwen4_vk_fitq_graph_moe_record records one layer's streamed copies (when
-// `!force_cpu`), fused GPU MoE hits, GPU shared expert, optional GPU combine,
-// and VRAM-to-VRAM promotions directly into `command`.
+// qwen4_vk_fitq_route_params are the parameters of `moe_route_fused_coded`, which
+// writes a plan with a class for each matrix code.
 @(private)
-qwen4_vk_fitq_graph_moe_record :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	command: ^vk.Command,
-	state: ^Qwen4_State,
-	layer, pos: int,
-	force_cpu := false,
-) -> (n_misses: int, err: Qwen4_Vk_Hybrid_Error) {
-	weights := executor.weights
-	cfg := &weights.cfg
-	block := &weights.blocks[layer]
-	fv := executor.fitq_vk
-	fp := &fv.pool
-	tb := &executor.trunk_buffers
-	s := &state.scratch
-	width := cfg.embedding_length
-	ff := cfg.expert_ff_len
-	top := cfg.expert_used_count
-
-	can_stream := !force_cpu && fp.stream_dev.handle != 0 && fp.stream_stage.handle != 0
-	hits: [8]Fitq_Vk_Hit
-	n_hits := 0
-	n_stream := 0
-	stream_eids: [8]int
-	stream_bytes: [8]u64
-	stream_total: [8]u64
-	token_start_tick := fp.lru_tick
-	_ = token_start_tick
-	if fitq_single_route_hook != nil {
-		fitq_single_route_hook(layer, pos, executor.selected_ids_host[:top], executor.selected_weights_host[:top])
+qwen4_vk_fitq_route_params :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> Qwen4_Vk_Decode_Route_Fused_Params {
+	cfg := &executor.weights.cfg
+	return {
+		experts      = u32(cfg.expert_count),
+		top_k        = u32(cfg.expert_used_count),
+		floor_bits   = transmute(u32)f32(cpu.QWEN4_MOE_RENORM_FLOOR),
+		layer        = u32(layer),
+		chunks       = vk.FITQ_MOE_PLAN_CLASSES,
+		stride_words = u32(cfg.expert_ff_len / executor.fitq_vk.a8_block_size),
+		gate_groups  = u32((2*cfg.expert_ff_len + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
+		down_groups  = u32((cfg.embedding_length + vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP - 1) / vk.FITQ_MOE_PLAN_ROWS_PER_WORKGROUP),
 	}
-	for slot in 0 ..< top {
-		eid := int(executor.selected_ids_host[slot])
-		w := executor.selected_weights_host[slot]
-		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
-		if ok && n_hits < len(hits) {
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
-			n_hits += 1
-			fp.hits += 1
-		} else if can_stream && n_hits < len(hits) {
-			flat := layer * fp.expert_count + eid
-			rec := &fp.records[flat]
-			pair := block.fitq_experts[eid]
-			em_m := &fp.meta[flat]
-			s_off := u64(n_stream) * fp.stream_slot_stride
-			dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
-			qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em_m)
-			hits[n_hits] = {expert_id = eid, weight = w, buf = &fp.stream_dev, slot_off = s_off, em = em_m}
-			stream_eids[n_stream] = eid
-			stream_bytes[n_stream] = s_off
-			stream_total[n_stream] = rec.total
-			n_hits += 1
-			n_stream += 1
-			fp.misses += 1
-			fp.streamed += 1
-		} else {
-			fv.expert_refs[n_misses] = {expert_id = eid, weight = w}
-			n_misses += 1
-			fp.misses += 1
-			fp.cpu_misses += 1
-		}
-	}
-
-	sh_gate_w := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
-	sh_dot: f32 = 0
-	for i in 0 ..< width {
-		sh_dot += sh_gate_w[i] * s.mixed[i]
-	}
-	sh_gate := 1.0 / (1.0 + math.exp(-sh_dot))
-
-	if n_stream > 0 {
-		regions: [8]vulkan.BufferCopy
-		for i in 0 ..< n_stream {
-			regions[i] = vulkan.BufferCopy{
-				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-				dstOffset = vulkan.DeviceSize(stream_bytes[i]),
-				size      = vulkan.DeviceSize(stream_total[i]),
-			}
-		}
-		vulkan.CmdCopyBuffer(command.buffer, fp.stream_stage.handle, fp.stream_dev.handle, u32(n_stream), &regions[0])
-		qwen4_vk_fitq_barrier_bufs(command, {&fp.stream_dev})
-	}
-
-	w_u := u64(width)
-	ff_u := u64(ff)
-	if n_hits > 0 {
-		tracy.zone("qwen4.vk_fitq_graph_moe_hits", u64(layer))
-		gu_os_bytes := (2 * ff) / 8
-		dn_is_bytes := ff / 8
-		dn_os_bytes := width / 8
-		wt_dst := (cast([^]f32)fp.moe_weights.mapped)[:n_hits]
-		gu_os_dst := (cast([^]u8)fp.moe_gu_os.mapped)[:n_hits * gu_os_bytes]
-		dn_is_dst := (cast([^]u8)fp.moe_dn_is.mapped)[:n_hits * dn_is_bytes]
-		dn_os_dst := (cast([^]u8)fp.moe_dn_os.mapped)[:n_hits * dn_os_bytes]
-
-		moe_experts: [8]vk.Fitq_Moe_Expert
-		for i in 0 ..< n_hits {
-			h := hits[i]
-			wt_dst[i] = h.weight
-			copy(gu_os_dst[i * gu_os_bytes : (i + 1) * gu_os_bytes], h.em.gu_out_bits[:gu_os_bytes])
-			copy(dn_is_dst[i * dn_is_bytes : (i + 1) * dn_is_bytes], h.em.dn_in_bits[:dn_is_bytes])
-			copy(dn_os_dst[i * dn_os_bytes : (i + 1) * dn_os_bytes], h.em.dn_out_bits[:dn_os_bytes])
-			moe_experts[i] = vk.Fitq_Moe_Expert{
-				gate_code    = h.em.gu_code,
-				gate_streams = {buffer = h.buf, offset = h.slot_off + h.em.gu_streams_off, size = h.em.gu_streams_size},
-				gate_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.gu_srow_off, size = h.em.gu_srow_size},
-				gate_unit    = h.em.gu_unit,
-				down_code    = h.em.dn_code,
-				down_streams = {buffer = h.buf, offset = h.slot_off + h.em.dn_streams_off, size = h.em.dn_streams_size},
-				down_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.dn_srow_off, size = h.em.dn_srow_size},
-				down_unit    = h.em.dn_unit,
-			}
-		}
-
-		moe_layer := vk.Fitq_Moe_Layer{
-			width             = width,
-			hidden            = ff,
-			block_size        = fv.a8_block_size,
-			experts           = moe_experts[:n_hits],
-			has_shared        = false,
-			gate_splits       = 1,
-			down_splits       = 1,
-			gate_up_in_signs  = hits[0].em.gu_in_signs,
-			gate_up_out_signs = {buffer = &fp.moe_gu_os, offset = 0, size = u64(n_hits * gu_os_bytes)},
-			down_in_signs     = {buffer = &fp.moe_dn_is, offset = 0, size = u64(n_hits * dn_is_bytes)},
-			down_out_signs    = {buffer = &fp.moe_dn_os, offset = 0, size = u64(n_hits * dn_os_bytes)},
-		}
-		nh := u64(n_hits)
-		moe_scratch := vk.Fitq_Moe_Scratch{
-			x               = {buffer = &tb.ffn_mixed, offset = 0, size = w_u * size_of(f32)},
-			a_q_in          = {buffer = &fp.moe_aq_in, offset = 0, size = w_u},
-			a_scales_in     = {buffer = &fp.moe_as_in, offset = 0, size = (w_u / 128) * size_of(f32)},
-			a_sums_in       = {buffer = &fp.moe_am_in, offset = 0, size = (w_u / 128) * size_of(i32)},
-			gate_up_out     = {buffer = &fp.moe_gu_out, offset = 0, size = nh * 2 * ff_u * size_of(f32)},
-			a_q_hidden      = {buffer = &fp.moe_aq_h, offset = 0, size = nh * ff_u},
-			a_scales_hidden = {buffer = &fp.moe_as_h, offset = 0, size = nh * (ff_u / 128) * size_of(f32)},
-			a_sums_hidden   = {buffer = &fp.moe_am_h, offset = 0, size = nh * (ff_u / 128) * size_of(i32)},
-			down_out        = {buffer = &fp.moe_dn_out, offset = 0, size = nh * w_u * size_of(f32)},
-			route_weights   = {buffer = &fp.moe_weights, offset = 0, size = nh * size_of(f32)},
-			shared_gates    = {buffer = &fp.moe_weights, offset = 0, size = size_of(f32)},
-			residual        = {buffer = &executor.buffers.expert_outputs, offset = 0, size = w_u * size_of(f32)},
-			output          = {buffer = &executor.buffers.expert_outputs, offset = 0, size = w_u * size_of(f32)},
-		}
-
-		// Interleave routed + shared expert inside the same compute phases so
-		// independent dispatches overlap and share barriers.
-		fl := &fv.layers[layer]
-		sh_ff := cfg.shared_ff_len
-		bs := fv.a8_block_size
-		nb := width / bs
-		sh_shared := fl.sh_gate.kind == fl.sh_up.kind && fl.sh_gate.rot_in == fl.sh_up.rot_in &&
-			fl.sh_gate.in_signs.offset == fl.sh_up.in_signs.offset && fl.sh_gate.in_signs.size == fl.sh_up.in_signs.size
-		sh_packed := sh_shared && fl.sh_gate.kind == .Packed
-		sh_same_in := sh_packed && fl.sh_gate.rot_in == 128 &&
-			fl.sh_gate.in_signs.buffer == hits[0].em.gu_in_signs.buffer &&
-			fl.sh_gate.in_signs.offset == hits[0].em.gu_in_signs.offset
-
-		// Phase 1: rotate+a8 input preparation (routed + shared together).
-		if rec_err := vk.cmd_fitq_rotate_quantize_a8(
-			command, &fv.rt, moe_scratch.x, moe_layer.gate_up_in_signs,
-			moe_scratch.a_q_in, moe_scratch.a_scales_in, moe_scratch.a_sums_in,
-			width, 1,
-		); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-		sh_aq_r := moe_scratch.a_q_in
-		sh_as_r := moe_scratch.a_scales_in
-		sh_am_r := moe_scratch.a_sums_in
-		if sh_packed && !sh_same_in {
-			src_r := qwen4_vk_fitq_buf_range(&tb.ffn_mixed, width, size_of(f32))
-			sh_aq_r = qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
-			sh_as_r = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
-			sh_am_r = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
-			if fl.sh_gate.rot_in > 1 {
-				if e := vk.cmd_fitq_rotate_quantize_a8(command, &fv.rt, src_r, fl.sh_gate.in_signs, sh_aq_r, sh_as_r, sh_am_r, width, 1); e != .None {
-					return n_misses, .Vulkan
-				}
-			} else {
-				if e := vk.cmd_fitq_quantize_a8(command, &fv.rt, src_r, sh_aq_r, sh_as_r, sh_am_r, width, bs); e != .None {
-					return n_misses, .Vulkan
-				}
-			}
-		}
-		vk.cmd_barrier_compute(command)
-
-		// Phase 2: routed gate_up + shared gate/up in parallel.
-		if rec_err := vk.fitq_moe_record_gate_up(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-		yg_r := qwen4_vk_fitq_buf_range(&fv.y_buf, fl.sh_gate.n, size_of(f32))
-		yu_r := qwen4_vk_fitq_range(&fv.y_buf, u64(fl.sh_gate.n) * size_of(f32), u64(fl.sh_up.n) * size_of(f32))
-		if sh_packed {
-			yg_dst := yg_r if fl.sh_gate.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32))
-			yu_dst := yu_r if fl.sh_up.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32))
-			if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_gate.code, fl.sh_gate.weights_range, fl.sh_gate.s_row_range, sh_aq_r, sh_as_r, sh_am_r, yg_dst, fl.sh_gate.n, width, bs, 0, fl.sh_gate.unit, quant.FITQ_SPECS[fl.sh_gate.code].centre); e != .None {
-				return n_misses, .Vulkan
-			}
-			if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_up.code, fl.sh_up.weights_range, fl.sh_up.s_row_range, sh_aq_r, sh_as_r, sh_am_r, yu_dst, fl.sh_up.n, width, bs, 0, fl.sh_up.unit, quant.FITQ_SPECS[fl.sh_up.code].centre); e != .None {
-				return n_misses, .Vulkan
-			}
-		}
-		vk.cmd_barrier_compute(command)
-
-		// Phase 3: routed swiglu+a8 + shared gate/up rotate_out (if any).
-		if rec_err := vk.fitq_moe_record_swiglu(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-		if sh_packed {
-			if fl.sh_gate.rot_out > 1 {
-				if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yg_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32)), fl.sh_gate.out_signs, fl.sh_gate.n, fl.sh_gate.rot_out); e != .None {
-					return n_misses, .Vulkan
-				}
-			}
-			if fl.sh_up.rot_out > 1 {
-				if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yu_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32)), fl.sh_up.out_signs, fl.sh_up.n, fl.sh_up.rot_out); e != .None {
-					return n_misses, .Vulkan
-				}
-			}
-		}
-		vk.cmd_barrier_compute(command)
-
-		// Phase 4: routed down + shared swiglu in parallel.
-		if rec_err := vk.fitq_moe_record_down(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-		if !sh_packed {
-			if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); e != .None {
-				return n_misses, e
-			}
-			if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); e != .None {
-				return n_misses, e
-			}
-			vk.cmd_barrier_compute(command)
-		}
-		sh_sw_pipe := &executor.pipelines.swiglu
-		sh_sw_params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
-		vk.cmd_bind_pipeline(command, sh_sw_pipe)
-		qwen4_vk_hybrid_bind_set(command, sh_sw_pipe, executor.swiglu_set)
-		vk.cmd_push_constants(command, sh_sw_pipe, &sh_sw_params, u32(size_of(sh_sw_params)))
-		vk.cmd_dispatch(command, u32((sh_ff + 63) / 64))
-		vk.cmd_barrier_compute(command)
-
-		// Phase 5: routed combine + shared down in parallel.
-		if rec_err := vk.fitq_moe_record_combine(command, &fv.rt, &moe_layer, &moe_scratch, 1, false); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); e != .None {
-			return n_misses, e
-		}
-		vk.cmd_barrier_compute(command)
-	} else {
-		fl := &fv.layers[layer]
-		sh_ff := cfg.shared_ff_len
-		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); e != .None {
-			return n_misses, e
-		}
-		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); e != .None {
-			return n_misses, e
-		}
-		vk.cmd_barrier_compute(command)
-		sh_sw_pipe := &executor.pipelines.swiglu
-		sh_sw_params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
-		vk.cmd_bind_pipeline(command, sh_sw_pipe)
-		qwen4_vk_hybrid_bind_set(command, sh_sw_pipe, executor.swiglu_set)
-		vk.cmd_push_constants(command, sh_sw_pipe, &sh_sw_params, u32(size_of(sh_sw_params)))
-		vk.cmd_dispatch(command, u32((sh_ff + 63) / 64))
-		vk.cmd_barrier_compute(command)
-		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); e != .None {
-			return n_misses, e
-		}
-		vk.cmd_barrier_compute(command)
-	}
-
-	// Write combine weights; `dispatch_combine` runs at the start of the next
-	// layer's dense command buffer (or tail_cmd) so CPU misses can overlap `moe_cmd`.
-	(cast([^]f32)executor.buffers.gpu_weights.mapped)[0] = 1.0 if n_hits > 0 else 0.0
-	(cast([^]f32)executor.buffers.shared_gate.mapped)[0] = sh_dot
-	_ = sh_gate
-
-	if n_stream > 0 {
-		promo_recorded := false
-		for i in 0 ..< n_stream {
-			eid := stream_eids[i]
-			flat := layer * fp.expert_count + eid
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			rec := &fp.records[flat]
-			need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-			if fp.promo_thread != nil {
-				sync.mutex_lock(&fp.promo_mu)
-				if fp.uploaded[flat] || fp.expert_in_flight[flat] {
-					sync.mutex_unlock(&fp.promo_mu)
-					continue
-				}
-				ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, fp.promo_cur_epoch, mark_inflight = false)
-				sync.mutex_unlock(&fp.promo_mu)
-				if !ok {
-					continue
-				}
-				slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-				if !promo_recorded {
-					qwen4_vk_hybrid_barrier_all(command)
-					promo_recorded = true
-				}
-				region := vulkan.BufferCopy{
-					srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-					dstOffset = vulkan.DeviceSize(slot_off),
-					size      = vulkan.DeviceSize(stream_total[i]),
-				}
-				vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.arena_chunks[ci].handle, 1, &region)
-				continue
-			}
-			ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = false)
-			if !ok {
-				continue
-			}
-			slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-			if !promo_recorded {
-				qwen4_vk_hybrid_barrier_all(command)
-				promo_recorded = true
-			}
-			region := vulkan.BufferCopy{
-				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-				dstOffset = vulkan.DeviceSize(slot_off),
-				size      = vulkan.DeviceSize(stream_total[i]),
-			}
-			vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.arena_chunks[ci].handle, 1, &region)
-		}
-	}
-	return n_misses, .None
 }
 
-// qwen4_vk_fitq_graph_moe_step runs one layer's routed experts (GPU hits via
-// `vk.fitq_moe_record_layer` + overlapped CPU AVX2 misses) and the shared
-// expert on the GPU, writing the combined layer output into
-// `executor.buffers.output`.
+// qwen4_vk_fitq_record_experts records the planned experts of a layer with the shared
+// expert beside them, one barrier after each stage. `expert_outputs` gets one row: the
+// weighted sum of the routed experts. The recording holds for all tokens.
 @(private)
-qwen4_vk_fitq_graph_moe_step :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	state: ^Qwen4_State,
-	pool: ^tensor.Thread_Pool,
-	layer, pos: int,
-) -> Qwen4_Vk_Hybrid_Error {
-	weights := executor.weights
-	cfg := &weights.cfg
-	block := &weights.blocks[layer]
-	fv := executor.fitq_vk
-	fp := &fv.pool
-	ctx := &executor.ctx
-	tb := &executor.trunk_buffers
-	s := &state.scratch
-	width := cfg.embedding_length
-	ff := cfg.expert_ff_len
-	top := cfg.expert_used_count
-
-	// Partition selected experts (from GPU router) into VRAM hits and misses.
-	// When `fp.stream_dev` is available, every miss is streamed into it over
-	// PCIe inside this same command buffer and executed by the fused GPU MoE
-	// kernel alongside the resident experts (zero CPU misses, zero extra waits).
-	can_stream := fp.stream_dev.handle != 0 && fp.stream_stage.handle != 0
-	hits: [8]Fitq_Vk_Hit
-	n_hits := 0
-	n_stream := 0
-	n_misses := 0
-	stream_eids: [8]int
-	stream_bytes: [8]u64
-	stream_total: [8]u64
-	token_start_tick := fp.lru_tick
-	_ = token_start_tick
-	if fitq_single_route_hook != nil {
-		fitq_single_route_hook(layer, pos, executor.selected_ids_host[:top], executor.selected_weights_host[:top])
+qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer: int) -> Qwen4_Vk_Hybrid_Error {
+	check :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, err: vk.Vk_Error) -> Qwen4_Vk_Hybrid_Error {
+		return .None if err == .None else qwen4_vk_hybrid_vk_failure(executor, err)
 	}
-	for slot in 0 ..< top {
-		eid := int(executor.selected_ids_host[slot])
-		w := executor.selected_weights_host[slot]
-		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
-		if ok && n_hits < len(hits) {
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
-			n_hits += 1
-			fp.hits += 1
-		} else if can_stream && n_hits < len(hits) {
-			flat := layer * fp.expert_count + eid
-			rec := &fp.records[flat]
-			pair := block.fitq_experts[eid]
-			em_m := &fp.meta[flat]
-			s_off := u64(n_stream) * fp.stream_slot_stride
-			dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
-			qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em_m)
-			hits[n_hits] = {expert_id = eid, weight = w, buf = &fp.stream_dev, slot_off = s_off, em = em_m}
-			stream_eids[n_stream] = eid
-			stream_bytes[n_stream] = s_off
-			stream_total[n_stream] = rec.total
-			n_hits += 1
-			n_stream += 1
-			fp.misses += 1
-			fp.streamed += 1
-		} else {
-			fv.expert_refs[n_misses] = {expert_id = eid, weight = w}
-			n_misses += 1
-			fp.misses += 1
-			fp.cpu_misses += 1
-		}
-	}
-
-	// Compute shared expert gate scalar on host (1x2048 dot, ~200 ns).
-	sh_gate_w := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
-	sh_dot: f32 = 0
-	for i in 0 ..< width {
-		sh_dot += sh_gate_w[i] * s.mixed[i]
-	}
-	sh_gate := 1.0 / (1.0 + math.exp(-sh_dot))
-
-	// Record streamed copies + MoE hits + shared expert + VRAM-to-VRAM
-	// promotions in ONE command buffer.
-	moe_slot := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
-	moe_slot.layer = layer
-	command, begin_err := vk.cmd_begin_reuse(ctx, moe_slot)
-	if begin_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, begin_err)
-	}
-	qwen4_vk_hybrid_host_to_compute(&command)
-
-	if n_stream > 0 {
-		regions: [8]vulkan.BufferCopy
-		for i in 0 ..< n_stream {
-			regions[i] = vulkan.BufferCopy{
-				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-				dstOffset = vulkan.DeviceSize(stream_bytes[i]),
-				size      = vulkan.DeviceSize(stream_total[i]),
-			}
-		}
-		vulkan.CmdCopyBuffer(command.buffer, fp.stream_stage.handle, fp.stream_dev.handle, u32(n_stream), &regions[0])
-		qwen4_vk_fitq_barrier_bufs(&command, {&fp.stream_dev})
-	}
-
-	if n_hits > 0 {
-		tracy.zone("qwen4.vk_fitq_graph_moe_hits", u64(layer))
-		gu_os_bytes := (2 * ff) / 8
-		dn_is_bytes := ff / 8
-		dn_os_bytes := width / 8
-		wt_dst := (cast([^]f32)fp.moe_weights.mapped)[:n_hits]
-		gu_os_dst := (cast([^]u8)fp.moe_gu_os.mapped)[:n_hits * gu_os_bytes]
-		dn_is_dst := (cast([^]u8)fp.moe_dn_is.mapped)[:n_hits * dn_is_bytes]
-		dn_os_dst := (cast([^]u8)fp.moe_dn_os.mapped)[:n_hits * dn_os_bytes]
-
-		moe_experts: [8]vk.Fitq_Moe_Expert
-		for i in 0 ..< n_hits {
-			h := hits[i]
-			wt_dst[i] = h.weight
-			copy(gu_os_dst[i * gu_os_bytes : (i + 1) * gu_os_bytes], h.em.gu_out_bits[:gu_os_bytes])
-			copy(dn_is_dst[i * dn_is_bytes : (i + 1) * dn_is_bytes], h.em.dn_in_bits[:dn_is_bytes])
-			copy(dn_os_dst[i * dn_os_bytes : (i + 1) * dn_os_bytes], h.em.dn_out_bits[:dn_os_bytes])
-			moe_experts[i] = vk.Fitq_Moe_Expert{
-				gate_code    = h.em.gu_code,
-				gate_streams = {buffer = h.buf, offset = h.slot_off + h.em.gu_streams_off, size = h.em.gu_streams_size},
-				gate_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.gu_srow_off, size = h.em.gu_srow_size},
-				gate_unit    = h.em.gu_unit,
-				down_code    = h.em.dn_code,
-				down_streams = {buffer = h.buf, offset = h.slot_off + h.em.dn_streams_off, size = h.em.dn_streams_size},
-				down_s_row   = {buffer = h.buf, offset = h.slot_off + h.em.dn_srow_off, size = h.em.dn_srow_size},
-				down_unit    = h.em.dn_unit,
-			}
-		}
-
-		moe_layer := vk.Fitq_Moe_Layer{
-			width             = width,
-			hidden            = ff,
-			block_size        = fv.a8_block_size,
-			experts           = moe_experts[:n_hits],
-			has_shared        = false,
-			gate_splits       = 1,
-			down_splits       = 1,
-			gate_up_in_signs  = hits[0].em.gu_in_signs,
-			gate_up_out_signs = {buffer = &fp.moe_gu_os, offset = 0, size = u64(n_hits * gu_os_bytes)},
-			down_in_signs     = {buffer = &fp.moe_dn_is, offset = 0, size = u64(n_hits * dn_is_bytes)},
-			down_out_signs    = {buffer = &fp.moe_dn_os, offset = 0, size = u64(n_hits * dn_os_bytes)},
-		}
-		w_u := u64(width)
-		ff_u := u64(ff)
-		nh := u64(n_hits)
-		moe_scratch := vk.Fitq_Moe_Scratch{
-			x               = {buffer = &tb.ffn_mixed, offset = 0, size = w_u * size_of(f32)},
-			a_q_in          = {buffer = &fp.moe_aq_in, offset = 0, size = w_u},
-			a_scales_in     = {buffer = &fp.moe_as_in, offset = 0, size = (w_u / 128) * size_of(f32)},
-			a_sums_in       = {buffer = &fp.moe_am_in, offset = 0, size = (w_u / 128) * size_of(i32)},
-			gate_up_out     = {buffer = &fp.moe_gu_out, offset = 0, size = nh * 2 * ff_u * size_of(f32)},
-			a_q_hidden      = {buffer = &fp.moe_aq_h, offset = 0, size = nh * ff_u},
-			a_scales_hidden = {buffer = &fp.moe_as_h, offset = 0, size = nh * (ff_u / 128) * size_of(f32)},
-			a_sums_hidden   = {buffer = &fp.moe_am_h, offset = 0, size = nh * (ff_u / 128) * size_of(i32)},
-			down_out        = {buffer = &fp.moe_dn_out, offset = 0, size = nh * w_u * size_of(f32)},
-			route_weights   = {buffer = &fp.moe_weights, offset = 0, size = nh * size_of(f32)},
-			shared_gates    = {buffer = &fp.moe_weights, offset = 0, size = size_of(f32)},
-			residual        = {buffer = &fp.moe_out, offset = 0, size = w_u * size_of(f32)},
-			output          = {buffer = &fp.moe_out, offset = 0, size = w_u * size_of(f32)},
-		}
-		if rec_err := vk.fitq_moe_record_layer(&command, &fv.rt, &moe_layer, &moe_scratch, 1, false); rec_err != .None {
-			vk.cmd_abandon_reuse(&command)
-			return qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-	}
-
-	// Shared expert on the GPU in the same command buffer (writes executor.buffers.shared_out).
-	// Share input rotation (+ A8 quantize for Packed) between sh_gate and sh_up.
-	fl := &fv.layers[layer]
-	sh_ff := cfg.shared_ff_len
-	sh_shared := fl.sh_gate.kind == fl.sh_up.kind && fl.sh_gate.rot_in == fl.sh_up.rot_in &&
-		fl.sh_gate.in_signs.offset == fl.sh_up.in_signs.offset && fl.sh_gate.in_signs.size == fl.sh_up.in_signs.size
-	if sh_shared && fl.sh_gate.kind == .Packed {
-		bs := fv.a8_block_size
-		nb := width / bs
-		src_r := qwen4_vk_fitq_buf_range(&tb.ffn_mixed, width, size_of(f32))
-		aq_r := qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
-		as_r := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
-		am_r := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
-		if fl.sh_gate.rot_in > 1 {
-			if err := vk.cmd_fitq_rotate_quantize_a8(&command, &fv.rt, src_r, fl.sh_gate.in_signs, aq_r, as_r, am_r, width, 1); err != .None {
-				vk.cmd_abandon_reuse(&command)
-				return .Vulkan
-			}
-		} else {
-			if err := vk.cmd_fitq_quantize_a8(&command, &fv.rt, src_r, aq_r, as_r, am_r, width, bs); err != .None {
-				vk.cmd_abandon_reuse(&command)
-				return .Vulkan
-			}
-		}
-		qwen4_vk_fitq_barrier_bufs(&command, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf})
-		yg_r := qwen4_vk_fitq_buf_range(&fv.y_buf, fl.sh_gate.n, size_of(f32)) if fl.sh_gate.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32))
-		yu_r := qwen4_vk_fitq_range(&fv.y_buf, u64(fl.sh_gate.n) * size_of(f32), u64(fl.sh_up.n) * size_of(f32)) if fl.sh_up.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32))
-		if err := vk.cmd_fitq_gemv_a8(&command, &fv.rt, fl.sh_gate.code, fl.sh_gate.weights_range, fl.sh_gate.s_row_range, aq_r, as_r, am_r, yg_r, fl.sh_gate.n, width, bs, 0, fl.sh_gate.unit, quant.FITQ_SPECS[fl.sh_gate.code].centre); err != .None {
-			vk.cmd_abandon_reuse(&command)
-			return .Vulkan
-		}
-		if err := vk.cmd_fitq_gemv_a8(&command, &fv.rt, fl.sh_up.code, fl.sh_up.weights_range, fl.sh_up.s_row_range, aq_r, as_r, am_r, yu_r, fl.sh_up.n, width, bs, 0, fl.sh_up.unit, quant.FITQ_SPECS[fl.sh_up.code].centre); err != .None {
-			vk.cmd_abandon_reuse(&command)
-			return .Vulkan
-		}
-		if fl.sh_gate.rot_out > 1 || fl.sh_up.rot_out > 1 {
-			qwen4_vk_fitq_barrier_bufs(&command, {&fv.y_buf})
-		}
-		if fl.sh_gate.rot_out > 1 {
-			if err := vk.cmd_fitq_rotate_out(&command, &fv.rt, yg_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32)), fl.sh_gate.out_signs, fl.sh_gate.n, fl.sh_gate.rot_out); err != .None {
-				vk.cmd_abandon_reuse(&command)
-				return .Vulkan
-			}
-		}
-		if fl.sh_up.rot_out > 1 {
-			if err := vk.cmd_fitq_rotate_out(&command, &fv.rt, yu_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32)), fl.sh_up.out_signs, fl.sh_up.n, fl.sh_up.rot_out); err != .None {
-				vk.cmd_abandon_reuse(&command)
-				return .Vulkan
-			}
-		}
-	} else {
-		if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); err != .None {
-			vk.cmd_abandon_reuse(&command)
-			return err
-		}
-		if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); err != .None {
-			vk.cmd_abandon_reuse(&command)
-			return err
-		}
-	}
-	qwen4_vk_hybrid_barrier_compute_buffers(&command, {&executor.buffers.expert_gate, &executor.buffers.expert_up})
-	// Reuse existing swiglu pipeline: reads expert_gate + expert_up -> expert_swiglu.
-	{
-		pipeline := &executor.pipelines.swiglu
-		params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
-		vk.cmd_bind_pipeline(&command, pipeline)
-		qwen4_vk_hybrid_bind_set(&command, pipeline, executor.swiglu_set)
-		vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
-		vk.cmd_dispatch(&command, u32((sh_ff + 63) / 64))
-	}
-	qwen4_vk_hybrid_barrier_compute_buffers(&command, {&executor.buffers.expert_swiglu})
-	if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); err != .None {
-		vk.cmd_abandon_reuse(&command)
-		return err
-	}
-	// Promote hot streamed experts VRAM-to-VRAM inside this same command buffer
-	// (zero extra PCIe copy, zero extra submission, zero blocking wait).
-	// Safe because `fitq_moe_record_layer` already finished reading pool_bufs
-	// before this barrier.
-	if n_stream > 0 {
-		promo_recorded := false
-		for i in 0 ..< n_stream {
-			eid := stream_eids[i]
-			flat := layer * fp.expert_count + eid
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			rec := &fp.records[flat]
-			need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-			if fp.promo_thread != nil {
-				sync.mutex_lock(&fp.promo_mu)
-				if fp.uploaded[flat] || fp.expert_in_flight[flat] {
-					sync.mutex_unlock(&fp.promo_mu)
-					continue
-				}
-				ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, fp.promo_cur_epoch, mark_inflight = false)
-				sync.mutex_unlock(&fp.promo_mu)
-				if !ok {
-					continue
-				}
-				slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-				if !promo_recorded {
-					qwen4_vk_hybrid_barrier_all(&command)
-					promo_recorded = true
-				}
-				region := vulkan.BufferCopy{
-					srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-					dstOffset = vulkan.DeviceSize(slot_off),
-					size      = vulkan.DeviceSize(stream_total[i]),
-				}
-				vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.arena_chunks[ci].handle, 1, &region)
-				continue
-			}
-			if fp.uploaded[flat] {
-				continue
-			}
-			ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = false)
-			if !ok {
-				continue
-			}
-			slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-			if !promo_recorded {
-				qwen4_vk_hybrid_barrier_all(&command)
-				promo_recorded = true
-			}
-			region := vulkan.BufferCopy{
-				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
-				dstOffset = vulkan.DeviceSize(slot_off),
-				size      = vulkan.DeviceSize(stream_total[i]),
-			}
-			vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.arena_chunks[ci].handle, 1, &region)
-		}
-	}
-	vk.cmd_barrier_host_read(&command)
-	if sub_err := vk.cmd_end_and_submit_reuse(ctx, &command, moe_slot); sub_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-	}
-
-	// Overlap CPU AVX2 misses while the GPU executes MoE hits + shared expert.
-	if n_misses > 0 {
-		tracy.zone("qwen4.vk_fitq_graph_moe_misses", u64(layer))
-		qwen4_moe_cpu_run_decode_fitq(s.routed[:width], weights, state, block, s.mixed, fv.expert_refs[:n_misses], pool)
-	}
-
-	if wait_err := vk.cmd_wait_reuse(ctx, moe_slot); wait_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
-	}
-
-	// Combine GPU hits + shared expert + CPU misses into executor.buffers.output (Host_Visible).
-	out_dst := (cast([^]f32)executor.buffers.output.mapped)[:width]
-	sh_src := (cast([^]f32)executor.buffers.shared_out.mapped)[:width]
-	if n_hits > 0 {
-		hits_src := (cast([^]f32)fp.moe_out.mapped)[:width]
-		for i in 0 ..< width {
-			out_dst[i] = hits_src[i] + sh_gate * sh_src[i]
-		}
-	} else {
-		for i in 0 ..< width {
-			out_dst[i] = sh_gate * sh_src[i]
-		}
-	}
-	if n_misses > 0 {
-		for i in 0 ..< width {
-			out_dst[i] += s.routed[i]
-		}
-	}
-
-	// Dynamic promotion of missed experts into the global 64 KiB arena.
-	if n_misses > 0 && fp.promo_stage.handle != 0 && len(fp.pack_buf) > 0 {
-		for m in 0 ..< n_misses {
-			eid := fv.expert_refs[m].expert_id
-			flat := layer * fp.expert_count + eid
-			residency_record_stat(&fp.residency, layer, eid, u64(pos))
-			if fp.promo_thread != nil {
-				qwen4_vk_fitq_promo_enqueue(fp, layer, eid, flat)
-				continue
-			}
-			if fp.uploaded[flat] {
-				continue
-			}
-			rec := &fp.records[flat]
-			need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-			ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = true)
-			if !ok {
-				continue
-			}
-			slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-			pair := block.fitq_experts[eid]
-			em := &fp.meta[flat]
-			qwen4_vk_fitq_pack_expert(fp.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-			ok_copy := qwen4_vk_fitq_stage_copy(ctx, &fp.arena_chunks[ci], &fp.promo_stage, fp.pack_buf[:rec.total], slot_off) == .None
-			qwen4_vk_fitq_arena_clear_inflight(fp, ci, start_g, flat, ok_copy)
-		}
-	}
-	return .None
-}
-
-
-@(private)
-qwen4_vk_fitq_count_misses :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> int {
-	fp := &executor.fitq_vk.pool
-	top := executor.weights.cfg.expert_used_count
-	misses := 0
-	for slot in 0 ..< top {
-		eid := int(executor.selected_ids_host[slot])
-		_, _, _, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
-		if !ok {
-			misses += 1
-		}
-	}
-	return misses
-}
-
-@(private)
-qwen4_vk_fitq_ensure_dense_cmd :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	layer, pos: int,
-) -> Qwen4_Vk_Hybrid_Error {
-	fv := executor.fitq_vk
+	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
-	cacheable := block.kind == .Recurrent && !block.has_ple
-	if cacheable && fv.dense_cached[layer] {
-		return .None
-	}
-	slot := &fv.dense_cmds[layer]
-	slot.layer = layer
-	cmd, err := vk.cmd_begin_reuse(&executor.ctx, slot)
-	if err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, err)
-	}
-	qwen4_vk_hybrid_host_to_compute(&cmd)
-	if layer == 0 {
-		vk.cmd_trace_layer(&cmd, nil)
-		qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.expand_set, 2)
-		vk.cmd_barrier_compute(&cmd)
-	} else {
-		qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.expert_outputs, &executor.buffers.shared_out, &executor.buffers.cpu_partial})
-		qwen4_vk_hybrid_dispatch_combine(executor, &cmd, executor.weights.cfg.embedding_length, 1, true) or_return
-		qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
-		if block.has_ple {
-			qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[layer-1].hc_ffn.post, 1)
-			vk.cmd_barrier_compute(&cmd)
-		}
-	}
-	inject_attn := layer != 0 && !block.has_ple
-	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &cmd, layer, pos, inject_attn); dense_err != .None {
-		vk.cmd_abandon_reuse(&cmd)
-		return dense_err
-	}
-	vk.cmd_barrier_host_read(&cmd)
-	if end_err := vk.cmd_end_reuse(&executor.ctx, &cmd, slot); end_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, end_err)
-	}
-	fv.dense_cached[layer] = cacheable
-	return .None
-}
-
-@(private)
-qwen4_vk_fitq_ensure_tail_cmd :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	hidden: int,
-	compute_logits, argmax: bool,
-) -> Qwen4_Vk_Hybrid_Error {
 	fv := executor.fitq_vk
-	if fv.tail_cached && fv.tail_hidden == hidden && fv.tail_logits == compute_logits && fv.tail_argmax == argmax {
-		return .None
-	}
-	slot := &fv.tail_cmd
-	slot.layer = len(executor.layers) - 1
-	cmd, err := vk.cmd_begin_reuse(&executor.ctx, slot)
-	if err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, err)
-	}
-	qwen4_vk_hybrid_host_to_compute(&cmd)
-	qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.expert_outputs, &executor.buffers.shared_out, &executor.buffers.cpu_partial})
-	qwen4_vk_hybrid_dispatch_combine(executor, &cmd, executor.weights.cfg.embedding_length, 1, true) or_return
-	qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
-	qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[len(executor.layers)-1].hc_ffn.post, 1)
-	vk.cmd_barrier_compute(&cmd)
-	if tail_err := qwen4_vk_hybrid_record_decode_tail(executor, &cmd, hidden, compute_logits, argmax); tail_err != .None {
-		vk.cmd_abandon_reuse(&cmd)
-		return tail_err
-	}
-	vk.cmd_barrier_host_read(&cmd)
-	if end_err := vk.cmd_end_reuse(&executor.ctx, &cmd, slot); end_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, end_err)
-	}
-	fv.tail_cached = true
-	fv.tail_hidden = hidden
-	fv.tail_logits = compute_logits
-	fv.tail_argmax = argmax
-	return .None
-}
-
-// qwen4_vk_fitq_graph_decode_persistent runs one FITQ token using persistent
-// command buffers for all 30 recurrent dense layers and the tail, chaining
-// [moe(L), dense(L+1)] (or [moe(39), tail]) in one vkQueueSubmit per layer.
-@(private)
-qwen4_vk_fitq_graph_decode_persistent :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor,
-	state: ^Qwen4_State,
-	pool: ^tensor.Thread_Pool,
-	token_id: i32,
-	pos: int,
-	compute_logits, argmax: bool,
-	trunk_submitted: ^bool,
-) -> Qwen4_Vk_Hybrid_Error {
-	weights := executor.weights
-	cfg := &weights.cfg
-	fv := executor.fitq_vk
-	tb := &executor.trunk_buffers
-	width := cfg.embedding_length
-	n_layers := cfg.trunk_block_count
-
-	if weights.blocks[0].has_ple {
-		qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id) or_return
-	}
-	qwen4_vk_fitq_ensure_dense_cmd(executor, 0, pos) or_return
-	if sub_err := vk.cmd_submit_reuse(&executor.ctx, &fv.dense_cmds[0]); sub_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-	}
-	trunk_submitted^ = true
-	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &fv.dense_cmds[0]); wait_err != .None {
-		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
-	}
-	copy(state.scratch.mixed[:width], (cast([^]f32)tb.ffn_readback.mapped)[:width])
-	if qwen4_router_on_gpu(executor.router_mode) {
-		qwen4_vk_hybrid_read_gpu_route(executor)
-	}
-
-	token_start_tick := fv.pool.lru_tick
-	_ = token_start_tick
-	if fv.pool.promo_thread != nil {
-		sync.mutex_lock(&fv.pool.promo_mu)
-		fv.pool.promo_cur_epoch += 1
-		sync.mutex_unlock(&fv.pool.promo_mu)
-	}
-	cpu_miss_list: [160]struct{layer, eid: int}
-	n_cpu_miss_list := 0
-	cpu_partial_dirty := true
-	for layer in 0 ..< n_layers {
-		last := layer + 1 == n_layers
-		next_has_ple := !last && weights.blocks[layer+1].has_ple
-		if next_has_ple {
-			qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id) or_return
-		}
-		if !last {
-			qwen4_vk_fitq_ensure_dense_cmd(executor, layer+1, pos) or_return
-		} else {
-			qwen4_vk_fitq_ensure_tail_cmd(executor, state.hidden, compute_logits, argmax) or_return
-		}
-
-		layer_misses := qwen4_vk_fitq_count_misses(executor, layer)
-		use_cpu := layer_misses > 0 && layer_misses <= 4
-
-		fv.moe_cmd.layer = layer
-		moe_cmd, m_err := vk.cmd_begin_reuse(&executor.ctx, &fv.moe_cmd)
-		if m_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, m_err)
-		}
-		qwen4_vk_hybrid_host_to_compute(&moe_cmd)
-		n_miss, rec_err := qwen4_vk_fitq_graph_moe_record(executor, &moe_cmd, state, layer, pos, force_cpu = use_cpu)
-		if rec_err != .None {
-			vk.cmd_abandon_reuse(&moe_cmd)
-			return rec_err
-		}
-		vk.cmd_barrier_compute(&moe_cmd)
-		if end_err := vk.cmd_end_reuse(&executor.ctx, &moe_cmd, &fv.moe_cmd); end_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, end_err)
-		}
-
-		next_slot := &fv.tail_cmd if last else &fv.dense_cmds[layer+1]
-		if n_miss > 0 {
-			for m in 0 ..< n_miss {
-				eid := fv.expert_refs[m].expert_id
-				flat := layer * fv.pool.expert_count + eid
-				residency_record_stat(&fv.pool.residency, layer, eid, u64(pos))
-				if fv.pool.promo_thread != nil {
-					qwen4_vk_fitq_promo_enqueue(&fv.pool, layer, eid, flat)
-				} else if n_cpu_miss_list < len(cpu_miss_list) {
-					cpu_miss_list[n_cpu_miss_list] = {layer = layer, eid = eid}
-					n_cpu_miss_list += 1
-				}
-			}
-			// Submit GPU resident+shared FIRST, then run CPU misses while GPU executes!
-			if sub_err := vk.cmd_submit_reuse(&executor.ctx, &fv.moe_cmd); sub_err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-			}
-			qwen4_moe_cpu_run_decode_fitq(
-				state.scratch.routed[:width], weights, state, &weights.blocks[layer],
-				state.scratch.mixed, fv.expert_refs[:n_miss], pool,
-			)
-			copy((cast([^]f32)executor.buffers.cpu_partial.mapped)[:width], state.scratch.routed[:width])
-			cpu_partial_dirty = true
-			if sub_err := vk.cmd_submit_reuse(&executor.ctx, next_slot); sub_err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-			}
-		} else {
-			if cpu_partial_dirty {
-				cp := (cast([^]f32)executor.buffers.cpu_partial.mapped)[:width]
-				for &v in cp {
-					v = 0
-				}
-				cpu_partial_dirty = false
-			}
-			pair := [2]vulkan.CommandBuffer{fv.moe_cmd.buffer, next_slot.buffer}
-			if sub_err := vk.cmd_submit_reuse_chain(&executor.ctx, pair[:], next_slot); sub_err != .None {
-				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
-			}
-		}
-		if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
-		}
-		if !last {
-			copy(state.scratch.mixed[:width], (cast([^]f32)tb.ffn_readback.mapped)[:width])
-			if qwen4_router_on_gpu(executor.router_mode) {
-				qwen4_vk_hybrid_read_gpu_route(executor)
-			}
-		}
-	}
-
-	// Record accesses and promote missed experts into the global 64 KiB arena
-	// when the async promotion helper thread is not active.
 	fp := &fv.pool
-	if n_cpu_miss_list > 0 && fp.stream_stage.handle != 0 && fp.stream_slot_stride > 0 {
-		for item in cpu_miss_list[:n_cpu_miss_list] {
-			flat := item.layer * fp.expert_count + item.eid
-			residency_record_stat(&fp.residency, item.layer, item.eid, u64(pos))
-			if fp.uploaded[flat] {
-				qwen4_vk_fitq_pool_touch(fp, flat)
-				continue
+	fl := &fv.layers[layer]
+	width, ff, bs := cfg.embedding_length, cfg.expert_ff_len, fv.a8_block_size
+	input := qwen4_vk_fitq_buf_range(&executor.trunk_buffers.ffn_mixed, width, size_of(f32))
+	plan := vk.Fitq_Moe_Plan{
+		pipelines = &fv.plan_pipelines, pools = fp.arena_chunks, table = &fp.moe_plan, indirect = &executor.decode_graph.indirect,
+		top_k = cfg.expert_used_count, width = width, hidden = ff, block_size = bs,
+		gate_codes = fp.layer_codes[layer][0], down_codes = fp.layer_codes[layer][1],
+		gate_up_out_signs = &fp.moe_gu_os, down_in_signs = &fp.moe_dn_is, down_out_signs = &fp.moe_dn_os,
+	}
+	scratch := vk.Fitq_Moe_Scratch{
+		a_q_in = {buffer = &fp.moe_aq_in}, a_scales_in = {buffer = &fp.moe_as_in}, a_sums_in = {buffer = &fp.moe_am_in},
+		gate_up_out = {buffer = &fp.moe_gu_out},
+		a_q_hidden = {buffer = &fp.moe_aq_h}, a_scales_hidden = {buffer = &fp.moe_as_h}, a_sums_hidden = {buffer = &fp.moe_am_h},
+		down_out = {buffer = &fp.moe_dn_out},
+		output = {buffer = &executor.buffers.expert_outputs},
+	}
+
+	// The shared gate and up can use the quantized input of the experts when the model
+	// rotates both in the same way.
+	gate, up := fl.sh_gate, fl.sh_up
+	first := block.fitq_experts[0].gate_up
+	same_input :: proc(shared, routed: ^Fitq_Entry) -> bool {
+		return shared.kind == .Packed && shared.rot_in == routed.rot_in && shared.sign_in_id == routed.sign_in_id
+	}
+	planned_input := same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first)
+	if !planned_input {
+		qwen4_vk_fitq_record_dense_proj(command, fv, gate, input.buffer, 0, &executor.buffers.expert_gate, 0) or_return
+		vk.cmd_barrier_compute(command)
+		qwen4_vk_fitq_record_dense_proj(command, fv, up, input.buffer, 0, &executor.buffers.expert_up, 0) or_return
+		vk.cmd_barrier_compute(command)
+	}
+
+	check(executor, vk.cmd_fitq_rotate_quantize_a8(
+		command, &fv.rt, input, fp.meta[layer*cfg.expert_count].gu_in_signs, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, width, 1,
+	)) or_return
+	qwen4_vk_hybrid_dispatch_gemv(
+		executor, command, Qwen4_Vk_Hybrid_Gemv.F32, executor.decode_graph.shared_sets[layer].bias, 1, width, 0,
+	) or_return
+	vk.cmd_barrier_compute(command)
+
+	check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
+	raw_up := u64(gate.n) * size_of(f32)
+	if planned_input {
+		for ref, index in ([2]Qwen4_Vk_Fitq_Ref{gate, up}) {
+			out := index == 0 ? &executor.buffers.expert_gate : &executor.buffers.expert_up
+			dst := vk.Buffer_Range{buffer = out, size = u64(ref.n) * size_of(f32)}
+			if ref.rot_out > 1 {
+				dst.buffer, dst.offset = &fv.y_buf, u64(index) * raw_up
 			}
-			rec := &fp.records[flat]
-			need_g := u32((rec.total + FITQ_ARENA_GRANULE - 1) / FITQ_ARENA_GRANULE)
-			ci, start_g, ok := qwen4_vk_fitq_arena_alloc(fp, need_g, flat, u64(pos) + 1, mark_inflight = true)
-			if !ok {
-				continue
-			}
-			slot_off := u64(start_g) * FITQ_ARENA_GRANULE
-			pair := weights.blocks[item.layer].fitq_experts[item.eid]
-			em := &fp.meta[flat]
-			qwen4_vk_fitq_pack_expert(fp.pack_buf[:rec.total], pair.gate_up, pair.down, em)
-			ok_copy := qwen4_vk_fitq_stage_copy(&executor.ctx, &fp.arena_chunks[ci], &fp.promo_stage, fp.pack_buf[:rec.total], slot_off) == .None
-			qwen4_vk_fitq_arena_clear_inflight(fp, ci, start_g, flat, ok_copy)
+			check(executor, vk.cmd_fitq_gemv_a8(
+				command, &fv.rt, ref.code, ref.weights_range, ref.s_row_range, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in,
+				dst, ref.n, width, bs, 0, ref.unit, quant.FITQ_SPECS[ref.code].centre,
+			)) or_return
 		}
 	}
-	return .None
+	vk.cmd_barrier_compute(command)
+
+	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
+	if planned_input {
+		for ref, index in ([2]Qwen4_Vk_Fitq_Ref{gate, up}) {
+			out := index == 0 ? &executor.buffers.expert_gate : &executor.buffers.expert_up
+			check(executor, vk.cmd_fitq_rotate_out(
+				command, &fv.rt, qwen4_vk_fitq_range(&fv.y_buf, u64(index) * raw_up, u64(ref.n) * size_of(f32)),
+				qwen4_vk_fitq_buf_range(out, ref.n, size_of(f32)), ref.out_signs, ref.n, ref.rot_out,
+			)) or_return
+		}
+	}
+	vk.cmd_barrier_compute(command)
+
+	check(executor, vk.cmd_fitq_moe_plan_down(command, &plan, &scratch)) or_return
+	qwen4_vk_hybrid_dispatch_swiglu(executor, command, cfg.shared_ff_len)
+	vk.cmd_barrier_compute(command)
+
+	check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch)) or_return
+	return qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
+}
+
+// qwen4_vk_fitq_account_routes counts the routes of a token and gives the missed
+// experts a place in the pool. The caller uploads them with qwen4_vk_fitq_pool_flush.
+@(private)
+qwen4_vk_fitq_account_routes :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, pos: int) {
+	tracy.zone("qwen4.residency")
+	fp := &executor.fitq_vk.pool
+	top_k := executor.weights.cfg.expert_used_count
+	places := ([^]i32)(executor.decode_graph.residency.mapped)
+	// First all hits: they must not lose their place to a miss.
+	for place_misses in ([2]bool{false, true}) {
+		for _, layer in executor.decode_graph.layers {
+			result := qwen4_vk_decode_graph_readback(executor, layer)
+			if !place_misses {
+				misses := u64(result[0])
+				fp.hits += u64(top_k) - misses
+				fp.misses += misses
+				fp.cpu_misses += misses
+				qwen4_route_trace(executor.route_trace, layer, 1, result[2+2*top_k:])
+				for expert in result[2+2*top_k:] {
+					flat := layer*fp.expert_count + int(expert)
+					residency_record_stat(&fp.residency, layer, int(expert), u64(pos))
+					if places[flat] >= 0 {
+						qwen4_vk_fitq_pool_slot(fp, layer, int(expert))
+					}
+				}
+			} else if !executor.freeze_promotions {
+				for slot in 0 ..< int(result[0]) {
+					qwen4_vk_fitq_pool_place(fp, layer, int(result[2+2*slot]))
+				}
+			}
+		}
+	}
 }

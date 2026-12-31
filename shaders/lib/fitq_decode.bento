@@ -95,29 +95,63 @@ export fn butterfly64(v: f32, lane: u32) -> f32 {
 	return std::select((lane & 32) != 0, p32 - v16, v16 + p32);
 }
 
+// GemvRow places one matrix of a GEMV in its buffers. The bases are in elements:
+// `streams` and `s_row` in the weight buffer, `a_q` in the packed activations
+// (its scales start at a_q / 32), `output` in the results. `zero` is 0, but the
+// compiler cannot know it.
+export struct GemvRow {
+	n:             u32,
+	k:             u32,
+	a8_block_size: u32,
+	unit:          f32,
+	centre:        f32,
+	streams:       u32,
+	s_row:         u32,
+	a_q:           u32,
+	output:        u32,
+	zero:          u32,
+}
+
+// The push constants of the `planned` entries. Workgroup row y runs the matrix
+// of plan entry `table_base + y`.
+[[layout(.Std430)]]
+export struct PlannedParams {
+	n:             u32,
+	k:             u32,
+	a8_block_size: u32,
+	centre:        f32,
+	table_base:    u32,
+	a_q_row_words: u32,
+	out_stride:    u32,
+	reserved:      u32,
+}
+
+// One matrix of a plan, with the layout of route_plan::PlanEntry. The offsets are
+// in words of pool buffer `slot >> 24`; the low 24 bits are the output row.
+[[layout(.Std430)]]
+export struct PlannedMatrix {
+	streams:   u32,
+	s_row:     u32,
+	unit:      f32,
+	slot:      u32,
+	input_row: u32,
+}
+
+export fn planned_row(pc: PlannedParams, matrix: PlannedMatrix) -> GemvRow {
+	return GemvRow {
+		.n = pc.n, .k = pc.k, .a8_block_size = pc.a8_block_size, .unit = matrix.unit, .centre = pc.centre,
+		.streams = matrix.streams, .s_row = matrix.s_row,
+		.a_q = matrix.input_row * pc.a_q_row_words, .output = (matrix.slot & 0xffffff) * pc.out_stride,
+		.zero = pc.reserved,
+	};
+}
+
 export fn select_stream9(
 	slot: u32,
 	s0: &storage [array; _]u32, s1: &storage [array; _]u32, s2: &storage [array; _]u32,
 	s3: &storage [array; _]u32, s4: &storage [array; _]u32, s5: &storage [array; _]u32,
 	s6: &storage [array; _]u32, s7: &storage [array; _]u32, s8: &storage [array; _]u32,
 ) -> &storage [array; _]u32 {
-	if slot == 0 { return s0; }
-	if slot == 1 { return s1; }
-	if slot == 2 { return s2; }
-	if slot == 3 { return s3; }
-	if slot == 4 { return s4; }
-	if slot == 5 { return s5; }
-	if slot == 6 { return s6; }
-	if slot == 7 { return s7; }
-	return s8;
-}
-
-export fn select_srow9(
-	slot: u32,
-	s0: &storage [array; _]f32, s1: &storage [array; _]f32, s2: &storage [array; _]f32,
-	s3: &storage [array; _]f32, s4: &storage [array; _]f32, s5: &storage [array; _]f32,
-	s6: &storage [array; _]f32, s7: &storage [array; _]f32, s8: &storage [array; _]f32,
-) -> &storage [array; _]f32 {
 	if slot == 0 { return s0; }
 	if slot == 1 { return s1; }
 	if slot == 2 { return s2; }

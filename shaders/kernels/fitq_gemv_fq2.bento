@@ -24,6 +24,24 @@ struct Bindings {
 	[[storage(5)]] output_data: [array; _]f32,
 }
 
+struct Planned_Bindings {
+	[[immediate(0)]] pc: fitq_decode::PlannedParams,
+	[[storage(0)]] pool0: [array; _]u32,
+	[[storage(1)]] pool1: [array; _]u32,
+	[[storage(2)]] pool2: [array; _]u32,
+	[[storage(3)]] pool3: [array; _]u32,
+	[[storage(4)]] pool4: [array; _]u32,
+	[[storage(5)]] pool5: [array; _]u32,
+	[[storage(6)]] pool6: [array; _]u32,
+	[[storage(7)]] pool7: [array; _]u32,
+	[[storage(8)]] pool8: [array; _]u32,
+	[[storage(9)]] a_q: [array; _]u32,
+	[[storage(10)]] a_scales: [array; _]f32,
+	[[storage(11)]] a_sums: [array; _]i32,
+	[[storage(12)]] output_data: [array; _]f32,
+	[[storage(13)]] plan: [array; _]fitq_decode::PlannedMatrix,
+}
+
 [[layout(.Std430)]]
 struct Batch_Params {
 	n:                u32,
@@ -67,15 +85,15 @@ struct Batch_Bindings {
 	[[storage(6)]] streams6: [array; _]u32,
 	[[storage(7)]] streams7: [array; _]u32,
 	[[storage(8)]] streams8: [array; _]u32,
-	[[storage(9)]] srow0: [array; _]f32,
-	[[storage(10)]] srow1: [array; _]f32,
-	[[storage(11)]] srow2: [array; _]f32,
-	[[storage(12)]] srow3: [array; _]f32,
-	[[storage(13)]] srow4: [array; _]f32,
-	[[storage(14)]] srow5: [array; _]f32,
-	[[storage(15)]] srow6: [array; _]f32,
-	[[storage(16)]] srow7: [array; _]f32,
-	[[storage(17)]] srow8: [array; _]f32,
+	[[storage(9)]] srow0: [array; _]u32,
+	[[storage(10)]] srow1: [array; _]u32,
+	[[storage(11)]] srow2: [array; _]u32,
+	[[storage(12)]] srow3: [array; _]u32,
+	[[storage(13)]] srow4: [array; _]u32,
+	[[storage(14)]] srow5: [array; _]u32,
+	[[storage(15)]] srow6: [array; _]u32,
+	[[storage(16)]] srow7: [array; _]u32,
+	[[storage(17)]] srow8: [array; _]u32,
 	[[storage(18)]] a_q: [array; _]u32,
 	[[storage(19)]] a_scales: [array; _]f32,
 	[[storage(20)]] a_sums: [array; _]i32,
@@ -157,61 +175,47 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	}
 }
 
-[[stage(.Compute), workgroup_size(256)]]
-fn batch(b: Batch_Bindings) with (wg: std::WorkGroup) {
+fn matrix_rows(
+	pc: fitq_decode::GemvRow,
+	streams: &storage [array; _]u32,
+	s_row: &storage [array; _]u32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+) with (wg: std::WorkGroup) {
 	let s_dot: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
-	let slot = wg.id.y;
-	let outer_split = wg.id.z & ((1 << b.pc.split_shift) - 1);
-	let token = wg.id.z >> b.pc.split_shift;
 	let k_split: u32 = tid >> 6;
 	let slot_lane: u32 = tid & 63;
 	let tile_slot: u32 = slot_lane >> 4;
 	let r_local: u32 = slot_lane & 15;
 	let n_tile: u32 = wg.id.x * 4 + tile_slot;
 	let row: u32 = n_tile * 16 + r_local;
-	let n_tiles: u32 = b.pc.n >> 4;
+	let n_tiles: u32 = pc.n >> 4;
 	let tile_prev: u32 = (r_local + 15) & 15;
-	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
-	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let tiles_per_block: u32 = pc.a8_block_size >> 4;
+	let n_blocks: u32 = pc.k / pc.a8_block_size;
 	let tile_stride: u32 = n_tiles * fitq_decode::FQ2_WORDS;
 	let block_stride: u32 = tiles_per_block * tile_stride;
 	let lt_stride: u32 = tile_stride << 2;
-	let streams = fitq_decode::select_stream9(
-		slot,
-		&b.streams0, &b.streams1, &b.streams2, &b.streams3, &b.streams4,
-		&b.streams5, &b.streams6, &b.streams7, &b.streams8,
-	);
-	let srow = fitq_decode::select_srow9(
-		slot,
-		&b.srow0, &b.srow1, &b.srow2, &b.srow3, &b.srow4,
-		&b.srow5, &b.srow6, &b.srow7, &b.srow8,
-	);
-	let id_word = slot < 8 ? b.pc.expert_ids0 : b.pc.expert_ids1;
-	let expert_id = (id_word >> ((slot & 7) << 2)) & 15;
-	let token_q = token * b.pc.a_q_token_words + expert_id * b.pc.a_q_expert_words + (outer_split * n_blocks << 5);
-	let scale_base = token_q >> 5;
-	let unit = fitq_decode::select_f32_9(
-		slot,
-		b.pc.unit0, b.pc.unit1, b.pc.unit2, b.pc.unit3, b.pc.unit4,
-		b.pc.unit5, b.pc.unit6, b.pc.unit7, b.pc.unit8,
-	);
+	let scale_base = pc.a_q >> 5;
 
 	let weighted_dot: f32 = 0.0;
 
-	thread if row < b.pc.n {
-		let tile_off: u32 = outer_split * n_blocks * block_stride + (k_split * n_tiles + n_tile) * fitq_decode::FQ2_WORDS;
-		let a_off: u32 = token_q + (k_split << 2);
+	thread if row < pc.n {
+		let tile_off: u32 = pc.streams + (k_split * n_tiles + n_tile) * fitq_decode::FQ2_WORDS;
+		let a_off: u32 = pc.a_q + (k_split << 2);
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
 			let acc: i32 = 0;
 			if tiles_per_block >= 8 {
-				acc = fitq_fq2::row_dot(streams, &b.a_q, tile_off, a_off, r_local, tile_prev, acc);
-				acc = fitq_fq2::row_dot(streams, &b.a_q, tile_off + lt_stride, a_off + 16, r_local, tile_prev, acc);
+				acc = fitq_fq2::row_dot(streams, a_q, tile_off, a_off, r_local, tile_prev, acc);
+				acc = fitq_fq2::row_dot(streams, a_q, tile_off + lt_stride, a_off + 16, r_local, tile_prev, acc);
 				let t: u32 = tile_off + (lt_stride << 1);
 				let a: u32 = a_off + 32;
 				for let lt: u32 = k_split + 8; lt < tiles_per_block; lt += 4 {
-					acc = fitq_fq2::row_dot(streams, &b.a_q, t, a, r_local, tile_prev, acc);
+					acc = fitq_fq2::row_dot(streams, a_q, t, a, r_local, tile_prev, acc);
 					t += lt_stride;
 					a += 16;
 				}
@@ -219,12 +223,12 @@ fn batch(b: Batch_Bindings) with (wg: std::WorkGroup) {
 				let t: u32 = tile_off;
 				let a: u32 = a_off;
 				for let lt: u32 = k_split; lt < tiles_per_block; lt += 4 {
-					acc = fitq_fq2::row_dot(streams, &b.a_q, t, a, r_local, tile_prev, acc);
+					acc = fitq_fq2::row_dot(streams, a_q, t, a, r_local, tile_prev, acc);
 					t += lt_stride;
 					a += 16;
 				}
 			}
-			weighted_dot = std::fma(b.a_scales[scale_base + blk], acc as f32, weighted_dot);
+			weighted_dot = std::fma(a_scales[scale_base + blk], acc as f32, weighted_dot);
 			tile_off += block_stride;
 			a_off += tiles_per_block << 2;
 		}
@@ -233,25 +237,71 @@ fn batch(b: Batch_Bindings) with (wg: std::WorkGroup) {
 	s_dot[tid] = weighted_dot;
 	subgroups::wg_barrier();
 
-	thread if k_split == 0 && row < b.pc.n {
+	thread if k_split == 0 && row < pc.n {
 		let base = tile_slot * 16 + r_local;
 		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
 		let total_sum_a: f32 = 0.0;
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
-			total_sum_a = std::fma(b.a_scales[scale_base + blk], b.a_sums[scale_base + blk] as f32, total_sum_a);
+			total_sum_a = std::fma(a_scales[scale_base + blk], a_sums[scale_base + blk] as f32, total_sum_a);
 		}
-		let out_offset = fitq_decode::select_u32_9(
+		let out_offset = pc.output;
+		output_data[out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total_dot,
+			total_sum_a,
+			std::uint_bits_to_float(s_row[pc.s_row + row]),
+			pc.unit,
+			pc.centre,
+		);
+	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn batch(b: Batch_Bindings) with (wg: std::WorkGroup) {
+	let slot = wg.id.y;
+	let outer_split = wg.id.z & ((1 << b.pc.split_shift) - 1);
+	let token = wg.id.z >> b.pc.split_shift;
+	let id_word = slot < 8 ? b.pc.expert_ids0 : b.pc.expert_ids1;
+	let expert_id = (id_word >> ((slot & 7) << 2)) & 15;
+	let n_blocks = b.pc.k / b.pc.a8_block_size;
+	let row = fitq_decode::GemvRow {
+		.n = b.pc.n, .k = b.pc.k, .a8_block_size = b.pc.a8_block_size,
+		.unit = fitq_decode::select_f32_9(
+			slot,
+			b.pc.unit0, b.pc.unit1, b.pc.unit2, b.pc.unit3, b.pc.unit4,
+			b.pc.unit5, b.pc.unit6, b.pc.unit7, b.pc.unit8,
+		),
+		.centre = b.pc.centre,
+		.streams = outer_split * n_blocks * (b.pc.a8_block_size >> 4) * (b.pc.n >> 4) * fitq_decode::FQ2_WORDS,
+		.s_row = 0,
+		.a_q = token * b.pc.a_q_token_words + expert_id * b.pc.a_q_expert_words + (outer_split * n_blocks << 5),
+		.output = fitq_decode::select_u32_9(
 			slot,
 			b.pc.expert_offset0, b.pc.expert_offset1, b.pc.expert_offset2, b.pc.expert_offset3,
 			b.pc.expert_offset4, b.pc.expert_offset5, b.pc.expert_offset6, b.pc.expert_offset7,
 			b.pc.expert_offset8,
-		) + token * b.pc.token_stride_out + outer_split * b.pc.n;
-		b.output_data[out_offset + row] = fitq_decode::factored_centre_epilogue(
-			total_dot,
-			total_sum_a,
-			srow[row],
-			unit,
-			b.pc.centre,
-		);
-	}
+		) + token * b.pc.token_stride_out + outer_split * b.pc.n,
+		.zero = 0,
+	};
+	let streams = fitq_decode::select_stream9(
+		slot,
+		&b.streams0, &b.streams1, &b.streams2, &b.streams3, &b.streams4,
+		&b.streams5, &b.streams6, &b.streams7, &b.streams8,
+	);
+	let s_row = fitq_decode::select_stream9(
+		slot,
+		&b.srow0, &b.srow1, &b.srow2, &b.srow3, &b.srow4,
+		&b.srow5, &b.srow6, &b.srow7, &b.srow8,
+	);
+	matrix_rows(row, streams, s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn planned(b: Planned_Bindings) with (wg: std::WorkGroup) {
+	let matrix = b.plan[b.pc.table_base + wg.id.y];
+	let pool = fitq_decode::select_stream9(
+		matrix.slot >> 24,
+		&b.pool0, &b.pool1, &b.pool2, &b.pool3, &b.pool4,
+		&b.pool5, &b.pool6, &b.pool7, &b.pool8,
+	);
+	matrix_rows(fitq_decode::planned_row(b.pc, matrix), pool, pool, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data);
 }

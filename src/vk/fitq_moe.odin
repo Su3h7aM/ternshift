@@ -13,7 +13,7 @@ Fitq_Swiglu_A8_Params :: struct #packed {
 	hidden:      u32,
 	experts:     u32,
 	gate_splits: u32,
-	reserved2:   u32,
+	slots:       u32,
 }
 
 #assert(size_of(Fitq_Swiglu_A8_Params) == 16)
@@ -25,7 +25,7 @@ Fitq_Moe_Combine_Params :: struct #packed {
 	has_shared:  u32,
 	residual:    u32,
 	down_splits: u32,
-	reserved:    u32,
+	slots:       u32,
 	reserved2:   u32,
 	reserved3:   u32,
 }

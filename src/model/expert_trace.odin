@@ -15,7 +15,7 @@ import "../tracy"
 when tracy.ENABLED {
 	@(private)
 	Expert_Trace :: struct {
-		hits, misses, promotions, evictions, cpu_experts, streamed: u64,
+		hits, misses, promotions, evictions, cpu_experts: u64,
 		evicted_read: time.Tick,
 	}
 } else {
@@ -60,7 +60,6 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 			misses += cache.misses
 			promotions += cache.promotions
 			cpu_experts += cache.cpu_misses
-			tracy.plot("moe.streamed", expert_delta(&last.streamed, cache.streamed))
 		}
 		tracy.plot("moe.hits", expert_delta(&last.hits, hits))
 		tracy.plot("moe.misses", expert_delta(&last.misses, misses))

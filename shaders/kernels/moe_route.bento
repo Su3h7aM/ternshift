@@ -6,6 +6,9 @@ import route_plan;
 feature RouteSpec {
 	Mode: RouteMode,
 	Fused: b8,
+	// Fused only: plan by matrix code (route_plan::plan_coded_tile). `chunks` is
+	// the number of codes and `stride_words` the workgroups of one activation row.
+	Coded: b8,
 	Gating: RouteGating,
 }
 
@@ -54,6 +57,8 @@ struct Bindings {
 	[[storage(11)]]  layer_ready: [array; _]u32,
 	// Sigmoid gating: selection bias per expert (zeros when the model has none).
 	[[storage(12)]]  bias:        [array; _]f32,
+	// Coded plan: the matrix codes and offsets of each expert.
+	[[storage(13)]]  codes:       [array; _]u32,
 }
 
 const LOG2E: f32 = 1.4426950408889634;
@@ -321,7 +326,7 @@ const CPU_CLASS: u32 = route_plan::CPU;
 // `gpu_weights` its weight and the GPU and CPU counts after `top_k`,
 // `readback` the miss count, validity and (expert, weight) misses, and
 // `layer_ready[layer + 1]` 1 only when every route is resident and valid.
-fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _]u32, residency: &storage [array; _]i32, expert_table: &storage [array; _]route_plan::PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, lane: u32) {
+fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _]u32, residency: &storage [array; _]i32, expert_table: &storage [array; _]route_plan::PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, codes: &storage [array; _]u32, lane: u32) {
 	let classes: workgroup [array; 64]u32;
 	workgroup if pc.top_k > 64 {
 		return;
@@ -331,6 +336,21 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 	thread if lane < pc.top_k {
 		expert = ids[lane];
 		weight_bits = result[lane];
+	}
+	const if RouteSpec.Coded {
+		let coded_pc = route_plan::CodedPlanParams {
+			.layer = pc.layer,
+			.experts = pc.experts,
+			.top_k = pc.top_k,
+			.classes = pc.chunks,
+			.gate_groups = pc.gate_groups,
+			.down_groups = pc.down_groups,
+			.hidden_groups = pc.stride_words,
+		};
+		route_plan::plan_coded_tile(
+			coded_pc, expert, weight_bits, residency, codes, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane,
+		);
+		return;
 	}
 	let single_pc = route_plan::SinglePlanParams {
 		.layer = pc.layer,
@@ -372,6 +392,6 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 	const if RouteSpec.Fused {
 		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::STORAGE_MEMORY);
-		plan_tail(cs.pc, &cs.ids, &cs.result, &cs.residency, &cs.expert_table, &cs.indirect, &cs.gpu_weights, &cs.readback, &cs.layer_ready, wg.thread.id.x);
+		plan_tail(cs.pc, &cs.ids, &cs.result, &cs.residency, &cs.expert_table, &cs.indirect, &cs.gpu_weights, &cs.readback, &cs.layer_ready, &cs.codes, wg.thread.id.x);
 	}
 }

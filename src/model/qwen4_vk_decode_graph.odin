@@ -156,7 +156,7 @@ Qwen4_Vk_Decode_Graph :: struct {
 	// residency plan, replacing the separate moe_plan dispatch in decode.
 	route_fused: vk.Compute_Pipeline,
 	route_fused_set: vulkan.DescriptorSet,
-	route_fused_ranges: [12]vk.Buffer_Range,
+	route_fused_ranges: [14]vk.Buffer_Range, // the coded plan uses all
 	// Conditional-rendering predicates: word `layer` gates that layer, word
 	// `len(layers)` gates the tail. Host-visible so the host resets and reads it.
 	layer_ready:  vk.Buffer,
@@ -196,6 +196,9 @@ qwen4_vk_decode_spin_ns :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> u64 {
 
 @(private)
 qwen4_vk_decode_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -> bool {
+	if executor.fitq_vk != nil {
+		return executor.ctx.caps.timeline_semaphore && qwen4_router_on_gpu(executor.router_mode)
+	}
 	// An active LoRA adapter needs per-projection delta dispatches, which the
 	// fused decode graph does not record; the legacy Vulkan decode path runs
 	// every projection through the shared LoRA hook instead.
@@ -241,6 +244,10 @@ qwen4_vk_decode_graph_init :: proc(
 		group_count += 1
 	}
 	graph.resident_groups = len(executor.slab_pool)
+	if executor.fitq_vk != nil {
+		// A group for each matrix code, and one for the activation dispatch.
+		group_count = vk.FITQ_MOE_PLAN_CLASSES + 1
+	}
 	groups, groups_err := make([]Qwen4_Vk_Hybrid_Batched_Group, group_count, executor.allocator, loc)
 	if groups_err != nil {
 		return .Out_Of_Memory
@@ -255,7 +262,7 @@ qwen4_vk_decode_graph_init :: proc(
 	}
 	graph.ready = semaphore
 	qwen4_vk_hybrid_create_buffer(
-		executor, &graph.residency, u64(len(executor.residency.slab_for_expert))*size_of(i32), .Host_Visible,
+		executor, &graph.residency, u64(len(layers)*cfg.expert_count)*size_of(i32), .Host_Visible,
 	) or_return
 	qwen4_vk_hybrid_create_buffer(
 		executor, &graph.route_readback, u64(len(layers)*(2+3*cfg.expert_used_count))*size_of(u32), .Readback,
@@ -274,7 +281,7 @@ qwen4_vk_decode_graph_init :: proc(
 	) or_return
 	graph.predicated_opt_in ||= predicated_env
 	direct_ffn_mixed := executor.trunk_enabled && !executor.hadamard_enabled &&
-		executor.batched_experts && executor.trunk_buffers.ffn_mixed.handle != 0
+		(executor.batched_experts || executor.fitq_vk != nil) && executor.trunk_buffers.ffn_mixed.handle != 0
 	if direct_ffn_mixed {
 		max_sets := u32(len(executor.slab_pool))*2 + u32(len(executor.layers))*4 + 2
 		arena, arena_err := vk.descriptor_arena_create(&executor.ctx, max_sets, max_sets*4)
@@ -310,6 +317,9 @@ qwen4_vk_decode_graph_init :: proc(
 			shared_sets[index].bias = qwen4_vk_hybrid_bind_ranges(
 				executor, &graph.descriptors, &executor.pipelines.gemv[int(Qwen4_Vk_Hybrid_Gemv.F32)], bias_ranges[:],
 			) or_return
+			if executor.fitq_vk != nil {
+				continue // qwen4_vk_fitq_record_experts binds the FITQ matrices.
+			}
 			gate_ranges := [3]vk.Buffer_Range{
 				{buffer = &layer.weights[int(Qwen4_Vk_Hybrid_Dense.Shared_Gate)]},
 				{buffer = &executor.trunk_buffers.ffn_mixed},
@@ -450,7 +460,8 @@ qwen4_vk_decode_graph_init_route_fused :: proc(
 		return .None
 	}
 	qwen4_vk_hybrid_create_pipeline(
-		executor, &graph.route_fused, "moe_route_fused.spv", 12,
+		executor, &graph.route_fused,
+		"moe_route_fused_coded.spv" if executor.fitq_vk != nil else "moe_route_fused.spv", 14 if executor.fitq_vk != nil else 12,
 		u32(size_of(Qwen4_Vk_Decode_Route_Fused_Params)),
 	) or_return
 	graph.route_fused_ranges = {
@@ -466,11 +477,17 @@ qwen4_vk_decode_graph_init_route_fused :: proc(
 		{buffer = &executor.buffers.gpu_weights},
 		{buffer = &graph.route_readback},
 		{buffer = &graph.layer_ready},
+		{buffer = &executor.buffers.router_logits}, // the bias of sigmoid gating, not used
+		{},
+	}
+	if fitq := executor.fitq_vk; fitq != nil {
+		graph.route_fused_ranges[7] = {buffer = &fitq.pool.moe_plan}
+		graph.route_fused_ranges[13] = {buffer = &fitq.pool.moe_codes}
 	}
 	if graph.route_fused.push_descriptors {
 		return .None
 	}
-	return qwen4_vk_hybrid_make_static_set(executor, &graph.route_fused, &graph.route_fused_set, graph.route_fused_ranges[:])
+	return qwen4_vk_hybrid_make_static_set(executor, &graph.route_fused, &graph.route_fused_set, graph.route_fused_ranges[:graph.route_fused.bindings])
 }
 
 @(private)
@@ -608,25 +625,23 @@ qwen4_vk_decode_graph_plan :: proc(
 }
 
 @(private)
-qwen4_vk_decode_graph_dispatch_route_fused :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer: int,
-) -> Qwen4_Vk_Hybrid_Error {
-	graph := &executor.decode_graph
-	if graph.route_fused.pipeline == 0 {
-		return .Unsupported_Weights
+qwen4_vk_decode_graph_route_params :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> (params: Qwen4_Vk_Decode_Route_Fused_Params, err: Qwen4_Vk_Hybrid_Error) {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_route_params(executor, layer), .None
 	}
+	graph := &executor.decode_graph
 	cfg := &executor.weights.cfg
 	width, ff := cfg.embedding_length, cfg.expert_ff_len
 	gate_kernel, supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_gate_exps.dtype)
 	down_kernel, down_supported := qwen4_vk_hybrid_dtype_kernel(executor.weights.blocks[layer].ffn_down_exps.dtype)
 	if !supported || !down_supported {
-		return .Unsupported_Weights
+		return {}, .Unsupported_Weights
 	}
 	limits := executor.ctx.caps.max_compute_workgroup_count
 	_, gate, gate_ok := qwen4_vk_hybrid_gemv_plan(gate_kernel, ff, width, 0, limits, executor.gemv_lanes_moe[gate_kernel]-1, executor.ctx.caps.subgroup_size)
 	_, down, down_ok := qwen4_vk_hybrid_gemv_plan(down_kernel, width, ff, 0, limits, executor.gemv_lanes_moe[down_kernel]-1, executor.ctx.caps.subgroup_size)
 	if !gate_ok || !down_ok || u32(cfg.expert_used_count) > limits[1] {
-		return .Unsupported_Weights
+		return {}, .Unsupported_Weights
 	}
 	slabs_per_chunk := u32(qwen4_vk_hybrid_slabs_per_chunk(executor))
 	stream_chunk := max(u32)
@@ -634,7 +649,7 @@ qwen4_vk_decode_graph_dispatch_route_fused :: proc(
 		stream_chunk = u32(graph.stream_chunk)
 	}
 	layout := qwen4_layer_slab(executor, layer)
-	params := Qwen4_Vk_Decode_Route_Fused_Params{
+	return {
 		experts           = u32(cfg.expert_count),
 		top_k             = u32(cfg.expert_used_count),
 		floor_bits        = transmute(u32)f32(cpu.QWEN4_MOE_RENORM_FLOOR),
@@ -648,10 +663,21 @@ qwen4_vk_decode_graph_dispatch_route_fused :: proc(
 		gate_groups       = gate.groups[0],
 		down_groups       = down.groups[0],
 		stream_chunk      = stream_chunk,
+	}, .None
+}
+
+@(private)
+qwen4_vk_decode_graph_dispatch_route_fused :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	graph := &executor.decode_graph
+	if graph.route_fused.pipeline == 0 {
+		return .Unsupported_Weights
 	}
+	params := qwen4_vk_decode_graph_route_params(executor, layer) or_return
 	vk.cmd_bind_pipeline(command, &graph.route_fused)
 	if graph.route_fused.push_descriptors {
-		if err := vk.cmd_push_descriptor_ranges(command, &graph.route_fused, graph.route_fused_ranges[:]); err != .None {
+		if err := vk.cmd_push_descriptor_ranges(command, &graph.route_fused, graph.route_fused_ranges[:graph.route_fused.bindings]); err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 	} else {
@@ -1502,6 +1528,10 @@ qwen4_vk_decode_graph_cpu :: proc(
 	streaming := executor.decode_graph.stream_enabled && !executor.decode_graph.predicated
 	{
 	tracy.zone("qwen4.route_readback", u64(layer))
+	if fitq_single_route_hook != nil {
+		qwen4_vk_hybrid_read_gpu_route(executor)
+		fitq_single_route_hook(layer, pos, executor.selected_ids_host[:top_k], executor.selected_weights_host[:top_k])
+	}
 	if misses[1] != 1 || cpu_count > top_k {
 		route_u32 := misses[2+2*top_k:]
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
@@ -1681,7 +1711,13 @@ qwen4_vk_decode_graph_run :: proc(
 		graph.bind_ple_conv = bind_ple_conv
 		graph.bind_ple_weight = bind_ple_weight
 	}
-	qwen4_slab_snapshot(&executor.residency, graph.residency.mapped)
+	fitq := executor.fitq_vk
+	if fitq != nil {
+		qwen4_vk_fitq_pool_next_epoch(&fitq.pool)
+		qwen4_vk_fitq_pool_snapshot(&fitq.pool, graph.residency.mapped)
+	} else {
+		qwen4_slab_snapshot(&executor.residency, graph.residency.mapped)
+	}
 	promotions: [QWEN4_VK_HYBRID_MAX_ASYNC_PROMOTIONS_PER_TOKEN]int
 	queued, count := 0, 0
 	defer if err != .None {
@@ -1712,6 +1748,12 @@ qwen4_vk_decode_graph_run :: proc(
 		// route up front (the attention routes cannot be cached, their
 		// push constants carry `pos`) held the GPU idle at the token start.
 		qwen4_vk_decode_graph_run_per_layer(executor, state, scratch, pool, pos, compute_logits, argmax) or_return
+	}
+	if fitq != nil {
+		qwen4_vk_fitq_account_routes(executor, pos)
+		qwen4_vk_decode_graph_wait(executor) or_return
+		qwen4_vk_fitq_pool_flush(&fitq.pool)
+		return .None
 	}
 	ring := &executor.promotion_ring
 	qwen4_lookahead_submit(executor) or_return

@@ -46,12 +46,6 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	moe_as_all:        vk.Buffer, // [max_rows * (width / 128)] f32
 	moe_am_all:        vk.Buffer, // [max_rows * (width / 128)] i32
 	moe_gu_out:        vk.Buffer, // [max_rows * 2 * ff] f32
-	moe_gu_os:         vk.Buffer, // Device_Mapped: [layers * n_experts * (2*ff)/8] u8
-	moe_dn_is:         vk.Buffer, // Device_Mapped: [layers * n_experts * ff/8] u8
-	moe_dn_os:         vk.Buffer, // Device_Mapped: [layers * n_experts * width/8] u8
-	moe_gu_os_stride:  int,
-	moe_dn_is_stride:  int,
-	moe_dn_os_stride:  int,
 }
 
 qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) {
@@ -96,9 +90,6 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	vk.destroy_buffer(ctx, &fb.moe_as_all)
 	vk.destroy_buffer(ctx, &fb.moe_am_all)
 	vk.destroy_buffer(ctx, &fb.moe_gu_out)
-	vk.destroy_buffer(ctx, &fb.moe_gu_os)
-	vk.destroy_buffer(ctx, &fb.moe_dn_is)
-	vk.destroy_buffer(ctx, &fb.moe_dn_os)
 	alloc := fb.allocator
 	fb^ = {}
 	if alloc.procedure != nil {
@@ -560,36 +551,6 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 	ensure_buf(&executor.ctx, &fb.moe_as_all, u64(max_tokens) * u64((width+127)/128) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_am_all, u64(max_tokens) * u64((width+127)/128) * size_of(i32)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_gu_out, u64(scratch_rows) * u64(2*ff) * size_of(f32)) or_return
-
-	ensure_host := proc(ctx: ^vk.Compute_Context, buf: ^vk.Buffer, bytes: u64) -> Qwen4_Vk_Hybrid_Error {
-		if bytes == 0 || (buf.handle != 0 && buf.size >= bytes) {
-			return .None
-		}
-		if buf.handle != 0 {
-			vk.destroy_buffer(ctx, buf)
-		}
-		next, err := vk.create_buffer(ctx, bytes, .Device_Mapped)
-		if err != .None {
-			return .Vulkan
-		}
-		buf^ = next
-		return .None
-	}
-	fb.moe_gu_os_stride = (2 * ff + 7) / 8
-	fb.moe_dn_is_stride = (ff + 7) / 8
-	fb.moe_dn_os_stride = (width + 7) / 8
-	metas := executor.fitq_vk.pool.meta
-	if fb.moe_dn_os.handle != 0 || len(metas) == 0 {
-		return .None
-	}
-	ensure_host(&executor.ctx, &fb.moe_gu_os, u64(len(metas) * fb.moe_gu_os_stride)) or_return
-	ensure_host(&executor.ctx, &fb.moe_dn_is, u64(len(metas) * fb.moe_dn_is_stride)) or_return
-	ensure_host(&executor.ctx, &fb.moe_dn_os, u64(len(metas) * fb.moe_dn_os_stride)) or_return
-	for &em, flat in metas {
-		copy(([^]u8)(fb.moe_gu_os.mapped)[flat*fb.moe_gu_os_stride:][:fb.moe_gu_os_stride], em.gu_out_bits)
-		copy(([^]u8)(fb.moe_dn_is.mapped)[flat*fb.moe_dn_is_stride:][:fb.moe_dn_is_stride], em.dn_in_bits)
-		copy(([^]u8)(fb.moe_dn_os.mapped)[flat*fb.moe_dn_os_stride:][:fb.moe_dn_os_stride], em.dn_out_bits)
-	}
 	return .None
 }
 
@@ -835,8 +796,9 @@ qwen4_vk_fitq_batch_record_wave :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 
-	sign_range :: proc(buffer: ^vk.Buffer, stride, flat: int) -> vk.Buffer_Range {
-		return {buffer = buffer, offset = u64(flat * stride), size = u64(stride)}
+	sign_range :: proc(pool: ^Qwen4_Vk_Fitq_Pool, buffer: ^vk.Buffer, flat: int) -> vk.Buffer_Range {
+		stride := buffer.size / u64(len(pool.meta))
+		return {buffer = buffer, offset = u64(flat) * stride, size = stride}
 	}
 	// This stage removes the rotation of gate and up, and rotates and quantizes for down.
 	vk.cmd_bind_pipeline(command, swiglu)
@@ -846,8 +808,8 @@ qwen4_vk_fitq_batch_record_wave :: proc(
 		aq_r, as_r, am_r := qwen4_vk_fitq_batch_a8_ranges(fb, ff, b.count, b.first, bs)
 		ranges := [6]vk.Buffer_Range{
 			{buffer = &fb.moe_gu_out, offset = u64(b.first) * gate_up_bytes, size = u64(b.count) * gate_up_bytes},
-			sign_range(&fb.moe_gu_os, fb.moe_gu_os_stride, b.flat),
-			sign_range(&fb.moe_dn_is, fb.moe_dn_is_stride, b.flat),
+			sign_range(&fv.pool, &fv.pool.moe_gu_os, b.flat),
+			sign_range(&fv.pool, &fv.pool.moe_dn_is, b.flat),
 			aq_r, as_r, am_r,
 		}
 		if err := vk.cmd_push_descriptor_ranges(command, swiglu, ranges[:]); err != .None {
@@ -857,23 +819,23 @@ qwen4_vk_fitq_batch_record_wave :: proc(
 	}
 	vk.cmd_barrier_compute(command)
 
-	down_ref :: proc(fb: ^Qwen4_Vk_Fitq_Batch, b: Bucket, width, ff: int) -> Qwen4_Vk_Fitq_Ref {
+	down_ref :: proc(pool: ^Qwen4_Vk_Fitq_Pool, b: Bucket, width, ff: int) -> Qwen4_Vk_Fitq_Ref {
 		return {
 			kind = .Packed, code = b.em.dn_code, n = width, k = ff, unit = b.em.dn_unit,
 			weights_range    = {buffer = b.weights, offset = b.offset + b.em.dn_streams_off, size = b.em.dn_streams_size},
 			s_row_range      = {buffer = b.weights, offset = b.offset + b.em.dn_srow_off, size = b.em.dn_srow_size},
-			out_signs_packed = sign_range(&fb.moe_dn_os, fb.moe_dn_os_stride, b.flat),
+			out_signs_packed = sign_range(pool, &pool.moe_dn_os, b.flat),
 		}
 	}
 	for b in active {
 		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
-		qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, down_ref(fb, b, width, ff), y_r, b.count, b.first, bs) or_return
+		qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, down_ref(&fv.pool, b, width, ff), y_r, b.count, b.first, bs) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	for b in active {
 		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
 		out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = b.output, size = u64(b.count) * row_bytes}
-		qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, down_ref(fb, b, width, ff), y_r, out_r, b.count) or_return
+		qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, down_ref(&fv.pool, b, width, ff), y_r, out_r, b.count) or_return
 	}
 	vk.cmd_barrier_compute(command)
 	executor.counters.prefill_grouped_gemm_rows += u64(rows)

@@ -27,6 +27,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 - The CPU divides the missed FITQ 2.0 experts of a token over all its threads, as it does for the other formats, and not one expert for each thread. On a Ryzen 7 5700X, 2, 3 and 4 missed experts of Qwen4-35B-A3B FITQ2 take 127, 181 and 231 us and not 255, 268 and 285 us; 1 and 8 take the same time.
 - The FITQ 2.0 `plain8` prefill kernel takes 184-224 us and not 331-636 us for the hyper-connection matrices with 128 rows. On an RX 580, Qwen4-35B-A3B FITQ2 reads a prompt of 425 tokens at 130 and not 123 tok/s, and one of 1355 tokens at 152 and not 142 tok/s (plain decode). `tools/fitq_bench --gemm` and `--gemm-packed` print the time of the prefill kernels for each row count.
+- Qwen4-35B-A3B in FITQ 2.0 decodes on Vulkan through the same graph as the other formats: the GPU plans the experts of a layer by matrix code and starts them without the host, from cached commands. On an RX 580, plain decode of the 2.75bpw model goes from 39.4 to 43.7 tok/s when all experts are in VRAM, and from 37.6 to 39.6 tok/s in a chat where 5% of them are not.
 - `mise run trace --report FILE experts` counts the expert cache of FITQ 2.0, and `memory` shows the size of the expert cache and the VRAM that the kernel moved to system memory.
 - The `MTP verified` line of `run` and `bench` also gives the number of rounds.
 - Qwen4 on Vulkan reads a prompt in fewer and larger chunks at `--prio low`, the default of `run` and `serve`: the first chunk has 256 tokens, not 128, and a chunk can be two times the one before. On an RX 580, Qwen4-35B-A3B FITQ 2.0 goes from 125 to 146 tok/s with a prompt of 452 tokens and from 140 to 189 tok/s with 1355 tokens; Q3_K_XXS goes from 230 to 258 and from 256 to 357 tok/s.
@@ -40,6 +41,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Fixed
 
 - The expert cache of FITQ 2.0 on Vulkan no longer takes the VRAM that the KV cache and the prefill need. It follows the free VRAM as the other formats do, and the driver moves no memory of the process to system memory at a long context. On an RX 580, Qwen4-35B-A3B FITQ2 after a prompt of 32768 tokens decodes at 27.5 and not 23.3 tok/s, and reads the prompt at 345 and not 316 tok/s (plain decode, one traced run each). With 512 tokens the decode speed is the same and the prefill is about 4% slower.
+- `--freeze-residency` also stops the expert uploads of FITQ 2.0 decode on Vulkan. Before, the decode ignored it.
 - Qwen4 FITQ 2.0 on Vulkan could stop with `Qwen4 decode failed: Vulkan operation failed (ok)` at the first generated token: the runtimes and the promotion thread kept the address of an executor that init had moved. Init now builds the executor in place.
 
 ### Removed

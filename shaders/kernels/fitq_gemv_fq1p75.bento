@@ -17,18 +17,43 @@ struct Params {
 struct Bindings {
 	[[immediate(0)]] pc: Params,
 	[[storage(0)]] streams: [array; _]u32,
-	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(1)]] s_row: [array; _]u32,
 	[[storage(2)]] a_q: [array; _]u32,
 	[[storage(3)]] a_scales: [array; _]f32,
 	[[storage(4)]] a_sums: [array; _]i32,
 	[[storage(5)]] output_data: [array; _]f32,
 }
 
+struct Planned_Bindings {
+	[[immediate(0)]] pc: fitq_decode::PlannedParams,
+	[[storage(0)]] pool0: [array; _]u32,
+	[[storage(1)]] pool1: [array; _]u32,
+	[[storage(2)]] pool2: [array; _]u32,
+	[[storage(3)]] pool3: [array; _]u32,
+	[[storage(4)]] pool4: [array; _]u32,
+	[[storage(5)]] pool5: [array; _]u32,
+	[[storage(6)]] pool6: [array; _]u32,
+	[[storage(7)]] pool7: [array; _]u32,
+	[[storage(8)]] pool8: [array; _]u32,
+	[[storage(9)]] a_q: [array; _]u32,
+	[[storage(10)]] a_scales: [array; _]f32,
+	[[storage(11)]] a_sums: [array; _]i32,
+	[[storage(12)]] output_data: [array; _]f32,
+	[[storage(13)]] plan: [array; _]fitq_decode::PlannedMatrix,
+}
+
 // One 256-lane workgroup covers four 16-row n-tiles (64 rows). Lanes are laid
 // out as `split = tid >> 6` (0..3) and `slot = tid & 63`, where slot addresses
 // four 16-row tiles. The four splits handle every fourth k-tile of an A8 block.
-[[stage(.Compute), workgroup_size(256)]]
-fn main(b: Bindings) with (wg: std::WorkGroup) {
+fn matrix_rows(
+	pc: fitq_decode::GemvRow,
+	streams: &storage [array; _]u32,
+	s_row: &storage [array; _]u32,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	output_data: &storage [array; _]f32,
+) with (wg: std::WorkGroup) {
 	let s_dot: workgroup [array; 256]f32;
 
 	let tid = wg.thread.id.x;
@@ -38,9 +63,9 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let r_local: u32 = slot & 15;
 	let n_tile: u32 = wg.id.x * 4 + tile_slot;
 	let row: u32 = n_tile * 16 + r_local;
-	let n_tiles: u32 = b.pc.n >> 4;
-	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
-	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+	let n_tiles: u32 = pc.n >> 4;
+	let tiles_per_block: u32 = pc.a8_block_size >> 4;
+	let n_blocks: u32 = pc.k / pc.a8_block_size;
 
 	let base_bits: u32 = fitq_fq1p75::window_base(r_local);
 	let off: u32 = base_bits & 31;
@@ -50,22 +75,23 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tile_stride: u32 = n_tiles * fitq_decode::FQ1P75_WORDS;
 	let block_stride: u32 = tiles_per_block * tile_stride;
 	let lt_stride: u32 = tile_stride << 2;
-	let zero: u32 = b.pc.reserved;
+	let zero: u32 = pc.zero;
+	let scale_base = pc.a_q >> 5;
 
 	let weighted_dot: f32 = 0.0;
 
-	thread if row < b.pc.n {
-		let tile_off: u32 = (split * n_tiles + n_tile) * fitq_decode::FQ1P75_WORDS;
-		let a_off: u32 = split << 2;
+	thread if row < pc.n {
+		let tile_off: u32 = pc.streams + (split * n_tiles + n_tile) * fitq_decode::FQ1P75_WORDS;
+		let a_off: u32 = pc.a_q + (split << 2);
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
 			let acc: i32 = 0;
 			if tiles_per_block >= 8 {
-				acc = fitq_fq1p75::row_dot(&b.streams, &b.a_q, tile_off, a_off, j0, j1, j2, off, zero, acc);
-				acc = fitq_fq1p75::row_dot(&b.streams, &b.a_q, tile_off + lt_stride, a_off + 16, j0, j1, j2, off, zero, acc);
+				acc = fitq_fq1p75::row_dot(streams, a_q, tile_off, a_off, j0, j1, j2, off, zero, acc);
+				acc = fitq_fq1p75::row_dot(streams, a_q, tile_off + lt_stride, a_off + 16, j0, j1, j2, off, zero, acc);
 				let t: u32 = tile_off + (lt_stride << 1);
 				let a: u32 = a_off + 32;
 				for let lt: u32 = split + 8; lt < tiles_per_block; lt += 4 {
-					acc = fitq_fq1p75::row_dot(&b.streams, &b.a_q, t, a, j0, j1, j2, off, zero, acc);
+					acc = fitq_fq1p75::row_dot(streams, a_q, t, a, j0, j1, j2, off, zero, acc);
 					t += lt_stride;
 					a += 16;
 				}
@@ -73,12 +99,12 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 				let t: u32 = tile_off;
 				let a: u32 = a_off;
 				for let lt: u32 = split; lt < tiles_per_block; lt += 4 {
-					acc = fitq_fq1p75::row_dot(&b.streams, &b.a_q, t, a, j0, j1, j2, off, zero, acc);
+					acc = fitq_fq1p75::row_dot(streams, a_q, t, a, j0, j1, j2, off, zero, acc);
 					t += lt_stride;
 					a += 16;
 				}
 			}
-			weighted_dot = std::fma(b.a_scales[blk], acc as f32, weighted_dot);
+			weighted_dot = std::fma(a_scales[scale_base + blk], acc as f32, weighted_dot);
 			tile_off += block_stride;
 			a_off += tiles_per_block << 2;
 		}
@@ -87,19 +113,39 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	s_dot[tid] = weighted_dot;
 	subgroups::wg_barrier();
 
-	thread if split == 0 && row < b.pc.n {
+	thread if split == 0 && row < pc.n {
 		let base = tile_slot * 16 + r_local;
 		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
 		let total_sum_a: f32 = 0.0;
 		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
-			total_sum_a = std::fma(b.a_scales[blk], b.a_sums[blk] as f32, total_sum_a);
+			total_sum_a = std::fma(a_scales[scale_base + blk], a_sums[scale_base + blk] as f32, total_sum_a);
 		}
-		b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+		output_data[pc.output + row] = fitq_decode::factored_centre_epilogue(
 			total_dot,
 			total_sum_a,
-			b.s_row[row],
-			b.pc.unit,
-			b.pc.centre,
+			std::uint_bits_to_float(s_row[pc.s_row + row]),
+			pc.unit,
+			pc.centre,
 		);
 	}
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let row = fitq_decode::GemvRow {
+		.n = b.pc.n, .k = b.pc.k, .a8_block_size = b.pc.a8_block_size, .unit = b.pc.unit, .centre = b.pc.centre,
+		.streams = 0, .s_row = 0, .a_q = 0, .output = b.pc.out_offset, .zero = b.pc.reserved,
+	};
+	matrix_rows(row, &b.streams, &b.s_row, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data);
+}
+
+[[stage(.Compute), workgroup_size(256)]]
+fn planned(b: Planned_Bindings) with (wg: std::WorkGroup) {
+	let matrix = b.plan[b.pc.table_base + wg.id.y];
+	let pool = fitq_decode::select_stream9(
+		matrix.slot >> 24,
+		&b.pool0, &b.pool1, &b.pool2, &b.pool3, &b.pool4,
+		&b.pool5, &b.pool6, &b.pool7, &b.pool8,
+	);
+	matrix_rows(fitq_decode::planned_row(b.pc, matrix), pool, pool, &b.a_q, &b.a_scales, &b.a_sums, &b.output_data);
 }

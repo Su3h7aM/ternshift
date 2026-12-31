@@ -8,6 +8,12 @@ import fitq_dense_common;
 // residual, and writes the result once.
 // Dispatch grid: (width / 128, tokens, 1).
 
+// Planned: the slots of a GPU plan give the row of `down_out_signs`, which then has
+// all experts of the model, and the weight. A slot can have no expert.
+feature PlannedSpec {
+	Planned: b8,
+}
+
 [[layout(.Std430)]]
 struct Params {
 	width:       u32,
@@ -15,7 +21,7 @@ struct Params {
 	has_shared:  u32,
 	residual:    u32,
 	down_splits: u32,
-	reserved:    u32,
+	slots:       u32,
 	reserved2:   u32,
 	reserved3:   u32,
 }
@@ -28,6 +34,7 @@ struct Bindings {
 	[[storage(3)]] shared_gates: [array; _]f32,
 	[[storage(4)]] residual: [array; _]f32,
 	[[storage(5)]] output: [array; _]f32,
+	[[storage(6)]] plan: [array; _]fitq_decode::PlannedMatrix,
 }
 
 [[stage(.Compute), workgroup_size(576)]]
@@ -44,6 +51,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let splits = std::max(b.pc.down_splits, 1);
 	let data: workgroup [array; 1152]f32;
 	let valid = expert_slot < total;
+	let sign_row = expert_slot;
+	const if PlannedSpec.Planned {
+		sign_row = b.plan[b.pc.slots + (valid ? expert_slot : 0)].streams;
+		valid = valid && sign_row != 0xffffffff;
+	}
 	let base = valid ? (token * total + expert_slot) * splits * width + block_base : 0;
 	let sum0: f32 = 0.0;
 	let sum1: f32 = 0.0;
@@ -59,12 +71,20 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	thread if valid {
 		let scale_h = 1.0 / std::sqrt(128.0);
 		let shared_gate = 1.0 / (1.0 + std::exp2(-b.shared_gates[token] * 1.4426950408889634));
-		let weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
-		let sign_base = expert_slot * width + block_base;
+		let weight = shared_gate;
+		const if PlannedSpec.Planned {
+			weight = std::uint_bits_to_float(b.plan[b.pc.slots + expert_slot].s_row);
+		} else {
+			weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
+		}
+		let sign_base = sign_row * width + block_base;
 		let s0 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane);
 		let s1 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane + 64);
 		data[expert_slot * 128 + lane] = weight * (h0 + h1) * scale_h * s0;
 		data[expert_slot * 128 + lane + 64] = weight * (h0 - h1) * scale_h * s1;
+	} else {
+		data[expert_slot * 128 + lane] = 0.0;
+		data[expert_slot * 128 + lane + 64] = 0.0;
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
