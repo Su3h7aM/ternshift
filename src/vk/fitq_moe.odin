@@ -14,9 +14,10 @@ Fitq_Swiglu_A8_Params :: struct #packed {
 	experts:     u32,
 	gate_splits: u32,
 	slots:       u32,
+	up_signs:    u32,
 }
 
-#assert(size_of(Fitq_Swiglu_A8_Params) == 16)
+#assert(size_of(Fitq_Swiglu_A8_Params) == 20)
 
 // Fitq_Moe_Combine_Params mirrors `Params` in `fitq_moe_combine.bento`.
 Fitq_Moe_Combine_Params :: struct #packed {
@@ -455,7 +456,9 @@ cmd_fitq_swiglu_a8 :: proc(
 	command: ^Command, rt: ^Fitq_Runtime,
 	gate_up, gate_up_signs, down_in_signs, a_q, a_scales, a_sums: Buffer_Range,
 	hidden, experts, rows: int, splits := 1, up_offset := 0,
+	up_signs := 0, // one expert: bits from the gate signs to the up signs; 0: directly after them
 ) -> Vk_Error {
+	ensure(up_signs == 0 || experts == 1, "separate FITQ up signs need one expert")
 	pipeline, err := fitq_runtime_ensure_swiglu(rt)
 	if err != .None {
 		return err
@@ -472,6 +475,7 @@ cmd_fitq_swiglu_a8 :: proc(
 		experts     = u32(experts),
 		gate_splits = u32(splits),
 		slots       = u32(up_offset),
+		up_signs    = u32(up_signs),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
 	cmd_dispatch(command, u32(hidden / FITQ_DENSE_BLOCK), u32(experts), u32(rows))

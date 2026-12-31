@@ -573,10 +573,11 @@ qwen4_vk_fitq_route_params :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: i
 }
 
 // qwen4_vk_fitq_shared_staged tells if the shared expert of a layer can go through the
-// stages of the routed ones: the model stores and rotates it like them. `signs` are the
-// output signs of its gate and then its up.
+// stages of the routed ones: the model stores and rotates it like them. `signs` has the
+// output signs of its gate, and those of its up `up_signs` bits later: each matrix has
+// aligned signs, so they do not follow each other.
 @(private)
-qwen4_vk_fitq_shared_staged :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> (staged: bool, signs: vk.Buffer_Range) {
+qwen4_vk_fitq_shared_staged :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> (staged: bool, signs: vk.Buffer_Range, up_signs: int) {
 	same_input :: proc(shared, routed: ^Fitq_Entry) -> bool {
 		return shared.kind == .Packed && shared.rot_in == routed.rot_in && shared.sign_in_id == routed.sign_in_id
 	}
@@ -585,12 +586,15 @@ qwen4_vk_fitq_shared_staged :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: 
 	bs := executor.fitq_vk.a8_block_size
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
 	first := block.fitq_experts[0].gate_up
-	sign_bytes := u64(gate.n / 8)
+	gate_signs, up_range := gate.out_signs_packed, up.out_signs_packed
 	staged = same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first) &&
 		down.kind == .Packed && gate.rot_out == bs && up.rot_out == bs && down.rot_in == bs && down.rot_out == bs &&
-		gate.n == up.n && gate.n == down.k && up.out_signs_packed.offset == gate.out_signs_packed.offset + sign_bytes
-	signs = gate.out_signs_packed
-	signs.size = 2 * sign_bytes
+		gate.n == up.n && gate.n == down.k && gate_signs.buffer == up_range.buffer && up_range.offset > gate_signs.offset
+	if staged {
+		signs = gate_signs
+		signs.size = up_range.offset + up_range.size - gate_signs.offset
+		up_signs = int(up_range.offset - gate_signs.offset) * 8
+	}
 	return
 }
 
@@ -612,7 +616,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	// The shared expert goes through the stages of the routed ones when the model
 	// stores and rotates it like them.
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
-	staged, gate_up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
+	staged, gate_up_signs, up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
 	if !staged {
 		qwen4_vk_fitq_record_dense_proj(command, fv, gate, input.buffer, 0, &executor.buffers.expert_gate, 0) or_return
 		vk.cmd_barrier_compute(command)
@@ -646,7 +650,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 
 	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
 	if staged {
-		check(executor, vk.cmd_fitq_swiglu_a8(command, &fv.rt, raw, gate_up_signs, down.in_signs_packed, a_q, a_scales, a_sums, down.k, 1, 1)) or_return
+		check(executor, vk.cmd_fitq_swiglu_a8(command, &fv.rt, raw, gate_up_signs, down.in_signs_packed, a_q, a_scales, a_sums, down.k, 1, 1, up_signs = up_signs)) or_return
 	} else {
 		qwen4_vk_hybrid_dispatch_swiglu(executor, command, cfg.shared_ff_len)
 	}
@@ -789,7 +793,7 @@ qwen4_vk_fitq_record_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, tokens, &batch.verify_graph.indirect, &batch.moe_out_b)
 	// The FFN pre-mix made the quantized input.
 	scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in = {buffer = &fb.moe_aq_all}, {buffer = &fb.moe_as_all}, {buffer = &fb.moe_am_all}
-	staged, gate_up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
+	staged, gate_up_signs, up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
 	half := tokens * gate.n
 	if staged {
@@ -810,7 +814,7 @@ qwen4_vk_fitq_record_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 		values, scales, sums := qwen4_vk_fitq_batch_a8_ranges(fb, down.k, tokens, 0, bs)
 		check(executor, vk.cmd_fitq_swiglu_a8(
 			command, &fv.rt, qwen4_vk_fitq_buf_range(&fb.y, 2*half, size_of(f32)), gate_up_signs, down.in_signs_packed,
-			values, scales, sums, down.k, 1, tokens, up_offset = half,
+			values, scales, sums, down.k, 1, tokens, up_offset = half, up_signs = up_signs,
 		)) or_return
 	} else {
 		qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*cfg.shared_ff_len)

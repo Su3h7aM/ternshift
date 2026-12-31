@@ -895,3 +895,58 @@ fitq_dense_attention_and_head_match_cpu :: proc(t: ^testing.T) {
 	fd_gemv_ref(&head.mat, x_values, want_head)
 	fd_expect_close(t, "head", got_head, want_head)
 }
+
+// The shared expert has aligned signs, with a gap between its gate and its up.
+@(test)
+fitq_swiglu_separate_up_signs :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	rt: Fitq_Runtime
+	fitq_runtime_init(&rt, &ctx)
+	defer fitq_runtime_destroy(&rt, &ctx)
+
+	HIDDEN :: 512
+	WORDS :: HIDDEN / 32
+	GAP :: 64 // words from the gate signs to the up signs
+	values := make([]f32, 2 * HIDDEN)
+	defer delete(values)
+	fd_fill(values, 71)
+	joined := fd_bits(2 * HIDDEN, 72)
+	defer delete(joined)
+	apart: [GAP + WORDS]u32
+	copy(apart[:WORDS], joined[:WORDS])
+	copy(apart[GAP:], joined[WORDS:])
+	down := fd_in_bits(HIDDEN)
+	defer delete(down)
+	x := fd_upload_f32(&ctx, values)
+	defer destroy_buffer(&ctx, &x)
+	down_signs := fd_upload_words(&ctx, down)
+	defer destroy_buffer(&ctx, &down_signs)
+	signs := [2]Buffer{fd_upload_words(&ctx, joined), fd_upload_words(&ctx, apart[:])}
+	defer for &buffer in signs { destroy_buffer(&ctx, &buffer) }
+	results: [2][3][]f32
+	defer for result in results { for part in result { delete(part) } }
+	for &buffer, index in signs {
+		out := [3]Buffer{fd_alloc(&ctx, HIDDEN), fd_alloc(&ctx, HIDDEN / 32), fd_alloc(&ctx, HIDDEN / 32)}
+		defer for &part in out { destroy_buffer(&ctx, &part) }
+		cmd, cmd_err := cmd_begin(&ctx)
+		testing.expect_value(t, cmd_err, .None)
+		testing.expect_value(t, cmd_fitq_swiglu_a8(
+			&cmd, &rt, fd_range(&x), fd_range(&buffer), fd_range(&down_signs),
+			fd_range(&out[0]), fd_range(&out[1]), fd_range(&out[2]), HIDDEN, 1, 1, up_signs = index * GAP * 32,
+		), .None)
+		testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
+		for &part, i in out {
+			results[index][i] = fd_download_f32(t, &ctx, &part, HIDDEN / 4 if i == 0 else HIDDEN / 128)
+		}
+	}
+	// Bits, because the values are packed integers.
+	for part in 0 ..< 3 {
+		for value, i in results[0][part] {
+			testing.expect_value(t, transmute(u32)results[1][part][i], transmute(u32)value)
+		}
+	}
+}
