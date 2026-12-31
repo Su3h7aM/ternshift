@@ -375,7 +375,9 @@ load_shard :: proc(
 		}
 	}
 	if header.declared_tensors != 0 {
-		file.declared_tensors = header.declared_tensors
+		if companion_tensor == "" || index == 0 {
+			file.declared_tensors = header.declared_tensors
+		}
 	}
 	if len(file.shards) != int(index) {
 		return .Shard_Mismatch
@@ -417,6 +419,10 @@ validate_companion_shard :: proc(
 		return .Shard_Mismatch
 	}
 	if index == 0 {
+		trunk_total := u64(len(header.tensors)) + 1
+		if header.declared_tensors != 0 && header.declared_tensors != trunk_total {
+			return .Shard_Mismatch
+		}
 		for tensor in header.tensors {
 			if tensor.name == companion_tensor {
 				return .Invalid_Companion_Tensor
@@ -438,8 +444,7 @@ validate_companion_shard :: proc(
 	}
 	total := u64(file.shards[0].n_tensors) + 1
 	if u64(len(file.tensors)) + 1 != total ||
-	   (file.declared_tensors != 0 && file.declared_tensors != total) ||
-	   (header.declared_tensors != 0 && header.declared_tensors != total) {
+	   (file.declared_tensors != 0 && file.declared_tensors != total) {
 		return .Shard_Mismatch
 	}
 	return .None

@@ -595,6 +595,139 @@ test_split_file :: proc(t: ^testing.T) {
 	testing.expect_value(t, single_err, Error.Missing_Shard)
 }
 
+@(test)
+test_companion_shard_validation :: proc(t: ^testing.T) {
+	trunk_path, trunk_ok := new_temp_path(t, "ternshift_gguf_trunk.gguf")
+	companion_path, companion_ok := new_temp_path(t, "ternshift_gguf_ngram.gguf")
+	if !trunk_ok || !companion_ok {
+		if trunk_ok {
+			delete(trunk_path, context.allocator)
+		}
+		if companion_ok {
+			delete(companion_path, context.allocator)
+		}
+		return
+	}
+	defer delete(trunk_path, context.allocator)
+	defer delete(companion_path, context.allocator)
+	defer os.remove(trunk_path)
+	defer os.remove(companion_path)
+
+	trunk_payload: [16]u8
+	fill_payload(trunk_payload[:], 1)
+	companion_payload: [64]u8
+	fill_payload(companion_payload[:], 2)
+
+	{
+		trunk, _ := build_split_shard(0, 2, "trunk.weight", []u64{4}, .F32, 2, trunk_payload[:])
+		defer delete(trunk.data)
+		companion, _ := build_split_shard(
+			1,
+			2,
+			"per_layer_token_embd.weight",
+			[]u64{2, 2},
+			.F16,
+			99,
+			companion_payload[:],
+		)
+		defer delete(companion.data)
+		testing.expectf(t, os.write_entire_file(trunk_path, trunk.data[:]) == nil, "write trunk")
+		testing.expectf(t, os.write_entire_file(companion_path, companion.data[:]) == nil, "write companion")
+
+		file, err := open_split_with_companion(
+			trunk_path,
+			companion_path,
+			"per_layer_token_embd.weight",
+			.Cold_Fd,
+		)
+		if testing.expectf(t, err == .None, "open companion with different count: %v", err) {
+			testing.expect_value(t, shard_count(file), 2)
+			testing.expect_value(t, tensor_count(file), 2)
+			testing.expect_value(t, file.declared_tensors, u64(2))
+			close(file)
+		}
+	}
+
+	{
+		companion, _ := build_split_shard(
+			1,
+			2,
+			"other.weight",
+			[]u64{2, 2},
+			.F16,
+			99,
+			companion_payload[:],
+		)
+		defer delete(companion.data)
+		testing.expectf(t, os.write_entire_file(companion_path, companion.data[:]) == nil, "write wrong name")
+		file, err := open_split_with_companion(
+			trunk_path,
+			companion_path,
+			"per_layer_token_embd.weight",
+			.Cold_Fd,
+		)
+		if file != nil {
+			close(file)
+		}
+		testing.expect_value(t, err, Error.Invalid_Companion_Tensor)
+	}
+
+	{
+		two: Writer
+		defer delete(two.data)
+		w_magic(&two, GGUF_MAGIC)
+		w_u32(&two, 3)
+		w_u64(&two, 2)
+		w_u64(&two, 3)
+		w_kv_u32(&two, "split.no", 1)
+		w_kv_u32(&two, "split.count", 2)
+		w_kv_u64(&two, "split.tensors.count", 99)
+		w_tensor_header(&two, "per_layer_token_embd.weight", []u64{2}, .F16, 0)
+		w_tensor_header(&two, "extra.weight", []u64{2}, .F16, 32)
+		data_offset := align_up(u64(len(two.data)), DEFAULT_ALIGNMENT)
+		w_pad_to(&two, data_offset)
+		append(&two.data, ..companion_payload[:])
+		testing.expectf(t, os.write_entire_file(companion_path, two.data[:]) == nil, "write two tensors")
+		file, err := open_split_with_companion(
+			trunk_path,
+			companion_path,
+			"per_layer_token_embd.weight",
+			.Cold_Fd,
+		)
+		if file != nil {
+			close(file)
+		}
+		testing.expect_value(t, err, Error.Invalid_Companion_Tensor)
+	}
+
+	{
+		trunk, _ := build_split_shard(0, 2, "trunk.weight", []u64{4}, .F32, 3, trunk_payload[:])
+		defer delete(trunk.data)
+		companion, _ := build_split_shard(
+			1,
+			2,
+			"per_layer_token_embd.weight",
+			[]u64{2, 2},
+			.F16,
+			99,
+			companion_payload[:],
+		)
+		defer delete(companion.data)
+		testing.expectf(t, os.write_entire_file(trunk_path, trunk.data[:]) == nil, "write wrong trunk count")
+		testing.expectf(t, os.write_entire_file(companion_path, companion.data[:]) == nil, "write trunk count companion")
+		file, err := open_split_with_companion(
+			trunk_path,
+			companion_path,
+			"per_layer_token_embd.weight",
+			.Cold_Fd,
+		)
+		if file != nil {
+			close(file)
+		}
+		testing.expect_value(t, err, Error.Shard_Mismatch)
+	}
+}
+
 // open_bytes writes `data` to a temp file and opens it with `allocator`.
 @(private)
 open_bytes :: proc(

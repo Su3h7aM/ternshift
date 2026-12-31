@@ -27,6 +27,9 @@ command_convert :: proc(args: []string) {
 	started := time.tick_now()
 	res, err := gguf.fitq_convert_to_gguf(model_dir, out_path, opts)
 	if err != .None {
+		if err == .Missing_Shard {
+			fail("convert failed: a required shard is missing; --skip-tables skips only role table shards")
+		}
 		fail(fmt.tprintf("convert failed: %v", err))
 	}
 	elapsed := time.duration_seconds(time.tick_diff(started, time.tick_now()))
@@ -39,4 +42,7 @@ command_convert :: proc(args: []string) {
 		res.file_bytes >> 20,
 		elapsed,
 	)
+	if res.needs_ngram {
+		fmt.println("note: the output needs --ngram <file>")
+	}
 }

@@ -10,9 +10,13 @@ Layout
   - `general.alignment` (default 32) aligns the payload of every shard, and each
     tensor `offset` is relative to that shard's own payload start.
   - Split models follow the `-NNNNN-of-MMMMM.gguf` convention; `split.no` is the
-    zero based shard index and `split.count` the shard total.
+    zero based shard index and `split.count` the shard total. When present,
+    `split.tensors.count` must equal the merged tensor total.
   - `open_split_with_companion` uses two supplied paths in shard order and
-    validates their split metadata and the single tensor in the companion.
+    validates their split metadata, the trunk tensor total, and the single
+    tensor in the companion. The companion can have a different
+    `split.tensors.count`, because one n-gram table serves every quantization
+    of the trunk.
 
 Ownership
 The open procedures return a `File` that owns every shard mapping, file
