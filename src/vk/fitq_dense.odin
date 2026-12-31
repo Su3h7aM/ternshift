@@ -36,10 +36,10 @@ Fitq_Dense_Plain8_Params :: struct #packed {
 #assert(size_of(Fitq_Dense_Plain8_Params) == 16)
 
 Fitq_Dense_HC_Prep_Params :: struct #packed {
-	streams:  u32,
-	width:    u32,
-	low_rank: u32,
-	eps:      f32,
+	width:  u32,
+	inject: u32,
+	eps:    f32,
+	pad:    u32,
 }
 
 #assert(size_of(Fitq_Dense_HC_Prep_Params) == 16)
@@ -114,6 +114,9 @@ Fitq_Dense_HC_Params :: struct {
 	up_raw:         Buffer_Range,
 	mixed_out:      Buffer_Range,
 	inject_logits:  Buffer_Range,
+	// The output of the block before. When set, the mixer first adds it to each stream
+	// of `residual`, with the gates that `inject_logits` has from the last mixer.
+	block_output:   Buffer_Range,
 	stage:          u32,
 }
 
@@ -508,26 +511,27 @@ cmd_fitq_dense_hc :: proc(
 	inv_streams := 1.0 / f32(p.streams)
 
 	prep_pipe, prep_err := fitq_dense_ensure(
-		rt, .HC_Prep, FITQ_DENSE_HC_PREP_SHADER, 5, u32(size_of(Fitq_Dense_HC_Prep_Params)),
+		rt, .HC_Prep, FITQ_DENSE_HC_PREP_SHADER, 7, u32(size_of(Fitq_Dense_HC_Prep_Params)),
 	)
 	if prep_err != .None {
 		return prep_err
 	}
 	cmd_bind_pipeline(command, prep_pipe)
-	prep_ranges := [5]Buffer_Range {
+	inject := p.block_output.buffer != nil
+	prep_ranges := [7]Buffer_Range {
 		p.residual, p.norm_weight, p.down_in_signs, p.normed, p.x_down_rot,
+		p.block_output if inject else p.residual, p.inject_logits,
 	}
 	if push_err := cmd_push_descriptor_ranges(command, prep_pipe, prep_ranges[:]); push_err != .None {
 		return push_err
 	}
 	prep_params := Fitq_Dense_HC_Prep_Params {
-		streams  = u32(p.streams),
-		width    = u32(p.width),
-		low_rank = u32(p.low_rank),
-		eps      = p.eps,
+		width  = u32(p.width),
+		inject = u32(inject),
+		eps    = p.eps,
 	}
 	cmd_push_constants(command, prep_pipe, &prep_params, size_of(prep_params))
-	cmd_dispatch(command, u32(p.streams * ((p.width / FITQ_DENSE_BLOCK + 7) / 8)))
+	cmd_dispatch(command, u32(p.streams))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.normed, p.x_down_rot})
 	if p.stage == 1 { return .None }
 

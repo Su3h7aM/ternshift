@@ -162,12 +162,6 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 	hidden := streams * width
 	low_rank := cfg.hc_low_rank
 
-	if inject {
-		post_set := executor.layers[layer-1].hc_ffn.post if kind == .Attn else layer_data.hc_attn.post
-		qwen4_vk_hybrid_dispatch_hc_fused(executor, command, post_set, 1)
-		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.res_hc})
-	}
-
 	norm_r := fl.hc_attn_norm_bf16 if kind == .Attn else fl.hc_ffn_norm_bf16
 	inject_idx := int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down) if kind == .Attn else int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)
 	inject_buf := &layer_data.trunk_weights[inject_idx]
@@ -195,6 +189,9 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 		up_raw         = qwen4_vk_fitq_buf_range(&fv.y_buf, hidden, size_of(f32)),
 		mixed_out      = qwen4_vk_fitq_buf_range(mixed_buf, width, size_of(f32)),
 		inject_logits  = qwen4_vk_fitq_range(&tb.proj, u64(low_rank) * size_of(f32), u64(streams) * size_of(f32)),
+	}
+	if inject {
+		params.block_output = qwen4_vk_fitq_buf_range(&executor.buffers.output if kind == .Attn else &tb.layer_out, width, size_of(f32))
 	}
 	if err := vk.cmd_fitq_dense_hc(command, &fv.dense_rt, params); err != .None {
 		return .Vulkan

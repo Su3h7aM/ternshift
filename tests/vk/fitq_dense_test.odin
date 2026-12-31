@@ -268,7 +268,19 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	up_out_bits := fd_bits(hidden, 24)
 	defer delete(up_out_bits)
 
-	residual_buf := fd_upload_f32(&ctx, residual_values)
+	// The residual before the inject: the mixer must add the block output first.
+	block_output := make([]f32, width)
+	defer delete(block_output)
+	fd_fill(block_output, 14)
+	last_logits := [streams]f32{-1.5, 0.25, 0, 2}
+	before := make([]f32, hidden)
+	defer delete(before)
+	for &value, index in before {
+		value = residual_values[index] - block_output[index % width] * 2 / (1 + math.exp(-last_logits[index / width]))
+	}
+	residual_buf := fd_upload_f32(&ctx, before)
+	block_buf := fd_upload_f32(&ctx, block_output)
+	defer destroy_buffer(&ctx, &block_buf)
 	norm_buf := fd_upload_words(&ctx, norm_words)
 	inject_buf := fd_upload_words(&ctx, inject_words)
 	down_w_buf := fd_upload_bytes(&ctx, down_q)
@@ -284,7 +296,7 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 	down_partials_buf := fd_alloc(&ctx, streams * low_rank * 4)
 	up_raw_buf := fd_alloc(&ctx, hidden * 4)
 	mixed_buf := fd_alloc(&ctx, width * 4)
-	logits_buf := fd_alloc(&ctx, streams * 4)
+	logits_buf := fd_upload_f32(&ctx, last_logits[:])
 	defer destroy_buffer(&ctx, &residual_buf)
 	defer destroy_buffer(&ctx, &norm_buf)
 	defer destroy_buffer(&ctx, &inject_buf)
@@ -327,6 +339,7 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		up_raw          = fd_range(&up_raw_buf),
 		mixed_out       = fd_range(&mixed_buf),
 		inject_logits   = fd_range(&logits_buf),
+		block_output    = fd_range(&block_buf),
 	})
 	testing.expectf(t, err == .None, "cmd_fitq_dense_hc: %s", vk_error_string(err))
 	testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
