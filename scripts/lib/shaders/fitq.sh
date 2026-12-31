@@ -72,6 +72,10 @@ compile_kernel fitq_gemv_plain8
 link_spv "fitq_gemv_plain8.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8.sbc"
 compile_kernel fitq_gemv_plain8_small
 link_spv "fitq_gemv_plain8_small.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8_small.sbc"
+compile_kernel fitq_gemm_plain8
+link_spv "fitq_gemm_plain8.spv" --entry=main "$SBC_DIR/fitq_gemm_plain8.sbc"
+compile_kernel fitq_unrotate_m
+link_spv "fitq_unrotate_m.spv" --entry=main "$SBC_DIR/fitq_unrotate_m.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 for kernel in fitq_dense_input fitq_dense_rotate fitq_dense_unrotate fitq_hc_prep fitq_hc_down fitq_hc_up fitq_hc_mix; do
   compile_kernel "$kernel"
   link_spv "${kernel}.spv" --entry=main "$SBC_DIR/${kernel}.sbc" "$SBC_DIR/fitq_dense_common.sbc"

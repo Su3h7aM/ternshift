@@ -1,0 +1,71 @@
+module fitq_unrotate_m;
+
+import std;
+import fitq_dense_common;
+
+// Multi-row FITQ 2.0 block-128 Hadamard unrotation with packed u32 post-signs
+// and optional V-head permutation.
+// Dispatch grid: (ceil((width / 128) / 2), num_rows, 1).
+
+[[layout(.Std430)]]
+struct Params {
+	width:       u32,
+	num_rows:    u32,
+	scale:       f32,
+	mode:        u32,
+	perm_heads:  u32,
+	perm_stride: u32,
+	perm_start:  u32,
+	reserved:    u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] input_data: [array; _]f32,
+	[[storage(1)]] signs: [array; _]u32,
+	[[storage(2)]] output_data: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let block = wg.id.x * 2 + (tid >> 5);
+	let lane = tid & 31;
+	let row = wg.id.y;
+	let blocks = b.pc.width >> 7;
+	let active = row < b.pc.num_rows && block < blocks;
+	let col_base = block << 7;
+	let dest_block = block;
+	thread if b.pc.perm_heads != 0 && block >= b.pc.perm_start {
+		let local = block - b.pc.perm_start;
+		dest_block = b.pc.perm_start + (local % b.pc.perm_stride) * b.pc.perm_heads + local / b.pc.perm_stride;
+	}
+	let row_off = row * b.pc.width;
+	let i = col_base + (lane << 2);
+	let v = f32x4 {
+		active ? b.input_data[row_off + i + 0] : 0.0,
+		active ? b.input_data[row_off + i + 1] : 0.0,
+		active ? b.input_data[row_off + i + 2] : 0.0,
+		active ? b.input_data[row_off + i + 3] : 0.0,
+	};
+	let h = fitq_dense_common::hadamard128_4(v, lane);
+	thread if active {
+		let scale_h = b.pc.scale / std::sqrt(128.0);
+		let o0 = h.x * scale_h * fitq_dense_common::sign_at(&b.signs, i + 0);
+		let o1 = h.y * scale_h * fitq_dense_common::sign_at(&b.signs, i + 1);
+		let o2 = h.z * scale_h * fitq_dense_common::sign_at(&b.signs, i + 2);
+		let o3 = h.w * scale_h * fitq_dense_common::sign_at(&b.signs, i + 3);
+		let out_base = row_off + (dest_block << 7) + (lane << 2);
+		if b.pc.mode != 0 {
+			b.output_data[out_base + 0] = b.output_data[out_base + 0] + o0;
+			b.output_data[out_base + 1] = b.output_data[out_base + 1] + o1;
+			b.output_data[out_base + 2] = b.output_data[out_base + 2] + o2;
+			b.output_data[out_base + 3] = b.output_data[out_base + 3] + o3;
+		} else {
+			b.output_data[out_base + 0] = o0;
+			b.output_data[out_base + 1] = o1;
+			b.output_data[out_base + 2] = o2;
+			b.output_data[out_base + 3] = o3;
+		}
+	}
+}

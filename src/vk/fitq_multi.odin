@@ -462,3 +462,205 @@ cmd_fitq_multi_small16 :: proc(
 	return cmd_fitq_multi_record(command, pipeline, code, ranges, params, plan)
 }
 
+FITQ_PLAIN8_MULTI_SHADER :: "fitq_gemm_plain8.spv"
+FITQ_PLAIN8_MULTI_BINDINGS :: 4
+FITQ_ROTATE_M_SHADER :: "fitq_dense_rotate.spv"
+FITQ_ROTATE_M_BINDINGS :: 3
+FITQ_UNROTATE_M_SHADER :: "fitq_unrotate_m.spv"
+FITQ_UNROTATE_M_BINDINGS :: 3
+
+// Fitq_Plain8_Multi_Params mirrors `Params` in `fitq_gemm_plain8.bento`.
+Fitq_Plain8_Multi_Params :: struct #packed {
+	n:          u32,
+	k:          u32,
+	tokens:     u32,
+	out_offset: u32,
+	reserved:   u32,
+	reserved2:  u32,
+}
+
+#assert(size_of(Fitq_Plain8_Multi_Params) == 24)
+
+// Fitq_Rotate_M_Params mirrors `Params` in `fitq_dense_rotate.bento`.
+Fitq_Rotate_M_Params :: struct #packed {
+	k:           u32,
+	rows:        u32,
+	perm_heads:  u32,
+	perm_stride: u32,
+	perm_start:  u32,
+	reserved:    u32,
+}
+
+#assert(size_of(Fitq_Rotate_M_Params) == 24)
+
+// Fitq_Unrotate_M_Params mirrors `Params` in `fitq_unrotate_m.bento`.
+Fitq_Unrotate_M_Params :: struct #packed {
+	width:       u32,
+	num_rows:    u32,
+	scale:       f32,
+	mode:        u32,
+	perm_heads:  u32,
+	perm_stride: u32,
+	perm_start:  u32,
+	reserved:    u32,
+}
+
+#assert(size_of(Fitq_Unrotate_M_Params) == 32)
+
+create_fitq_plain8_multi_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_PLAIN8_MULTI_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_PLAIN8_MULTI_BINDINGS, size_of(Fitq_Plain8_Multi_Params), true)
+}
+
+create_fitq_rotate_m_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_ROTATE_M_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_ROTATE_M_BINDINGS, size_of(Fitq_Rotate_M_Params), true)
+}
+
+create_fitq_unrotate_m_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_UNROTATE_M_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_UNROTATE_M_BINDINGS, size_of(Fitq_Unrotate_M_Params), true)
+}
+
+// cmd_fitq_plain8_multi records one multi-column offset-binary u8 GEMM
+// dispatch for `tokens` FP32 activation rows. It records no barrier.
+cmd_fitq_plain8_multi :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	weights, row_scales, x, out: Buffer_Range,
+	n, k, tokens, out_offset: int,
+) -> Vk_Error {
+	if n <= 0 || k <= 0 || k % 4 != 0 || tokens <= 0 || out_offset < 0 {
+		return .Invalid_Buffer_Size
+	}
+	ranges := [FITQ_PLAIN8_MULTI_BINDINGS]Buffer_Range{weights, row_scales, x, out}
+	need := [FITQ_PLAIN8_MULTI_BINDINGS]u64{
+		u64(n) * u64(k),
+		u64(n) * size_of(f32),
+		u64(tokens) * u64(k) * size_of(f32),
+		(u64(out_offset) + u64(tokens) * u64(n)) * size_of(f32),
+	}
+	for range, i in ranges {
+		size, ok := fitq_range_bytes(range)
+		if !ok {
+			return .Invalid_Buffer_Size
+		}
+		if size < need[i] {
+			return .Buffer_Too_Small
+		}
+	}
+	cmd_bind_pipeline(command, pipeline)
+	if err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+		return err
+	}
+	params := Fitq_Plain8_Multi_Params{
+		n          = u32(n),
+		k          = u32(k),
+		tokens     = u32(tokens),
+		out_offset = u32(out_offset),
+	}
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	cmd_dispatch(command, u32((n + 7) / 8), u32((tokens + 7) / 8), 1)
+	return .None
+}
+
+// cmd_fitq_rotate_m records a multi-row block-128 Hadamard input rotation with
+// packed u32 pre-signs and optional V-head permutation. It records no barrier.
+cmd_fitq_rotate_m :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	x, signs, out: Buffer_Range,
+	k, rows: int,
+	perm_heads: u32 = 0,
+	perm_stride: u32 = 0,
+	perm_start: u32 = 0,
+) -> Vk_Error {
+	if k <= 0 || k % 128 != 0 || rows <= 0 {
+		return .Invalid_Buffer_Size
+	}
+	ranges := [FITQ_ROTATE_M_BINDINGS]Buffer_Range{x, signs, out}
+	need := [FITQ_ROTATE_M_BINDINGS]u64{
+		u64(rows) * u64(k) * size_of(f32),
+		u64((k + 31) / 32) * size_of(u32),
+		u64(rows) * u64(k) * size_of(f32),
+	}
+	for range, i in ranges {
+		size, ok := fitq_range_bytes(range)
+		if !ok {
+			return .Invalid_Buffer_Size
+		}
+		if size < need[i] {
+			return .Buffer_Too_Small
+		}
+	}
+	cmd_bind_pipeline(command, pipeline)
+	if err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+		return err
+	}
+	params := Fitq_Rotate_M_Params{
+		k           = u32(k),
+		rows        = u32(rows),
+		perm_heads  = perm_heads,
+		perm_stride = perm_stride,
+		perm_start  = perm_start,
+	}
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	blocks := u32(k / 128)
+	cmd_dispatch(command, (blocks + 1) / 2, u32(rows), 1)
+	return .None
+}
+
+// cmd_fitq_unrotate_m records a multi-row block-128 Hadamard unrotation with
+// packed u32 post-signs, optional accumulation (`accumulate`), and optional
+// V-head permutation. It records no barrier.
+cmd_fitq_unrotate_m :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	input, signs, out: Buffer_Range,
+	width, rows: int,
+	scale: f32 = 1.0,
+	accumulate: bool = false,
+	perm_heads: u32 = 0,
+	perm_stride: u32 = 0,
+	perm_start: u32 = 0,
+) -> Vk_Error {
+	if width <= 0 || width % 128 != 0 || rows <= 0 {
+		return .Invalid_Buffer_Size
+	}
+	ranges := [FITQ_UNROTATE_M_BINDINGS]Buffer_Range{input, signs, out}
+	need := [FITQ_UNROTATE_M_BINDINGS]u64{
+		u64(rows) * u64(width) * size_of(f32),
+		u64((width + 31) / 32) * size_of(u32),
+		u64(rows) * u64(width) * size_of(f32),
+	}
+	for range, i in ranges {
+		size, ok := fitq_range_bytes(range)
+		if !ok {
+			return .Invalid_Buffer_Size
+		}
+		if size < need[i] {
+			return .Buffer_Too_Small
+		}
+	}
+	cmd_bind_pipeline(command, pipeline)
+	if err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+		return err
+	}
+	params := Fitq_Unrotate_M_Params{
+		width       = u32(width),
+		num_rows    = u32(rows),
+		scale       = scale,
+		mode        = 1 if accumulate else 0,
+		perm_heads  = perm_heads,
+		perm_stride = perm_stride,
+		perm_start  = perm_start,
+	}
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	blocks := u32(width / 128)
+	cmd_dispatch(command, (blocks + 1) / 2, u32(rows), 1)
+	return .None
+}
+

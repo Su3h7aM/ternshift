@@ -1,0 +1,139 @@
+module fitq_gemm_plain8;
+
+import std;
+
+// Multi-column offset-binary u8 GEMM for FITQ 2.0 `plain8`.
+// Weight bytes hold q = u - 128 in row-major [n][k/4] u32 layout.
+// Activations are FP32 [tokens][k]; output is FP32 [tokens][n].
+// Workgroup size 64 (2 subgroups of 32). Each subgroup covers 4 weight rows
+// and 8 token columns; each workgroup covers 8 rows x 8 tokens.
+// Dispatch grid: (ceil(n / 8), ceil(tokens / 8), 1).
+
+[[layout(.Std430)]]
+struct Params {
+	n:          u32,
+	k:          u32,
+	tokens:     u32,
+	out_offset: u32,
+	reserved:   u32,
+	reserved2:  u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] weights: [array; _]u32,
+	[[storage(1)]] row_scales: [array; _]f32,
+	[[storage(2)]] x: [array; _]f32x4,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
+fn unpack_u8_f32(w: u32) -> f32x4 {
+	return f32x4 {
+		(w & 0xFF) as f32,
+		std::bitfield_extract(w, 8, 8) as f32,
+		std::bitfield_extract(w, 16, 8) as f32,
+		std::bitfield_extract(w, 24, 8) as f32,
+	};
+}
+
+fn dot4(a: f32x4, b: f32x4) -> f32 {
+	return std::fma(a.x, b.x, std::fma(a.y, b.y, std::fma(a.z, b.z, a.w * b.w)));
+}
+
+fn reduce_sum_f32_32(v: f32) -> f32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let sg = tid >> 5;
+	let lane = tid & 31;
+	let row0 = (wg.id.x * 2 + sg) * 4;
+	let tok0 = wg.id.y * 8;
+	let words = b.pc.k >> 2;
+	let n_last = b.pc.n - 1;
+	let t_last = b.pc.tokens - 1;
+
+	let base0 = std::min(row0 + 0, n_last) * words;
+	let base1 = std::min(row0 + 1, n_last) * words;
+	let base2 = std::min(row0 + 2, n_last) * words;
+	let base3 = std::min(row0 + 3, n_last) * words;
+
+	let xbase0 = std::min(tok0 + 0, t_last) * words;
+	let xbase1 = std::min(tok0 + 1, t_last) * words;
+	let xbase2 = std::min(tok0 + 2, t_last) * words;
+	let xbase3 = std::min(tok0 + 3, t_last) * words;
+	let xbase4 = std::min(tok0 + 4, t_last) * words;
+	let xbase5 = std::min(tok0 + 5, t_last) * words;
+	let xbase6 = std::min(tok0 + 6, t_last) * words;
+	let xbase7 = std::min(tok0 + 7, t_last) * words;
+
+	let acc: [array; 32]f32;
+	const for let i: u32 = 0; i < 32; i += 1 {
+		acc[i] = 0.0;
+	}
+	let sx: [array; 8]f32;
+	const for let t: u32 = 0; t < 8; t += 1 {
+		sx[t] = 0.0;
+	}
+
+	for let w: u32 = lane; w < words; w += 32 {
+		let w0 = unpack_u8_f32(b.weights[base0 + w]);
+		let w1 = unpack_u8_f32(b.weights[base1 + w]);
+		let w2 = unpack_u8_f32(b.weights[base2 + w]);
+		let w3 = unpack_u8_f32(b.weights[base3 + w]);
+
+		let x0 = b.x[xbase0 + w];
+		sx[0] += x0.x + x0.y + x0.z + x0.w;
+		acc[0] += dot4(w0, x0); acc[8]  += dot4(w1, x0); acc[16] += dot4(w2, x0); acc[24] += dot4(w3, x0);
+
+		let x1 = b.x[xbase1 + w];
+		sx[1] += x1.x + x1.y + x1.z + x1.w;
+		acc[1] += dot4(w0, x1); acc[9]  += dot4(w1, x1); acc[17] += dot4(w2, x1); acc[25] += dot4(w3, x1);
+
+		let x2 = b.x[xbase2 + w];
+		sx[2] += x2.x + x2.y + x2.z + x2.w;
+		acc[2] += dot4(w0, x2); acc[10] += dot4(w1, x2); acc[18] += dot4(w2, x2); acc[26] += dot4(w3, x2);
+
+		let x3 = b.x[xbase3 + w];
+		sx[3] += x3.x + x3.y + x3.z + x3.w;
+		acc[3] += dot4(w0, x3); acc[11] += dot4(w1, x3); acc[19] += dot4(w2, x3); acc[27] += dot4(w3, x3);
+
+		let x4 = b.x[xbase4 + w];
+		sx[4] += x4.x + x4.y + x4.z + x4.w;
+		acc[4] += dot4(w0, x4); acc[12] += dot4(w1, x4); acc[20] += dot4(w2, x4); acc[28] += dot4(w3, x4);
+
+		let x5 = b.x[xbase5 + w];
+		sx[5] += x5.x + x5.y + x5.z + x5.w;
+		acc[5] += dot4(w0, x5); acc[13] += dot4(w1, x5); acc[21] += dot4(w2, x5); acc[29] += dot4(w3, x5);
+
+		let x6 = b.x[xbase6 + w];
+		sx[6] += x6.x + x6.y + x6.z + x6.w;
+		acc[6] += dot4(w0, x6); acc[14] += dot4(w1, x6); acc[22] += dot4(w2, x6); acc[30] += dot4(w3, x6);
+
+		let x7 = b.x[xbase7 + w];
+		sx[7] += x7.x + x7.y + x7.z + x7.w;
+		acc[7] += dot4(w0, x7); acc[15] += dot4(w1, x7); acc[23] += dot4(w2, x7); acc[31] += dot4(w3, x7);
+	}
+
+	let sum_x: [array; 8]f32;
+	const for let t: u32 = 0; t < 8; t += 1 {
+		sum_x[t] = 128.0 * reduce_sum_f32_32(sx[t]);
+	}
+
+	const for let r: u32 = 0; r < 4; r += 1 {
+		let row = row0 + r;
+		let sc = b.row_scales[std::min(row, n_last)];
+		const for let t: u32 = 0; t < 8; t += 1 {
+			let s = reduce_sum_f32_32(acc[r * 8 + t]) - sum_x[t];
+			thread if lane == 0 && row < b.pc.n && tok0 + t < b.pc.tokens {
+				b.output_data[b.pc.out_offset + (tok0 + t) * b.pc.n + row] = sc * s;
+			}
+		}
+	}
+}

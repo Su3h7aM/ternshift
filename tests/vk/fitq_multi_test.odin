@@ -461,3 +461,162 @@ fitq_multi_vk_push_descriptors_and_offsets :: proc(t: ^testing.T) {
 		testing.expectf(t, value == 0.0, "offset dispatch B wrote its prefix")
 	}
 }
+
+@(test)
+test_fitq_plain8_multi_and_rotate_parity :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor || ctx.cmd_push_descriptor_set == nil {
+		return
+	}
+
+	plain8_pipe, p_err := create_fitq_plain8_multi_pipeline(&ctx)
+	testing.expectf(t, p_err == .None, "plain8 pipeline: %s", vk_error_string(p_err))
+	if p_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &plain8_pipe)
+
+	rot_pipe, r_err := create_fitq_rotate_m_pipeline(&ctx)
+	testing.expectf(t, r_err == .None, "rotate_m pipeline: %s", vk_error_string(r_err))
+	if r_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &rot_pipe)
+
+	unrot_pipe, u_err := create_fitq_unrotate_m_pipeline(&ctx)
+	testing.expectf(t, u_err == .None, "unrotate_m pipeline: %s", vk_error_string(u_err))
+	if u_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &unrot_pipe)
+
+	shapes := [4][3]int{
+		{256, 8192, 5},
+		{8192, 256, 9},
+		{2048, 4096, 3},
+		{2048, 512, 12},
+	}
+	for shape in shapes {
+		n, k, tokens := shape[0], shape[1], shape[2]
+		weights := make([]u8, n * k)
+		scales := make([]f32, n)
+		x := make([]f32, tokens * k)
+		ref := make([]f32, tokens * n)
+		got := make([]f32, tokens * n)
+		defer delete(weights)
+		defer delete(scales)
+		defer delete(x)
+		defer delete(ref)
+		defer delete(got)
+
+		state: u32 = 0x9E3779B9 + u32(n * 31 + k)
+		for &w in weights {
+			state = state * 1664525 + 1013904223
+			w = u8((state >> 24) & 0xFF)
+		}
+		for &s, i in scales {
+			s = 0.01 + f32((i * 7) % 13) * 0.005
+		}
+		for &v, i in x {
+			v = math.sin(f32(i) * 0.13) * 0.75 + math.cos(f32(i) * 0.03) * 0.25
+		}
+		for tok in 0 ..< tokens {
+			for row in 0 ..< n {
+				acc: f32 = 0.0
+				wbase := row * k
+				xbase := tok * k
+				for col in 0 ..< k {
+					acc += (f32(weights[wbase + col]) - 128.0) * x[xbase + col]
+				}
+				ref[tok * n + row] = scales[row] * acc
+			}
+		}
+
+		w_buf, _ := create_buffer(&ctx, u64(len(weights)), .Device_Local)
+		s_buf, _ := create_buffer(&ctx, u64(len(scales) * 4), .Device_Local)
+		x_buf, _ := create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
+		o_buf, _ := create_buffer(&ctx, u64(len(got) * 4), .Device_Local)
+		defer destroy_buffer(&ctx, &w_buf)
+		defer destroy_buffer(&ctx, &s_buf)
+		defer destroy_buffer(&ctx, &x_buf)
+		defer destroy_buffer(&ctx, &o_buf)
+		testing.expect(t, upload_bytes(&ctx, &w_buf, weights) == .None)
+		testing.expect(t, upload_bytes(&ctx, &s_buf, slice.reinterpret([]u8, scales)) == .None)
+		testing.expect(t, upload_bytes(&ctx, &x_buf, slice.reinterpret([]u8, x)) == .None)
+
+		cmd, cmd_err := cmd_begin(&ctx)
+		testing.expect(t, cmd_err == .None)
+		d_err := cmd_fitq_plain8_multi(
+			&cmd, &plain8_pipe,
+			Buffer_Range{buffer = &w_buf, size = u64(len(weights))},
+			Buffer_Range{buffer = &s_buf, size = u64(len(scales) * 4)},
+			Buffer_Range{buffer = &x_buf, size = u64(len(x) * 4)},
+			Buffer_Range{buffer = &o_buf, size = u64(len(got) * 4)},
+			n, k, tokens, 0,
+		)
+		testing.expectf(t, d_err == .None, "plain8 %dx%d: %s", n, k, vk_error_string(d_err))
+		testing.expect(t, cmd_end_and_submit(&cmd) == .None)
+		testing.expect(t, download_bytes(&ctx, &o_buf, slice.reinterpret([]u8, got)) == .None)
+		max_err: f32 = 0.0
+		for v, i in ref {
+			e := math.abs(got[i] - v)
+			tol := f32(2e-3) * (1.0 + math.abs(v))
+			if e > max_err {
+				max_err = e
+			}
+			testing.expectf(t, e <= tol, "plain8 %dx%d idx %d: gpu=%f cpu=%f", n, k, i, got[i], v)
+			if e > tol {
+				break
+			}
+		}
+	}
+
+	// Verify multi-row rotate + unrotate round-trip with V-head permutation.
+	width :: 1024
+	rows :: 4
+	x := make([]f32, rows * width)
+	signs := make([]u32, width / 32)
+	got := make([]f32, rows * width)
+	defer delete(x)
+	defer delete(signs)
+	defer delete(got)
+	for &v, i in x {
+		v = math.sin(f32(i) * 0.17) + math.cos(f32(i) * 0.05) * 0.5
+	}
+	for &w, i in signs {
+		w = u32(0xA55A3CC3) ~ (u32(i) * 0x10204081)
+	}
+	x_buf, _ := create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
+	mid_buf, _ := create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
+	out_buf, _ := create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
+	s_buf, _ := create_buffer(&ctx, u64(len(signs) * 4), .Device_Local)
+	defer destroy_buffer(&ctx, &x_buf)
+	defer destroy_buffer(&ctx, &mid_buf)
+	defer destroy_buffer(&ctx, &out_buf)
+	defer destroy_buffer(&ctx, &s_buf)
+	testing.expect(t, upload_bytes(&ctx, &x_buf, slice.reinterpret([]u8, x)) == .None)
+	testing.expect(t, upload_bytes(&ctx, &s_buf, slice.reinterpret([]u8, signs)) == .None)
+
+	cmd, cmd_err := cmd_begin(&ctx)
+	testing.expect(t, cmd_err == .None)
+	xr := Buffer_Range{buffer = &x_buf, size = u64(len(x) * 4)}
+	mr := Buffer_Range{buffer = &mid_buf, size = u64(len(x) * 4)}
+	or := Buffer_Range{buffer = &out_buf, size = u64(len(x) * 4)}
+	sr := Buffer_Range{buffer = &s_buf, size = u64(len(signs) * 4)}
+	testing.expect(t, cmd_fitq_rotate_m(&cmd, &rot_pipe, xr, sr, mr, width, rows, 4, 2, 0) == .None)
+	cmd_barrier_compute_buffers(&cmd, {&mid_buf})
+	testing.expect(t, cmd_fitq_unrotate_m(&cmd, &unrot_pipe, mr, sr, or, width, rows, 1.0, false, 4, 2, 0) == .None)
+	cmd_barrier_compute_buffers(&cmd, {&out_buf})
+	testing.expect(t, cmd_fitq_unrotate_m(&cmd, &unrot_pipe, mr, sr, or, width, rows, 0.5, true, 4, 2, 0) == .None)
+	testing.expect(t, cmd_end_and_submit(&cmd) == .None)
+	testing.expect(t, download_bytes(&ctx, &out_buf, slice.reinterpret([]u8, got)) == .None)
+	for v, i in x {
+		want := v * 1.5
+		testing.expectf(t, math.abs(got[i] - want) <= 1e-4 * (1.0 + math.abs(want)),
+			"rot/unrot idx %d: gpu=%f want=%f", i, got[i], want)
+	}
+}
