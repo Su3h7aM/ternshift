@@ -42,8 +42,11 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	expert_signs:    vk.Buffer, // device-local packed u32 sign_in bits (deduplicated)
 	uploaded:        []bool,
 	slot_owner:      []i32,
-	pack_buf:        []u8,
-	promo_stage:     vk.Buffer,
+	pack_buf:           []u8,
+	promo_stage:        vk.Buffer,
+	stream_stage:       vk.Buffer, // Host_Visible GTT: up to 8 streamed expert records
+	stream_dev:         vk.Buffer, // Device_Local: up to 8 streamed expert records
+	stream_slot_stride: u64,
 	// Scratch buffers for `vk.fitq_moe_record_layer` (up to 8 routed experts).
 	moe_x:           vk.Buffer, // Host_Visible: [width] f32
 	moe_aq_in:       vk.Buffer, // Device_Local: [width] i8
@@ -65,6 +68,8 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	vram_bytes:      u64,
 	hits:            u64,
 	misses:          u64,
+	streamed:        u64,
+	cpu_misses:      u64,
 	promotions:      u64,
 }
 
@@ -235,12 +240,21 @@ qwen4_vk_fitq_pool_init :: proc(
 	if dev_total == 0 {
 		dev_total = budget.device_local_size_bytes
 	}
-	// Reserve headroom for driver page tables, desktop/compositor, and KV growth
-	// so the driver never evicts dense weights into GTT/PCIe.
+	// Reserve headroom for driver page tables, desktop/compositor, KV growth,
+	// and the 8-slot transient stream buffer (~12-16 MiB) so nothing spills.
 	reserve := options.reserved_vram_bytes
 	if reserve == 0 {
 		reserve = max(u64(1024) * 1024 * 1024, dev_total / 8)
 	}
+	max_rec_est: u64 = 0
+	for rec in records {
+		if rec.total > max_rec_est {
+			max_rec_est = rec.total
+		}
+	}
+	stream_stride_est := qwen4_vk_fitq_align_up(max_rec_est, align)
+	stream_bytes_est := max_hits * stream_stride_est
+	reserve += stream_bytes_est
 	max_total := dev_total - reserve if dev_total > reserve else 0
 	if options.vram_total_bytes > 0 {
 		max_total = min(max_total, options.vram_total_bytes)
@@ -333,6 +347,16 @@ qwen4_vk_fitq_pool_init :: proc(
 			if ps, ps_err := vk.create_buffer(ctx, pack_cap, .Staging, {.TRANSFER_SRC}); ps_err == .None {
 				p.promo_stage = ps
 			}
+			p.stream_slot_stride = qwen4_vk_fitq_align_up(pack_cap, align)
+			stream_bytes := max_hits * p.stream_slot_stride
+			if ss, ss_err := vk.create_buffer(ctx, stream_bytes, .Staging, {.TRANSFER_SRC}); ss_err == .None {
+				if sd, sd_err := vk.create_buffer(ctx, stream_bytes, .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}); sd_err == .None {
+					p.stream_stage = ss
+					p.stream_dev = sd
+				} else {
+					vk.destroy_buffer(ctx, &ss)
+				}
+			}
 			for layer in 0 ..< n_layers {
 				block := &weights.blocks[layer]
 				for expert in 0 ..< n_experts {
@@ -396,8 +420,8 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	}
 	if p.hits + p.misses > 0 {
 		total_acc := p.hits + p.misses
-		fmt.eprintfln("fitq-vk: expert cache hits=%d misses=%d (miss_rate=%.1f%%) promotions=%d",
-			p.hits, p.misses, 100.0 * f64(p.misses) / f64(total_acc), p.promotions)
+		fmt.eprintfln("fitq-vk: expert cache hits=%d misses=%d (streamed=%d cpu=%d miss_rate=%.1f%%) promotions=%d",
+			p.hits, p.misses, p.streamed, p.cpu_misses, 100.0 * f64(p.misses) / f64(total_acc), p.promotions)
 	}
 	qwen4_vram_log_fdinfo("fitq-vk", always = true)
 	for &buf in p.pool_bufs {
@@ -409,6 +433,8 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.pack_buf, p.allocator, loc)
 	vk.destroy_buffer(ctx, &p.expert_signs)
 	vk.destroy_buffer(ctx, &p.promo_stage)
+	vk.destroy_buffer(ctx, &p.stream_stage)
+	vk.destroy_buffer(ctx, &p.stream_dev)
 	vk.destroy_buffer(ctx, &p.moe_x)
 	vk.destroy_buffer(ctx, &p.moe_aq_in)
 	vk.destroy_buffer(ctx, &p.moe_as_in)

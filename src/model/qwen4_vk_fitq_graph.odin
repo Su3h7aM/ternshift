@@ -457,10 +457,18 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	ff := cfg.expert_ff_len
 	top := cfg.expert_used_count
 
-	// Partition selected experts (from GPU router) into VRAM hits and CPU misses.
+	// Partition selected experts (from GPU router) into VRAM hits and misses.
+	// When `fp.stream_dev` is available, every miss is streamed into it over
+	// PCIe inside this same command buffer and executed by the fused GPU MoE
+	// kernel alongside the resident experts (zero CPU misses, zero extra waits).
+	can_stream := fp.stream_dev.handle != 0 && fp.stream_stage.handle != 0
 	hits: [8]Fitq_Vk_Hit
 	n_hits := 0
+	n_stream := 0
 	n_misses := 0
+	stream_eids: [8]int
+	stream_bytes: [8]u64
+	stream_total: [8]u64
 	for slot in 0 ..< top {
 		eid := int(executor.selected_ids_host[slot])
 		w := executor.selected_weights_host[slot]
@@ -470,10 +478,27 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
 			fp.hits += 1
+		} else if can_stream && n_hits < len(hits) {
+			flat := layer * fp.expert_count + eid
+			rec := &fp.records[flat]
+			pair := block.fitq_experts[eid]
+			em_m := &fp.meta[flat]
+			s_off := u64(n_stream) * fp.stream_slot_stride
+			dst_slice := (cast([^]u8)fp.stream_stage.mapped)[s_off : s_off + rec.total]
+			qwen4_vk_fitq_pack_expert(dst_slice, pair.gate_up, pair.down, em_m)
+			hits[n_hits] = {expert_id = eid, weight = w, buf = &fp.stream_dev, slot_off = s_off, em = em_m}
+			stream_eids[n_stream] = eid
+			stream_bytes[n_stream] = s_off
+			stream_total[n_stream] = rec.total
+			n_hits += 1
+			n_stream += 1
+			fp.misses += 1
+			fp.streamed += 1
 		} else {
 			fv.expert_refs[n_misses] = {expert_id = eid, weight = w}
 			n_misses += 1
 			fp.misses += 1
+			fp.cpu_misses += 1
 		}
 	}
 
@@ -485,8 +510,8 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	}
 	sh_gate := 1.0 / (1.0 + math.exp(-sh_dot))
 
-	// Record MoE hits (+ shared expert on GPU when no hits write output directly)
-	// in ONE command buffer and submit before starting CPU misses.
+	// Record streamed copies + MoE hits + shared expert + VRAM-to-VRAM
+	// promotions in ONE command buffer.
 	moe_slot := &executor.decode_submits[QWEN4_VK_HYBRID_EXPERTS_SLOT]
 	moe_slot.layer = layer
 	command, begin_err := vk.cmd_begin_reuse(ctx, moe_slot)
@@ -494,6 +519,19 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, begin_err)
 	}
 	qwen4_vk_hybrid_host_to_compute(&command)
+
+	if n_stream > 0 {
+		regions: [8]vulkan.BufferCopy
+		for i in 0 ..< n_stream {
+			regions[i] = vulkan.BufferCopy{
+				srcOffset = vulkan.DeviceSize(stream_bytes[i]),
+				dstOffset = vulkan.DeviceSize(stream_bytes[i]),
+				size      = vulkan.DeviceSize(stream_total[i]),
+			}
+		}
+		vulkan.CmdCopyBuffer(command.buffer, fp.stream_stage.handle, fp.stream_dev.handle, u32(n_stream), &regions[0])
+		qwen4_vk_fitq_barrier_bufs(&command, {&fp.stream_dev})
+	}
 
 	if n_hits > 0 {
 		tracy.zone("qwen4.vk_fitq_graph_moe_hits", u64(layer))
@@ -635,6 +673,43 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	if err := qwen4_vk_fitq_record_dense_proj(&command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); err != .None {
 		vk.cmd_abandon_reuse(&command)
 		return err
+	}
+	// Promote hot streamed experts VRAM-to-VRAM inside this same command buffer
+	// (zero extra PCIe copy, zero extra submission, zero blocking wait).
+	// Safe because `fitq_moe_record_layer` already finished reading pool_bufs
+	// before this barrier.
+	if n_stream > 0 {
+		promo_recorded := false
+		for i in 0 ..< n_stream {
+			eid := stream_eids[i]
+			flat := layer * fp.expert_count + eid
+			if residency_record_access(&fp.residency, layer, eid, u64(pos)) == .Promoted {
+				slab := fp.residency.slab_for_expert[flat]
+				if slab < 0 || int(slab) >= len(fp.slot_owner) {
+					continue
+				}
+				if old := fp.slot_owner[slab]; old >= 0 && int(old) < len(fp.uploaded) {
+					fp.uploaded[old] = false
+				}
+				rec := &fp.records[flat]
+				cls := &fp.residency.pools[rec.class]
+				local := int(slab) - cls.first
+				slot_off := u64(local) * cls.stride
+				if !promo_recorded {
+					qwen4_vk_hybrid_barrier_all(&command)
+					promo_recorded = true
+				}
+				region := vulkan.BufferCopy{
+					srcOffset = vulkan.DeviceSize(stream_bytes[i]),
+					dstOffset = vulkan.DeviceSize(slot_off),
+					size      = vulkan.DeviceSize(stream_total[i]),
+				}
+				vulkan.CmdCopyBuffer(command.buffer, fp.stream_dev.handle, fp.pool_bufs[rec.class].handle, 1, &region)
+				fp.slot_owner[slab] = i32(flat)
+				fp.uploaded[flat] = true
+				fp.promotions += 1
+			}
+		}
 	}
 	vk.cmd_barrier_host_read(&command)
 	if sub_err := vk.cmd_end_and_submit_reuse(ctx, &command, moe_slot); sub_err != .None {
