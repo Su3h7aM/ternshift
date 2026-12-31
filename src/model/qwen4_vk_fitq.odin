@@ -103,10 +103,17 @@ qwen4_vk_fitq_measure :: proc(b: ^Qwen4_Vk_Fitq_Builder, idx: ^Fitq_Index, e: ^F
 		if _, seen := b.sign_offs[e.sign_in_id]; !seen {
 			off := qwen4_vk_fitq_align_up(b.sign_in_size, b.align)
 			b.sign_offs[e.sign_in_id] = off
-			b.sign_in_size = off + u64(e.k * size_of(f32))
+			if e.kind == .Packed {
+				// `fitq_rotate_quantize_a8` reads packed u32 sign bits.
+				b.sign_in_size = off + u64(len(idx.entries[e.sign_in_id].bits))
+			} else {
+				// `hadamard_block` (used by plain8 rotate_in) reads f32 signs.
+				b.sign_in_size = off + u64(e.k * size_of(f32))
+			}
 		}
 	}
 	if e.rot_out > 1 && len(e.out_signs) > 0 {
+		// `hadamard_block` (used by cmd_fitq_rotate_out) reads f32 signs.
 		b.out_signs_size = qwen4_vk_fitq_align_up(b.out_signs_size, b.align) + u64(e.n * size_of(f32))
 	}
 }
@@ -159,14 +166,20 @@ qwen4_vk_fitq_upload_entry :: proc(
 	if e.rot_in > 1 && e.sign_in_id >= 0 {
 		off := sign_offs[e.sign_in_id]
 		bits := idx.entries[e.sign_in_id].bits
-		f32_bytes := u64(e.k * size_of(f32))
+		sz := u64(len(bits)) if e.kind == .Packed else u64(e.k * size_of(f32))
 		if !sign_uploaded[e.sign_in_id] {
-			if vk_err := qwen4_vk_fitq_upload_signs_f32(ctx, &fv.signs_buf, staging, bits, e.k, off); vk_err != .None {
+			u_err: vk.Vk_Error
+			if e.kind == .Packed {
+				u_err = qwen4_vk_fitq_stage_copy(ctx, &fv.signs_buf, staging, bits, off)
+			} else {
+				u_err = qwen4_vk_fitq_upload_signs_f32(ctx, &fv.signs_buf, staging, bits, e.k, off)
+			}
+			if u_err != .None {
 				return {}, .Vulkan
 			}
 			sign_uploaded[e.sign_in_id] = true
 		}
-		in_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = off, size = f32_bytes}
+		in_range = vk.Buffer_Range{buffer = &fv.signs_buf, offset = off, size = sz}
 	}
 
 	out_range := vk.Buffer_Range{}
