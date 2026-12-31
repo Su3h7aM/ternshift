@@ -434,18 +434,16 @@ qwen4_vk_fitq_record_lm_head :: proc(
 	return qwen4_vk_fitq_record_dense_proj(command, fv, fv.output, &tb.head_buf, 0, &tb.logits_buf, 0)
 }
 
-// qwen4_vk_fitq_graph_moe_record records one layer's streamed copies, fused
-// GPU MoE hits (`vk.fitq_moe_record_layer`), GPU shared expert, GPU combine
-// (`output = moe_out + sh_gate * shared_out`), and VRAM-to-VRAM promotions
-// directly into `command`. When all experts are resident or streamed
-// (`n_misses == 0`), the caller can chain `dense_block(layer+1)` or
-// `decode_tail` into the same command buffer with zero host wait.
+// qwen4_vk_fitq_graph_moe_record records one layer's streamed copies (when
+// `!force_cpu`), fused GPU MoE hits, GPU shared expert, optional GPU combine,
+// and VRAM-to-VRAM promotions directly into `command`.
 @(private)
 qwen4_vk_fitq_graph_moe_record :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	command: ^vk.Command,
 	state: ^Qwen4_State,
 	layer, pos: int,
+	force_cpu := false,
 ) -> (n_misses: int, err: Qwen4_Vk_Hybrid_Error) {
 	weights := executor.weights
 	cfg := &weights.cfg
@@ -458,7 +456,7 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 	ff := cfg.expert_ff_len
 	top := cfg.expert_used_count
 
-	can_stream := fp.stream_dev.handle != 0 && fp.stream_stage.handle != 0
+	can_stream := !force_cpu && fp.stream_dev.handle != 0 && fp.stream_stage.handle != 0
 	hits: [8]Fitq_Vk_Hit
 	n_hits := 0
 	n_stream := 0
@@ -708,11 +706,11 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 		vk.cmd_barrier_compute(command)
 	}
 
-	// GPU combine: output = (n_hits > 0 ? 1.0 * expert_outputs[0] : 0) + sigmoid(sh_dot) * shared_out.
+	// Write combine weights; `dispatch_combine` runs at the start of the next
+	// layer's dense command buffer (or tail_cmd) so CPU misses can overlap `moe_cmd`.
 	(cast([^]f32)executor.buffers.gpu_weights.mapped)[0] = 1.0 if n_hits > 0 else 0.0
 	(cast([^]f32)executor.buffers.shared_gate.mapped)[0] = sh_dot
 	_ = sh_gate
-	qwen4_vk_hybrid_dispatch_combine(executor, command, width, 1 if n_hits > 0 else 0, false) or_return
 
 	if n_stream > 0 {
 		promo_recorded := false
@@ -1097,6 +1095,21 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 
 
 @(private)
+qwen4_vk_fitq_count_misses :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> int {
+	fp := &executor.fitq_vk.pool
+	top := executor.weights.cfg.expert_used_count
+	misses := 0
+	for slot in 0 ..< top {
+		eid := int(executor.selected_ids_host[slot])
+		_, _, _, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
+		if !ok {
+			misses += 1
+		}
+	}
+	return misses
+}
+
+@(private)
 qwen4_vk_fitq_ensure_dense_cmd :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	layer, pos: int,
@@ -1119,6 +1132,8 @@ qwen4_vk_fitq_ensure_dense_cmd :: proc(
 		qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.expand_set, 2)
 		vk.cmd_barrier_compute(&cmd)
 	} else {
+		qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.expert_outputs, &executor.buffers.shared_out, &executor.buffers.cpu_partial})
+		qwen4_vk_hybrid_dispatch_combine(executor, &cmd, executor.weights.cfg.embedding_length, 1, true) or_return
 		qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
 		if block.has_ple {
 			qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[layer-1].hc_ffn.post, 1)
@@ -1155,6 +1170,8 @@ qwen4_vk_fitq_ensure_tail_cmd :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, err)
 	}
 	qwen4_vk_hybrid_host_to_compute(&cmd)
+	qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.expert_outputs, &executor.buffers.shared_out, &executor.buffers.cpu_partial})
+	qwen4_vk_hybrid_dispatch_combine(executor, &cmd, executor.weights.cfg.embedding_length, 1, true) or_return
 	qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
 	qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[len(executor.layers)-1].hc_ffn.post, 1)
 	vk.cmd_barrier_compute(&cmd)
@@ -1180,6 +1197,7 @@ qwen4_vk_fitq_ensure_tail_cmd :: proc(
 qwen4_vk_fitq_graph_decode_persistent :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	state: ^Qwen4_State,
+	pool: ^tensor.Thread_Pool,
 	token_id: i32,
 	pos: int,
 	compute_logits, argmax: bool,
@@ -1208,6 +1226,7 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 		qwen4_vk_hybrid_read_gpu_route(executor)
 	}
 
+	cpu_partial_dirty := true
 	for layer in 0 ..< n_layers {
 		last := layer + 1 == n_layers
 		next_has_ple := !last && weights.blocks[layer+1].has_ple
@@ -1220,13 +1239,16 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 			qwen4_vk_fitq_ensure_tail_cmd(executor, state.hidden, compute_logits, argmax) or_return
 		}
 
+		layer_misses := qwen4_vk_fitq_count_misses(executor, layer)
+		use_cpu := layer_misses > 0 && layer_misses <= 4
+
 		fv.moe_cmd.layer = layer
 		moe_cmd, m_err := vk.cmd_begin_reuse(&executor.ctx, &fv.moe_cmd)
 		if m_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, m_err)
 		}
 		qwen4_vk_hybrid_host_to_compute(&moe_cmd)
-		_, rec_err := qwen4_vk_fitq_graph_moe_record(executor, &moe_cmd, state, layer, pos)
+		n_miss, rec_err := qwen4_vk_fitq_graph_moe_record(executor, &moe_cmd, state, layer, pos, force_cpu = use_cpu)
 		if rec_err != .None {
 			vk.cmd_abandon_reuse(&moe_cmd)
 			return rec_err
@@ -1237,9 +1259,32 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 		}
 
 		next_slot := &fv.tail_cmd if last else &fv.dense_cmds[layer+1]
-		pair := [2]vulkan.CommandBuffer{fv.moe_cmd.buffer, next_slot.buffer}
-		if sub_err := vk.cmd_submit_reuse_chain(&executor.ctx, pair[:], next_slot); sub_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+		if n_miss > 0 {
+			// Submit GPU resident+shared FIRST, then run CPU misses while GPU executes!
+			if sub_err := vk.cmd_submit_reuse(&executor.ctx, &fv.moe_cmd); sub_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+			}
+			qwen4_moe_cpu_run_decode_fitq(
+				state.scratch.routed[:width], weights, state, &weights.blocks[layer],
+				state.scratch.mixed, fv.expert_refs[:n_miss], pool,
+			)
+			copy((cast([^]f32)executor.buffers.cpu_partial.mapped)[:width], state.scratch.routed[:width])
+			cpu_partial_dirty = true
+			if sub_err := vk.cmd_submit_reuse(&executor.ctx, next_slot); sub_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+			}
+		} else {
+			if cpu_partial_dirty {
+				cp := (cast([^]f32)executor.buffers.cpu_partial.mapped)[:width]
+				for &v in cp {
+					v = 0
+				}
+				cpu_partial_dirty = false
+			}
+			pair := [2]vulkan.CommandBuffer{fv.moe_cmd.buffer, next_slot.buffer}
+			if sub_err := vk.cmd_submit_reuse_chain(&executor.ctx, pair[:], next_slot); sub_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+			}
 		}
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
 			return qwen4_vk_hybrid_vk_failure(executor, wait_err)

@@ -3264,7 +3264,7 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 	cfg := &weights.cfg
 	if executor.fitq_vk != nil && len(executor.fitq_vk.dense_cmds) == cfg.trunk_block_count &&
 	   executor.fitq_vk.pool.stream_dev.handle != 0 {
-		return qwen4_vk_fitq_graph_decode_persistent(executor, state, token_id, pos, compute_logits, argmax, trunk_submitted)
+		return qwen4_vk_fitq_graph_decode_persistent(executor, state, pool, token_id, pos, compute_logits, argmax, trunk_submitted)
 	}
 	width := cfg.embedding_length
 	tb := &executor.trunk_buffers
