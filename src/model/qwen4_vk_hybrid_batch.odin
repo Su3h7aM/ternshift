@@ -7307,7 +7307,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil && len(all_logits) < len(tokens)*weights.cfg.vocab_size {
 		return nil, .Invalid_Argument
 	}
-	if !executor.trunk_enabled {
+	if !executor.trunk_enabled || executor.fitq_vk != nil {
 		if all_logits != nil {
 			previous_phase := executor.residency_phase
 			executor.residency_phase = .Prefill
@@ -7580,7 +7580,7 @@ qwen4_vk_hybrid_verify_batch :: proc(
 	if h_trunk_out != nil && len(h_trunk_out) != hidden && len(h_trunk_out) < count*hidden {
 		return {}, .Invalid_Argument
 	}
-	if !executor.trunk_enabled {
+	if !executor.trunk_enabled || executor.fitq_vk != nil {
 		// Without a supported GPU trunk, verify each position through decode.
 		work_scratch := scratch
 		if work_scratch == nil {
@@ -7773,7 +7773,7 @@ qwen4_vk_hybrid_snapshot_init :: proc(
 	// Host mirrors exist only for the non-trunk path: with the GPU trunk the
 	// device buffers below are the rollback image, and mirroring tens of
 	// MiB of stale host state per snapshot would be pure waste.
-	if !executor.trunk_enabled {
+	if !executor.trunk_enabled || executor.fitq_vk != nil {
 		host_rec, rec_err := make([]f32, rec_layers*rec_elems, allocator, loc)
 		if rec_err != nil {
 			return .Out_Of_Memory
@@ -7945,7 +7945,7 @@ qwen4_vk_hybrid_snapshot_save :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	if !executor.trunk_enabled {
+	if !executor.trunk_enabled || executor.fitq_vk != nil {
 		rec_slot := 0
 		for layer in 0 ..< len(executor.weights.blocks) {
 			if executor.weights.blocks[layer].kind != .Recurrent {
@@ -8002,7 +8002,7 @@ qwen4_vk_hybrid_snapshot_restore :: proc(
 	if !geom_ok {
 		return .Invalid_Argument
 	}
-	if !executor.trunk_enabled {
+	if !executor.trunk_enabled || executor.fitq_vk != nil {
 		rec_slot := 0
 		for layer in 0 ..< len(executor.weights.blocks) {
 			if executor.weights.blocks[layer].kind != .Recurrent {

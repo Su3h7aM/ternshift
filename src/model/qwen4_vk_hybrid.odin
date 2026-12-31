@@ -1201,11 +1201,9 @@ qwen4_vk_hybrid_init :: proc(
 		return .Unsupported_Device
 	}
 	if built.weights.is_fitq {
-		if fitq_err := qwen4_vk_fitq_init(&built, weights, options, allocator, loc); fitq_err != .None {
+		if fitq_err := qwen4_vk_fitq_init(&built, weights, options, allocator, loc, init_pool = false); fitq_err != .None {
 			return fitq_err
 		}
-		executor^ = built
-		return .None
 	}
 	if !qwen4_vk_hybrid_weights_supported(&built) {
 		return .Unsupported_Weights
@@ -1236,11 +1234,16 @@ qwen4_vk_hybrid_init :: proc(
 			return trunk_err
 		}
 	}
-	if pool_err := qwen4_vk_hybrid_create_descriptor_pool(&built); pool_err != .None {
-		return pool_err
+	if descriptor_err := qwen4_vk_hybrid_create_descriptor_pool(&built); descriptor_err != .None {
+		return descriptor_err
 	}
 	if descriptor_err := qwen4_vk_hybrid_create_descriptors(&built); descriptor_err != .None {
 		return descriptor_err
+	}
+	if built.weights.is_fitq && built.fitq_vk != nil {
+		if pool_err := qwen4_vk_fitq_pool_init_standalone(&built, weights, options, allocator, loc); pool_err != .None {
+			return pool_err
+		}
 	}
 	if built.residency.total_slabs > 0 {
 		limit := 1
@@ -3199,7 +3202,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	}
 	qwen4_embed_token(weights, state, token_id, pos, state.scratch.embd)
 	mem.copy(tb.embd_buf.mapped, raw_data(state.scratch.embd[:width]), width*size_of(f32))
-	if qwen4_vk_decode_graph_supported(executor) {
+	if qwen4_vk_decode_graph_supported(executor) && executor.fitq_vk == nil {
 		for &block in weights.blocks {
 			if block.has_ple {
 				if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
@@ -3292,6 +3295,54 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 	// ---- per-layer MoE, pipelined into the next dense block ---------------
 	for layer in 0 ..< cfg.trunk_block_count {
 		layer_data := &executor.layers[layer]
+		last := layer+1 == cfg.trunk_block_count
+		next_has_ple := !last && weights.blocks[layer+1].has_ple
+
+		if executor.fitq_vk != nil {
+			if moe_err := qwen4_vk_fitq_graph_moe_step(executor, state, pool, layer, pos); moe_err != .None {
+				return moe_err
+			}
+			if next_has_ple {
+				if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
+					return ple_err
+				}
+			}
+			next_slot := &executor.decode_submits[QWEN4_VK_HYBRID_DENSE_SLOT]
+			next_slot.layer = last ? layer : layer + 1
+			next_cmd, next_err := vk.cmd_begin_reuse(&executor.ctx, next_slot)
+			if next_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, next_err)
+			}
+			qwen4_vk_hybrid_host_to_compute(&next_cmd)
+			if last || next_has_ple {
+				qwen4_vk_hybrid_dispatch_hc_fused(executor, &next_cmd, layer_data.hc_ffn.post, 1)
+				vk.cmd_barrier_compute(&next_cmd)
+			}
+			if !last {
+				if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &next_cmd, layer+1, pos, !next_has_ple); dense_err != .None {
+					vk.cmd_abandon_reuse(&next_cmd)
+					return dense_err
+				}
+			} else if tail_err := qwen4_vk_hybrid_record_decode_tail(executor, &next_cmd, state.hidden, compute_logits, argmax); tail_err != .None {
+				vk.cmd_abandon_reuse(&next_cmd)
+				return tail_err
+			}
+			vk.cmd_barrier_host_read(&next_cmd)
+			if sub_err := vk.cmd_end_and_submit_reuse(&executor.ctx, &next_cmd, next_slot); sub_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+			}
+			if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+			}
+			if !last {
+				mem.copy(raw_data(state.scratch.mixed[:width]), tb.ffn_readback.mapped, width*size_of(f32))
+				if qwen4_router_on_gpu(executor.router_mode) {
+					qwen4_vk_hybrid_read_gpu_route(executor)
+				}
+			}
+			continue
+		}
+
 		defer qwen4_vk_hybrid_moe_drain(executor)
 		moe, moe_err := qwen4_vk_hybrid_moe_begin(
 			executor, layer, executor.decode_tokens, state.scratch.mixed, scratch, pool, qwen4_router_on_gpu(executor.router_mode),
@@ -3300,8 +3351,6 @@ qwen4_vk_hybrid_decode_legacy :: proc(
 			return moe_err
 		}
 
-		last := layer+1 == cfg.trunk_block_count
-		next_has_ple := !last && weights.blocks[layer+1].has_ple
 		if next_has_ple {
 			if ple_err := qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id); ple_err != .None {
 				return ple_err
@@ -3366,12 +3415,16 @@ qwen4_vk_hybrid_record_decode_tail :: proc(
 		kind = .Head,
 	) or_return
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.head_buf})
-	qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, executor.output_set, cfg.vocab_size, cfg.embedding_length, 0) or_return
-	qwen4_vk_hybrid_apply_output_lora(
-		executor, command,
-		&tb.head_buf, 0, cfg.embedding_length,
-		&tb.logits_buf, 0, cfg.vocab_size, 1,
-	) or_return
+	if executor.fitq_vk != nil {
+		qwen4_vk_fitq_record_lm_head(executor, command) or_return
+	} else {
+		qwen4_vk_hybrid_dispatch_gemv(executor, command, executor.output_kernel, executor.output_set, cfg.vocab_size, cfg.embedding_length, 0) or_return
+		qwen4_vk_hybrid_apply_output_lora(
+			executor, command,
+			&tb.head_buf, 0, cfg.embedding_length,
+			&tb.logits_buf, 0, cfg.vocab_size, 1,
+		) or_return
+	}
 	if argmax {
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.logits_buf})
 		qwen4_vk_hybrid_dispatch_argmax(executor, command)
@@ -3478,11 +3531,11 @@ qwen4_vk_hybrid_forward_token :: proc(
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
-	if executor != nil && executor.fitq_vk != nil {
-		return qwen4_vk_fitq_forward_token(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
-	}
 	if executor != nil && executor.trunk_enabled {
 		return qwen4_vk_hybrid_forward_token_gpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
+	}
+	if executor != nil && executor.fitq_vk != nil {
+		return qwen4_vk_fitq_forward_token(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
 	}
 	return qwen4_vk_hybrid_forward_token_cpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
 }
@@ -3642,6 +3695,9 @@ qwen4_vk_hybrid_weights_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -
 		if !qwen4_vk_hybrid_gemv_view_ok(block.ffn_gate_inp, cfg.expert_count, width) || block.ffn_gate_inp_shexp.dtype != .F32 {
 			return false
 		}
+		if executor.weights.is_fitq {
+			continue
+		}
 		dtypes := [3]struct {
 			dtype: tensor.DType,
 			rows:  int,
@@ -3768,8 +3824,13 @@ qwen4_vk_hybrid_trunk_supported :: proc(weights: ^Qwen4_Weights, alignment: u64)
 	}
 	if !qwen4_vk_hybrid_f32_view_ok(weights.output_hc_norm, 1, hidden) ||
 		!qwen4_vk_hybrid_gemv_view_ok(weights.output_hc_down, low_rank, hidden) ||
-		!qwen4_vk_hybrid_gemv_view_ok(weights.output_hc_up, hidden, low_rank) ||
-		!qwen4_vk_hybrid_gemv_view_ok(weights.output, cfg.vocab_size, width) {
+		!qwen4_vk_hybrid_gemv_view_ok(weights.output_hc_up, hidden, low_rank) {
+		return false
+	}
+	if weights.is_fitq {
+		return weights.fitq_output != nil
+	}
+	if !qwen4_vk_hybrid_gemv_view_ok(weights.output, cfg.vocab_size, width) {
 		return false
 	}
 	for &block in weights.blocks {
@@ -4386,6 +4447,21 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 	dense_bytes: u64
 	router_total_bytes: u64
 	for &block in weights.blocks {
+		if weights.is_fitq {
+			router_bytes := qwen4_vk_hybrid_padded_weight_bytes(block.ffn_gate_inp)
+			if options.quantized_router {
+				router_bytes = qwen4_vk_hybrid_q8_router_bytes(block.ffn_gate_inp.rows, block.ffn_gate_inp.cols)
+			}
+			if router_bytes == 0 {
+				return .Unsupported_Weights
+			}
+			router_total_bytes = saturating_add(router_total_bytes, router_bytes)
+			max_dense = max(max_dense, router_bytes)
+			shexp_gate_bytes := qwen4_vk_hybrid_padded_weight_bytes(block.ffn_gate_inp_shexp)
+			dense_bytes = saturating_add(dense_bytes, shexp_gate_bytes)
+			max_dense = max(max_dense, shexp_gate_bytes)
+			continue
+		}
 		gate_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_gate_exps))
 		up_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_up_exps))
 		down_bytes := u64(qwen4_vk_hybrid_gpu_expert_slice_bytes(block.ffn_down_exps))
@@ -4432,40 +4508,46 @@ qwen4_vk_hybrid_prepare_layout :: proc(
 			max_dense = max(max_dense, bytes)
 		}
 	}
-	if max_gate == 0 || max_up == 0 || max_down == 0 || max_dense == 0 {
-		return .Unsupported_Weights
-	}
-	executor.scratch_layout = qwen4_slab_layout(max_gate, max_up, max_down, alignment)
-	if executor.gate_capacity == 0 || executor.slab_stride <= executor.down_offset ||
-		executor.slab_stride > u64(max(int)) {
-		return .Invalid_Argument
-	}
-	records, records_err := qwen4_expert_records_from_weights(weights, alignment, executor.allocator, loc)
-	if records_err != .None {
-		return .Unsupported_Weights
-	}
-	executor.records = records
+	records: []Qwen4_Expert_Record
 	mixed_layer := false
-	for layer in 0 ..< weights.cfg.trunk_block_count {
-		first := records[layer*weights.cfg.expert_count]
-		for expert in 1 ..< weights.cfg.expert_count {
-			if !qwen4_record_equal(first, records[layer*weights.cfg.expert_count+expert]) {
-				mixed_layer = true
+	if weights.is_fitq {
+		executor.transfer_capacity = int(max(max_dense, u64(16*1024*1024)))
+	} else {
+		if max_gate == 0 || max_up == 0 || max_down == 0 || max_dense == 0 {
+			return .Unsupported_Weights
+		}
+		executor.scratch_layout = qwen4_slab_layout(max_gate, max_up, max_down, alignment)
+		if executor.gate_capacity == 0 || executor.slab_stride <= executor.down_offset ||
+			executor.slab_stride > u64(max(int)) {
+			return .Invalid_Argument
+		}
+		rec, records_err := qwen4_expert_records_from_weights(weights, alignment, executor.allocator, loc)
+		if records_err != .None {
+			return .Unsupported_Weights
+		}
+		records = rec
+		executor.records = records
+		for layer in 0 ..< weights.cfg.trunk_block_count {
+			first := records[layer*weights.cfg.expert_count]
+			for expert in 1 ..< weights.cfg.expert_count {
+				if !qwen4_record_equal(first, records[layer*weights.cfg.expert_count+expert]) {
+					mixed_layer = true
+					break
+				}
+			}
+			if mixed_layer {
 				break
 			}
 		}
 		if mixed_layer {
-			break
+			max_stride: u64
+			for record in records {
+				max_stride = max(max_stride, qwen4_slab_round(record.total))
+			}
+			executor.scratch_layout.slab_stride = max(executor.scratch_layout.slab_stride, max_stride)
 		}
+		executor.transfer_capacity = int(max(max_dense, executor.slab_stride))
 	}
-	if mixed_layer {
-		max_stride: u64
-		for record in records {
-			max_stride = max(max_stride, qwen4_slab_round(record.total))
-		}
-		executor.scratch_layout.slab_stride = max(executor.scratch_layout.slab_stride, max_stride)
-	}
-	executor.transfer_capacity = int(max(max_dense, executor.slab_stride))
 
 	plan_budget := qwen4_vk_hybrid_vram_budget(executor, options)
 	if plan_budget == 0 {
@@ -5390,13 +5472,15 @@ qwen4_vk_hybrid_upload_dense_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	cfg := &executor.weights.cfg
 	for &block, index in executor.weights.blocks {
 		layer_data := &executor.layers[index]
-		layer_data.shared_gpu = qwen4_vk_hybrid_shared_supported(
-			block.ffn_gate_shexp,
-			block.ffn_up_shexp,
-			block.ffn_down_shexp,
-			cfg.embedding_length,
-			cfg.shared_ff_len,
-		)
+		if !executor.weights.is_fitq {
+			layer_data.shared_gpu = qwen4_vk_hybrid_shared_supported(
+				block.ffn_gate_shexp,
+				block.ffn_up_shexp,
+				block.ffn_down_shexp,
+				cfg.embedding_length,
+				cfg.shared_ff_len,
+			)
+		}
 		if layer_data.shared_gpu {
 			layer_data.gate_kernel, _ = qwen4_vk_hybrid_dtype_kernel(block.ffn_gate_shexp.dtype)
 			layer_data.up_kernel, _ = qwen4_vk_hybrid_dtype_kernel(block.ffn_up_shexp.dtype)
@@ -5789,17 +5873,23 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	for &block, index in executor.weights.blocks {
 		layer_data := &executor.layers[index]
 		weight := &layer_data.trunk_weights
-		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)], block.hc_attn_down_inject); err != .None {
+		hc_attn_down_view := block.hc_attn_inject if executor.weights.is_fitq else block.hc_attn_down_inject
+		hc_ffn_down_view := block.hc_ffn_inject if executor.weights.is_fitq else block.hc_ffn_down_inject
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down)], hc_attn_down_view); err != .None {
 			return err
 		}
-		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)], block.hc_attn_up); err != .None {
+		if !executor.weights.is_fitq {
+			if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Up)], block.hc_attn_up); err != .None {
+				return err
+			}
+		}
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)], hc_ffn_down_view); err != .None {
 			return err
 		}
-		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)], block.hc_ffn_down_inject); err != .None {
-			return err
-		}
-		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)], block.hc_ffn_up); err != .None {
-			return err
+		if !executor.weights.is_fitq {
+			if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)], block.hc_ffn_up); err != .None {
+				return err
+			}
 		}
 		norm_pairs: [2]struct {
 			buffer: ^vk.Buffer,
@@ -5840,6 +5930,9 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Norm)], block.ssm_norm},
 			}
 			for entry in gdn_views {
+				if executor.weights.is_fitq && len(entry.view.data) == 0 {
+					continue
+				}
 				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
 					return err
 				}
@@ -5861,6 +5954,9 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Ik_Norm)], block.indexer_k_norm},
 			}
 			for entry in qsa_views {
+				if executor.weights.is_fitq && len(entry.view.data) == 0 {
+					continue
+				}
 				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
 					return err
 				}
@@ -5878,6 +5974,9 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 				{&weight[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Norm_Conv)], block.ple_norm_conv},
 			}
 			for entry in ple_views {
+				if executor.weights.is_fitq && len(entry.view.data) == 0 {
+					continue
+				}
 				if err := qwen4_vk_hybrid_upload_and_reclaim(executor, entry.buffer, entry.view); err != .None {
 					return err
 				}
@@ -5889,9 +5988,9 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			target: ^Qwen4_Vk_Hybrid_Gemv,
 			view:   Tensor_View,
 		} = {
-			{&layer_data.hc_attn_down_kernel, block.hc_attn_down_inject},
+			{&layer_data.hc_attn_down_kernel, hc_attn_down_view},
 			{&layer_data.hc_attn_up_kernel, block.hc_attn_up},
-			{&layer_data.hc_ffn_down_kernel, block.hc_ffn_down_inject},
+			{&layer_data.hc_ffn_down_kernel, hc_ffn_down_view},
 			{&layer_data.hc_ffn_up_kernel, block.hc_ffn_up},
 			{&layer_data.gdn_qkv_kernel, block.attn_qkv_gate},
 			{&layer_data.gdn_beta_kernel, block.ssm_beta_alpha},
@@ -5916,8 +6015,10 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 			entry.target^ = kernel
 		}
 	}
-	if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.output_weight, executor.weights.output); err != .None {
-		return err
+	if !executor.weights.is_fitq {
+		if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.output_weight, executor.weights.output); err != .None {
+			return err
+		}
 	}
 	if err := qwen4_vk_hybrid_upload_and_reclaim(executor, &executor.head_down, executor.weights.output_hc_down); err != .None {
 		return err
@@ -5940,7 +6041,11 @@ qwen4_vk_hybrid_upload_trunk_weights :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		return err
 	}
 	qwen4_vk_hybrid_dontneed(executor, head_view.data)
-	output_kernel, output_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output.dtype)
+	output_kernel: Qwen4_Vk_Hybrid_Gemv
+	output_ok := executor.weights.is_fitq
+	if !executor.weights.is_fitq {
+		output_kernel, output_ok = qwen4_vk_hybrid_dtype_kernel(executor.weights.output.dtype)
+	}
 	head_down_kernel, head_down_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output_hc_down.dtype)
 	head_up_kernel, head_up_ok := qwen4_vk_hybrid_dtype_kernel(executor.weights.output_hc_up.dtype)
 	if !output_ok || !head_down_ok || !head_up_ok {
@@ -6247,11 +6352,12 @@ qwen4_vk_hybrid_make_gemv_set :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	kernel: Qwen4_Vk_Hybrid_Gemv,
 	weights, activations, output: ^vk.Buffer,
+	out_offset: u64 = 0,
 ) -> (set: vulkan.DescriptorSet, err: Qwen4_Vk_Hybrid_Error) {
 	ranges := [3]vk.Buffer_Range{
 		{buffer = weights},
 		{buffer = activations},
-		{buffer = output},
+		{buffer = output, offset = out_offset},
 	}
 	err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.gemv[int(kernel)], &set, ranges[:])
 	return
@@ -6349,11 +6455,12 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 	// Operation 6 normalizes `res_hc` once and writes the scaled-weight row
 	// (binding 1 -> 4, the down GEMV input) and the unscaled-weight row
 	// (binding 2 -> 5, the stream mix input).
+	up_safe := up if (up != nil && up.handle != 0) else &tb.ones
 	norm_ranges := [9]vk.Buffer_Range{
 		{buffer = &tb.res_hc},
 		{buffer = norm_scaled},
 		{buffer = norm},
-		{buffer = up},
+		{buffer = up_safe},
 		{buffer = &tb.normed_down},
 		{buffer = &tb.normed_mix},
 		{buffer = mixed_out},
@@ -6381,7 +6488,8 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 	if err = qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc, &sets.mix, mix_ranges[:]); err != .None {
 		return
 	}
-	if qwen4_vk_hybrid_hc_premix_available(executor, down_kernel, up_kernel) {
+	if up != nil && up.handle != 0 &&
+	   qwen4_vk_hybrid_hc_premix_available(executor, down_kernel, up_kernel) {
 		inject_input := pre_inject if pre_inject != nil else &tb.head_buf
 		// The down pass writes its partial sums into `normed_down`.
 		down_ranges := [6]vk.Buffer_Range{
@@ -6419,7 +6527,7 @@ qwen4_vk_hybrid_make_hc_sets :: proc(
 		{buffer = &tb.res_hc},
 		{buffer = norm},
 		{buffer = down},
-		{buffer = up},
+		{buffer = up_safe},
 		{buffer = &tb.normed_mix},
 		{buffer = &tb.proj},
 		{buffer = mixed_out},
@@ -6470,11 +6578,13 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 	if err := qwen4_vk_hybrid_make_static_set(executor, &executor.pipelines.hc_fused, &executor.expand_set, expand_ranges[:]); err != .None {
 		return err
 	}
-	output_set, output_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.output_kernel, &executor.output_weight, &tb.head_buf, &tb.logits_buf)
-	if output_err != .None {
-		return output_err
+	if !executor.weights.is_fitq {
+		output_set, output_err := qwen4_vk_hybrid_make_gemv_set(executor, executor.output_kernel, &executor.output_weight, &tb.head_buf, &tb.logits_buf)
+		if output_err != .None {
+			return output_err
+		}
+		executor.output_set = output_set
 	}
-	executor.output_set = output_set
 	executor.argmax_groups = qwen4_vk_hybrid_batch_ceil(cfg.vocab_size, QWEN4_VK_HYBRID_ARGMAX_STRIDE)
 	if err := qwen4_vk_hybrid_create_buffer(
 		executor,
@@ -6531,7 +6641,14 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 			{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up)], layer_data.hc_ffn_up_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Up), &tb.proj, &tb.gate},
 		}
 		for binding in bindings {
-			set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
+			if tw[binding.weight].handle == 0 {
+				continue
+			}
+			out_off: u64 = 0
+			if executor.weights.is_fitq && (binding.weight == int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Attn_Down) || binding.weight == int(Qwen4_Vk_Hybrid_Trunk_Weight.Hc_Ffn_Down)) {
+				out_off = u64(cfg.hc_low_rank) * size_of(f32)
+			}
+			set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out, out_off)
 			if set_err != .None {
 				return set_err
 			}
@@ -6582,6 +6699,9 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out)], layer_data.gdn_out_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Ssm_Out), &tb.gdn_out, &tb.layer_out},
 			}
 			for binding in gdn_bindings {
+				if tw[binding.weight].handle == 0 {
+					continue
+				}
 				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
 				if set_err != .None {
 					return set_err
@@ -6604,6 +6724,9 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K), &tb.attn_mixed, &tb.idx_k_buf},
 			}
 			for binding in qsa_bindings {
+				if tw[binding.weight].handle == 0 {
+					continue
+				}
 				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
 				if set_err != .None {
 					return set_err
@@ -6623,6 +6746,9 @@ qwen4_vk_hybrid_create_trunk_descriptors :: proc(executor: ^Qwen4_Vk_Hybrid_Exec
 				{&ts[int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value)], layer_data.ple_val_kernel, int(Qwen4_Vk_Hybrid_Trunk_Weight.Ple_Value), &tb.ple_emb_buf, &tb.ple_val_buf},
 			}
 			for binding in ple_bindings {
+				if tw[binding.weight].handle == 0 {
+					continue
+				}
 				set, set_err := qwen4_vk_hybrid_make_gemv_set(executor, binding.kernel, &tw[binding.weight], binding.act, binding.out)
 				if set_err != .None {
 					return set_err
@@ -8386,6 +8512,12 @@ qwen4_vk_hybrid_record_hc_premix :: proc(
 	width := cfg.embedding_length
 	hidden := streams*width
 	low_rank := cfg.hc_low_rank
+	if executor.fitq_vk != nil && kind != .Head {
+		fl := &executor.fitq_vk.layers[layer]
+		down_ref := fl.hc_attn_down if kind == .Attn else fl.hc_ffn_down
+		up_ref := fl.hc_attn_up if kind == .Attn else fl.hc_ffn_up
+		return qwen4_vk_fitq_record_hc_premix(executor, command, sets, down_set, down_kernel, down_ref, up_ref, inject)
+	}
 	lora_state := qwen4_vk_hybrid_hc_lora_state(executor, kind, layer)
 	if !lora_state.active && sets.fused_down != 0 && sets.fused_up != 0 {
 		down_params, down_plan, down_ok := qwen4_vk_hybrid_gemv_plan(
@@ -8500,6 +8632,9 @@ qwen4_vk_hybrid_record_gdn :: proc(
 	command: ^vk.Command,
 	layer: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_record_gdn(executor, command, layer)
+	}
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
 	tb := &executor.trunk_buffers
@@ -8680,34 +8815,40 @@ qwen4_vk_hybrid_record_qsa :: proc(
 	if kpool <= 0 {
 		return .Unsupported_Weights
 	}
-	projections: [5]struct {
-		set:    vulkan.DescriptorSet,
-		kernel: Qwen4_Vk_Hybrid_Gemv,
-		rows:   int,
-		dst:    ^vk.Buffer,
-		lora:   bool,
-		target: Qwen4_LoRA_Target,
-	} = {
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, 2*q_dim, &tb.q_packed, true, .Attn_Q},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, kv_dim, &tb.k_buf, true, .Attn_K},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, kv_dim, &tb.v_buf, true, .Attn_V},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, idx_heads*idx_dim, &tb.idx_q_buf, true, .Indexer_Q},
-		{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim, &tb.idx_k_buf, true, .Indexer_K},
-	}
-	for projection in projections {
-		if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
+	if executor.fitq_vk != nil {
+		if err := qwen4_vk_fitq_record_qsa_proj(executor, command, layer); err != .None {
 			return err
 		}
-		if projection.lora {
-			if err := qwen4_vk_hybrid_apply_lora(
-				executor, command, layer, projection.target,
-				&tb.attn_mixed, 0, width, projection.dst, 0, projection.rows, 1,
-			); err != .None {
+	} else {
+		projections: [5]struct {
+			set:    vulkan.DescriptorSet,
+			kernel: Qwen4_Vk_Hybrid_Gemv,
+			rows:   int,
+			dst:    ^vk.Buffer,
+			lora:   bool,
+			target: Qwen4_LoRA_Target,
+		} = {
+			{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Q)], layer_data.qsa_q_kernel, 2*q_dim, &tb.q_packed, true, .Attn_Q},
+			{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_K)], layer_data.qsa_k_kernel, kv_dim, &tb.k_buf, true, .Attn_K},
+			{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_V)], layer_data.qsa_v_kernel, kv_dim, &tb.v_buf, true, .Attn_V},
+			{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_Q)], layer_data.qsa_idx_q_kernel, idx_heads*idx_dim, &tb.idx_q_buf, true, .Indexer_Q},
+			{layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Idx_K)], layer_data.qsa_idx_k_kernel, idx_dim, &tb.idx_k_buf, true, .Indexer_K},
+		}
+		for projection in projections {
+			if err := qwen4_vk_hybrid_dispatch_gemv(executor, command, projection.kernel, projection.set, projection.rows, width, 0); err != .None {
 				return err
 			}
+			if projection.lora {
+				if err := qwen4_vk_hybrid_apply_lora(
+					executor, command, layer, projection.target,
+					&tb.attn_mixed, 0, width, projection.dst, 0, projection.rows, 1,
+				); err != .None {
+					return err
+				}
+			}
 		}
+		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf})
 	}
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf})
 	flags := qwen4_vk_hybrid_batch_qsa_operation_flags(0, idx_dim)
 	index_element_bytes := qwen4_vk_hybrid_qsa_index_bytes(idx_dim)
 	append_groups := cfg.head_count+cfg.head_count_kv
@@ -8804,6 +8945,9 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		// stages' outputs from any of them.
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf, &tb.attn_out_buf, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool, &bind.qsa_scratch, &bind.token_list})
 	}
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_record_dense_proj(command, executor.fitq_vk, executor.fitq_vk.layers[layer].attn_output, &tb.attn_out_buf, 0, &tb.layer_out, 0)
+	}
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.qsa_out_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Qsa_Output)],
@@ -8826,6 +8970,9 @@ qwen4_vk_hybrid_record_ple :: proc(
 	command: ^vk.Command,
 	layer: int,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_record_ple(executor, command, layer)
+	}
 	cfg := &executor.weights.cfg
 	layer_data := &executor.layers[layer]
 	width := cfg.embedding_length

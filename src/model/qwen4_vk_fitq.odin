@@ -237,6 +237,7 @@ qwen4_vk_fitq_init :: proc(
 	options: Qwen4_Vk_Hybrid_Options,
 	allocator: mem.Allocator,
 	loc := #caller_location,
+	init_pool := true,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
 	ctx := &executor.ctx
 	cfg := &weights.cfg
@@ -313,14 +314,15 @@ qwen4_vk_fitq_init :: proc(
 	}
 	fv.signs_buf = s_buf
 
-	// Activation + output staging buffers (host-visible for Step 1).
+	// Activation + output buffers (device-local in GPU-graph mode).
+	y_kind: vk.Buffer_Kind = .Readback if init_pool else .Device_Local
 	x_b, x_err := vk.create_buffer(ctx, u64(fv.max_k * size_of(f32)), .Host_Visible, {.STORAGE_BUFFER})
-	r_b, r_err := vk.create_buffer(ctx, u64(fv.max_k * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
+	r_b, r_err := vk.create_buffer(ctx, u64(fv.max_k * size_of(f32)), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST})
 	aq_b, aq_err := vk.create_buffer(ctx, u64(fv.max_k), .Device_Local, {.STORAGE_BUFFER})
 	as_b, as_err := vk.create_buffer(ctx, max(max_blocks * size_of(f32), u64(16) * fv.align), .Device_Local, {.STORAGE_BUFFER})
 	am_b, am_err := vk.create_buffer(ctx, max(max_blocks * size_of(i32), u64(16) * fv.align), .Device_Local, {.STORAGE_BUFFER})
-	y_b, y_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), .Readback, {.STORAGE_BUFFER})
-	yr_b, yr_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), .Device_Local, {.STORAGE_BUFFER})
+	y_b, y_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), y_kind, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST})
+	yr_b, yr_err := vk.create_buffer(ctx, u64(fv.max_y * size_of(f32)), .Device_Local, {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST})
 	if x_err != .None || r_err != .None || aq_err != .None || as_err != .None || am_err != .None || y_err != .None || yr_err != .None {
 		return .Vulkan
 	}
@@ -383,10 +385,30 @@ qwen4_vk_fitq_init :: proc(
 		return .Out_Of_Memory
 	}
 	fv.expert_refs = refs
-	if pool_err := qwen4_vk_fitq_pool_init(ctx, fv, weights, options, &staging, allocator, loc); pool_err != .None {
-		return pool_err
+	if init_pool {
+		if pool_err := qwen4_vk_fitq_pool_init(ctx, fv, weights, options, &staging, allocator, loc); pool_err != .None {
+			return pool_err
+		}
 	}
 	return .None
+}
+
+@(private)
+qwen4_vk_fitq_pool_init_standalone :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	weights: ^Qwen4_Weights,
+	options: Qwen4_Vk_Hybrid_Options,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> Qwen4_Vk_Hybrid_Error {
+	ctx := &executor.ctx
+	staging, st_err := vk.create_buffer(ctx, 16 * 1024 * 1024, .Staging, {.TRANSFER_SRC})
+	if st_err != .None {
+		executor.last_vk_error = st_err
+		return .Vulkan
+	}
+	defer vk.destroy_buffer(ctx, &staging)
+	return qwen4_vk_fitq_pool_init(ctx, executor.fitq_vk, weights, options, &staging, allocator, loc)
 }
 
 @(private)
