@@ -116,3 +116,56 @@ export fn reduce_sum_f32_64(v: f32) -> f32 {
 	let r4 = r3 + std::simdgroup_shuffle_xor(r3, 2);
 	return r4 + std::simdgroup_shuffle_xor(r4, 1);
 }
+
+// Common block-128 Hadamard unrotation body shared by single-row and multi-row
+// FITQ unrotate kernels.
+export fn unrotate_block(
+	input_data: &storage [array; _]f32,
+	signs: &storage [array; _]u32,
+	output_data: &storage [array; _]f32,
+	row_off: u32,
+	width: u32,
+	block: u32,
+	lane: u32,
+	active: u32,
+	scale: f32,
+	accumulate: u32,
+	perm_heads: u32,
+	perm_stride: u32,
+	perm_start: u32,
+) {
+	let col_base = block << 7;
+	let dest_block = block;
+	let is_active = active != 0;
+	thread if perm_heads != 0 && block >= perm_start {
+		let local = block - perm_start;
+		dest_block = perm_start + (local % perm_stride) * perm_heads + local / perm_stride;
+	}
+	let i = col_base + (lane << 2);
+	let v = f32x4 {
+		is_active ? input_data[row_off + i + 0] : 0.0,
+		is_active ? input_data[row_off + i + 1] : 0.0,
+		is_active ? input_data[row_off + i + 2] : 0.0,
+		is_active ? input_data[row_off + i + 3] : 0.0,
+	};
+	let h = hadamard128_4(v, lane);
+	thread if is_active {
+		let scale_h = scale / std::sqrt(128.0);
+		let o0 = h.x * scale_h * sign_at(signs, i + 0);
+		let o1 = h.y * scale_h * sign_at(signs, i + 1);
+		let o2 = h.z * scale_h * sign_at(signs, i + 2);
+		let o3 = h.w * scale_h * sign_at(signs, i + 3);
+		let out_base = row_off + (dest_block << 7) + (lane << 2);
+		if accumulate != 0 {
+			output_data[out_base + 0] = output_data[out_base + 0] + o0;
+			output_data[out_base + 1] = output_data[out_base + 1] + o1;
+			output_data[out_base + 2] = output_data[out_base + 2] + o2;
+			output_data[out_base + 3] = output_data[out_base + 3] + o3;
+		} else {
+			output_data[out_base + 0] = o0;
+			output_data[out_base + 1] = o1;
+			output_data[out_base + 2] = o2;
+			output_data[out_base + 3] = o3;
+		}
+	}
+}

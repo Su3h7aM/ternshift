@@ -5,6 +5,8 @@
 #   Layer 3: fitq_gemv_<code> / fitq_gemm_<code> (decode/prefill kernels)
 
 compile_lib fitq_decode
+compile_lib fitq_dense_common
+compile_lib fitq_plain8
 
 for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
   compile_lib "fitq_${code}"
@@ -33,7 +35,7 @@ link_spv "fitq_gemv_row_i8.spv" --entry=main \
 
 compile_kernel fitq_rotate_quantize_a8
 link_spv "fitq_rotate_quantize_a8.spv" --entry=main \
-  "$SBC_DIR/fitq_rotate_quantize_a8.sbc" "$SBC_DIR/fitq_decode.sbc"
+  "$SBC_DIR/fitq_rotate_quantize_a8.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 
 compile_kernel fitq_gemm
 
@@ -61,19 +63,18 @@ done
 
 compile_kernel fitq_swiglu_a8
 link_spv "fitq_swiglu_a8.spv" --entry=main \
-  "$SBC_DIR/fitq_swiglu_a8.sbc" "$SBC_DIR/fitq_decode.sbc"
+  "$SBC_DIR/fitq_swiglu_a8.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 
 compile_kernel fitq_moe_combine
 link_spv "fitq_moe_combine.spv" --entry=main \
-  "$SBC_DIR/fitq_moe_combine.sbc" "$SBC_DIR/fitq_decode.sbc"
+  "$SBC_DIR/fitq_moe_combine.sbc" "$SBC_DIR/fitq_decode.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 
-compile_lib fitq_dense_common
 compile_kernel fitq_gemv_plain8
-link_spv "fitq_gemv_plain8.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8.sbc"
+link_spv "fitq_gemv_plain8.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 compile_kernel fitq_gemv_plain8_small
-link_spv "fitq_gemv_plain8_small.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8_small.sbc"
+link_spv "fitq_gemv_plain8_small.spv" --entry=main "$SBC_DIR/fitq_gemv_plain8_small.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 compile_kernel fitq_gemm_plain8
-link_spv "fitq_gemm_plain8.spv" --entry=main "$SBC_DIR/fitq_gemm_plain8.sbc"
+link_spv "fitq_gemm_plain8.spv" --entry=main "$SBC_DIR/fitq_gemm_plain8.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 compile_kernel fitq_unrotate_m
 link_spv "fitq_unrotate_m.spv" --entry=main "$SBC_DIR/fitq_unrotate_m.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 for kernel in fitq_dense_input fitq_dense_rotate fitq_dense_unrotate fitq_hc_prep fitq_hc_down fitq_hc_up fitq_hc_mix; do

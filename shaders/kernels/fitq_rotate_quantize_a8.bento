@@ -2,6 +2,7 @@ module fitq_rotate_quantize_a8;
 
 import std;
 import fitq_decode;
+import fitq_dense_common;
 
 // Fused FITQ 2.0 input rotation (Hadamard block 128 with pre-signs) and
 // block-128 A8 quantization. One 64-lane workgroup handles one (row, block)
@@ -25,27 +26,6 @@ struct Bindings {
 	[[storage(4)]] a_sums: [array; _]i32,
 }
 
-fn reduce_max_32(v: f32) -> f32 with (simd: std::SimdGroup) {
-	let r0 = std::max(v, std::simdgroup_shuffle_xor(v, 16));
-	let r1 = std::max(r0, std::simdgroup_shuffle_xor(r0, 8));
-	let r2 = std::max(r1, std::simdgroup_shuffle_xor(r1, 4));
-	let r3 = std::max(r2, std::simdgroup_shuffle_xor(r2, 2));
-	return std::max(r3, std::simdgroup_shuffle_xor(r3, 1));
-}
-
-fn reduce_sum_i32_32(v: i32) -> i32 with (simd: std::SimdGroup) {
-	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
-	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
-	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
-	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
-	return r3 + std::simdgroup_shuffle_xor(r3, 1);
-}
-
-fn sign_at(words: &storage [array; _]u32, index: u32) -> f32 {
-	let bit = (words[index >> 5] >> (index & 31)) & 1;
-	return std::select(bit != 0, -1.0, 1.0);
-}
-
 [[stage(.Compute), workgroup_size(64)]]
 fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let tid = wg.thread.id.x;
@@ -58,8 +38,8 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 
 	let index0 = active ? col_base + tid : 0;
 	let index1 = active ? col_base + tid + 64 : 0;
-	let v0 = active ? b.x[row_base + tid] * sign_at(&b.signs, index0) : 0.0;
-	let v1 = active ? b.x[row_base + tid + 64] * sign_at(&b.signs, index1) : 0.0;
+	let v0 = active ? b.x[row_base + tid] * fitq_dense_common::sign_at(&b.signs, index0) : 0.0;
+	let v1 = active ? b.x[row_base + tid + 64] * fitq_dense_common::sign_at(&b.signs, index1) : 0.0;
 	let h0 = fitq_decode::butterfly64(v0, tid);
 	let h1 = fitq_decode::butterfly64(v1, tid);
 	let scale_h = 1.0 / std::sqrt(128.0);
@@ -78,7 +58,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		local_max = std::max(local_max, std::abs(data[base + 2]));
 		local_max = std::max(local_max, std::abs(data[base + 3]));
 	}
-	let amax = reduce_max_32(local_max);
+	let amax = fitq_dense_common::reduce_max_32(local_max);
 	let s_inv = 127.0 / amax;
 	let scale = amax / 127.0;
 
@@ -93,7 +73,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		b.a_q[row * (b.pc.k >> 2) + (block << 5) + tid] = word;
 		local_sum += q0 + q1 + q2 + q3;
 	}
-	let total_sum = reduce_sum_i32_32(local_sum);
+	let total_sum = fitq_dense_common::reduce_sum_i32_32(local_sum);
 	thread if active && tid == 0 {
 		let block_index = row * (b.pc.k >> 7) + block;
 		b.a_scales[block_index] = scale;

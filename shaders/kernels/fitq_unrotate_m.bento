@@ -32,40 +32,11 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let block = wg.id.x * 2 + (tid >> 5);
 	let lane = tid & 31;
 	let row = wg.id.y;
-	let blocks = b.pc.width >> 7;
-	let active = row < b.pc.num_rows && block < blocks;
-	let col_base = block << 7;
-	let dest_block = block;
-	thread if b.pc.perm_heads != 0 && block >= b.pc.perm_start {
-		let local = block - b.pc.perm_start;
-		dest_block = b.pc.perm_start + (local % b.pc.perm_stride) * b.pc.perm_heads + local / b.pc.perm_stride;
-	}
-	let row_off = row * b.pc.width;
-	let i = col_base + (lane << 2);
-	let v = f32x4 {
-		active ? b.input_data[row_off + i + 0] : 0.0,
-		active ? b.input_data[row_off + i + 1] : 0.0,
-		active ? b.input_data[row_off + i + 2] : 0.0,
-		active ? b.input_data[row_off + i + 3] : 0.0,
-	};
-	let h = fitq_dense_common::hadamard128_4(v, lane);
-	thread if active {
-		let scale_h = b.pc.scale / std::sqrt(128.0);
-		let o0 = h.x * scale_h * fitq_dense_common::sign_at(&b.signs, i + 0);
-		let o1 = h.y * scale_h * fitq_dense_common::sign_at(&b.signs, i + 1);
-		let o2 = h.z * scale_h * fitq_dense_common::sign_at(&b.signs, i + 2);
-		let o3 = h.w * scale_h * fitq_dense_common::sign_at(&b.signs, i + 3);
-		let out_base = row_off + (dest_block << 7) + (lane << 2);
-		if b.pc.mode != 0 {
-			b.output_data[out_base + 0] = b.output_data[out_base + 0] + o0;
-			b.output_data[out_base + 1] = b.output_data[out_base + 1] + o1;
-			b.output_data[out_base + 2] = b.output_data[out_base + 2] + o2;
-			b.output_data[out_base + 3] = b.output_data[out_base + 3] + o3;
-		} else {
-			b.output_data[out_base + 0] = o0;
-			b.output_data[out_base + 1] = o1;
-			b.output_data[out_base + 2] = o2;
-			b.output_data[out_base + 3] = o3;
-		}
-	}
+	let active: u32 = (row < b.pc.num_rows && block < (b.pc.width >> 7)) ? 1 : 0;
+	fitq_dense_common::unrotate_block(
+		&b.input_data, &b.signs, &b.output_data,
+		row * b.pc.width, b.pc.width, block, lane, active,
+		b.pc.scale, b.pc.mode,
+		b.pc.perm_heads, b.pc.perm_stride, b.pc.perm_start,
+	);
 }

@@ -1,0 +1,36 @@
+module fitq_plain8;
+
+import std;
+import fitq_dense_common;
+
+// Shared offset-binary u8 calculations for FITQ 2.0 `plain8` kernels.
+// Weight bytes store q = u - 128, packed four per u32.
+
+export fn unpack_u8_f32(w: u32) -> f32x4 {
+	return f32x4 {
+		(w & 0xFF) as f32,
+		std::bitfield_extract(w, 8, 8) as f32,
+		std::bitfield_extract(w, 16, 8) as f32,
+		std::bitfield_extract(w, 24, 8) as f32,
+	};
+}
+
+export fn sum4(v: f32x4) -> f32 {
+	return v.x + v.y + v.z + v.w;
+}
+
+export fn fma_word(w: u32, x: f32x4, acc: f32x4) -> f32x4 {
+	return std::fma(unpack_u8_f32(w), x, acc);
+}
+
+export fn dot_word(w: u32, x: f32x4) -> f32 {
+	return fitq_dense_common::dot4(unpack_u8_f32(w), x);
+}
+
+export fn finish_dot(sum_wx: f32, sum_x: f32, scale: f32) -> f32 {
+	return scale * (sum_wx - 128.0 * sum_x);
+}
+
+export fn finish_dot_bias(sum_wx: f32, bias_x: f32, scale: f32) -> f32 {
+	return scale * (sum_wx - bias_x);
+}
