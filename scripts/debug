@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+#MISE description="Find faults: LLDB for Odin code, Vulkan validation, RADV hang reports and UMR for the GPU"
+#MISE raw=true
+#USAGE arg "<mode>" help="lldb, vulkan, hang or umr"
+#USAGE flag "--build" help="lldb: make the debug build first"
+#USAGE flag "-c <command>" var=#true help="lldb: run this LLDB command (repeat it for more)"
+#USAGE flag "--core" help="lldb: open the last core dump, or that of the process given after --"
+#USAGE flag "--test <package>" help="use the tests of a package in place of ternshift"
+#USAGE flag "--filter <text>" help="only tests whose name or file name contains this text"
+#USAGE flag "--shaders" help="vulkan: also put checks in the shaders (slow)"
+#USAGE flag "--halt" help="umr waves: stop all GPU work while it reads"
+#USAGE arg "[args]..." help="after --: the arguments of ternshift or UMR"
+# Metrics do not belong here: they are in the Tracy trace (scripts/trace).
+set -euo pipefail
+usage() {
+	cat <<'USAGE'
+usage: mise run debug lldb [--build] [-c COMMAND]... -- <ternshift arguments>
+       mise run debug lldb [-c COMMAND]... --test PACKAGE [--filter TEXT]
+       mise run debug lldb [-c COMMAND]... --core [PID]
+       mise run debug vulkan [--shaders] -- <ternshift arguments>
+       mise run debug vulkan [--shaders] --test PACKAGE [--filter TEXT]
+       mise run debug hang -- <ternshift arguments>
+       mise run debug umr rings | ring NAME | waves NAME [--halt] | -- <umr arguments>
+lldb    runs build/ternshift-debug, a test binary, or the last core dump, with the Odin formatters.
+        With a terminal it is interactive. Without one, or with -c, it runs the commands, and after a
+        crash it prints the stack of each thread. --build makes the debug build first.
+vulkan  runs with the Khronos validation layer and its synchronization checks. Prints a count of
+        each certain error, and fails when there is one. Possible conflicts between dispatches are a
+        separate list, which does not fail. --shaders also puts checks in the shaders (buffer
+        bounds, races in shared memory): it is much slower.
+hang    runs with RADV_DEBUG=hang. After a GPU hang, RADV writes ~/radv_dumps_<pid>_<time>.
+        It adds synchronization, thus it can hide a hang that a missing barrier causes.
+umr     reads the state of an AMD GPU, as root (sudo). The first use builds a pinned UMR in
+        build/umr. "waves --halt" stops all GPU work, also the desktop, while it reads.
+USAGE
+}
+die() { echo "debug: $1" >&2; exit "${2:-1}"; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+test_binary() { echo "$root/build/tests/src_${1//\//_}.bin"; }
+
+mode=${1:-}
+[ $# = 0 ] || shift
+case "$mode" in
+lldb | vulkan | hang | umr) ;;
+-h | --help) usage; exit 0 ;;
+*) usage >&2; exit 2 ;;
+esac
+
+if [ "$mode" = umr ]; then
+	umr=$root/build/umr/bin/umr
+	commit=595b864090693135c65b20e130547028dcdc6f24 # tag 1.0.11
+	if [ "$(cat "$root/build/umr/stamp" 2>/dev/null)" != "$commit" ]; then
+		src=$root/build/umr/src
+		rm -rf -- "$root/build/umr"
+		mkdir -p "$src"
+		git init -q "$src"
+		git -C "$src" fetch -q --depth 1 https://gitlab.freedesktop.org/tomstdenis/umr.git "$commit"
+		git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+		{
+			cmake -S "$src" -B "$root/build/umr/cmake" -DCMAKE_BUILD_TYPE=Release -DUMR_NO_GUI=ON \
+				-DUMR_NO_SERVER=ON -DCMAKE_INSTALL_PREFIX="$root/build/umr"
+			cmake --build "$root/build/umr/cmake" --parallel "$(nproc)"
+			cmake --install "$root/build/umr/cmake"
+		} >"$root/build/umr/build.log" 2>&1 || die "cannot build UMR; see build/umr/build.log (needs CMake, LLVM, libdrm, libpciaccess and ncurses)"
+		echo "$commit" >"$root/build/umr/stamp"
+	fi
+	pci=$(for device in /sys/class/drm/card*/device; do
+		if [ "$(cat "$device/vendor" 2>/dev/null)" = 0x1002 ]; then basename "$(realpath "$device")"; break; fi
+	done)
+	[ -n "$pci" ] || die "no AMD GPU"
+	run() { sudo "$umr" --by-pci "$pci" "$@"; }
+	case "${1:-}" in
+	rings)
+		# shellcheck disable=SC2016
+		sudo sh -c 'ls "/sys/kernel/debug/dri/$1"' _ "$pci" | sed -n 's/^amdgpu_ring_//p'
+		;;
+	ring) run --ring-stream "${2:?ring needs a name; see: debug umr rings}[.]" ;;
+	waves)
+		ring=${2:?waves needs a ring name; see: debug umr rings}
+		if [ "${3:-}" = --halt ]; then
+			# UMR starts the waves again only when it ends normally: ignore Ctrl+C, and write to
+			# a file, because a full pipe would block it while the display is stopped.
+			trap '' INT
+			mkdir -p build/debug
+			run -O bits,halt_waves --waves "$ring" >build/debug/waves.txt 2>&1 || die "UMR failed; run it again to start the waves"
+			cat build/debug/waves.txt
+		else
+			run -O bits --waves "$ring"
+		fi
+		;;
+	--) shift; run "$@" ;;
+	-*) run "$@" ;; # mise removes the --
+	*) usage >&2; exit 2 ;;
+	esac
+	exit
+fi
+
+build=false shaders=false package='' filter='' core=false pid=''
+commands=()
+while (($#)); do
+	case "$1" in
+	--build) build=true ;;
+	--shaders) shaders=true ;;
+	-c) commands+=(-o "${2:?-c needs a command}"); shift ;;
+	--test) package=${2:?--test needs a package}; shift ;;
+	--filter) filter=${2:?--filter needs text}; shift ;;
+	--core)
+		core=true
+		if [[ ${2:-} =~ ^[0-9]+$ ]]; then pid=$2; shift; fi
+		;;
+	--) shift; break ;;
+	-h | --help) usage; exit 0 ;;
+	-*) die "unknown option $1" 2 ;;
+	*) break ;; # mise removes the --
+	esac
+	shift
+done
+if [ -z "$package" ] && ! $core && (($# == 0)); then usage >&2; exit 2; fi
+tests=(scripts/test "$package" ${filter:+--filter "$filter"})
+binary=$root/build/ternshift-debug
+if [ -z "$package" ] && ! $core && { $build || [ ! -x "$binary" ]; }; then
+	{ scripts/bento-lib && scripts/build --debug; } >&2
+fi
+
+case "$mode" in
+lldb)
+	command -v lldb >/dev/null || die "lldb is not installed"
+	args=(-o "command script import $(odin root)/base/runtime/odin_debugger.py")
+	batch=()
+	if [ ! -t 0 ] || ((${#commands[@]})); then
+		batch=(--batch -k "thread backtrace all" -k "frame variable")
+		if ! $core; then commands+=(-o run); fi
+	fi
+	if $core; then
+		match=(ternshift ternshift-debug)
+		if [ -n "$pid" ]; then match=("$pid"); fi
+		core_file=$(mktemp)
+		trap 'rm -f -- "$core_file"' EXIT
+		coredumpctl dump -1 "${match[@]}" -o "$core_file" >/dev/null 2>&1 || die "no core dump; see: coredumpctl list"
+		info=$(coredumpctl info -1 "${match[@]}" --no-pager)
+		grep -E '^ *(PID|Signal|Timestamp|Executable):' <<<"$info" >&2
+		binary=$(sed -n 's/^ *Executable: //p' <<<"$info")
+		crashed=$(coredumpctl list -1 "${match[@]}" --json=short | sed -E 's/.*"time":([0-9]+)[0-9]{6}.*/\1/')
+		if [ "$(stat -c %Y "$binary" 2>/dev/null || echo 0)" -gt "$crashed" ]; then
+			echo "debug: WARNING: $binary is newer than the crash; names and lines can be wrong" >&2
+		fi
+		if ((${#batch[@]})); then commands+=(-o "thread backtrace all"); fi
+		lldb "${batch[@]}" "${args[@]}" "${commands[@]}" --core "$core_file" "$binary"
+	elif [ -n "$package" ]; then
+		"${tests[@]}" >&2 || true # a test that crashes is the usual reason to be here
+		lldb "${batch[@]}" "${args[@]}" "${commands[@]}" -- "$(test_binary "$package")"
+	else
+		lldb "${batch[@]}" "${args[@]}" "${commands[@]}" -- "$binary" "$@"
+	fi
+	;;
+vulkan)
+	mkdir -p build/debug
+	settings=$root/build/debug/vk_layer_settings.txt log=$root/build/debug/vulkan.log
+	{
+		echo "khronos_validation.validate_sync = true"
+		# Without this the layer ignores the buffers that shaders read and write.
+		echo "khronos_validation.syncval_shader_accesses_heuristic = true"
+		echo "khronos_validation.report_flags = error"
+		echo "khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG"
+		# A file would lose messages: each instance of a test writes it from the start.
+		echo "khronos_validation.log_filename = stdout"
+		echo "khronos_validation.gpuav_enable = $shaders"
+	} >"$settings"
+	export VK_LAYER_SETTINGS_PATH=$settings VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+	vulkaninfo --summary >"$log" 2>&1 || die "the validation layer does not load (package vulkan-validation-layers); see $log"
+	code=0
+	if [ -n "$package" ]; then
+		"${tests[@]}" 2>&1 | tee "$log" || code=$?
+	else
+		"$binary" "$@" 2>&1 | tee "$log" || code=$?
+	fi
+	kinds=$(sed -nE 's/.*Validation Error: \[ *([^] ]+) *\].*/\1/p' "$log" | grep -v '^SYNC-HAZARD' | sort | uniq -c | sort -rn || true)
+	# The layer sees the range that is bound, not the part that a shader uses: a conflict
+	# is certain only after someone reads the two dispatches.
+	conflicts=$(awk '
+		/Validation Error: \[ SYNC-HAZARD/ { kind = $4 }
+		/^vkCmd/ && kind { call = $1 }
+		/descriptor binding/ && kind {
+			match($0, /binding [0-9]+/); binding = substr($0, RSTART, RLENGTH)
+			name = match($0, /VkPipeline 0x[0-9a-f]+\[[^]]*/) ? substr($0, RSTART, RLENGTH) : "?"
+			sub(/.*\[/, "", name)
+			print kind, name, binding; kind = ""
+		}' "$log" | sort | uniq -c | sort -rn)
+	if [ -n "$conflicts" ]; then
+		printf 'debug: possible conflicts to examine (full text in %s):\n%s\n' "$log" "$conflicts" >&2
+	fi
+	if [ -n "$kinds" ]; then
+		printf 'debug: validation errors (full text in %s):\n%s\n' "$log" "$kinds" >&2
+		exit 1
+	fi
+	echo "debug: no certain validation error" >&2
+	exit "$code"
+	;;
+hang)
+	RADV_DEBUG=${RADV_DEBUG:+$RADV_DEBUG,}hang,noumr "$binary" "$@" || {
+		code=$?
+		find "$HOME" -maxdepth 1 -name 'radv_dumps_*' -printf '%T@ %p\n' | sort -rn | sed -n '1s/^[^ ]* //p' >&2
+		exit "$code"
+	}
+	;;
+esac

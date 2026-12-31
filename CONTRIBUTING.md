@@ -80,6 +80,18 @@ The capture uses `build/ternshift-tracy`, needs a C++ compiler and CMake, and ne
 - A dispatch that hangs has no GPU zone. The `gpu.hang:` lines after a failed wait name it: a Tracy build writes them as messages, and `TERNSHIFT_GPU_TRACE=1` or `TERNSHIFT_TRACE_FILE=FILE` turns them on in a normal build. They need `VK_AMD_buffer_marker`.
 - Do not take benchmark numbers from a traced run. On an RX 580, plain decode was 22% slower with Qwen4 and 3% slower with LFM3.
 
+## Finding faults
+
+```sh
+mise run debug lldb -- run MODEL.gguf --prompt "Hello"     # LLDB on the debug build, with the Odin formatters
+mise run debug lldb --core                                  # the last core dump
+mise run debug vulkan --test vk --filter fitq               # Vulkan validation with synchronization checks
+mise run debug hang -- run MODEL.gguf --prompt "Hello"      # RADV report after a GPU hang
+mise run debug umr rings                                    # AMD GPU state, as root
+```
+
+The skill [debug](.agents/skills/debug/SKILL.md) tells you which tool to use for each symptom, and the traps. `vulkan` needs the package `vulkan-validation-layers`. The first use of `umr` builds it in `build/umr`.
+
 ## Adding a test model
 
 Add a row to `testdata/models.tsv` and a member to `modeldir.Model`. Prefer the ISTA-DASLab quantization of a model, then the GGUF published by the lab that trained it. Pin a commit, not a branch, so that reference values stay valid.

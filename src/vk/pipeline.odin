@@ -511,6 +511,17 @@ create_loaded_compute_pipeline :: proc(
 		vulkan.DestroyDescriptorSetLayout(ctx.device, pipeline.descriptor_set_layout, nil)
 		return {}, .Pipeline_Create_Failed
 	}
+	when ODIN_DEBUG {
+		if vulkan.SetDebugUtilsObjectNameEXT != nil {
+			name_info := vulkan.DebugUtilsObjectNameInfoEXT {
+				sType        = .DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+				objectType   = .PIPELINE,
+				objectHandle = u64(pipeline.pipeline),
+				pObjectName  = strings.clone_to_cstring(pipeline.profile_name, context.temp_allocator),
+			}
+			_ = vulkan.SetDebugUtilsObjectNameEXT(ctx.device, &name_info)
+		}
+	}
 	gpu_trace_pipeline(ctx, pipeline.pipeline, pipeline.profile_name)
 	ctx.pipelines_created += 1
 

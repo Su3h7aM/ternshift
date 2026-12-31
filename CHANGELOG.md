@@ -8,6 +8,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Added
 
+- `mise run debug` finds faults: LLDB with the Odin formatters (a run, a test or a core dump), the Vulkan validation layer with synchronization checks, RADV hang reports and UMR. A debug build gives each compute pipeline the name of its shader.
 - Qwen4-35B-A3B FITQ 2.0 CPU MoE misses (`src/model/qwen4_moe_cpu_fast.odin`) use one `parallel_for` across all missed experts in a layer with fixed stack-local scratch per worker instead of waking the thread pool for each expert and matrix, and the GPU shared expert shares its `gate`/`up` input rotation and A8 quantization (`src/model/qwen4_vk_fitq_graph.odin`).
 - Qwen4-35B-A3B in FITQ 2.0 GGUF format runs inside the Vulkan hybrid decode graph (`src/model/qwen4_vk_fitq_graph.odin`, `src/model/qwen4_vk_hybrid.odin`, `src/model/qwen4_vk_hybrid_batch.odin`): HC premix, GDN with V-head permutation copies, QSA, PLE, routed MoE via `fitq_moe_record_layer` with the shared expert on the GPU, and the output head execute on the GPU in 81 submissions per token with overlapped CPU AVX2 misses and dynamic expert promotion.
 - Qwen4-35B-A3B in FITQ 2.0 GGUF format runs on Vulkan (`--device vk` and `auto`) with dense FITQ projections in device-local VRAM (`src/model/qwen4_vk_fitq.odin`) and routed experts through the AVX2 CPU path (`src/model/qwen4_moe_cpu_fast.odin`).

@@ -538,6 +538,14 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 		sType            = .INSTANCE_CREATE_INFO,
 		pApplicationInfo = &app_info,
 	}
+	when ODIN_DEBUG {
+		// The validation layer shows the names that this extension gives to objects.
+		debug_utils: cstring = vulkan.EXT_DEBUG_UTILS_EXTENSION_NAME
+		if instance_extension_available(debug_utils) {
+			create_info.enabledExtensionCount = 1
+			create_info.ppEnabledExtensionNames = &debug_utils
+		}
+	}
 	result := vulkan.CreateInstance(&create_info, nil, &ctx.instance)
 	ctx.last_result = result
 	if result != .SUCCESS {
@@ -547,6 +555,24 @@ create_instance :: proc(ctx: ^Compute_Context) -> Vk_Error {
 	ctx.api_version = app_info.apiVersion
 	vulkan.load_proc_addresses_instance(ctx.instance)
 	return .None
+}
+
+@(private)
+instance_extension_available :: proc(name: cstring) -> bool {
+	count: u32
+	if vulkan.EnumerateInstanceExtensionProperties(nil, &count, nil) != .SUCCESS {
+		return false
+	}
+	properties := make([]vulkan.ExtensionProperties, count, context.temp_allocator)
+	if vulkan.EnumerateInstanceExtensionProperties(nil, &count, raw_data(properties)) != .SUCCESS {
+		return false
+	}
+	for &property in properties[:count] {
+		if fixed_string(property.extensionName[:]) == string(name) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
