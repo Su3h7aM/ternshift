@@ -127,11 +127,17 @@ export fn strip_f32_row(
 	[[assume(step > 0)]];
 	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let first = start;
-	for ; first + 3 * step < limit; first += 4 * step {
-		const for let offset: u32 = 0; offset < 4; offset += 1 {
+	// All loads of a step start before the first wait. 2048 columns on 64 lanes are one step.
+	for ; first + 7 * step < limit; first += 8 * step {
+		let row: [array; 8]f32x4;
+		let input: [array; 8]f32x4;
+		const for let offset: u32 = 0; offset < 8; offset += 1 {
 			let unit = first + offset * step;
-			let weight = quant_decode::load_f32x4(weights, base + unit * 4);
-			sum = std::fma(weight, x[unit], sum);
+			row[offset] = quant_decode::load_f32x4(weights, base + unit * 4);
+			input[offset] = x[unit];
+		}
+		const for let offset: u32 = 0; offset < 8; offset += 1 {
+			sum = std::fma(row[offset], input[offset], sum);
 		}
 	}
 	for ; first < limit; first += step {
