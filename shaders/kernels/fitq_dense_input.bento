@@ -47,37 +47,8 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	};
 	let h = fitq_dense_common::hadamard128_4(v, lane);
 	let scale_h = 1.0 / std::sqrt(128.0);
-	let s0 = h.x * scale_h;
-	let s1 = h.y * scale_h;
-	let s2 = h.z * scale_h;
-	let s3 = h.w * scale_h;
-	let local_max: f32 = 1.0e-8;
-	local_max = std::max(local_max, std::abs(s0));
-	local_max = std::max(local_max, std::abs(s1));
-	local_max = std::max(local_max, std::abs(s2));
-	local_max = std::max(local_max, std::abs(s3));
-	let amax = fitq_dense_common::reduce_max_32(local_max);
-	let s_inv = 127.0 / amax;
-	let scale = amax / 127.0;
-	thread if active {
-		let q0 = std::clamp(std::round(s0 * s_inv), -127.0, 127.0) as i32;
-		let q1 = std::clamp(std::round(s1 * s_inv), -127.0, 127.0) as i32;
-		let q2 = std::clamp(std::round(s2 * s_inv), -127.0, 127.0) as i32;
-		let q3 = std::clamp(std::round(s3 * s_inv), -127.0, 127.0) as i32;
-		let word = ((q0 & 0xFF) as u32) | (((q1 & 0xFF) as u32) << 8) | (((q2 & 0xFF) as u32) << 16) | (((q3 & 0xFF) as u32) << 24);
-		b.a_q[row * (b.pc.k >> 2) + (block << 5) + lane] = word;
-	}
-	let total_sum = fitq_dense_common::reduce_sum_i32_32(
-		active
-			? (std::clamp(std::round(s0 * s_inv), -127.0, 127.0) as i32) +
-			  (std::clamp(std::round(s1 * s_inv), -127.0, 127.0) as i32) +
-			  (std::clamp(std::round(s2 * s_inv), -127.0, 127.0) as i32) +
-			  (std::clamp(std::round(s3 * s_inv), -127.0, 127.0) as i32)
-			: 0,
+	fitq_dense_common::quantize_block(
+		f32x4 { h.x * scale_h, h.y * scale_h, h.z * scale_h, h.w * scale_h },
+		&b.a_q, &b.a_scales, &b.a_sums, row * blocks + block, lane, active ? 1 : 0,
 	);
-	thread if active && lane == 0 {
-		let block_index = row * blocks + block;
-		b.a_scales[block_index] = scale;
-		b.a_sums[block_index] = total_sum;
-	}
 }

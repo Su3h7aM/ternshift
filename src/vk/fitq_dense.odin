@@ -36,10 +36,10 @@ Fitq_Dense_Plain8_Params :: struct #packed {
 #assert(size_of(Fitq_Dense_Plain8_Params) == 16)
 
 Fitq_Dense_HC_Prep_Params :: struct #packed {
-	width:  u32,
-	inject: u32,
-	eps:    f32,
-	pad:    u32,
+	width:   u32,
+	inject:  u32,
+	eps:     f32,
+	rotated: u32,
 }
 
 #assert(size_of(Fitq_Dense_HC_Prep_Params) == 16)
@@ -66,7 +66,7 @@ Fitq_Dense_HC_Mix_Params :: struct #packed {
 	width:       u32,
 	inv_streams: f32,
 	streams:     u32,
-	reserved:    u32,
+	quantize:    u32,
 }
 
 #assert(size_of(Fitq_Dense_HC_Mix_Params) == 16)
@@ -87,7 +87,7 @@ Fitq_Dense_Projection :: struct {
 	weights:   Buffer_Range,
 	scales:    Buffer_Range,
 	raw:       Buffer_Range,
-	out:       Buffer_Range,
+	out:       Buffer_Range, // nil buffer: the output stays in `raw`, rotated
 	out_signs: Buffer_Range,
 	scale:     f32,
 }
@@ -117,6 +117,14 @@ Fitq_Dense_HC_Params :: struct {
 	// The output of the block before. When set, the mixer first adds it to each stream
 	// of `residual`, with the gates that `inject_logits` has from the last mixer.
 	block_output:   Buffer_Range,
+	// The output signs of `block_output`, when it still has its output rotation.
+	block_signs:    Buffer_Range,
+	// The input signs of the projections that read `mixed_out`. When set, the mixer also
+	// writes their rotated and quantized input.
+	next_signs:     Buffer_Range,
+	a_q:            Buffer_Range,
+	a_scales:       Buffer_Range,
+	a_sums:         Buffer_Range,
 	stage:          u32,
 }
 
@@ -511,24 +519,26 @@ cmd_fitq_dense_hc :: proc(
 	inv_streams := 1.0 / f32(p.streams)
 
 	prep_pipe, prep_err := fitq_dense_ensure(
-		rt, .HC_Prep, FITQ_DENSE_HC_PREP_SHADER, 7, u32(size_of(Fitq_Dense_HC_Prep_Params)),
+		rt, .HC_Prep, FITQ_DENSE_HC_PREP_SHADER, 8, u32(size_of(Fitq_Dense_HC_Prep_Params)),
 	)
 	if prep_err != .None {
 		return prep_err
 	}
 	cmd_bind_pipeline(command, prep_pipe)
 	inject := p.block_output.buffer != nil
-	prep_ranges := [7]Buffer_Range {
+	rotated := p.block_signs.buffer != nil
+	prep_ranges := [8]Buffer_Range {
 		p.residual, p.norm_weight, p.down_in_signs, p.normed, p.x_down_rot,
-		p.block_output if inject else p.residual, p.inject_logits,
+		p.block_output if inject else p.residual, p.inject_logits, p.block_signs if rotated else p.down_in_signs,
 	}
 	if push_err := cmd_push_descriptor_ranges(command, prep_pipe, prep_ranges[:]); push_err != .None {
 		return push_err
 	}
 	prep_params := Fitq_Dense_HC_Prep_Params {
-		width  = u32(p.width),
-		inject = u32(inject),
-		eps    = p.eps,
+		width   = u32(p.width),
+		inject  = u32(inject),
+		eps     = p.eps,
+		rotated = u32(rotated),
 	}
 	cmd_push_constants(command, prep_pipe, &prep_params, size_of(prep_params))
 	cmd_dispatch(command, u32(p.streams))
@@ -580,14 +590,17 @@ cmd_fitq_dense_hc :: proc(
 	if p.stage == 3 { return .None }
 
 	mix_pipe, mix_err := fitq_dense_ensure(
-		rt, .HC_Mix, FITQ_DENSE_HC_MIX_SHADER, 6, u32(size_of(Fitq_Dense_HC_Mix_Params)),
+		rt, .HC_Mix, FITQ_DENSE_HC_MIX_SHADER, 10, u32(size_of(Fitq_Dense_HC_Mix_Params)),
 	)
 	if mix_err != .None {
 		return mix_err
 	}
 	cmd_bind_pipeline(command, mix_pipe)
-	mix_ranges := [6]Buffer_Range {
+	quantize := p.next_signs.buffer != nil
+	mix_ranges := [10]Buffer_Range {
 		p.up_raw, p.up_out_signs, p.normed, p.mixed_out, p.block_inject, p.inject_logits,
+		p.next_signs if quantize else p.up_out_signs,
+		p.a_q if quantize else p.mixed_out, p.a_scales if quantize else p.mixed_out, p.a_sums if quantize else p.mixed_out,
 	}
 	if push_err := cmd_push_descriptor_ranges(command, mix_pipe, mix_ranges[:]); push_err != .None {
 		return push_err
@@ -596,10 +609,11 @@ cmd_fitq_dense_hc :: proc(
 		width       = u32(p.width),
 		inv_streams = inv_streams,
 		streams     = u32(p.streams),
+		quantize    = u32(quantize),
 	}
 	cmd_push_constants(command, mix_pipe, &mix_params, size_of(mix_params))
 	cmd_dispatch(command, u32(p.width / FITQ_DENSE_BLOCK + p.streams))
-	fitq_dense_barrier_ranges(command, []Buffer_Range{p.mixed_out, p.inject_logits})
+	fitq_dense_barrier_ranges(command, []Buffer_Range{p.mixed_out, p.inject_logits, p.a_q, p.a_scales, p.a_sums})
 	if p.stage == 4 { return .None }
 	return .None
 }
@@ -619,13 +633,15 @@ cmd_fitq_dense_gdn_in :: proc(
 		p.z.mat.k == p.width && p.z.mat.n == p.v_dim,
 		"invalid FITQ dense GDN input shape",
 	)
-	if err := fitq_dense_input(
-		command, rt, p.x, p.in_signs, p.a_q, p.a_scales, p.a_sums,
-		p.width, 1, 0, 0, 0,
-	); err != .None {
-		return err
+	if p.x.buffer != nil { // else the mixer already made the quantized input
+		if err := fitq_dense_input(
+			command, rt, p.x, p.in_signs, p.a_q, p.a_scales, p.a_sums,
+			p.width, 1, 0, 0, 0,
+		); err != .None {
+			return err
+		}
+		fitq_dense_barrier_ranges(command, []Buffer_Range{p.a_q, p.a_scales, p.a_sums})
 	}
-	fitq_dense_barrier_ranges(command, []Buffer_Range{p.a_q, p.a_scales, p.a_sums})
 	if err := fitq_dense_packed_gemv(
 		command, rt, p.qkv.mat, p.a_q, p.a_scales, p.a_sums, p.qkv.raw,
 	); err != .None {
@@ -679,6 +695,7 @@ cmd_fitq_dense_gdn_out :: proc(
 		return err
 	}
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.proj.raw})
+	if p.proj.out.buffer == nil { return .None }
 	if err := fitq_dense_unrotate(
 		command, rt, p.proj.raw, p.proj.out_signs, p.proj.out, p.proj.mat.n,
 		p.proj.scale, false, 0, 0, 0,
@@ -706,13 +723,15 @@ cmd_fitq_dense_attention_in :: proc(
 			"invalid FITQ dense attention projection shape",
 		)
 	}
-	if err := fitq_dense_input(
-		command, rt, p.x, p.in_signs, p.a_q, p.a_scales, p.a_sums,
-		p.width, 1, 0, 0, 0,
-	); err != .None {
-		return err
+	if p.x.buffer != nil { // else the mixer already made the quantized input
+		if err := fitq_dense_input(
+			command, rt, p.x, p.in_signs, p.a_q, p.a_scales, p.a_sums,
+			p.width, 1, 0, 0, 0,
+		); err != .None {
+			return err
+		}
+		fitq_dense_barrier_ranges(command, []Buffer_Range{p.a_q, p.a_scales, p.a_sums})
 	}
-	fitq_dense_barrier_ranges(command, []Buffer_Range{p.a_q, p.a_scales, p.a_sums})
 	for projection in p.projections {
 		if err := fitq_dense_packed_gemv(
 			command, rt, projection.mat, p.a_q, p.a_scales, p.a_sums, projection.raw,
@@ -765,6 +784,7 @@ cmd_fitq_dense_attention_out :: proc(
 			return err
 		}
 		fitq_dense_barrier_ranges(command, []Buffer_Range{p.proj.raw})
+		if p.proj.out.buffer == nil { return .None }
 		if err := fitq_dense_unrotate(
 			command, rt, p.proj.raw, p.proj.out_signs, p.proj.out,
 			p.proj.mat.n, p.proj.scale, false, 0, 0, 0,
@@ -787,6 +807,7 @@ cmd_fitq_dense_attention_out :: proc(
 		return err
 	}
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.proj.raw})
+	if p.proj.out.buffer == nil { return .None }
 	if err := fitq_dense_unrotate(
 		command, rt, p.proj.raw, p.proj.out_signs, p.proj.out,
 		p.proj.mat.n, p.proj.scale, false, 0, 0, 0,

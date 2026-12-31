@@ -35,6 +35,7 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 	ref: Qwen4_Vk_Fitq_Ref,
 	src: ^vk.Buffer, src_off: u64,
 	dst: ^vk.Buffer, dst_off: u64,
+	keep_rotation := false, // only when qwen4_vk_fitq_block_signs has the signs
 ) -> Qwen4_Vk_Hybrid_Error {
 	n := ref.n
 	k := ref.k
@@ -58,8 +59,8 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 				plain8    = ref.kind == .Plain8,
 				weights   = ref.weights_range,
 				scales    = ref.s_row_range,
-				raw       = qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
-				out       = dst_r,
+				raw       = dst_r if keep_rotation else qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
+				out       = {} if keep_rotation else dst_r,
 				out_signs = ref.out_signs_packed,
 				scale     = 1.0,
 			},
@@ -139,6 +140,29 @@ qwen4_vk_fitq_dense_matrix :: #force_inline proc "contextless" (ref: Qwen4_Vk_Fi
 	}
 }
 
+// qwen4_vk_fitq_block_signs gives the output signs of the last projection of a token
+// mixer. Its output keeps the rotation, and the FFN pre-mix removes it. The buffer is
+// nil when the projection has another rotation: then the output has none.
+@(private)
+qwen4_vk_fitq_block_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> vk.Buffer_Range {
+	fl := &executor.fitq_vk.layers[layer]
+	ref := fl.ssm_out if executor.weights.blocks[layer].kind == .Recurrent else fl.attn_output
+	bs := executor.fitq_vk.a8_block_size
+	return ref.out_signs_packed if ref.rot_in == bs && ref.rot_out == bs else {}
+}
+
+// qwen4_vk_fitq_mixed_signs gives the input signs of the matrices that read the output
+// of a pre-mix: the token mixer of the layer, or its experts.
+@(private)
+qwen4_vk_fitq_mixed_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int, kind: Qwen4_Vk_Hybrid_Hc_Mixer) -> vk.Buffer_Range {
+	fv := executor.fitq_vk
+	if kind == .Ffn {
+		return fv.pool.meta[layer*executor.weights.cfg.expert_count].gu_in_signs
+	}
+	fl := &fv.layers[layer]
+	return fl.attn_qkv.in_signs_packed if executor.weights.blocks[layer].kind == .Recurrent else fl.attn_q.in_signs_packed
+}
+
 // qwen4_vk_fitq_record_hc_premix records an HC pre-mix for FITQ layers via
 // the fused `vk.cmd_fitq_dense_hc` sequence (packed u32 signs, BF16 norms with
 // +1.0 offset, fused down+up+mix+inject_logits).
@@ -192,6 +216,18 @@ qwen4_vk_fitq_record_hc_premix :: proc(
 	}
 	if inject {
 		params.block_output = qwen4_vk_fitq_buf_range(&executor.buffers.output if kind == .Attn else &tb.layer_out, width, size_of(f32))
+		if kind == .Ffn {
+			params.block_signs = qwen4_vk_fitq_block_signs(executor, layer)
+		}
+	}
+	params.next_signs = qwen4_vk_fitq_mixed_signs(executor, layer, kind)
+	if kind == .Ffn {
+		params.a_q, params.a_scales, params.a_sums = {buffer = &fv.pool.moe_aq_in}, {buffer = &fv.pool.moe_as_in}, {buffer = &fv.pool.moe_am_in}
+	} else {
+		blocks := width / fv.a8_block_size
+		params.a_q = qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
+		params.a_scales = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, blocks, size_of(f32))
+		params.a_sums = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, blocks, size_of(i32))
 	}
 	if err := vk.cmd_fitq_dense_hc(command, &fv.dense_rt, params); err != .None {
 		return .Vulkan
@@ -232,7 +268,6 @@ qwen4_vk_fitq_record_gdn :: proc(
 		num_k_heads = nk,
 		v_per_k     = v_per_k,
 		head_dim    = sd,
-		x           = qwen4_vk_fitq_buf_range(&tb.attn_mixed, width, size_of(f32)),
 		in_signs    = fl.attn_qkv.in_signs_packed,
 		a_q         = qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1),
 		a_scales    = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32)),
@@ -252,16 +287,16 @@ qwen4_vk_fitq_record_gdn :: proc(
 			scale     = 1.0,
 		},
 	}
-	if err := vk.cmd_fitq_dense_gdn_in(command, &fv.dense_rt, in_params); err != .None {
-		return .Vulkan
-	}
-	// Exact ssm_beta_alpha projection.
+	// Exact ssm_beta_alpha projection, beside the other two.
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.gdn_beta_kernel,
 		layer_data.trunk_sets[int(Qwen4_Vk_Hybrid_Trunk_Weight.Gdn_Beta_Alpha)],
 		2 * nv, width, 0,
 	); err != .None {
 		return err
+	}
+	if err := vk.cmd_fitq_dense_gdn_in(command, &fv.dense_rt, in_params); err != .None {
+		return .Vulkan
 	}
 	qwen4_vk_fitq_barrier_bufs(command, {&tb.gdn_beta_alpha})
 
@@ -316,8 +351,7 @@ qwen4_vk_fitq_record_gdn :: proc(
 		a_sums      = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb_v, size_of(i32)),
 		proj = {
 			mat       = qwen4_vk_fitq_dense_matrix(fl.ssm_out),
-			raw       = qwen4_vk_fitq_buf_range(&fv.y_buf, width, size_of(f32)),
-			out       = qwen4_vk_fitq_buf_range(&tb.layer_out, width, size_of(f32)),
+			raw       = qwen4_vk_fitq_buf_range(&tb.layer_out, width, size_of(f32)), // the FFN pre-mix removes the rotation
 			out_signs = fl.ssm_out.out_signs_packed,
 			scale     = 1.0,
 		},
@@ -383,7 +417,6 @@ qwen4_vk_fitq_record_qsa_proj :: proc(
 	}
 	params := vk.Fitq_Dense_Attention_In_Params{
 		width       = width,
-		x           = qwen4_vk_fitq_buf_range(&tb.attn_mixed, width, size_of(f32)),
 		in_signs    = fl.attn_q.in_signs_packed,
 		a_q         = qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1),
 		a_scales    = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32)),
@@ -532,7 +565,6 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	cfg := &executor.weights.cfg
 	block := &executor.weights.blocks[layer]
 	fv := executor.fitq_vk
-	fp := &fv.pool
 	fl := &fv.layers[layer]
 	width, bs := cfg.embedding_length, fv.a8_block_size
 	input := qwen4_vk_fitq_buf_range(&executor.trunk_buffers.ffn_mixed, width, size_of(f32))
@@ -568,14 +600,10 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	a_scales := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, down.k/bs, size_of(f32))
 	a_sums := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, down.k/bs, size_of(i32))
 
-	check(executor, vk.cmd_fitq_rotate_quantize_a8(
-		command, &fv.rt, input, fp.meta[layer*cfg.expert_count].gu_in_signs, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, width, 1,
-	)) or_return
+	// The FFN pre-mix made the quantized input.
 	qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, Qwen4_Vk_Hybrid_Gemv.F32, executor.decode_graph.shared_sets[layer].bias, 1, width, 0,
 	) or_return
-	vk.cmd_barrier_compute(command)
-
 	check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
 	if staged {
 		half := raw.size / 2

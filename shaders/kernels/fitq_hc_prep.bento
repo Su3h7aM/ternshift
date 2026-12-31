@@ -6,14 +6,16 @@ import fitq_dense_common;
 // Injects the output of the block before into the residual, normalizes each
 // stream, and rotates it for the down projection. One 512-lane workgroup has a
 // complete stream, so each lane reads and writes its own residual word.
-// Dispatch grid: (streams, 1, 1).
+// `rotated`: the block output still has its output rotation, and each stream removes
+// it from its own copy. This needs no pass and no barrier for the unrotation.
+// Dispatch grid: (streams, tokens, 1).
 
 [[layout(.Std430)]]
 struct Params {
-	width:  u32,
-	inject: u32,
-	eps:    f32,
-	pad:    u32,
+	width:   u32,
+	inject:  u32,
+	eps:     f32,
+	rotated: u32,
 }
 
 struct Bindings {
@@ -25,6 +27,7 @@ struct Bindings {
 	[[storage(4)]] x_down_rot:    [array; _]f32x4,
 	[[storage(5)]] block_output:  [array; _]f32x4,
 	[[storage(6)]] inject_logits: [array; _]f32,
+	[[storage(7)]] block_signs:   [array; _]u32,
 }
 
 [[stage(.Compute), workgroup_size(512)]]
@@ -36,13 +39,21 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let stream = wg.id.x;
 	let active = tid < words;
 	let w = active ? tid : 0;
-	let global_word = stream * words + w;
+	let token = wg.id.y;
+	let weight_word = stream * words + w;
+	let global_word = token * words * 4 + weight_word;
+	let scale_h = 1.0 / std::sqrt(128.0);
 	let scratch: workgroup [array; 16]f32;
 
 	let x = b.residual[global_word];
 	if b.pc.inject != 0 {
-		let gate = 2.0 / (1.0 + std::exp2(-b.inject_logits[stream] * 1.4426950408889634));
-		let y = b.block_output[w];
+		let gate = 2.0 / (1.0 + std::exp2(-b.inject_logits[token * 4 + stream] * 1.4426950408889634));
+		let y = b.block_output[token * words + w];
+		if b.pc.rotated != 0 {
+			let r = fitq_dense_common::hadamard128_4(y, lane);
+			let s = fitq_dense_common::signs4(&b.block_signs, w << 2);
+			y = f32x4 { r.x * scale_h * s.x, r.y * scale_h * s.y, r.z * scale_h * s.z, r.w * scale_h * s.w };
+		}
 		x = f32x4 {
 			std::fma(y.x, gate, x.x), std::fma(y.y, gate, x.y),
 			std::fma(y.z, gate, x.z), std::fma(y.w, gate, x.w),
@@ -62,8 +73,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		total += scratch[g];
 	}
 	let inv = std::inverse_sqrt(total / (b.pc.width as f32) + b.pc.eps);
-	let scale_h = 1.0 / std::sqrt(128.0);
-	let i = global_word << 2;
+	let i = weight_word << 2;
 	let nw = fitq_dense_common::bf16x4_at(&b.norm_weight, i);
 	let n = f32x4 {
 		x.x * nw.x * inv, x.y * nw.y * inv, x.z * nw.z * inv, x.w * nw.w * inv,

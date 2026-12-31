@@ -279,7 +279,26 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		value = residual_values[index] - block_output[index % width] * 2 / (1 + math.exp(-last_logits[index / width]))
 	}
 	residual_buf := fd_upload_f32(&ctx, before)
-	block_buf := fd_upload_f32(&ctx, block_output)
+	// It keeps the output rotation of its projection, and the mixer removes it.
+	block_bits := fd_bits(width, 25)
+	defer delete(block_bits)
+	next_bits := fd_bits(width, 26)
+	defer delete(next_bits)
+	block_scratch: [width]f32
+	block_raw := make([]f32, width)
+	defer delete(block_raw)
+	cpu.fitq_rotate_in(block_raw, block_output, width, 128, block_bits, block_scratch[:])
+	block_buf := fd_upload_f32(&ctx, block_raw)
+	block_signs_buf := fd_upload_words(&ctx, block_bits)
+	defer destroy_buffer(&ctx, &block_signs_buf)
+	next_signs_buf := fd_upload_words(&ctx, next_bits)
+	defer destroy_buffer(&ctx, &next_signs_buf)
+	a_q_buf := fd_alloc(&ctx, width)
+	defer destroy_buffer(&ctx, &a_q_buf)
+	a_scales_buf := fd_alloc(&ctx, width / 128 * 4)
+	defer destroy_buffer(&ctx, &a_scales_buf)
+	a_sums_buf := fd_alloc(&ctx, width / 128 * 4)
+	defer destroy_buffer(&ctx, &a_sums_buf)
 	defer destroy_buffer(&ctx, &block_buf)
 	norm_buf := fd_upload_words(&ctx, norm_words)
 	inject_buf := fd_upload_words(&ctx, inject_words)
@@ -340,6 +359,11 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		mixed_out       = fd_range(&mixed_buf),
 		inject_logits   = fd_range(&logits_buf),
 		block_output    = fd_range(&block_buf),
+		block_signs     = fd_range(&block_signs_buf),
+		next_signs      = fd_range(&next_signs_buf),
+		a_q             = fd_range(&a_q_buf),
+		a_scales        = fd_range(&a_scales_buf),
+		a_sums          = fd_range(&a_sums_buf),
 	})
 	testing.expectf(t, err == .None, "cmd_fitq_dense_hc: %s", vk_error_string(err))
 	testing.expect_value(t, cmd_end_and_submit(&cmd), .None)
@@ -418,6 +442,24 @@ fitq_dense_hc_matches_cpu :: proc(t: ^testing.T) {
 		}
 		want_mixed[channel] = f32(sum * inv_streams)
 	}
+	// The mixer also gives the next projections their rotated A8 input.
+	got_q := make([]i8, width)
+	defer delete(got_q)
+	testing.expect_value(t, download_bytes(&ctx, &a_q_buf, mem.slice_to_bytes(got_q)), .None)
+	got_scales := fd_download_f32(t, &ctx, &a_scales_buf, width / 128)
+	defer delete(got_scales)
+	got_sums: [width / 128]i32
+	testing.expect_value(t, download_bytes(&ctx, &a_sums_buf, mem.slice_to_bytes(got_sums[:])), .None)
+	want_rot := make([]f32, width)
+	defer delete(want_rot)
+	cpu.fitq_rotate_in(want_rot, want_mixed, width, 128, next_bits, sign_scratch)
+	sums: [width / 128]i32
+	for value, index in want_rot {
+		scale := got_scales[index / 128]
+		sums[index / 128] += i32(got_q[index])
+		testing.expectf(t, math.abs(f32(got_q[index]) * scale - value) <= 0.51 * scale + 1e-3, "A8 input %d: %v for %v", index, f32(got_q[index]) * scale, value)
+	}
+	testing.expect_value(t, got_sums, sums)
 	want_logits32 := make([]f32, streams)
 	defer delete(want_logits32)
 	for value, index in want_logits {

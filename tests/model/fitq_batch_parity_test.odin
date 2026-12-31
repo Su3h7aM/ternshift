@@ -230,7 +230,20 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		testing.expectf(t, cos >= 0.995, "%s cosine too low: %.6f (max_err=%.6f)", label, cos, max_err)
 	}
 
-	for tokens in ([?]int{4, 64}) {
+	// The pre-mix makes the quantized input of the token mixer. This test writes the
+	// mixed row itself, so it must also make that input.
+	quantize_mixed :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, cmd: ^vk.Command, signs: vk.Buffer_Range) -> vk.Vk_Error {
+		fv := executor.fitq_vk
+		vk.cmd_fitq_rotate_quantize_a8(
+			cmd, &fv.rt, {buffer = &executor.trunk_buffers.attn_mixed}, signs,
+			{buffer = &fv.a_q_buf}, {buffer = &fv.a_scales_buf}, {buffer = &fv.a_sums_buf}, executor.weights.cfg.embedding_length, 1,
+		) or_return
+		vk.cmd_barrier_compute(cmd)
+		return .None
+	}
+
+	// More tokens than a verify window, which has its own recorders.
+	for tokens in ([?]int{8, 64}) {
 		testing.expect(t, qwen4_vk_hybrid_batch_resize(&executor, tokens) == .None)
 		res_in := make([]f32, tokens * hidden)
 		defer delete(res_in)
@@ -359,6 +372,7 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		for tok in 0 ..< tokens {
 			testing.expect(t, vk.upload_bytes(&executor.ctx, &tb.attn_mixed, attn_mixed_save[tok*width*4:(tok+1)*width*4]) == .None)
 			cmd, _ = vk.cmd_begin(&executor.ctx)
+			testing.expect(t, quantize_mixed(&executor, &cmd, fl0.attn_qkv.in_signs_packed) == .None)
 			testing.expect(t, qwen4_vk_fitq_record_gdn(&executor, &cmd, 0) == .None)
 			testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)
 		}
@@ -376,7 +390,13 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 			defer vk.destroy_buffer(&executor.ctx, &rr)
 			defer vk.destroy_buffer(&executor.ctx, &rc)
 			cmd, _ = vk.cmd_begin(&executor.ctx)
-			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &tb.layer_out, 0, &rb, 0, u64(width*4))
+			// The output keeps its rotation until the FFN pre-mix.
+			testing.expect(t, vk.cmd_fitq_dense_unrotate(
+				&cmd, &fv.dense_rt, qwen4_vk_fitq_buf_range(&tb.layer_out, width, 4), fl0.ssm_out.out_signs_packed,
+				qwen4_vk_fitq_buf_range(&fv.y_rot_buf, width, 4), width,
+			) == .None)
+			qwen4_vk_fitq_barrier_bufs(&cmd, {&fv.y_rot_buf})
+			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &fv.y_rot_buf, 0, &rb, 0, u64(width*4))
 			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &bind.recurrent, 0, &rr, 0, u64(len(s_rec)*4))
 			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &bind.conv, 0, &rc, 0, u64(len(s_conv)*4))
 			testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)
@@ -427,6 +447,7 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 			cmd, _ = vk.cmd_begin(&executor.ctx)
 			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &batch.attn_mixed_b, u64(last*width*4), &tb.attn_mixed, 0, u64(width*4))
 			qwen4_vk_fitq_barrier_bufs(&cmd, {&tb.attn_mixed})
+			testing.expect(t, quantize_mixed(&executor, &cmd, flq.attn_q.in_signs_packed) == .None)
 			testing.expect(t, qwen4_vk_fitq_record_qsa_proj(&executor, &cmd, qsa_layer) == .None)
 			testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)
 			check_buf(t, &executor.ctx, "QSA.q_packed_pre_rope", &batch.q_packed_b, u64(last*2*q_dim*4), &tb.q_packed, 0, 2*q_dim)

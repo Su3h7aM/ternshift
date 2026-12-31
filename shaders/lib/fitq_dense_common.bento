@@ -144,6 +144,40 @@ export fn reduce_sum_f32_64(v: f32) -> f32 {
 	return r4 + std::simdgroup_shuffle_xor(r4, 1);
 }
 
+// Quantizes one rotated 128-wide block to A8. Each of 32 lanes has the four values
+// `lane * 4` of the block. `block` counts the blocks of all rows.
+export fn quantize_block(
+	v: f32x4,
+	a_q: &storage [array; _]u32,
+	a_scales: &storage [array; _]f32,
+	a_sums: &storage [array; _]i32,
+	block: u32,
+	lane: u32,
+	active: u32,
+) {
+	let is_active = active != 0;
+	let local_max: f32 = 1.0e-8;
+	local_max = std::max(local_max, std::abs(v.x));
+	local_max = std::max(local_max, std::abs(v.y));
+	local_max = std::max(local_max, std::abs(v.z));
+	local_max = std::max(local_max, std::abs(v.w));
+	let amax = reduce_max_32(local_max);
+	let s_inv = 127.0 / amax;
+	let q0 = std::clamp(std::round(v.x * s_inv), -127.0, 127.0) as i32;
+	let q1 = std::clamp(std::round(v.y * s_inv), -127.0, 127.0) as i32;
+	let q2 = std::clamp(std::round(v.z * s_inv), -127.0, 127.0) as i32;
+	let q3 = std::clamp(std::round(v.w * s_inv), -127.0, 127.0) as i32;
+	let total = reduce_sum_i32_32(is_active ? q0 + q1 + q2 + q3 : 0);
+	thread if is_active {
+		a_q[(block << 5) + lane] = ((q0 & 0xFF) as u32) | (((q1 & 0xFF) as u32) << 8) |
+			(((q2 & 0xFF) as u32) << 16) | (((q3 & 0xFF) as u32) << 24);
+		if lane == 0 {
+			a_scales[block] = amax / 127.0;
+			a_sums[block] = total;
+		}
+	}
+}
+
 // Common block-128 Hadamard unrotation body shared by single-row and multi-row
 // FITQ unrotate kernels.
 export fn unrotate_block(
