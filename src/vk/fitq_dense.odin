@@ -489,6 +489,11 @@ fitq_dense_packed_gemv :: proc(
 	)
 }
 
+// cmd_fitq_dense_unrotate removes the output rotation of one projection of `rows` values.
+cmd_fitq_dense_unrotate :: proc(command: ^Command, rt: ^Fitq_Dense_Runtime, raw, signs, out: Buffer_Range, rows: int) -> Vk_Error {
+	return fitq_dense_unrotate(command, rt, raw, signs, out, rows, 1, false, 0, 0, 0)
+}
+
 cmd_fitq_dense_hc :: proc(
 	command: ^Command,
 	rt: ^Fitq_Dense_Runtime,

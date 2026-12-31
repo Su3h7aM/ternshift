@@ -541,20 +541,35 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	input := qwen4_vk_fitq_buf_range(&executor.trunk_buffers.ffn_mixed, width, size_of(f32))
 	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, 1, &executor.decode_graph.indirect, &executor.buffers.expert_outputs)
 
-	// The shared gate and up can use the quantized input of the experts when the model
-	// rotates both in the same way.
-	gate, up := fl.sh_gate, fl.sh_up
+	// The shared expert goes through the stages of the routed ones when the model
+	// stores and rotates it like them.
+	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
 	first := block.fitq_experts[0].gate_up
 	same_input :: proc(shared, routed: ^Fitq_Entry) -> bool {
 		return shared.kind == .Packed && shared.rot_in == routed.rot_in && shared.sign_in_id == routed.sign_in_id
 	}
-	planned_input := same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first)
-	if !planned_input {
+	gate_sign_bytes := u64(gate.n / 8)
+	staged := same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first) &&
+		down.kind == .Packed && gate.rot_out == bs && up.rot_out == bs && down.rot_in == bs && down.rot_out == bs &&
+		gate.n == up.n && gate.n == down.k && up.out_signs_packed.offset == gate.out_signs_packed.offset + gate_sign_bytes
+	if !staged {
 		qwen4_vk_fitq_record_dense_proj(command, fv, gate, input.buffer, 0, &executor.buffers.expert_gate, 0) or_return
 		vk.cmd_barrier_compute(command)
 		qwen4_vk_fitq_record_dense_proj(command, fv, up, input.buffer, 0, &executor.buffers.expert_up, 0) or_return
 		vk.cmd_barrier_compute(command)
 	}
+	gemv :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, ref: Qwen4_Vk_Fitq_Ref, a_q, a_scales, a_sums, out: vk.Buffer_Range) -> Qwen4_Vk_Hybrid_Error {
+		fv := executor.fitq_vk
+		err := vk.cmd_fitq_gemv_a8(
+			command, &fv.rt, ref.code, ref.weights_range, ref.s_row_range, a_q, a_scales, a_sums, out,
+			ref.n, ref.k, fv.a8_block_size, 0, ref.unit, quant.FITQ_SPECS[ref.code].centre,
+		)
+		return .None if err == .None else qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	raw := qwen4_vk_fitq_buf_range(&fv.y_buf, gate.n + up.n, size_of(f32))
+	a_q := qwen4_vk_fitq_buf_range(&fv.a_q_buf, down.k, 1)
+	a_scales := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, down.k/bs, size_of(f32))
+	a_sums := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, down.k/bs, size_of(i32))
 
 	check(executor, vk.cmd_fitq_rotate_quantize_a8(
 		command, &fv.rt, input, fp.meta[layer*cfg.expert_count].gu_in_signs, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, width, 1,
@@ -565,40 +580,37 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
-	raw_up := u64(gate.n) * size_of(f32)
-	if planned_input {
-		for ref, index in ([2]Qwen4_Vk_Fitq_Ref{gate, up}) {
-			out := index == 0 ? &executor.buffers.expert_gate : &executor.buffers.expert_up
-			dst := vk.Buffer_Range{buffer = out, size = u64(ref.n) * size_of(f32)}
-			if ref.rot_out > 1 {
-				dst.buffer, dst.offset = &fv.y_buf, u64(index) * raw_up
-			}
-			check(executor, vk.cmd_fitq_gemv_a8(
-				command, &fv.rt, ref.code, ref.weights_range, ref.s_row_range, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in,
-				dst, ref.n, width, bs, 0, ref.unit, quant.FITQ_SPECS[ref.code].centre,
-			)) or_return
-		}
+	if staged {
+		half := raw.size / 2
+		gemv(executor, command, gate, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, qwen4_vk_fitq_range(raw.buffer, 0, half)) or_return
+		gemv(executor, command, up, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, qwen4_vk_fitq_range(raw.buffer, half, half)) or_return
 	}
 	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
-	if planned_input {
-		for ref, index in ([2]Qwen4_Vk_Fitq_Ref{gate, up}) {
-			out := index == 0 ? &executor.buffers.expert_gate : &executor.buffers.expert_up
-			check(executor, vk.cmd_fitq_rotate_out(
-				command, &fv.rt, qwen4_vk_fitq_range(&fv.y_buf, u64(index) * raw_up, u64(ref.n) * size_of(f32)),
-				qwen4_vk_fitq_buf_range(out, ref.n, size_of(f32)), ref.out_signs, ref.n, ref.rot_out,
-			)) or_return
-		}
+	if staged {
+		signs := gate.out_signs_packed
+		signs.size = 2 * gate_sign_bytes
+		check(executor, vk.cmd_fitq_swiglu_a8(command, &fv.rt, raw, signs, down.in_signs_packed, a_q, a_scales, a_sums, down.k, 1, 1)) or_return
+	} else {
+		qwen4_vk_hybrid_dispatch_swiglu(executor, command, cfg.shared_ff_len)
 	}
 	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_down(command, &plan, &scratch)) or_return
-	qwen4_vk_hybrid_dispatch_swiglu(executor, command, cfg.shared_ff_len)
+	if staged {
+		raw = qwen4_vk_fitq_buf_range(&fv.y_buf, down.n, size_of(f32))
+		gemv(executor, command, down, a_q, a_scales, a_sums, raw) or_return
+	}
 	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch)) or_return
-	return qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
+	if staged {
+		return check(executor, vk.cmd_fitq_dense_unrotate(
+			command, &fv.dense_rt, raw, down.out_signs_packed, qwen4_vk_fitq_buf_range(&executor.buffers.shared_out, down.n, size_of(f32)), down.n,
+		))
+	}
+	return qwen4_vk_fitq_record_dense_proj(command, fv, down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
 }
 
 // qwen4_vk_fitq_record_verify_experts records the planned experts of a verify window,

@@ -440,29 +440,39 @@ fitq_moe_record_swiglu :: proc(
 	scratch: ^Fitq_Moe_Scratch,
 	rows: int,
 ) -> Vk_Error {
+	return cmd_fitq_swiglu_a8(
+		command, rt, scratch.gate_up_out, layer.gate_up_out_signs, layer.down_in_signs,
+		scratch.a_q_hidden, scratch.a_scales_hidden, scratch.a_sums_hidden,
+		layer.hidden, fitq_moe_total_experts(layer), rows, layer.gate_splits > 0 ? layer.gate_splits : 1,
+	)
+}
+
+// cmd_fitq_swiglu_a8 records the stage between the projections of FITQ experts: it
+// removes the output rotation of gate and up, multiplies them (SwiGLU), and rotates
+// and quantizes the result for down. `gate_up` has [rows][experts][splits][gate, up].
+cmd_fitq_swiglu_a8 :: proc(
+	command: ^Command, rt: ^Fitq_Runtime,
+	gate_up, gate_up_signs, down_in_signs, a_q, a_scales, a_sums: Buffer_Range,
+	hidden, experts, rows: int, splits := 1,
+) -> Vk_Error {
 	pipeline, err := fitq_runtime_ensure_swiglu(rt)
 	if err != .None {
 		return err
 	}
 	cmd_bind_pipeline(command, pipeline)
 	ranges := [FITQ_MOE_SWIGLU_BINDINGS]Buffer_Range{
-		scratch.gate_up_out,
-		layer.gate_up_out_signs,
-		layer.down_in_signs,
-		scratch.a_q_hidden,
-		scratch.a_scales_hidden,
-		scratch.a_sums_hidden,
+		gate_up, gate_up_signs, down_in_signs, a_q, a_scales, a_sums,
 	}
 	if push_err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); push_err != .None {
 		return push_err
 	}
 	params := Fitq_Swiglu_A8_Params {
-		hidden      = u32(layer.hidden),
-		experts     = u32(fitq_moe_total_experts(layer)),
-		gate_splits = u32(layer.gate_splits > 0 ? layer.gate_splits : 1),
+		hidden      = u32(hidden),
+		experts     = u32(experts),
+		gate_splits = u32(splits),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
-	cmd_dispatch(command, u32(layer.hidden / layer.block_size), u32(fitq_moe_total_experts(layer)), u32(rows))
+	cmd_dispatch(command, u32(hidden / FITQ_DENSE_BLOCK), u32(experts), u32(rows))
 	return .None
 }
 
