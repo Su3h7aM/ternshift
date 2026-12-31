@@ -578,80 +578,138 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 			residual        = {buffer = &executor.buffers.expert_outputs, offset = 0, size = w_u * size_of(f32)},
 			output          = {buffer = &executor.buffers.expert_outputs, offset = 0, size = w_u * size_of(f32)},
 		}
-		if rec_err := vk.fitq_moe_record_layer(command, &fv.rt, &moe_layer, &moe_scratch, 1, false); rec_err != .None {
-			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
-		}
-	}
 
-	fl := &fv.layers[layer]
-	sh_ff := cfg.shared_ff_len
-	sh_shared := fl.sh_gate.kind == fl.sh_up.kind && fl.sh_gate.rot_in == fl.sh_up.rot_in &&
-		fl.sh_gate.in_signs.offset == fl.sh_up.in_signs.offset && fl.sh_gate.in_signs.size == fl.sh_up.in_signs.size
-	if sh_shared && fl.sh_gate.kind == .Packed {
+		// Interleave routed + shared expert inside the same compute phases so
+		// independent dispatches overlap and share barriers.
+		fl := &fv.layers[layer]
+		sh_ff := cfg.shared_ff_len
 		bs := fv.a8_block_size
 		nb := width / bs
-		src_r := qwen4_vk_fitq_buf_range(&tb.ffn_mixed, width, size_of(f32))
-		aq_r := qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
-		as_r := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
-		am_r := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
-		if fl.sh_gate.rot_in > 1 {
-			if e := vk.cmd_fitq_rotate_quantize_a8(command, &fv.rt, src_r, fl.sh_gate.in_signs, aq_r, as_r, am_r, width, 1); e != .None {
-				return n_misses, .Vulkan
-			}
-		} else {
-			if e := vk.cmd_fitq_quantize_a8(command, &fv.rt, src_r, aq_r, as_r, am_r, width, bs); e != .None {
-				return n_misses, .Vulkan
-			}
+		sh_shared := fl.sh_gate.kind == fl.sh_up.kind && fl.sh_gate.rot_in == fl.sh_up.rot_in &&
+			fl.sh_gate.in_signs.offset == fl.sh_up.in_signs.offset && fl.sh_gate.in_signs.size == fl.sh_up.in_signs.size
+		sh_packed := sh_shared && fl.sh_gate.kind == .Packed
+		sh_same_in := sh_packed && fl.sh_gate.rot_in == 128 &&
+			fl.sh_gate.in_signs.buffer == hits[0].em.gu_in_signs.buffer &&
+			fl.sh_gate.in_signs.offset == hits[0].em.gu_in_signs.offset
+
+		// Phase 1: rotate+a8 input preparation (routed + shared together).
+		if rec_err := vk.cmd_fitq_rotate_quantize_a8(
+			command, &fv.rt, moe_scratch.x, moe_layer.gate_up_in_signs,
+			moe_scratch.a_q_in, moe_scratch.a_scales_in, moe_scratch.a_sums_in,
+			width, 1,
+		); rec_err != .None {
+			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
 		}
-		qwen4_vk_fitq_barrier_bufs(command, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf})
-		yg_r := qwen4_vk_fitq_buf_range(&fv.y_buf, fl.sh_gate.n, size_of(f32)) if fl.sh_gate.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32))
-		yu_r := qwen4_vk_fitq_range(&fv.y_buf, u64(fl.sh_gate.n) * size_of(f32), u64(fl.sh_up.n) * size_of(f32)) if fl.sh_up.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32))
-		if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_gate.code, fl.sh_gate.weights_range, fl.sh_gate.s_row_range, aq_r, as_r, am_r, yg_r, fl.sh_gate.n, width, bs, 0, fl.sh_gate.unit, quant.FITQ_SPECS[fl.sh_gate.code].centre); e != .None {
-			return n_misses, .Vulkan
-		}
-		if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_up.code, fl.sh_up.weights_range, fl.sh_up.s_row_range, aq_r, as_r, am_r, yu_r, fl.sh_up.n, width, bs, 0, fl.sh_up.unit, quant.FITQ_SPECS[fl.sh_up.code].centre); e != .None {
-			return n_misses, .Vulkan
-		}
-		if fl.sh_gate.rot_out > 1 || fl.sh_up.rot_out > 1 {
-			qwen4_vk_fitq_barrier_bufs(command, {&fv.y_buf})
-		}
-		if fl.sh_gate.rot_out > 1 {
-			if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yg_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32)), fl.sh_gate.out_signs, fl.sh_gate.n, fl.sh_gate.rot_out); e != .None {
-				return n_misses, .Vulkan
-			}
-		}
-		if fl.sh_up.rot_out > 1 {
-			if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yu_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32)), fl.sh_up.out_signs, fl.sh_up.n, fl.sh_up.rot_out); e != .None {
-				return n_misses, .Vulkan
+		sh_aq_r := moe_scratch.a_q_in
+		sh_as_r := moe_scratch.a_scales_in
+		sh_am_r := moe_scratch.a_sums_in
+		if sh_packed && !sh_same_in {
+			src_r := qwen4_vk_fitq_buf_range(&tb.ffn_mixed, width, size_of(f32))
+			sh_aq_r = qwen4_vk_fitq_buf_range(&fv.a_q_buf, width, 1)
+			sh_as_r = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
+			sh_am_r = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
+			if fl.sh_gate.rot_in > 1 {
+				if e := vk.cmd_fitq_rotate_quantize_a8(command, &fv.rt, src_r, fl.sh_gate.in_signs, sh_aq_r, sh_as_r, sh_am_r, width, 1); e != .None {
+					return n_misses, .Vulkan
+				}
+			} else {
+				if e := vk.cmd_fitq_quantize_a8(command, &fv.rt, src_r, sh_aq_r, sh_as_r, sh_am_r, width, bs); e != .None {
+					return n_misses, .Vulkan
+				}
 			}
 		}
+		vk.cmd_barrier_compute(command)
+
+		// Phase 2: routed gate_up + shared gate/up in parallel.
+		if rec_err := vk.fitq_moe_record_gate_up(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
+			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
+		}
+		yg_r := qwen4_vk_fitq_buf_range(&fv.y_buf, fl.sh_gate.n, size_of(f32))
+		yu_r := qwen4_vk_fitq_range(&fv.y_buf, u64(fl.sh_gate.n) * size_of(f32), u64(fl.sh_up.n) * size_of(f32))
+		if sh_packed {
+			yg_dst := yg_r if fl.sh_gate.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32))
+			yu_dst := yu_r if fl.sh_up.rot_out > 1 else qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32))
+			if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_gate.code, fl.sh_gate.weights_range, fl.sh_gate.s_row_range, sh_aq_r, sh_as_r, sh_am_r, yg_dst, fl.sh_gate.n, width, bs, 0, fl.sh_gate.unit, quant.FITQ_SPECS[fl.sh_gate.code].centre); e != .None {
+				return n_misses, .Vulkan
+			}
+			if e := vk.cmd_fitq_gemv_a8(command, &fv.rt, fl.sh_up.code, fl.sh_up.weights_range, fl.sh_up.s_row_range, sh_aq_r, sh_as_r, sh_am_r, yu_dst, fl.sh_up.n, width, bs, 0, fl.sh_up.unit, quant.FITQ_SPECS[fl.sh_up.code].centre); e != .None {
+				return n_misses, .Vulkan
+			}
+		}
+		vk.cmd_barrier_compute(command)
+
+		// Phase 3: routed swiglu+a8 + shared gate/up rotate_out (if any).
+		if rec_err := vk.fitq_moe_record_swiglu(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
+			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
+		}
+		if sh_packed {
+			if fl.sh_gate.rot_out > 1 {
+				if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yg_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_gate, fl.sh_gate.n, size_of(f32)), fl.sh_gate.out_signs, fl.sh_gate.n, fl.sh_gate.rot_out); e != .None {
+					return n_misses, .Vulkan
+				}
+			}
+			if fl.sh_up.rot_out > 1 {
+				if e := vk.cmd_fitq_rotate_out(command, &fv.rt, yu_r, qwen4_vk_fitq_buf_range(&executor.buffers.expert_up, fl.sh_up.n, size_of(f32)), fl.sh_up.out_signs, fl.sh_up.n, fl.sh_up.rot_out); e != .None {
+					return n_misses, .Vulkan
+				}
+			}
+		}
+		vk.cmd_barrier_compute(command)
+
+		// Phase 4: routed down + shared swiglu in parallel.
+		if rec_err := vk.fitq_moe_record_down(command, &fv.rt, &moe_layer, &moe_scratch, 1); rec_err != .None {
+			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
+		}
+		if !sh_packed {
+			if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); e != .None {
+				return n_misses, e
+			}
+			if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); e != .None {
+				return n_misses, e
+			}
+			vk.cmd_barrier_compute(command)
+		}
+		sh_sw_pipe := &executor.pipelines.swiglu
+		sh_sw_params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
+		vk.cmd_bind_pipeline(command, sh_sw_pipe)
+		qwen4_vk_hybrid_bind_set(command, sh_sw_pipe, executor.swiglu_set)
+		vk.cmd_push_constants(command, sh_sw_pipe, &sh_sw_params, u32(size_of(sh_sw_params)))
+		vk.cmd_dispatch(command, u32((sh_ff + 63) / 64))
+		vk.cmd_barrier_compute(command)
+
+		// Phase 5: routed combine + shared down in parallel.
+		if rec_err := vk.fitq_moe_record_combine(command, &fv.rt, &moe_layer, &moe_scratch, 1, false); rec_err != .None {
+			return n_misses, qwen4_vk_hybrid_vk_failure(executor, rec_err)
+		}
+		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); e != .None {
+			return n_misses, e
+		}
+		vk.cmd_barrier_compute(command)
 	} else {
+		fl := &fv.layers[layer]
+		sh_ff := cfg.shared_ff_len
 		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_gate, &tb.ffn_mixed, 0, &executor.buffers.expert_gate, 0); e != .None {
 			return n_misses, e
 		}
 		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_up, &tb.ffn_mixed, 0, &executor.buffers.expert_up, 0); e != .None {
 			return n_misses, e
 		}
-	}
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.expert_gate, &executor.buffers.expert_up})
-	{
-		pipeline := &executor.pipelines.swiglu
-		params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
-		vk.cmd_bind_pipeline(command, pipeline)
-		qwen4_vk_hybrid_bind_set(command, pipeline, executor.swiglu_set)
-		vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
+		vk.cmd_barrier_compute(command)
+		sh_sw_pipe := &executor.pipelines.swiglu
+		sh_sw_params := Qwen4_Vk_Hybrid_SwiGLU_Params{count = u32(sh_ff)}
+		vk.cmd_bind_pipeline(command, sh_sw_pipe)
+		qwen4_vk_hybrid_bind_set(command, sh_sw_pipe, executor.swiglu_set)
+		vk.cmd_push_constants(command, sh_sw_pipe, &sh_sw_params, u32(size_of(sh_sw_params)))
 		vk.cmd_dispatch(command, u32((sh_ff + 63) / 64))
-	}
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.expert_swiglu})
-	if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); e != .None {
-		return n_misses, e
+		vk.cmd_barrier_compute(command)
+		if e := qwen4_vk_fitq_record_dense_proj(command, fv, fl.sh_down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0); e != .None {
+			return n_misses, e
+		}
+		vk.cmd_barrier_compute(command)
 	}
 
-	// GPU combine: output = (n_hits > 0 ? 1.0 * expert_outputs[0] : 0) + sh_gate * shared_out.
-	// Eliminates the host wait + CPU combine loop between moe(L) and dense(L+1).
-	qwen4_vk_hybrid_barrier_compute_buffers(command, {&executor.buffers.expert_outputs, &executor.buffers.shared_out})
+	// GPU combine: output = (n_hits > 0 ? 1.0 * expert_outputs[0] : 0) + sigmoid(sh_dot) * shared_out.
 	(cast([^]f32)executor.buffers.gpu_weights.mapped)[0] = 1.0 if n_hits > 0 else 0.0
-	// `moe_combine.bento` applies sigmoid to shared_gates[0], so pass the raw logit.
 	(cast([^]f32)executor.buffers.shared_gate.mapped)[0] = sh_dot
 	_ = sh_gate
 	qwen4_vk_hybrid_dispatch_combine(executor, command, width, 1 if n_hits > 0 else 0, false) or_return

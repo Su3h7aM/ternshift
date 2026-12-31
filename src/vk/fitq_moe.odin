@@ -310,7 +310,6 @@ fitq_moe_code_order := [15]quant.Fitq_Code{
 	.FQ1P75, .FQ1P5, .FQ1P25, .FQ1, .FQ0P75, .FQ0P5,
 }
 
-@(private)
 fitq_moe_record_gate_up :: proc(
 	command: ^Command,
 	rt: ^Fitq_Runtime,
@@ -434,7 +433,6 @@ fitq_moe_record_gate_up :: proc(
 	return .None
 }
 
-@(private)
 fitq_moe_record_swiglu :: proc(
 	command: ^Command,
 	rt: ^Fitq_Runtime,
@@ -468,7 +466,6 @@ fitq_moe_record_swiglu :: proc(
 	return .None
 }
 
-@(private)
 fitq_moe_record_down :: proc(
 	command: ^Command,
 	rt: ^Fitq_Runtime,
@@ -592,7 +589,6 @@ fitq_moe_record_down :: proc(
 	return .None
 }
 
-@(private)
 fitq_moe_record_combine :: proc(
 	command: ^Command,
 	rt: ^Fitq_Runtime,
