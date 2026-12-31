@@ -59,8 +59,22 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let base = valid ? (token * total + expert_slot) * splits * width + block_base : 0;
 	let sum0: f32 = 0.0;
 	let sum1: f32 = 0.0;
+	let weight: f32 = 0.0;
+	let s0: f32 = 0.0;
+	let s1: f32 = 0.0;
 	thread if valid {
-		for let split: u32 = 0; split < splits; split += 1 {
+		let sign_base = sign_row * width + block_base;
+		s0 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane);
+		s1 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane + 64);
+		const if PlannedSpec.Planned {
+			weight = std::uint_bits_to_float(b.plan[b.pc.slots + token * total + expert_slot].s_row);
+		} else {
+			let shared_gate = 1.0 / (1.0 + std::exp2(-b.shared_gates[token] * 1.4426950408889634));
+			weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
+		}
+		sum0 = b.down_out[base + lane];
+		sum1 = b.down_out[base + lane + 64];
+		for let split: u32 = 1; split < splits; split += 1 {
 			let offset = base + split * width;
 			sum0 += b.down_out[offset + lane];
 			sum1 += b.down_out[offset + lane + 64];
@@ -68,24 +82,9 @@ fn main(b: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 	let h0 = fitq_decode::butterfly64(sum0, lane);
 	let h1 = fitq_decode::butterfly64(sum1, lane);
-	thread if valid {
-		let scale_h = 1.0 / std::sqrt(128.0);
-		let shared_gate = 1.0 / (1.0 + std::exp2(-b.shared_gates[token] * 1.4426950408889634));
-		let weight = shared_gate;
-		const if PlannedSpec.Planned {
-			weight = std::uint_bits_to_float(b.plan[b.pc.slots + token * total + expert_slot].s_row);
-		} else {
-			weight = expert_slot < routed ? b.route_weights[token * routed + expert_slot] : shared_gate;
-		}
-		let sign_base = sign_row * width + block_base;
-		let s0 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane);
-		let s1 = fitq_dense_common::sign_at(&b.down_out_signs, sign_base + lane + 64);
-		data[expert_slot * 128 + lane] = weight * (h0 + h1) * scale_h * s0;
-		data[expert_slot * 128 + lane + 64] = weight * (h0 - h1) * scale_h * s1;
-	} else {
-		data[expert_slot * 128 + lane] = 0.0;
-		data[expert_slot * 128 + lane + 64] = 0.0;
-	}
+	let scale_h = 1.0 / std::sqrt(128.0);
+	data[expert_slot * 128 + lane] = weight * (h0 + h1) * scale_h * s0;
+	data[expert_slot * 128 + lane + 64] = weight * (h0 - h1) * scale_h * s1;
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
 
 	thread if tid < 128 {
