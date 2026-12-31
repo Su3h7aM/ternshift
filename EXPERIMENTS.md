@@ -18,6 +18,10 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### Pack A8 in 64 lanes without LDS (`fitq_rotate_quantize_a8`, `fitq_swiglu_a8`)
+- 2026-12, `fitq_bench --moe`, mixed, one row: rotation 2.08–2.24 to 2.24 us, SwiGLU 2.24–2.40 to 2.24–2.40 us.
+- Two XOR shuffles packed the bytes. The extra reduction steps and packing gave no clear gain. Retry if the GPU can pack four bytes in one step.
+
 ### Workgroup geometry and column splits for the MoE layer (`fitq_moe.odin`, batch GEMV)
 - 2026-12, serial layer, RX 580, M=1 mixed gate_up {fq2, 4x fq2p5, 3x fq3}, down {2x fq2, 3x fq2p5, 3x fq3}, shared fq5: 97.1 us with grouped 256/256/256/512-lane batch workgroups, `gate_splits=2`, `down_splits=1`, slowest code first; Q3_K 130.1 us.
 - fq2p5 128-lane two-tile 104.6 us (gate 67.4 against 58.7 us); fq5 256-lane 105.0 us; fq2 128-lane 97.8 us; four gate splits 98.1 us; two down splits 105.3 us; one batch dispatch for each expert 100 to 104 us.
