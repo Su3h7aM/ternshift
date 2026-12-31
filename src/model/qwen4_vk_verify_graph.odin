@@ -57,6 +57,14 @@ Qwen4_Vk_Verify_Graph :: struct {
 	snap_rec:        vulkan.Buffer,
 	snap_conv:       vulkan.Buffer,
 	account_epoch:   u64,
+	stats_pending:   bool,
+	stats_cpu_experts: u64,
+	stats_gpu_experts: u64,
+	stats_cpu_slots: u64,
+	stats_gpu_slots: u64,
+	stats_cpu_ns:    u64,
+	stats_layers:    u64,
+	stats_seen:      []u8,
 }
 
 @(private)
@@ -133,6 +141,13 @@ qwen4_vk_verify_graph_init :: proc(
 	}
 	graph.ready = semaphore
 	graph.plan_set = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &graph.plan, ranges[:]) or_return
+	when tracy.ENABLED {
+		seen, seen_err := make([]u8, executor.weights.cfg.expert_count, batch.allocator, loc)
+		if seen_err != nil {
+			return .Out_Of_Memory
+		}
+		graph.stats_seen = seen
+	}
 	return .None
 }
 
@@ -154,6 +169,9 @@ qwen4_vk_verify_graph_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 	vk.destroy_buffer(ctx, &graph.readback)
 	delete(graph.layers, executor.batch.allocator, loc)
 	delete(graph.groups, executor.batch.allocator, loc)
+	when tracy.ENABLED {
+		delete(graph.stats_seen, executor.batch.allocator, loc)
+	}
 	graph^ = {}
 }
 
@@ -411,16 +429,26 @@ qwen4_vk_verify_graph_cpu :: proc(
 		executor = executor, batch = batch, layer = layer, x = ffn, pool = pool, sparse_routes = true,
 	}
 	measure_cost := !executor.freeze_promotions && executor.residency.total_slabs > 0
-	start: time.Tick
-	if measure_cost {
-		start = time.tick_now()
+	elapsed: time.Duration
+	when tracy.ENABLED {
+		trace_start := time.tick_now()
+		qwen4_vk_hybrid_batch_cpu_job(&job)
+		elapsed = max(time.tick_since(trace_start), 0)
+		graph.stats_cpu_ns += u64(elapsed)
+	} else {
+		if measure_cost {
+			start := time.tick_now()
+			qwen4_vk_hybrid_batch_cpu_job(&job)
+			elapsed = max(time.tick_since(start), 0)
+		} else {
+			qwen4_vk_hybrid_batch_cpu_job(&job)
+		}
 	}
-	qwen4_vk_hybrid_batch_cpu_job(&job)
 	if !job.ok {
 		return .Unsupported_Weights
 	}
 	if measure_cost {
-		slots.cpu_ns_per_miss = f64(max(time.duration_nanoseconds(time.tick_since(start)), 0))/f64(count)
+		slots.cpu_ns_per_miss = f64(elapsed)/f64(count)
 	}
 	mem.copy(batch.ffn_read_b.mapped, raw_data(batch.cpu_partial), bytes)
 	return .None
@@ -446,6 +474,31 @@ qwen4_vk_verify_graph_account :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, token
 		if gpu_count > 0 {
 			executor.counters.batched_blocks += 1
 		}
+		when tracy.ENABLED {
+			graph.stats_cpu_slots += u64(cpu_count)
+			graph.stats_gpu_slots += u64(gpu_count)
+			seen := graph.stats_seen
+			if len(seen) >= executor.weights.cfg.expert_count {
+				mem.zero_slice(seen[:executor.weights.cfg.expert_count])
+				placement := slice.from_ptr((^i32)(graph.residency.mapped), len(executor.residency.slab_for_expert))
+				for expert_id in ids {
+					expert := int(expert_id)
+					if expert < 0 || expert >= executor.weights.cfg.expert_count || seen[expert] != 0 {
+						continue
+					}
+					seen[expert] = 1
+					if placement[layer*executor.weights.cfg.expert_count+expert] >= 0 {
+						graph.stats_gpu_experts += 1
+					} else {
+						graph.stats_cpu_experts += 1
+					}
+				}
+			}
+		}
+	}
+	when tracy.ENABLED {
+		graph.stats_layers = u64(len(graph.layers))
+		graph.stats_pending = true
 	}
 }
 
@@ -577,6 +630,13 @@ qwen4_vk_verify_graph_run :: proc(
 	}
 	for &group, chunk in graph.groups {
 		group = {chunk = chunk, first = chunk*tokens*top_k, count = tokens*top_k}
+	}
+	when tracy.ENABLED {
+		graph.stats_pending = false
+		graph.stats_cpu_experts, graph.stats_gpu_experts = 0, 0
+		graph.stats_cpu_slots, graph.stats_gpu_slots = 0, 0
+		graph.stats_cpu_ns = 0
+		graph.stats_layers = 0
 	}
 	qwen4_slab_snapshot(&executor.residency, graph.residency.mapped)
 	combine := Qwen4_Vk_Hybrid_Batch_Combine_Params{

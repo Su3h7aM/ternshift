@@ -23,6 +23,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Changed
 
 - Qwen4 MTP on Linux starts the PLE table read of each token to verify while the MTP draft runs. The worker updates only the OS page cache; the verified tokens and their order do not change. The verify step no longer waits for a cold n-gram table read.
+- A Tracy trace plots the routed experts of each Qwen4 verify round, divided into resident GPU experts and CPU misses, the CPU miss slots, the CPU miss time and the verify layer count (`moe.verify_*`). `mise run trace --report FILE experts` prints them.
 
 ## 26.12.29
 

@@ -108,6 +108,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## Qwen4 decode
 
+### LDS bank padding in the Qwen4 HC pre-mix kernels (`matvec_core.bento`)
+- 2026-12, MTP 3, prose, paired runs on RX 580: M=4 mean round 45.97 / 43.73 ms base against 46.57 / 43.93 ms padded. No gain.
+- Why: the pre-mix is 7.2 ms of an M=4 round (49 GB/s), but the LDS reads are not limited by bank conflicts.
+- Retry if: a trace shows that the pre-mix is LDS-bound, or another workgroup layout removes the conflicts.
+
 ### Batched catch-up KV after a partial accept (`qwen4_mtp_vk.odin`)
 - 2026-12, MTP 3, prose: per-token draft phase 4.11 to 5.26 ms/round, batched 4.77 to 5.43 ms/round; batched rounds 47.06 to 51.95 ms against per-token 46.62 to 53.71 ms.
 - Why: the draft phase hides the catch-up KV cost behind its small GPU work; the batch adds a copy and extra submissions.

@@ -45,6 +45,16 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 		tracy.plot("moe.promotions", expert_delta(&last.promotions, manager.promotions))
 		tracy.plot("moe.evictions", expert_delta(&last.evictions, manager.evictions))
 		tracy.plot("moe.cpu_experts", expert_delta(&last.cpu_experts, executor.counters.cpu_experts))
+		if executor.batch != nil && executor.batch.verify_graph.stats_pending {
+			graph := &executor.batch.verify_graph
+			tracy.plot("moe.verify_cpu_experts", f64(graph.stats_cpu_experts))
+			tracy.plot("moe.verify_gpu_experts", f64(graph.stats_gpu_experts))
+			tracy.plot("moe.verify_cpu_slots", f64(graph.stats_cpu_slots))
+			tracy.plot("moe.verify_gpu_slots", f64(graph.stats_gpu_slots))
+			tracy.plot("moe.verify_cpu_ms", f64(graph.stats_cpu_ns)/1e6)
+			tracy.plot("moe.verify_layers", f64(graph.stats_layers))
+			graph.stats_pending = false
+		}
 		tensor.pool_trace_sample()
 	}
 }
