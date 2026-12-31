@@ -14,12 +14,20 @@ Fitq_Expert_Pair :: struct {
 	down:    ^Fitq_Entry,
 }
 
+// QWEN4_FITQ_CPU_EXPERTS is the largest number of routed experts of one token
+// that the AVX2 path computes together.
+@(private)
+QWEN4_FITQ_CPU_EXPERTS :: 8
+
 // Qwen4_Fitq_Scratch holds caller-owned activation rotation, A8 quantization,
 // and temporary output buffers for CPU FITQ 2.0 forward passes.
 Qwen4_Fitq_Scratch :: struct {
 	x_rot:           []f32,
 	a_q:             []i8,
 	a_blocks:        []quant.Fitq_A8_Block,
+	// The down inputs of up to QWEN4_FITQ_CPU_EXPERTS routed experts.
+	expert_a_q:      []i8,
+	expert_a_blocks: []quant.Fitq_A8_Block,
 	y_tmp:           []f32,
 	sign_scratch:    []f32,
 	last_sign_id:    int,
@@ -42,7 +50,7 @@ qwen4_fitq_scratch_init :: proc(
 	idx_k := cfg.indexer_key_length
 
 	max_k := max(streams, max(emb, max(v_dim, max(cfg.expert_ff_len, cfg.shared_ff_len))))
-	max_y := max(cfg.vocab_size, max(qk_dim + v_dim, max(2 * cfg.expert_ff_len, max(streams, max(emb, idx_q + idx_k)))))
+	max_y := max(cfg.vocab_size, max(qk_dim + v_dim, max(QWEN4_FITQ_CPU_EXPERTS * 2 * cfg.expert_ff_len, max(streams, max(emb, idx_q + idx_k)))))
 	max_sign := max(max_k, max_y)
 
 	alloc := state.allocator
@@ -57,6 +65,15 @@ qwen4_fitq_scratch_init :: proc(
 		return .Out_Of_Memory
 	}
 	s.a_blocks, var_err = make([]quant.Fitq_A8_Block, max_k / 16 + 1, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	expert_k := QWEN4_FITQ_CPU_EXPERTS * cfg.expert_ff_len
+	s.expert_a_q, var_err = make([]i8, expert_k, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.expert_a_blocks, var_err = make([]quant.Fitq_A8_Block, expert_k / quant.FITQ_TILE_SIDE, alloc, loc)
 	if var_err != nil {
 		return .Out_Of_Memory
 	}
@@ -84,6 +101,8 @@ qwen4_fitq_scratch_destroy :: proc(
 	delete(s.x_rot, allocator, loc)
 	delete(s.a_q, allocator, loc)
 	delete(s.a_blocks, allocator, loc)
+	delete(s.expert_a_q, allocator, loc)
+	delete(s.expert_a_blocks, allocator, loc)
 	delete(s.y_tmp, allocator, loc)
 	delete(s.sign_scratch, allocator, loc)
 	s^ = {}

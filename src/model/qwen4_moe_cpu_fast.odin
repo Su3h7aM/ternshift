@@ -1039,21 +1039,14 @@ qwen4_moe_cpu_run_decode_tiled :: proc(
 	// Split total gate+up rows in 4-row tile units so every worker receives a
 	// balanced slice of full AVX2 row tiles across experts (e.g. 5 misses on
 	// 4 cores gives 1.25 experts/core instead of 2 vs 1).
-	tile_rows := 4 if ws.ff%4 == 0 else 1
-	groups_per_expert := ws.ff/tile_rows
-	total_groups := len(refs)*groups_per_expert
-	slots := min(total_groups, ws.threads)
 	gate_job := Qwen4_Moe_Cpu_Gate_Job {
-		ws                = ws,
-		block             = block,
-		x                 = x,
-		refs              = refs,
-		tile_rows         = tile_rows,
-		groups_per_expert = groups_per_expert,
-		total_groups      = total_groups,
-		slots             = slots,
+		ws    = ws,
+		block = block,
+		x     = x,
+		refs  = refs,
+		tiles = qwen4_moe_cpu_tiles(len(refs), ws.ff, 4 if ws.ff%4 == 0 else 1, ws.threads),
 	}
-	tensor.parallel_for(pool, slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
+	tensor.parallel_for(pool, gate_job.tiles.slots, rawptr(&gate_job), qwen4_moe_cpu_gate_body)
 
 	if had_down {
 		for expert_slot in 0 ..< len(refs) {
@@ -1144,19 +1137,47 @@ qwen4_moe_cpu_decode_body :: proc(start, end, _: int, user_data: rawptr) {
 	}
 }
 
-// Qwen4_Moe_Cpu_Gate_Job is the first tiled dispatch: each slot owns a
-// contiguous range of 4-row gate+up tile groups across the flattened expert
-// rows.
+// Qwen4_Moe_Cpu_Tiles divides the rows of all missed experts, one expert after
+// the other, into tiles of `tile_rows` rows. Each slot has one contiguous range
+// of tiles, so the slots get equal work for each number of experts.
+@(private)
+Qwen4_Moe_Cpu_Tiles :: struct {
+	tile_rows:  int,
+	per_expert: int,
+	total:      int,
+	slots:      int,
+}
+
+@(private)
+qwen4_moe_cpu_tiles :: proc(experts, rows, tile_rows, threads: int) -> Qwen4_Moe_Cpu_Tiles {
+	per_expert := rows/tile_rows
+	total := experts*per_expert
+	return {tile_rows, per_expert, total, min(total, max(threads, 1))}
+}
+
+// qwen4_moe_cpu_tiles_next gives the next row range of `slot` that is in one
+// expert. `done` is the number of tiles that the slot already has: start at 0.
+@(private)
+qwen4_moe_cpu_tiles_next :: proc(tiles: Qwen4_Moe_Cpu_Tiles, slot: int, done: ^int) -> (expert_slot, row_start, row_count: int, ok: bool) {
+	first, count := qwen4_moe_cpu_row_split(tiles.total, slot, tiles.slots)
+	if done^ >= count {
+		return
+	}
+	tile := first+done^
+	in_expert := tile%tiles.per_expert
+	take := min(count-done^, tiles.per_expert-in_expert)
+	done^ += take
+	return tile/tiles.per_expert, in_expert*tiles.tile_rows, take*tiles.tile_rows, true
+}
+
+// Qwen4_Moe_Cpu_Gate_Job is the first tiled dispatch: gate+up of all experts.
 @(private)
 Qwen4_Moe_Cpu_Gate_Job :: struct {
-	ws:                ^Qwen4_Moe_Cpu_Scratch,
-	block:             ^Qwen4_Block_Weights,
-	x:                 []f32,
-	refs:              []Qwen4_Moe_Cpu_Expert_Ref,
-	tile_rows:         int,
-	groups_per_expert: int,
-	total_groups:      int,
-	slots:             int,
+	ws:    ^Qwen4_Moe_Cpu_Scratch,
+	block: ^Qwen4_Block_Weights,
+	x:     []f32,
+	refs:  []Qwen4_Moe_Cpu_Expert_Ref,
+	tiles: Qwen4_Moe_Cpu_Tiles,
 }
 
 // qwen4_moe_cpu_gate_body streams the gate and up rows of each slot's
@@ -1167,21 +1188,9 @@ qwen4_moe_cpu_gate_body :: proc(start, end, _: int, user_data: rawptr) {
 	job := (^Qwen4_Moe_Cpu_Gate_Job)(user_data)
 	ws := job.ws
 	ff := ws.ff
-	gpe := job.groups_per_expert
-	tile_rows := job.tile_rows
 	for slot in start..<end {
-		g_start, g_count := qwen4_moe_cpu_row_split(job.total_groups, slot, job.slots)
-		g_end := g_start + g_count
-		for g := g_start; g < g_end; {
-			expert_slot := g/gpe
-			if expert_slot >= len(job.refs) {
-				break
-			}
-			in_expert := g%gpe
-			take := min(g_end-g, gpe-in_expert)
-			row_start := in_expert*tile_rows
-			row_count := take*tile_rows
-			g += take
+		done := 0
+		for expert_slot, row_start, row_count in qwen4_moe_cpu_tiles_next(job.tiles, slot, &done) {
 			ref := job.refs[expert_slot]
 			gate := qwen4_moe_cpu_expert_weight(job.block.ffn_gate_exps, ref.expert_id, row_start, row_count)
 			up := qwen4_moe_cpu_expert_weight(job.block.ffn_up_exps, ref.expert_id, row_start, row_count)
@@ -1416,123 +1425,108 @@ qwen4_moe_cpu_clear :: proc(values: []f32) {
 	}
 }
 
+// qwen4_moe_cpu_fitq_matrix is the packed matrix of one routed expert part.
 @(private)
-Fitq_Moe_Tile_Job :: struct {
-	mat:        ^quant.Fitq_Matrix,
-	a_q:        []i8,
-	a_blocks:   []quant.Fitq_A8_Block,
-	block_size: int,
-	y:          []f32,
+qwen4_moe_cpu_fitq_matrix :: proc(weights: ^Qwen4_Weights, entry: ^Fitq_Entry) -> quant.Fitq_Matrix {
+	return {
+		code          = entry.code,
+		n             = entry.n,
+		k             = entry.k,
+		unit          = entry.unit,
+		rot_in        = entry.rot_in,
+		rot_out       = entry.rot_out,
+		a8_block_size = quant.fitq_a8_effective_block_size(entry.k, weights.fitq.a8_block_size),
+		streams       = fitq_bytes_as_u32(entry.streams),
+		s_row         = fitq_bytes_as_f32(entry.s_row),
+		sign_in       = fitq_bytes_as_u32(weights.fitq.entries[entry.sign_in_id].bits) if entry.rot_in > 1 else nil,
+		out_signs     = fitq_bytes_as_u32(entry.out_signs) if entry.rot_out > 1 else nil,
+	}
 }
 
+// Fitq_Moe_Job has the state of the two dispatches of
+// qwen4_moe_cpu_run_decode_fitq.
 @(private)
-qwen4_moe_cpu_fitq_tile_worker :: proc(start, end, thread_idx: int, user_data: rawptr) {
-	_ = thread_idx
-	job := (^Fitq_Moe_Tile_Job)(user_data)
-	cpu.fitq_avx2_gemv_tiles(
-		job.mat, job.a_q, job.a_blocks, 1, job.block_size,
-		start * quant.FITQ_TILE_SIDE, end * quant.FITQ_TILE_SIDE, job.y,
-	)
-}
-
-// qwen4_moe_cpu_run_decode_fitq runs the missed routed experts of one FITQ 2.0
-// token on the CPU: prepares the shared `gate_up` input once per layer, splits
-// 16-row tiles across `pool`, applies SwiGLU, and accumulates weighted `down`
-// projections into `dst`.
-@(private)
-Fitq_Moe_Expert_Job :: struct {
+Fitq_Moe_Job :: struct {
 	weights:    ^Qwen4_Weights,
 	block:      ^Qwen4_Block_Weights,
-	experts:    []Qwen4_Moe_Cpu_Expert_Ref,
-	gu_a_q:     []i8,
-	gu_a_blk:   []quant.Fitq_A8_Block,
-	gu_bs:      int,
-	gu_signs:   []u32,
-	width:      int,
+	fs:         ^Qwen4_Fitq_Scratch,
+	refs:       []Qwen4_Moe_Cpu_Expert_Ref,
 	ff:         int,
-	out_stride: int,
-	out_buf:    []f32,
+	tiles:      Qwen4_Moe_Cpu_Tiles, // gate_up tiles of the first dispatch
+	tiles_left: [QWEN4_FITQ_CPU_EXPERTS]int, // gate_up tiles of an expert that are not done
+	down_unit:  int, // rows of `down` that one output rotation needs
+	down_units: int,
+	down_slots: int,
+	dst:        []f32,
 }
 
+// The down activation of one expert in the FITQ scratch.
 @(private)
-qwen4_moe_cpu_fitq_expert_worker :: proc(start, end, thread_idx: int, user_data: rawptr) {
-	_ = thread_idx
-	job := (^Fitq_Moe_Expert_Job)(user_data)
-	width := job.width
+qwen4_moe_cpu_fitq_down_input :: proc(job: ^Fitq_Moe_Job, slot: int) -> ([]i8, []quant.Fitq_A8_Block) {
+	blocks := job.ff/quant.FITQ_TILE_SIDE
+	return job.fs.expert_a_q[slot*job.ff:][:job.ff], job.fs.expert_a_blocks[slot*blocks:][:blocks]
+}
+
+// qwen4_moe_cpu_fitq_gate_body computes the gate_up tiles of each slot. The
+// thread that completes the last tile of an expert also makes the input of its
+// down projection, so this work needs no other dispatch.
+@(private)
+qwen4_moe_cpu_fitq_gate_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Fitq_Moe_Job)(user_data)
+	fs := job.fs
 	ff := job.ff
-	gu_bs := job.gu_bs
-	gu_signs := job.gu_signs
-	block := job.block
-	weights := job.weights
-
-	// Fixed stack-local scratch per worker: thread-safe, L1D/L2 resident.
-	ensure(ff <= 512 && width <= 2048, "FITQ CPU MoE worker shape exceeds stack scratch")
-	y_gu_arr: [1024]f32
-	act_arr: [512]f32
-	x_rot_arr: [512]f32
-	a_q_arr: [512]i8
-	a_blk_arr: [64]quant.Fitq_A8_Block
-	y_gu := y_gu_arr[:2 * ff]
-	act := act_arr[:ff]
-	x_rot := x_rot_arr[:ff]
-	a_q := a_q_arr[:ff]
-	a_blk := a_blk_arr[:max(1, ff / 16)]
-
 	for slot in start ..< end {
-		ref := job.experts[slot]
-		pair := block.fitq_experts[ref.expert_id]
-		gu := pair.gate_up
-		gu_out_signs := fitq_bytes_as_u32(gu.out_signs) if gu.rot_out > 1 else nil
-		gu_mat := quant.Fitq_Matrix{
-			code          = gu.code,
-			n             = gu.n,
-			k             = gu.k,
-			unit          = gu.unit,
-			rot_in        = gu.rot_in,
-			rot_out       = gu.rot_out,
-			a8_block_size = gu_bs,
-			streams       = fitq_bytes_as_u32(gu.streams),
-			s_row         = fitq_bytes_as_f32(gu.s_row),
-			sign_in       = gu_signs,
-			out_signs     = gu_out_signs,
-		}
-		cpu.fitq_avx2_gemv_tiles(&gu_mat, job.gu_a_q, job.gu_a_blk, 1, gu_bs, 0, gu.n, y_gu)
-		if gu.rot_out > 1 {
-			cpu.fitq_avx2_finish(y_gu, 1, gu.n, gu.rot_out, gu_out_signs)
-		}
-		cpu.swiglu(act, y_gu[:ff], y_gu[ff : 2 * ff])
-
-		dn := pair.down
-		dn_bs := quant.fitq_a8_effective_block_size(dn.k, weights.fitq.a8_block_size)
-		dn_nblocks := dn.k / dn_bs
-		dn_signs := fitq_bytes_as_u32(weights.fitq.entries[dn.sign_in_id].bits) if dn.rot_in > 1 else nil
-		dn_out_signs := fitq_bytes_as_u32(dn.out_signs) if dn.rot_out > 1 else nil
-		ok_dn := cpu.fitq_avx2_prepare(
-			act[:dn.k], 1, dn.k, dn_bs, dn.rot_in,
-			dn_signs, x_rot[:dn.k], a_q[:dn.k], a_blk[:dn_nblocks],
-		)
-		ensure(ok_dn, "FITQ MoE down AVX2 prepare failed")
-		dn_mat := quant.Fitq_Matrix{
-			code          = dn.code,
-			n             = dn.n,
-			k             = dn.k,
-			unit          = dn.unit,
-			rot_in        = dn.rot_in,
-			rot_out       = dn.rot_out,
-			a8_block_size = dn_bs,
-			streams       = fitq_bytes_as_u32(dn.streams),
-			s_row         = fitq_bytes_as_f32(dn.s_row),
-			sign_in       = dn_signs,
-			out_signs     = dn_out_signs,
-		}
-		dst_slot := job.out_buf[slot * job.out_stride : slot * job.out_stride + width]
-		cpu.fitq_avx2_gemv_tiles(&dn_mat, a_q[:dn.k], a_blk[:dn_nblocks], 1, dn_bs, 0, dn.n, dst_slot)
-		if dn.rot_out > 1 {
-			cpu.fitq_avx2_finish(dst_slot, 1, dn.n, dn.rot_out, dn_out_signs)
+		done := 0
+		for expert_slot, row_start, row_count in qwen4_moe_cpu_tiles_next(job.tiles, slot, &done) {
+			pair := job.block.fitq_experts[job.refs[expert_slot].expert_id]
+			mat := qwen4_moe_cpu_fitq_matrix(job.weights, pair.gate_up)
+			y := fs.y_tmp[expert_slot*2*ff:][:2*ff]
+			cpu.fitq_avx2_gemv_tiles(&mat, fs.a_q[:mat.k], fs.a_blocks[:mat.k/mat.a8_block_size], 1, mat.a8_block_size, row_start, row_start+row_count, y)
+			tiles := row_count/job.tiles.tile_rows
+			if sync.atomic_sub_explicit(&job.tiles_left[expert_slot], tiles, .Acq_Rel) != tiles {
+				continue
+			}
+			cpu.fitq_avx2_finish(y, 1, mat.n, mat.rot_out, mat.out_signs)
+			act, rotated := y[:ff], y[ff:]
+			cpu.swiglu(act, act, rotated)
+			down := qwen4_moe_cpu_fitq_matrix(job.weights, pair.down)
+			a_q, a_blocks := qwen4_moe_cpu_fitq_down_input(job, expert_slot)
+			ok := cpu.fitq_avx2_prepare(act, 1, down.k, down.a8_block_size, down.rot_in, down.sign_in, rotated, a_q, a_blocks)
+			ensure(ok, "FITQ MoE down AVX2 prepare failed")
 		}
 	}
 }
 
+// qwen4_moe_cpu_fitq_down_body computes one range of output rows for all
+// experts, in router order.
+@(private)
+qwen4_moe_cpu_fitq_down_body :: proc(start, end, _: int, user_data: rawptr) {
+	job := (^Fitq_Moe_Job)(user_data)
+	for slot in start ..< end {
+		first, count := qwen4_moe_cpu_row_split(job.down_units, slot, job.down_slots)
+		row_start := first*job.down_unit
+		row_end := min((first+count)*job.down_unit, len(job.dst))
+		dst := job.dst[row_start:row_end]
+		for ref, expert_slot in job.refs {
+			mat := qwen4_moe_cpu_fitq_matrix(job.weights, job.block.fitq_experts[ref.expert_id].down)
+			a_q, a_blocks := qwen4_moe_cpu_fitq_down_input(job, expert_slot)
+			y := job.fs.y_tmp[:mat.n]
+			cpu.fitq_avx2_gemv_tiles(&mat, a_q, a_blocks, 1, mat.a8_block_size, row_start, row_end, y)
+			rows := y[row_start:row_end]
+			if mat.rot_out > 1 {
+				cpu.fitq_avx2_finish(rows, 1, len(rows), mat.rot_out, mat.out_signs[row_start/32:])
+			}
+			for value, at in rows {
+				dst[at] += ref.weight*value
+			}
+		}
+	}
+}
+
+// qwen4_moe_cpu_run_decode_fitq writes the weighted sum of the missed routed
+// experts of one FITQ 2.0 token into `dst`. It prepares the shared gate_up input
+// one time and divides the tiles of all experts over `pool` as
+// qwen4_moe_cpu_run_decode_tiled does: one dispatch for gate_up, one for down.
 qwen4_moe_cpu_run_decode_fitq :: proc(
 	dst: []f32,
 	weights: ^Qwen4_Weights,
@@ -1552,145 +1546,38 @@ qwen4_moe_cpu_run_decode_fitq :: proc(
 
 	fs := &state.fitq
 	s := &state.scratch
-	when ODIN_ARCH == .amd64 {
-		if cpu.fitq_avx2_available() {
-			first_gu := block.fitq_experts[experts[0].expert_id].gate_up
-			gu_bs := quant.fitq_a8_effective_block_size(first_gu.k, weights.fitq.a8_block_size)
-			gu_nblocks := first_gu.k / gu_bs
-			gu_sign_id := first_gu.sign_in_id
-			gu_signs: []u32
-			if first_gu.rot_in > 1 {
-				gu_signs = fitq_bytes_as_u32(weights.fitq.entries[gu_sign_id].bits)
-			}
-			// Prepare the shared gate_up input once for the layer.
-			ok := cpu.fitq_avx2_prepare(
-				x[:first_gu.k], 1, first_gu.k, gu_bs, first_gu.rot_in,
-				gu_signs, fs.x_rot[:first_gu.k], fs.a_q[:first_gu.k], fs.a_blocks[:gu_nblocks],
-			)
-			ensure(ok, "FITQ MoE AVX2 prepare failed")
+	if cpu.fitq_avx2_available() && len(experts) <= QWEN4_FITQ_CPU_EXPERTS {
+		gu := qwen4_moe_cpu_fitq_matrix(weights, block.fitq_experts[experts[0].expert_id].gate_up)
+		ok := cpu.fitq_avx2_prepare(
+			x[:gu.k], 1, gu.k, gu.a8_block_size, gu.rot_in,
+			gu.sign_in, fs.x_rot[:gu.k], fs.a_q[:gu.k], fs.a_blocks[:gu.k/gu.a8_block_size],
+		)
+		ensure(ok, "FITQ MoE AVX2 prepare failed")
+		fs.last_sign_id = -2
 
-			// Fast path: 1 thread-pool wakeup for ALL missed experts in the layer
-			// when len(experts) >= 2 (each worker computes gate_up -> SwiGLU -> down
-			// for its own expert, keeping activations in cache with zero barriers).
-			if pool != nil && len(experts) >= 2 {
-				out_buf := make([]f32, len(experts) * width, context.temp_allocator)
-				job := Fitq_Moe_Expert_Job{
-					weights    = weights,
-					block      = block,
-					experts    = experts,
-					gu_a_q     = fs.a_q[:first_gu.k],
-					gu_a_blk   = fs.a_blocks[:gu_nblocks],
-					gu_bs      = gu_bs,
-					gu_signs   = gu_signs,
-					width      = width,
-					ff         = ff,
-					out_stride = width,
-					out_buf    = out_buf,
-				}
-				tensor.parallel_for(pool, len(experts), rawptr(&job), qwen4_moe_cpu_fitq_expert_worker)
-				for ref, slot in experts {
-					w := ref.weight
-					src_slot := out_buf[slot * width : (slot + 1) * width]
-					for i in 0 ..< width {
-						dst[i] += w * src_slot[i]
-					}
-				}
-				fs.last_sign_id = -2
-				return
-			}
-
-			// Single-miss path: tile-split across workers.
-			max_stage := len(s.expert_outputs) / ff
-			can_stage := max_stage >= len(experts)
-			gu_tiles := (2 * ff) / quant.FITQ_TILE_SIDE
-			dn_tiles := width / quant.FITQ_TILE_SIDE
-
-			if can_stage {
-				for ref, slot in experts {
-					gu := block.fitq_experts[ref.expert_id].gate_up
-					gu_out_signs := fitq_bytes_as_u32(gu.out_signs) if gu.rot_out > 1 else nil
-					gu_mat := quant.Fitq_Matrix{
-						code          = gu.code,
-						n             = gu.n,
-						k             = gu.k,
-						unit          = gu.unit,
-						rot_in        = gu.rot_in,
-						rot_out       = gu.rot_out,
-						a8_block_size = gu_bs,
-						streams       = fitq_bytes_as_u32(gu.streams),
-						s_row         = fitq_bytes_as_f32(gu.s_row),
-						sign_in       = gu_signs,
-						out_signs     = gu_out_signs,
-					}
-					job := Fitq_Moe_Tile_Job{
-						mat        = &gu_mat,
-						a_q        = fs.a_q[:gu.k],
-						a_blocks   = fs.a_blocks[:gu_nblocks],
-						block_size = gu_bs,
-						y          = fs.y_tmp[:gu.n],
-					}
-					if pool != nil && gu_tiles >= 4 {
-						tensor.parallel_for(pool, gu_tiles, rawptr(&job), qwen4_moe_cpu_fitq_tile_worker)
-					} else {
-						cpu.fitq_avx2_gemv_tiles(&gu_mat, job.a_q, job.a_blocks, 1, gu_bs, 0, gu.n, job.y)
-					}
-					if gu.rot_out > 1 {
-						cpu.fitq_avx2_finish(fs.y_tmp[:gu.n], 1, gu.n, gu.rot_out, gu_out_signs)
-					}
-					cpu.swiglu(s.expert_outputs[slot * ff : (slot + 1) * ff], fs.y_tmp[:ff], fs.y_tmp[ff : 2 * ff])
-				}
-				for ref, slot in experts {
-					dn := block.fitq_experts[ref.expert_id].down
-					dn_bs := quant.fitq_a8_effective_block_size(dn.k, weights.fitq.a8_block_size)
-					dn_nblocks := dn.k / dn_bs
-					dn_signs := fitq_bytes_as_u32(weights.fitq.entries[dn.sign_in_id].bits) if dn.rot_in > 1 else nil
-					dn_out_signs := fitq_bytes_as_u32(dn.out_signs) if dn.rot_out > 1 else nil
-					act := s.expert_outputs[slot * ff : (slot + 1) * ff]
-					ok_dn := cpu.fitq_avx2_prepare(
-						act, 1, dn.k, dn_bs, dn.rot_in,
-						dn_signs, fs.x_rot[:dn.k], fs.a_q[:dn.k], fs.a_blocks[:dn_nblocks],
-					)
-					ensure(ok_dn, "FITQ MoE down AVX2 prepare failed")
-					dn_mat := quant.Fitq_Matrix{
-						code          = dn.code,
-						n             = dn.n,
-						k             = dn.k,
-						unit          = dn.unit,
-						rot_in        = dn.rot_in,
-						rot_out       = dn.rot_out,
-						a8_block_size = dn_bs,
-						streams       = fitq_bytes_as_u32(dn.streams),
-						s_row         = fitq_bytes_as_f32(dn.s_row),
-						sign_in       = dn_signs,
-						out_signs     = dn_out_signs,
-					}
-					job := Fitq_Moe_Tile_Job{
-						mat        = &dn_mat,
-						a_q        = fs.a_q[:dn.k],
-						a_blocks   = fs.a_blocks[:dn_nblocks],
-						block_size = dn_bs,
-						y          = fs.y_tmp[:dn.n],
-					}
-					if pool != nil && dn_tiles >= 4 {
-						tensor.parallel_for(pool, dn_tiles, rawptr(&job), qwen4_moe_cpu_fitq_tile_worker)
-					} else {
-						cpu.fitq_avx2_gemv_tiles(&dn_mat, job.a_q, job.a_blocks, 1, dn_bs, 0, dn.n, job.y)
-					}
-					if dn.rot_out > 1 {
-						cpu.fitq_avx2_finish(fs.y_tmp[:dn.n], 1, dn.n, dn.rot_out, dn_out_signs)
-					}
-					w := ref.weight
-					for i in 0 ..< width {
-						dst[i] += w * fs.y_tmp[i]
-					}
-				}
-				fs.last_sign_id = -2
-				return
-			}
+		threads := pool.num_threads if pool != nil else 1
+		job := Fitq_Moe_Job {
+			weights   = weights,
+			block     = block,
+			fs        = fs,
+			refs      = experts,
+			ff        = ff,
+			tiles     = qwen4_moe_cpu_tiles(len(experts), 2*ff, quant.FITQ_TILE_SIDE, threads),
+			down_unit = 32, // the bits of one sign word
+			dst       = dst[:width],
 		}
+		for ref, slot in experts {
+			job.tiles_left[slot] = job.tiles.per_expert
+			job.down_unit = max(job.down_unit, block.fitq_experts[ref.expert_id].down.rot_out)
+		}
+		job.down_units = (width+job.down_unit-1)/job.down_unit
+		job.down_slots = min(job.down_units, threads)
+		tensor.parallel_for(pool, job.tiles.slots, rawptr(&job), qwen4_moe_cpu_fitq_gate_body)
+		tensor.parallel_for(pool, job.down_slots, rawptr(&job), qwen4_moe_cpu_fitq_down_body)
+		return
 	}
 
-	// Scalar / non-staged fallback.
+	// Scalar fallback.
 	for ref in experts {
 		pair := block.fitq_experts[ref.expert_id]
 		qwen4_fitq_project_vec(weights, state, fs.y_tmp[:2 * ff], pair.gate_up, x, pool)

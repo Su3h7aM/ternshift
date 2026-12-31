@@ -25,6 +25,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- The CPU divides the missed FITQ 2.0 experts of a token over all its threads, as it does for the other formats, and not one expert for each thread. On a Ryzen 7 5700X, 2, 3 and 4 missed experts of Qwen4-35B-A3B FITQ2 take 127, 181 and 231 us and not 255, 268 and 285 us; 1 and 8 take the same time.
 - The FITQ 2.0 `plain8` prefill kernel takes 184-224 us and not 331-636 us for the hyper-connection matrices with 128 rows. On an RX 580, Qwen4-35B-A3B FITQ2 reads a prompt of 425 tokens at 130 and not 123 tok/s, and one of 1355 tokens at 152 and not 142 tok/s (plain decode). `tools/fitq_bench --gemm` and `--gemm-packed` print the time of the prefill kernels for each row count.
 - `mise run trace --report FILE experts` counts the expert cache of FITQ 2.0, and `memory` shows the size of the expert cache and the VRAM that the kernel moved to system memory.
 - The `MTP verified` line of `run` and `bench` also gives the number of rounds.

@@ -1,5 +1,6 @@
 package model
 
+import "core:math"
 import "core:slice"
 import "core:testing"
 import cpu "../cpu"
@@ -588,3 +589,88 @@ qwen4_moe_cpu_warm_bitset_tracks_experts :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Timed case
 // ---------------------------------------------------------------------------
+
+// The split of the missed FITQ experts over the threads must give the result of
+// one whole projection after the other.
+@(test)
+qwen4_moe_cpu_fitq_decode_matches_projections :: proc(t: ^testing.T) {
+	WIDTH :: 256
+	FF :: 128
+	EXPERTS :: 8
+	CODES := [?]quant.Fitq_Code{.FQ2, .FQ2P5, .FQ3, .FQ3P5}
+	context.allocator = context.temp_allocator
+	seed: u32 = 0x51F7A23B
+	random_bytes :: proc(count: int, seed: ^u32) -> []u8 {
+		words := make([]u32, count/4)
+		for &word in words {
+			seed^ = seed^*1664525+1013904223
+			word = seed^
+		}
+		return slice.to_bytes(words)
+	}
+	entry :: proc(code: quant.Fitq_Code, n, k, sign_in, rot_out: int, seed: ^u32) -> ^Fitq_Entry {
+		spec := quant.FITQ_SPECS[code]
+		rows := make([]f32, n)
+		for &row, index in rows {
+			row = 0.02+f32(index%7)*0.003
+		}
+		result := new(Fitq_Entry)
+		result^ = {
+			kind = .Packed, code = code, n = n, k = k, unit = spec.default_unit, rot_in = 128, rot_out = rot_out, sign_in_id = sign_in,
+			streams = random_bytes(n/16*(k/16)*spec.words_per_tile*4, seed), s_row = slice.to_bytes(rows), out_signs = random_bytes(n/8, seed),
+		}
+		return result
+	}
+
+	weights: Qwen4_Weights
+	weights.cfg.embedding_length = WIDTH
+	weights.cfg.expert_ff_len = FF
+	weights.fitq.a8_block_size = 128
+	weights.fitq.entries = {{kind = .Signs, bits = random_bytes(WIDTH/8, &seed)}, {kind = .Signs, bits = random_bytes(FF/8, &seed)}}
+	block: Qwen4_Block_Weights
+	block.fitq_experts = make([]Fitq_Expert_Pair, EXPERTS)
+	for &pair, index in block.fitq_experts {
+		code := CODES[index%len(CODES)]
+		// The output rotations of the experts can be different.
+		pair = {entry(code, 2*FF, WIDTH, 0, 32, &seed), entry(code, WIDTH, FF, 1, 32 << uint(index%3), &seed)}
+	}
+	state: Qwen4_State
+	state.allocator = context.allocator
+	testing.expect_value(t, qwen4_fitq_scratch_init(&state, &weights), Qwen4_Error.None)
+
+	x := make([]f32, WIDTH)
+	for &value, index in x {
+		value = math.sin(f32(index)*0.11)
+	}
+	refs: [EXPERTS]Qwen4_Moe_Cpu_Expert_Ref
+	for &ref, index in refs {
+		ref = {EXPERTS-1-index, 0.05+0.03*f32(index)}
+	}
+	for threads in ([?]int{1, 3, 8}) {
+		pool: tensor.Thread_Pool
+		testing.expect_value(t, tensor.thread_pool_init(&pool, threads), tensor.Pool_Error.None)
+		defer tensor.thread_pool_destroy(&pool)
+		for count in ([?]int{1, 2, 3, 4, EXPERTS}) {
+			expected := make([]f32, WIDTH)
+			for ref in refs[:count] {
+				pair := block.fitq_experts[ref.expert_id]
+				gate_up: [2*FF]f32
+				hidden: [FF]f32
+				down: [WIDTH]f32
+				qwen4_fitq_project_vec(&weights, &state, gate_up[:], pair.gate_up, x, nil)
+				cpu.swiglu(hidden[:], gate_up[:FF], gate_up[FF:])
+				qwen4_fitq_project_vec(&weights, &state, down[:], pair.down, hidden[:], nil)
+				for value, at in down {
+					expected[at] += ref.weight*value
+				}
+			}
+			got := make([]f32, WIDTH)
+			qwen4_moe_cpu_run_decode_fitq(got, &weights, &state, &block, x, refs[:count], &pool)
+			for value, at in got {
+				if !testing.expectf(t, math.abs(value-expected[at]) <= 1e-5*(1+math.abs(expected[at])), "threads=%d experts=%d row=%d: %v, not %v", threads, count, at, value, expected[at]) {
+					return
+				}
+			}
+		}
+	}
+}
