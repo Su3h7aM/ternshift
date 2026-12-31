@@ -553,8 +553,6 @@ bench_report_spec :: proc(spec: ^Bench_Spec) {
 		st := &spec.qwen.stats
 		if spec.qwen.enable_mtp {
 			fmt.eprintln(mtp_acceptance_summary(st, model.qwen4_vk_spec_vram_delta_bytes(spec.qwen)))
-			fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(spec.qwen, context.temp_allocator))
-			fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(spec.qwen, context.temp_allocator))
 		}
 		fmt.eprintfln(
 			"Qwen4 spec: %d/%d drafts accepted, %d rounds, %.2f tokens/round (ngram %d/%d in %d rounds, mtp %d/%d verified in %d rounds)",
@@ -562,9 +560,6 @@ bench_report_spec :: proc(spec: ^Bench_Spec) {
 			st.ngram_accepted, st.ngram_drafted, st.ngram_steps,
 			st.mtp_accepted, model.qwen4_vk_spec_mtp_verified(st), st.mtp_steps,
 		)
-		if !spec.qwen.enable_mtp {
-			fmt.eprintfln("Ngram rounds: %s", model.qwen4_vk_spec_round_summary(spec.qwen, context.temp_allocator))
-		}
 	}
 	if spec.lfm != nil && spec.lfm_stats != nil {
 		st := spec.lfm_stats
@@ -572,7 +567,6 @@ bench_report_spec :: proc(spec: ^Bench_Spec) {
 			"Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",
 			st.accepted, st.drafted, 100*st.acceptance_rate, st.steps, st.avg_tokens_per_step,
 		)
-		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(spec.lfm, context.temp_allocator))
 	}
 }
 

@@ -182,34 +182,12 @@ Qwen4_Vk_Spec_Stats :: struct {
 	mtp_drafted:    int,
 	mtp_accepted:   int,
 	mtp_skipped:    int,
-	mtp_skipped_trunk_ns: u64,
-	mtp_proposed_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
-	mtp_accepted_at: [QWEN4_VK_SPEC_MAX_DRAFT_MTP]int,
-	draft_ns:        u64,
-	verify_ns:       u64,
-	rollback_ns:     u64,
-	// Whole speculative rounds and their wall time, and the M=1 fallback
-	// steps' wall time.
-	rounds:          int,
-	round_ns:        u64,
-	m1_ns:           u64,
-	// The first QWEN4_VK_SPEC_M1_SAMPLE_LOG M=1 trunk steps, in order, for
-	// the round summary.
-	m1_first_ns:     [QWEN4_VK_SPEC_M1_SAMPLE_LOG]u64,
+	// Whole speculative rounds. Their times are in the spec.round messages of a trace.
+	rounds:         int,
 	fallback_steps: int,
 	// paused_steps counts steps where the SpecGate suppressed drafting and
 	// the loop took the plain M=1 fallback instead.
 	paused_steps:   int,
-	// mtp_draft_calls counts MTP head runs (one per drafted token), so
-	// `draft_ns / mtp_draft_calls` is the mean cost of one draft.
-	mtp_draft_calls: int,
-	// mtp_conf_stops counts chains cut short by the confidence-gated depth.
-	mtp_conf_stops:  int,
-	// MTP rounds by verify window M = drafts + 1, with their round and verify
-	// wall time. M=1 holds drafted pairs the gate routed to a plain step.
-	mtp_window_rounds:    [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
-	mtp_window_ns:        [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]u64,
-	mtp_window_verify_ns: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]u64,
 }
 
 qwen4_vk_spec_mtp_verified :: proc(stats: ^Qwen4_Vk_Spec_Stats) -> int {
@@ -233,10 +211,6 @@ QWEN4_VK_SPEC_GATE_DECAY :: f32(0.95)
 // rounds take M=1 steps only on pauses, so it was rarely sampled again and
 // every draft length looked about 1.4x better than it was.
 QWEN4_VK_SPEC_GATE_M1_WARMUP :: 3
-
-// QWEN4_VK_SPEC_M1_SAMPLE_LOG is how many leading M=1 step times the round
-// summary lists.
-QWEN4_VK_SPEC_M1_SAMPLE_LOG :: 6
 
 // The first samples of a verify window include one-time work (expert misses,
 // first use of a pipeline). Until a window has this many, the gate uses their
@@ -1030,12 +1004,6 @@ qwen4_vk_spec_record :: proc(
 		stats.mtp_steps += 1
 		stats.mtp_drafted += draft_len
 		stats.mtp_accepted += result.accepted_count
-		for index in 0 ..< draft_len {
-			stats.mtp_proposed_at[index] += 1
-		}
-		for index in 0 ..< result.accepted_count {
-			stats.mtp_accepted_at[index] += 1
-		}
 	}
 }
 
@@ -1358,7 +1326,6 @@ qwen4_vk_spec_draft_mtp :: proc(
 		}
 		spec.draft[step] = draft_token
 		spec.mtp_probs[step] = draft_prob
-		spec.stats.mtp_draft_calls += 1
 		produced = step + 1
 		h_in = h_out
 		token_in = draft_token
@@ -1367,7 +1334,6 @@ qwen4_vk_spec_draft_mtp :: proc(
 		}
 		if produced < count && spec.mtp_conf_depth &&
 		   !qwen4_vk_spec_gate_extend_chain(&spec.gate, spec.mtp_probs[:produced]) {
-			spec.stats.mtp_conf_stops += 1
 			break
 		}
 		if produced < count {
@@ -1489,20 +1455,12 @@ qwen4_vk_spec_settle_m1 :: proc(
 		qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 1, int(matched), f64(round_ns), skipped_pair = true)
 		qwen4_vk_spec_record(stats, .Mtp, 1, spec_result(0, next))
 		stats.mtp_skipped += 1
-		stats.mtp_skipped_trunk_ns += m1_ns
 		stats.rounds += 1
-		stats.round_ns += round_ns
-		stats.mtp_window_rounds[1] += 1
-		stats.mtp_window_ns[1] += round_ns
 	} else {
 		if spec.seed_valid {
 			qwen4_vk_spec_queue_catchup(spec, spec.h_seed, current) or_return
 		}
 		qwen4_vk_spec_record(stats, .None, 0, spec_result(0, next))
-		if stats.fallback_steps <= QWEN4_VK_SPEC_M1_SAMPLE_LOG {
-			stats.m1_first_ns[stats.fallback_steps-1] = m1_ns
-		}
-		stats.m1_ns += m1_ns
 	}
 	qwen4_vk_spec_gate_record_m1(&spec.gate, f64(m1_ns))
 	return .None
@@ -1570,8 +1528,8 @@ qwen4_vk_spec_round :: proc(
 	source := Qwen4_Vk_Spec_Source.None
 	draft_len := 0
 	skipped_pair := false
-	draft_ns: u64
 	when tracy.ENABLED {
+		draft_ns: u64
 		trace_depth := 0
 		trace_reason := "paused"
 	}
@@ -1614,14 +1572,15 @@ qwen4_vk_spec_round :: proc(
 				ple_history = {-1, -1}
 			}
 			qwen4_vk_spec_prefetch_ple_token(spec, current, ple_history)
-			draft_start := time.tick_now()
+			when tracy.ENABLED {
+				draft_start := time.tick_now()
+			}
 			produced, step0, draft_err := qwen4_vk_spec_draft_mtp(spec, pool, current, req, sampler, history)
 			if draft_err != .None {
 				return 0, draft_err
 			}
-			draft_ns = u64(time.tick_since(draft_start))
-			spec.stats.draft_ns += draft_ns
 			when tracy.ENABLED {
+				draft_ns = u64(time.tick_since(draft_start))
 				trace_depth = mtp_cap
 			}
 			skipped_pair = !sampling && produced == 1 && spec.mtp.gpu.active > 0 &&
@@ -1727,9 +1686,9 @@ qwen4_vk_spec_round :: proc(
 		spec.last_hybrid_err = verify_err
 		return 0, .Hybrid
 	}
-	stats := &spec.stats
-	verify_ns := u64(time.tick_since(verify_start))
-	stats.verify_ns += verify_ns
+	when tracy.ENABLED {
+		verify_ns := u64(time.tick_since(verify_start))
+	}
 	drafts := spec.draft[:draft_len]
 	result: Spec_Verify_Result
 	if sampling {
@@ -1778,15 +1737,18 @@ qwen4_vk_spec_round :: proc(
 	}
 	result = qwen4_vk_spec_truncate(result, drafts, stop_tokens)
 	commit_inputs := result.committed_len
-	rollback_start := time.tick_now()
+	when tracy.ENABLED {
+		rollback_start := time.tick_now()
+	}
 	if commit_err := qwen4_vk_hybrid_commit_or_rollback(
 		executor, state, &spec.snap, pos, commit_inputs, inputs, scratch, pool,
 	); commit_err != .None {
 		spec.last_hybrid_err = commit_err
 		return 0, .Hybrid
 	}
-	rollback_ns := u64(time.tick_since(rollback_start))
-	stats.rollback_ns += rollback_ns
+	when tracy.ENABLED {
+		rollback_ns := u64(time.tick_since(rollback_start))
+	}
 	if source == .Mtp {
 		if spec.mtp.gpu.active > 0 {
 			pair_ns := f64(time.tick_since(verify_start)) if draft_len == 1 else 0
@@ -1869,13 +1831,6 @@ qwen4_vk_spec_round :: proc(
 	qwen4_vk_spec_ingest(spec, out[:result.committed_len])
 	round_ns := f64(time.tick_since(round_start))
 	spec.stats.rounds += 1
-	spec.stats.round_ns += u64(round_ns)
-	if source == .Mtp {
-		window := draft_len + 1
-		spec.stats.mtp_window_rounds[window] += 1
-		spec.stats.mtp_window_ns[window] += u64(round_ns)
-		spec.stats.mtp_window_verify_ns[window] += verify_ns
-	}
 	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
 	when tracy.ENABLED {
 		spec_trace_round({
@@ -1963,68 +1918,4 @@ qwen4_vk_generate_speculative :: proc(
 		}
 	}
 	return generated, spec.stats, .None
-}
-
-// qwen4_vk_spec_gate_summary describes what the SpecGate measured: the M=1
-// step time, each measured verify window's mean round time and its ratio to
-// M=1, and the MTP acceptance estimate per draft position.
-qwen4_vk_spec_gate_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := context.allocator) -> string {
-	gate := &spec.gate
-	b := strings.builder_make(allocator)
-	m1 := gate.ema_m1_ns
-	fmt.sbprintf(&b, "M=1 %.2f ms", m1/1e6)
-	source := &gate.sources[.Mtp]
-	for window in 2 ..= QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
-		if cost := source.cost_ns[window]; cost > 0 && m1 > 0 {
-			fmt.sbprintf(&b, ", M=%d %.2f ms (%.2fx)", window, cost/1e6, cost/m1)
-		}
-	}
-	fmt.sbprintf(&b, ", match probability")
-	for index in 0 ..< QWEN4_VK_SPEC_MAX_DRAFT {
-		fmt.sbprintf(&b, " %.2f", qwen4_vk_spec_gate_acceptance(source, index))
-	}
-	return strings.to_string(b)
-}
-
-// qwen4_vk_spec_round_summary splits the mean speculative round into
-// draft, verify and commit time, next to the mean M=1 step.
-qwen4_vk_spec_round_summary :: proc(spec: ^Qwen4_Vk_Spec_State, allocator := context.allocator) -> string {
-	st := &spec.stats
-	b := strings.builder_make(allocator)
-	rounds := f64(max(st.rounds, 1))
-	m1_steps := f64(max(st.fallback_steps, 1))
-	fmt.sbprintf(&b, "%d rounds, mean %.2f ms (draft %.2f, verify %.2f, commit %.2f); %d M=1 steps, mean %.2f ms",
-		st.rounds, f64(st.round_ns)/rounds/1e6, f64(st.draft_ns)/rounds/1e6, f64(st.verify_ns)/rounds/1e6,
-		f64(st.rollback_ns)/rounds/1e6, st.fallback_steps, f64(st.m1_ns)/m1_steps/1e6)
-	if logged := min(st.fallback_steps, QWEN4_VK_SPEC_M1_SAMPLE_LOG); logged > 0 {
-		strings.write_string(&b, " (first:")
-		for sample in st.m1_first_ns[:logged] {
-			fmt.sbprintf(&b, " %.1f", f64(sample)/1e6)
-		}
-		strings.write_string(&b, ")")
-	}
-	if st.mtp_skipped > 0 {
-		fmt.sbprintf(&b, "; %d drafts routed to M=1 (%.2f ms trunk per skipped pair)",
-			st.mtp_skipped, f64(st.mtp_skipped_trunk_ns)/f64(st.mtp_skipped)/1e6)
-	}
-	if st.mtp_draft_calls > 0 {
-		fmt.sbprintf(&b, "; MTP %d draft calls, %.2f ms/draft, %d confidence stops",
-			st.mtp_draft_calls, f64(st.draft_ns)/f64(st.mtp_draft_calls)/1e6, st.mtp_conf_stops)
-		for count, window in st.mtp_window_rounds {
-			if count == 0 {
-				continue
-			}
-			fmt.sbprintf(&b, ", M=%d %d rounds %.2f ms", window, count, f64(st.mtp_window_ns[window])/f64(count)/1e6)
-			if window > 1 {
-				fmt.sbprintf(&b, " (verify %.2f)", f64(st.mtp_window_verify_ns[window])/f64(count)/1e6)
-			}
-		}
-		strings.write_string(&b, ", accepted by position")
-		for proposed, index in st.mtp_proposed_at {
-			if proposed > 0 {
-				fmt.sbprintf(&b, " %d/%d", st.mtp_accepted_at[index], proposed)
-			}
-		}
-	}
-	return strings.to_string(b)
 }

@@ -617,8 +617,6 @@ command_run :: proc(args: []string) {
 	}
 	if spec.ready {
 		fmt.eprintln(mtp_acceptance_summary(&spec.stats, model.qwen4_vk_spec_vram_delta_bytes(&spec)))
-		fmt.eprintfln("MTP gate: %s", model.qwen4_vk_spec_gate_summary(&spec, context.temp_allocator))
-		fmt.eprintfln("MTP rounds: %s", model.qwen4_vk_spec_round_summary(&spec, context.temp_allocator))
 	}
 	if use_dflash2 {
 		stats := session_dflash2_stats(session)
@@ -631,7 +629,6 @@ command_run :: proc(args: []string) {
 	if prompt_lookup.ready {
 		fmt.eprintfln("Prompt lookup: %d/%d drafts accepted (%.1f%%), %d steps, %.2f tokens/step",
 			draft_stats.accepted, draft_stats.drafted, 100 * draft_stats.acceptance_rate, draft_stats.steps, draft_stats.avg_tokens_per_step)
-		fmt.eprintfln("Prompt lookup gate: %s", model.lfm3_vk_spec_gate_summary(&prompt_lookup, context.temp_allocator))
 	}
 	if session.has_projector {
 		model_load_ms := max(session.load_seconds - session.mmproj_load_seconds, 0) * 1000.0
@@ -911,9 +908,9 @@ greedy_mtp_round :: proc(
 mtp_acceptance_summary :: proc(stats: ^model.Qwen4_Vk_Spec_Stats, buffer_bytes: u64) -> string {
 	return fmt.tprintf(
 		"MTP: %d/%d drafts accepted, %d paused steps, %.1f MiB of buffers including rollback\n"+
-		"MTP verified: %d/%d drafts accepted, %d skipped",
+		"MTP verified: %d/%d drafts accepted, %d skipped, %d rounds",
 		stats.mtp_accepted, stats.mtp_drafted, stats.paused_steps, f64(buffer_bytes)/(1<<20),
-		stats.mtp_accepted, model.qwen4_vk_spec_mtp_verified(stats), stats.mtp_skipped,
+		stats.mtp_accepted, model.qwen4_vk_spec_mtp_verified(stats), stats.mtp_skipped, stats.rounds,
 	)
 }
 

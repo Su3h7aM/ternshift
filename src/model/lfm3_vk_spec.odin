@@ -29,10 +29,8 @@ package model
 // the spec state before (or with) the executor: its descriptor sets live in
 // the executor's pool.
 
-import "core:fmt"
 import "core:mem"
 import "core:time"
-import "core:strings"
 import "vendor:vulkan"
 import tracy "../tracy"
 import vk "../vk"
@@ -293,27 +291,6 @@ lfm3_vk_spec_gate_record_round :: proc(
 		gate.backoff = 1
 	}
 	gate.probe = false
-}
-
-// lfm3_vk_spec_gate_summary describes the governor's current model.
-lfm3_vk_spec_gate_summary :: proc(spec: ^LFM3_Vk_Spec_State, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	if spec == nil || !spec.gate.enabled {
-		fmt.sbprintf(&b, "off")
-		return strings.to_string(b)
-	}
-	gate := &spec.gate
-	fmt.sbprintf(&b, "plain %.2f ms/token", gate.ema_m1_ns/1e6)
-	for window in 2 ..= LFM3_VK_SPEC_MAX_M {
-		if cost := gate.cost_ns[window]; cost > 0 && gate.ema_m1_ns > 0 {
-			fmt.sbprintf(&b, ", M=%d %.2f ms (%.2fx)", window, cost/1e6, cost/gate.ema_m1_ns)
-		}
-	}
-	fmt.sbprintf(&b, ", acceptance")
-	for index in 0 ..< LFM3_VK_SPEC_MAX_M-1 {
-		fmt.sbprintf(&b, " %.2f", lfm3_vk_spec_gate_acceptance(gate, index))
-	}
-	return strings.to_string(b)
 }
 
 // lfm3_vk_spec_init prepares a spec state for `exec`: a drafter over a window

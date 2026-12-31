@@ -25,6 +25,8 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- `mise run trace --report FILE experts` counts the expert cache of FITQ 2.0, and `memory` shows the size of the expert cache and the VRAM that the kernel moved to system memory.
+- The `MTP verified` line of `run` and `bench` also gives the number of rounds.
 - Qwen4-35B-A3B in FITQ 2.0 reads a prompt on Vulkan through the same batch path as the other formats, with overlapped submissions and expert uploads on the transfer queue. On an RX 580, a prompt of 452 tokens goes from 51-74 to 116-128 tok/s and one of 1355 tokens from 62-79 to 143 tok/s (plain decode).
 - The FITQ 2.0 experts of a prefill on Vulkan run in the grouped waves of the other formats. On an RX 580, a prompt of 452 tokens goes from 124-129 to 167-184 tok/s and one of 1355 tokens from 141-145 to 203-210 tok/s (plain decode).
 - The FITQ 2.0 dense hyper-connection mixer on Vulkan uses 512-lane workgroups for the down projection and 128-thread workgroups for the up projection. On an RX 580, one mixer drops from 50.7 to 39 us.
@@ -35,6 +37,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Fixed
 
 - Qwen4 FITQ 2.0 on Vulkan could stop with `Qwen4 decode failed: Vulkan operation failed (ok)` at the first generated token: the runtimes and the promotion thread kept the address of an executor that init had moved. Init now builds the executor in place.
+
+### Removed
+
+- The engine prints no internal metrics as text: they are in the Tracy trace. This removes `TERNSHIFT_QWEN4_PREFILL_DEBUG`, the `MTP gate`, `MTP rounds`, `Ngram rounds` and `Prompt lookup gate` lines of `run` and `bench` (use `--report FILE spec`), and the FITQ 2.0, Inkling2 and VRAM lines about the expert cache (use `experts` and `memory`).
 
 ## 26.12.29
 

@@ -1,7 +1,6 @@
 package model
 
 import "../tracy"
-import "core:fmt"
 import "core:math"
 import "core:slice"
 import "core:strings"
@@ -572,14 +571,10 @@ ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 	counts := make([]int, len(engine.cache))
 	defer delete(counts)
 	ink_vk_expert_slots(cfg, engine.cache, engine.budget-engine.allocated, int(engine.ctx.caps.max_storage_buffer_range), counts)
-	loop_slots, outer_slots := 0, 0
+	resident := 0
 	for &cache, index in engine.cache {
 		slots := counts[index]
-		if cfg.core_start <= index && index < cfg.core_end {
-			loop_slots += slots
-		} else {
-			outer_slots += slots
-		}
+		resident += slots
 		if slots > 0 {
 			cache.buffer = ink_vk_buffer(engine, slots*cache.stride) or_return
 			cache.owners = make([]int, slots)
@@ -601,9 +596,7 @@ ink_vk_residency :: proc(engine: ^Inkling2_Vk_Engine) -> vk.Vk_Error {
 			}
 		}
 	}
-	core := cfg.core_end-cfg.core_start
-	fmt.eprintfln("Inkling2: expert slots, core %d/%d, outer %d/%d (%d MiB)",
-		loop_slots, core*experts, outer_slots, (len(engine.cache)-core)*experts, engine.expert_bytes>>20)
+	expert_trace_cache(engine.expert_bytes, engine.budget, 0, resident, len(engine.cache)*experts)
 	return .None
 }
 

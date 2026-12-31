@@ -7,13 +7,16 @@ package model
 // `moe.prefill_tokens` (prefill chunks): the rows of the sample. The reader
 // uses it to group the other plots.
 
+@(require) import "core:fmt"
+@(require) import "core:time"
 @(require) import "../tensor"
 import "../tracy"
 
 when tracy.ENABLED {
 	@(private)
 	Expert_Trace :: struct {
-		hits, misses, promotions, evictions, cpu_experts: u64,
+		hits, misses, promotions, evictions, cpu_experts, streamed: u64,
+		evicted_read: time.Tick,
 	}
 } else {
 	@(private)
@@ -30,6 +33,14 @@ when tracy.ENABLED {
 	}
 }
 
+// The size of the expert cache after its first fill: the experts in it, all
+// experts, and the VRAM budget and reserve that gave the size.
+@(private, disabled = !tracy.ENABLED)
+expert_trace_cache :: proc(bytes, budget, reserve: u64, resident, experts: int) {
+	text: [160]u8
+	tracy.message(fmt.bprintf(text[:], "expert.cache bytes=%d budget=%d reserve=%d resident=%d experts=%d", bytes, budget, reserve, resident, experts))
+}
+
 @(private, disabled = !tracy.ENABLED)
 qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, prefill: bool) {
 	when tracy.ENABLED {
@@ -40,11 +51,26 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 		}
 		last := &executor.expert_trace
 		manager := &executor.residency
-		tracy.plot("moe.hits", expert_delta(&last.hits, manager.expert_hits))
-		tracy.plot("moe.misses", expert_delta(&last.misses, manager.expert_misses))
-		tracy.plot("moe.promotions", expert_delta(&last.promotions, manager.promotions))
+		hits, misses, promotions, cpu_experts := manager.expert_hits, manager.expert_misses, manager.promotions, executor.counters.cpu_experts
+		if executor.fitq_vk != nil {
+			// The FITQ cache counts its routes itself. The shared prefill path
+			// uses the counters of the residency manager and the executor.
+			cache := &executor.fitq_vk.pool
+			hits += cache.hits
+			misses += cache.misses
+			promotions += cache.promotions
+			cpu_experts += cache.cpu_misses
+			tracy.plot("moe.streamed", expert_delta(&last.streamed, cache.streamed))
+		}
+		tracy.plot("moe.hits", expert_delta(&last.hits, hits))
+		tracy.plot("moe.misses", expert_delta(&last.misses, misses))
+		tracy.plot("moe.promotions", expert_delta(&last.promotions, promotions))
 		tracy.plot("moe.evictions", expert_delta(&last.evictions, manager.evictions))
-		tracy.plot("moe.cpu_experts", expert_delta(&last.cpu_experts, executor.counters.cpu_experts))
+		tracy.plot("moe.cpu_experts", expert_delta(&last.cpu_experts, cpu_experts))
+		if time.tick_since(last.evicted_read) >= 100*time.Millisecond {
+			last.evicted_read = time.tick_now()
+			tracy.plot("mem.vram_evicted_bytes", f64(qwen4_vram_evicted_bytes(&executor.vram_follow)))
+		}
 		if executor.batch != nil && executor.batch.verify_graph.stats_pending {
 			graph := &executor.batch.verify_graph
 			tracy.plot("moe.verify_cpu_experts", f64(graph.stats_cpu_experts))

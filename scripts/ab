@@ -75,7 +75,6 @@ self_test() {
 	cat >"$errfile" <<'EOF'
 run [vk]: pp1974 340.60 tok/s | tg256 36.40 tok/s | TTFT 5900.0 ms | Peak RSS 8192 MiB
 MTP: 18/24 drafts accepted, 3 paused steps, 100.0 MiB of buffers including rollback
-MTP rounds: 12 rounds, mean 1.00 ms (draft 0.10, verify 0.80, commit 0.10); 0 M=1 steps, mean 0.00 ms
 residency frozen: slabs 1500, map 0123456789abcdef
 EOF
 	expect "rate line" \
@@ -84,7 +83,7 @@ EOF
 	expect "empty rate line" null "$(echo nothing >"$errfile"; ab_parse_rate "$errfile")"
 	cat >"$errfile" <<'EOF'
 MTP: 18/24 drafts accepted, 3 paused steps, 1.0 MiB
-MTP rounds: 12 rounds, mean 1.00 ms
+MTP verified: 18/20 drafts accepted, 4 skipped, 12 rounds
 EOF
 	expect "mtp acceptance" '{"acceptance_rate":0.75,"accepted":18,"accepted_per_round":1.5,"drafted":24,"paused_steps":3,"rounds":12}' \
 		"$(ab_parse_acceptance "$errfile" mtp3 | jq -cS .)"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fail if one GPU submission of a real model runs for longer than the ceiling. A long
 # submission can hang the GPU and the desktop of the user. Models that are not present
-# are skipped. Called by `scripts/test --models`. `--self-test` checks the comparison
+# are skipped. It reads the engine and not a Tracy trace: a safety check must measure the
+# release binary, and a trace adds timestamps to each command buffer. Called by `scripts/test --models`. `--self-test` checks the comparison
 # and runs no model.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

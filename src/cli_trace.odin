@@ -169,6 +169,11 @@ run_info :: proc(
 			for buffer in engine.exec.slab_pool {
 				expert_bytes += buffer.size
 			}
+			if engine.exec.fitq_vk != nil {
+				for buffer in engine.exec.fitq_vk.pool.arena_chunks {
+					expert_bytes += buffer.size
+				}
+			}
 			fmt.sbprintf(&text, " expert_cache_bytes=%d", expert_bytes)
 		case ^Inkling2_Vk_Engine:
 			fmt.sbprintf(&text, " expert_cache_bytes=%d", engine.expert_bytes)

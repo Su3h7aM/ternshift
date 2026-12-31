@@ -20,7 +20,6 @@ package model
 
 import "core:fmt"
 import "core:slice"
-import "core:strings"
 import "core:testing"
 
 @(test)
@@ -160,19 +159,14 @@ test_qwen4_vk_spec_pair_accounting :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, qwen4_vk_spec_mtp_verified(stats), 0)
 	testing.expect_value(t, stats.rounds, 2)
-	testing.expect_value(t, stats.round_ns, 64)
-	testing.expect_value(t, stats.mtp_skipped_trunk_ns, 60)
 	testing.expect_value(t, stats.fallback_steps, 0)
 	testing.expect_value(t, stats.core.committed, 2)
 	testing.expect_value(t, stats.core.accepted, 0)
-	summary := qwen4_vk_spec_round_summary(&spec, context.temp_allocator)
-	testing.expect(t, strings.has_prefix(summary, "2 rounds, mean "))
-	testing.expect(t, strings.contains(summary, "2 drafts routed to M=1"))
+	testing.expect_value(t, stats.mtp_skipped, 2)
 	testing.expect_value(t, spec.gate.sources[.Mtp].accepted[0], QWEN4_VK_SPEC_GATE_DECAY)
 	qwen4_vk_spec_record(stats, .Mtp, 2, spec_result(1, 33))
 	testing.expect_value(t, stats.mtp_drafted, 4)
 	testing.expect_value(t, stats.mtp_accepted, 1)
-	testing.expect_value(t, stats.mtp_proposed_at, [4]int{3, 1, 0, 0})
 	testing.expect_value(t, qwen4_vk_spec_mtp_verified(stats), 2)
 	testing.expect_value(t, stats.core.acceptance_rate, 0.25)
 }

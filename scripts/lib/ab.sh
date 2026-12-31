@@ -204,7 +204,7 @@ ab_parse_acceptance() { # TEXTFILE MODE -> jq object or null
 		jq -cn --rawfile text "$f" '
 			($text | capture("MTP: (?<a>[0-9]+)/(?<d>[0-9]+) drafts accepted, (?<p>[0-9]+) paused steps") // null) as $m
 			| if $m == null then null else
-			    (($text | capture("MTP rounds: (?<r>[0-9]+) rounds") | (.r | tonumber)) // 0) as $rounds
+			    (($text | capture("(drafts accepted, [0-9]+ skipped, |MTP rounds: )(?<r>[0-9]+) rounds") | (.r | tonumber)) // 0) as $rounds
 			    | {accepted: ($m.a | tonumber), drafted: ($m.d | tonumber),
 			       paused_steps: ($m.p | tonumber), rounds: $rounds,
 			       acceptance_rate: (if ($m.d | tonumber) > 0 then ($m.a | tonumber) / ($m.d | tonumber) else null end),
