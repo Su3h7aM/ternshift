@@ -239,7 +239,7 @@ test_qwen4_offload_wave_wrap_and_limits :: proc(t: ^testing.T) {
 	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 256, 512, 2048, 4096)
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, rows, 256)
-	buckets[1].count = QWEN4_VK_HYBRID_BATCH_MAX_VERIFY
+	buckets[1].count = QWEN4_VK_HYBRID_BATCH_SMALL_WINDOW_MAX
 	count, rows = qwen4_vk_hybrid_batch_offload_wave(wave[:], buckets[:], 0, 0, 8, 512, 512, 2048, 4096)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, rows, 192)

@@ -1215,7 +1215,7 @@ qwen4_vk_spec_ensure_sampling_scratch :: proc(
 	sampler: ^Sampler,
 ) -> Qwen4_Vk_Spec_Error {
 	if spec.enable_mtp {
-		draft_cap := len(spec.shortlist) > 0 ? len(spec.shortlist) : spec.vocab
+		draft_cap := len(spec.shortlist) > 0 ? len(spec.shortlist) << uint(spec.shortlist_tile_shift) : spec.vocab
 		draft_seed := sampler.params.seed ~ 0xD6E8_FEB8_6659_FD93
 		want_bits := (spec.vocab + 63) / 64
 		if spec.draft_sampler.vocab_size < draft_cap || len(spec.draft_sampler.repeat_bits) < want_bits {
@@ -1309,11 +1309,14 @@ qwen4_vk_spec_draft_mtp :: proc(
 		if len(spec.shortlist) > 0 && ((!gpu_chain && !sampling) || step == 0) {
 			shortlist_ids = qwen4_vk_spec_shortlist_ids(spec, token_in)
 			if sampling {
+				tile_size := 1 << uint(spec.shortlist_tile_shift)
+				draft_vocab_ids = spec.draft_vocab_ids_scratch[:len(shortlist_ids)*tile_size]
 				for id, idx in shortlist_ids {
-					spec.draft_vocab_ids_scratch[idx] = i32(id)
+					for lane in 0 ..< tile_size {
+						draft_vocab_ids[idx*tile_size+lane] = i32(int(id)*tile_size+lane)
+					}
 				}
-				draft_vocab_ids = spec.draft_vocab_ids_scratch[:len(shortlist_ids)]
-				spec.mtp_draft_vocab_ids_len = len(shortlist_ids)
+				spec.mtp_draft_vocab_ids_len = len(draft_vocab_ids)
 			}
 		}
 		h_out := spec.h_chain if !gpu_chain && step+1 < count else nil
@@ -1325,7 +1328,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 		}
 		logits_out: []f32
 		if sampling {
-			logit_count := len(shortlist_ids) > 0 ? len(shortlist_ids) : spec.vocab
+			logit_count := len(draft_vocab_ids) > 0 ? len(draft_vocab_ids) : spec.vocab
 			spec.mtp_draft_stride = logit_count
 			logits_out = spec.draft_logits_scratch[step*logit_count:(step+1)*logit_count]
 		}

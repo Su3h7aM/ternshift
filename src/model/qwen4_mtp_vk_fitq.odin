@@ -726,6 +726,7 @@ qwen4_mtp_vk_fitq_record_qsa_proj :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.C
 			return
 		}
 		ik_region := vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(u64(idx_q)*size_of(f32)), dstOffset = vulkan.DeviceSize(u64(pos*idx_k)*size_of(f32)), size = vulkan.DeviceSize(u64(idx_k)*size_of(f32))}
+		qwen4_vk_fitq_barrier_bufs(cmd, {&f.y_rot_buf})
 		vulkan.CmdCopyBuffer(cmd.buffer, f.y_rot_buf.handle, b.index_keys.handle, 1, &ik_region)
 		qwen4_vk_fitq_barrier_bufs(cmd, {&b.index_keys})
 		return
@@ -755,6 +756,7 @@ qwen4_mtp_vk_fitq_record_qsa_proj :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.C
 	}
 	iq_region := vulkan.BufferCopy{srcOffset = 0, dstOffset = 0, size = vulkan.DeviceSize(u64(idx_q)*size_of(f32))}
 	ik_region := vulkan.BufferCopy{srcOffset = vulkan.DeviceSize(u64(idx_q)*size_of(f32)), dstOffset = vulkan.DeviceSize(u64(pos*idx_k)*size_of(f32)), size = vulkan.DeviceSize(u64(idx_k)*size_of(f32))}
+	qwen4_vk_fitq_barrier_bufs(cmd, {&f.y_rot_buf})
 	vulkan.CmdCopyBuffer(cmd.buffer, f.y_rot_buf.handle, b.index_query.handle, 1, &iq_region)
 	vulkan.CmdCopyBuffer(cmd.buffer, f.y_rot_buf.handle, b.index_keys.handle, 1, &ik_region)
 	qwen4_vk_fitq_barrier_bufs(cmd, {&b.index_query, &b.index_keys})
@@ -972,8 +974,8 @@ qwen4_mtp_vk_fitq_record_kv_batch :: proc(
 		f.attn_v.rot_in == f.attn_k.rot_in && f.attn_v.in_signs_packed == f.attn_k.in_signs_packed
 	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.attn_v, &kb.mixed, &kb.value, count, input_ready = same_v)
 	mtp_barrier(cmd)
-	same_idx := f.indexer_qk.kind == .Packed && f.attn_k.kind == .Packed &&
-		f.indexer_qk.rot_in == f.attn_k.rot_in && f.indexer_qk.in_signs_packed == f.attn_k.in_signs_packed
+	same_idx := f.indexer_qk.kind == .Packed && f.attn_v.kind == .Packed &&
+		f.indexer_qk.rot_in == f.attn_v.rot_in && f.indexer_qk.in_signs_packed == f.attn_v.in_signs_packed
 	qwen4_mtp_vk_fitq_project_batch(state, cmd, f.indexer_qk, &kb.mixed, &f.batch_idx_qk, count, input_ready = same_idx)
 	mtp_barrier(cmd)
 
