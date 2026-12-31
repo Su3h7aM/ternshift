@@ -185,6 +185,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the host record is only 4 to 7 us of a gap of 79 us (no miss) or 155 us (miss).
 - Retry if: the host record becomes a large part of the gap.
 
+### All GDN steps in one pass, one 512-lane workgroup for each value head
+- 2026-12, microbenchmark, RX 580, old and fused: decode 37.0 and 55.2 us; FITQ decode with its rotations 44.9 and 56.8; windows of 2, 3, 5 tokens 45.7, 47.9, 54.7 and 67.6, 71.5, 77.3; prefill of 16, 64, 512 tokens 83, 211, 1386 and 119, 307, 2085.
+- Why: the state step is 28.8 us of the decode time (4 MB, 16 to 21 us at 200 to 256 GB/s), the convolution 4.5 and the norm 4.2. The fused pass takes 46.5 us and the Q/K history 3.2 more. The same state layout (4 columns by 8 rows for each lane) in 128 lanes takes 33.8 us, so the layout and the workgroup both cost time; the cause was not traced.
+- Retry if: a state step alone is faster than 28.8 us. To fuse only the other steps saves less than 0.3 ms for each token.
+
 ### One pipeline for each phase of `attn_qsa`, to remove its register spills
 - 2026-12, 4 pairs, plain: pp512 37.5 to 35.9 tok/s, pp4096 29.0 to 28.6 (noise). KV partition 75.9 to 69.9 us, about 0.08 ms for each token.
 - Why: 9 spilled SGPRs cost little. The spills of `gdn_verify` cost nothing: `--mtp 2` runs `gdn_prefill` and never dispatched it.
