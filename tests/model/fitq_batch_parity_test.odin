@@ -6,6 +6,7 @@ import "core:os"
 import "core:slice"
 import "core:testing"
 import gguf "../gguf"
+import tokenizer "../tokenizer"
 import vk "../vk"
 
 @(private)
@@ -32,6 +33,64 @@ fitq_parity_cos_err :: proc(a, b: []f32) -> (cos: f64, max_err: f32) {
 		return 0.0, max_err
 	}
 	return dot / (math.sqrt(na) * math.sqrt(nb)), max_err
+}
+
+@(private)
+fitq_parity_kld_cos :: proc(ref_logits, test_logits: []f32) -> (cos: f64, kld: f64, ref_top: int, test_top: int) {
+	n := len(ref_logits)
+	dot: f64 = 0
+	na: f64 = 0
+	nb: f64 = 0
+	max_r: f64 = -1e30
+	max_t: f64 = -1e30
+	for i in 0 ..< n {
+		rv := f64(ref_logits[i])
+		tv := f64(test_logits[i])
+		dot += rv * tv
+		na += rv * rv
+		nb += tv * tv
+		if rv > max_r { max_r = rv; ref_top = i }
+		if tv > max_t { max_t = tv; test_top = i }
+	}
+	cos = dot / (math.sqrt(na) * math.sqrt(nb)) if na > 0 && nb > 0 else 0
+	sum_r: f64 = 0
+	sum_t: f64 = 0
+	for i in 0 ..< n {
+		sum_r += math.exp(f64(ref_logits[i]) - max_r)
+		sum_t += math.exp(f64(test_logits[i]) - max_t)
+	}
+	log_zr := max_r + math.ln(sum_r)
+	log_zt := max_t + math.ln(sum_t)
+	for i in 0 ..< n {
+		log_pr := f64(ref_logits[i]) - log_zr
+		log_pt := f64(test_logits[i]) - log_zt
+		pr := math.exp(log_pr)
+		if pr > 1e-12 {
+			kld += pr * (log_pr - log_pt)
+		}
+	}
+	return
+}
+
+@(private)
+g_parity_rec_ids: []i32
+@(private)
+g_parity_rec_weights: []f32
+@(private)
+g_parity_rec_stride: int
+@(private)
+g_parity_rec_top_k: int
+
+@(private)
+fitq_parity_record_route :: proc(layer, pos: int, ids: []u32, weights: []f32) {
+	if g_parity_rec_ids == nil || pos >= g_parity_rec_stride {
+		return
+	}
+	off := (layer*g_parity_rec_stride + pos) * g_parity_rec_top_k
+	for k in 0 ..< g_parity_rec_top_k {
+		g_parity_rec_ids[off+k] = i32(ids[k])
+		g_parity_rec_weights[off+k] = weights[k]
+	}
 }
 
 @(test)
@@ -113,7 +172,6 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 			ple_layer = i
 		}
 	}
-	fmt.printf("layers: gdn=0 ple=%d qsa=%d\n", ple_layer, qsa_layer)
 
 	check_buf :: proc(
 		t: ^testing.T,
@@ -150,12 +208,10 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		copy(slice.reinterpret([]u8, b_data), bytes_b)
 		copy(slice.reinterpret([]u8, s_data), bytes_s)
 		cos, max_err := fitq_parity_cos_err(b_data, s_data)
-		fmt.printf("  %-24s cos=%.6f max_err=%.6f\n", label, cos, max_err)
 		testing.expectf(t, cos >= 0.995, "%s cosine too low: %.6f (max_err=%.6f)", label, cos, max_err)
 	}
 
 	for tokens in ([?]int{4, 64}) {
-		fmt.printf("=== tokens=%d ===\n", tokens)
 		testing.expect(t, qwen4_vk_hybrid_batch_resize(&executor, tokens) == .None)
 		res_in := make([]f32, tokens * hidden)
 		defer delete(res_in)
@@ -309,12 +365,9 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 			testing.expect(t, vk.download_bytes(&executor.ctx, &rr, slice.reinterpret([]u8, s_rec)) == .None)
 			testing.expect(t, vk.download_bytes(&executor.ctx, &rc, slice.reinterpret([]u8, s_conv)) == .None)
 
-			c1, e1 := fitq_parity_cos_err(b_gdn_out, s_gdn_out)
-			c2, e2 := fitq_parity_cos_err(b_rec, s_rec)
-			c3, e3 := fitq_parity_cos_err(b_conv, s_conv)
-			fmt.printf("  %-24s cos=%.6f max_err=%.6f\n", "L0.gdn_layer_out", c1, e1)
-			fmt.printf("  %-24s cos=%.6f max_err=%.6f\n", "L0.gdn_recurrent", c2, e2)
-			fmt.printf("  %-24s cos=%.6f max_err=%.6f\n", "L0.gdn_conv", c3, e3)
+			c1, _ := fitq_parity_cos_err(b_gdn_out, s_gdn_out)
+			c2, _ := fitq_parity_cos_err(b_rec, s_rec)
+			c3, _ := fitq_parity_cos_err(b_conv, s_conv)
 			testing.expectf(t, c1 >= 0.995, "L0.gdn_layer_out cos=%.6f", c1)
 			testing.expectf(t, c2 >= 0.995, "L0.gdn_recurrent cos=%.6f", c2)
 			testing.expectf(t, c3 >= 0.995, "L0.gdn_conv cos=%.6f", c3)
@@ -385,56 +438,84 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		_ = v_dim
 	}
 
-	// End-to-end logits comparison: batch vs token loop across 1, 4, 64, 100 tokens.
-	for count in ([?]int{1, 4, 64, 100}) {
-		toks := make([]i32, count)
-		defer delete(toks)
-		for idx in 0 ..< count {
-			toks[idx] = i32((idx * 97 + 1) % 1000 + 1)
-		}
-		if count <= 4 {
-			base := [4]i32{1, 100, 200, 300}
-			copy(toks, base[:count])
-		}
-		vocab := cfg.vocab_size
-		batch_all := make([]f32, count * vocab)
-		single_all := make([]f32, count * vocab)
-		defer delete(batch_all)
-		defer delete(single_all)
+	// End-to-end logits comparison on real corpus text (crossing 64-token chunk border).
+	// Limits justified against Q3_K_XXS batch-vs-single noise floor:
+	//   unforced Q3_K_XXS: count=64 cos=0.9974 kld=0.0117 top1=59/64 (92.2%);
+	//                      count=100 cos=0.9974 kld=0.0087 top1=95/100 (95.0%).
+	//   forced   FITQ2:    count=100 cos=0.9999 kld=0.0004 top1=99/100.
+	tok, tok_err := load_tokenizer(file)
+	if !testing.expectf(t, tok_err == .None, "load_tokenizer: %v", tok_err) { return }
+	defer tokenizer.destroy(&tok)
+	corpus, read_err := os.read_entire_file("testdata/baselines/ppl_corpus.txt", context.allocator)
+	if !testing.expectf(t, read_err == nil, "read ppl_corpus.txt: %v", read_err) { return }
+	defer delete(corpus)
+	all_ids, enc_err := tokenizer.encode(&tok, string(corpus[:min(len(corpus), 2048)]), false)
+	if !testing.expectf(t, enc_err == .None && len(all_ids) >= 100, "encode corpus: %v (%d)", enc_err, len(all_ids)) {
+		if len(all_ids) > 0 { delete(all_ids) }
+		return
+	}
+	defer delete(all_ids)
+	toks := all_ids[:100]
+	vocab := cfg.vocab_size
+	n_layers := cfg.trunk_block_count
+	top_k := cfg.expert_used_count
 
-		s_state, _ := qwen4_state_init(&weights, 256)
-		defer qwen4_state_destroy(&s_state)
-		for idx in 0 ..< count {
-			l, err := qwen4_vk_hybrid_forward_token(&weights, &s_state, &executor.batch.scratch, nil, &executor, toks[idx], idx, true)
-			testing.expectf(t, err == .None, "single count=%d tok %d: %v", count, idx, err)
-			copy(single_all[idx*vocab:(idx+1)*vocab], l)
-		}
+	single_all := make([]f32, 100 * vocab)
+	defer delete(single_all)
+	rec_ids := make([]i32, n_layers * 100 * top_k)
+	rec_weights := make([]f32, n_layers * 100 * top_k)
+	defer delete(rec_ids)
+	defer delete(rec_weights)
+	g_parity_rec_ids = rec_ids
+	g_parity_rec_weights = rec_weights
+	g_parity_rec_stride = 100
+	g_parity_rec_top_k = top_k
+	fitq_single_route_hook = fitq_parity_record_route
+	defer { fitq_single_route_hook = nil; g_parity_rec_ids = nil; g_parity_rec_weights = nil }
+	testing.expect(t, qwen4_vk_hybrid_batch_resize(&executor, 64) == .None)
 
-		b_state, _ := qwen4_state_init(&weights, 256)
-		defer qwen4_state_destroy(&b_state)
-		_, b_err := qwen4_vk_hybrid_forward_batch(&weights, &b_state, &executor.batch.scratch, nil, &executor, toks, 0, true, batch_all, 64)
-		testing.expectf(t, b_err == .None, "batch count=%d: %v", count, b_err)
-		min_cos: f64 = 1.0
-		sum_cos: f64 = 0.0
-		min_idx := 0
-		mismatches := 0
-		for idx in 0 ..< count {
-			c, _ := fitq_parity_cos_err(batch_all[idx*vocab:(idx+1)*vocab], single_all[idx*vocab:(idx+1)*vocab])
-			bt := qwen4_batch_argmax(batch_all[idx*vocab:(idx+1)*vocab])
-			st := qwen4_batch_argmax(single_all[idx*vocab:(idx+1)*vocab])
-			sum_cos += c
-			if c < min_cos { min_cos = c; min_idx = idx }
-			if bt != st { mismatches += 1 }
-		}
-		last_cos, last_err := fitq_parity_cos_err(batch_all[(count-1)*vocab:count*vocab], single_all[(count-1)*vocab:count*vocab])
-		res_cos, res_err := fitq_parity_cos_err(b_state.res_hc[:hidden], s_state.res_hc[:hidden])
-		mean_cos := sum_cos / f64(count)
-		fmt.printf("=== E2E count=%d: res_cos=%.6f(err=%.4f) last_cos=%.6f(err=%.4f) mean_cos=%.6f min_cos=%.6f(@%d) top1_miss=%d/%d ===\n",
-			count, res_cos, res_err, last_cos, last_err, mean_cos, min_cos, min_idx, mismatches, count)
-		testing.expectf(t, mean_cos >= 0.99, "E2E count=%d mean_cos=%.6f", count, mean_cos)
-		if count <= 4 {
-			testing.expectf(t, mismatches == 0, "E2E count=%d top1_miss=%d", count, mismatches)
+	s_state, _ := qwen4_state_init(&weights, 256)
+	defer qwen4_state_destroy(&s_state)
+	for idx in 0 ..< 100 {
+		l, err := qwen4_vk_hybrid_forward_token(&weights, &s_state, &executor.batch.scratch, nil, &executor, toks[idx], idx, true)
+		testing.expectf(t, err == .None, "single tok %d: %v", idx, err)
+		copy(single_all[idx*vocab:(idx+1)*vocab], l)
+	}
+	fitq_single_route_hook = nil
+
+	for forced in ([?]bool{true, false}) {
+		for count in ([?]int{4, 64, 100}) {
+			batch_all := make([]f32, count * vocab)
+			defer delete(batch_all)
+			b_state, _ := qwen4_state_init(&weights, 256)
+			defer qwen4_state_destroy(&b_state)
+			if forced {
+				fitq_batch_force_route_ids = g_parity_rec_ids
+				fitq_batch_force_route_weights = g_parity_rec_weights
+				fitq_batch_force_route_stride_tok = 100
+			}
+			_, b_err := qwen4_vk_hybrid_forward_batch(&weights, &b_state, &executor.batch.scratch, nil, &executor, toks[:count], 0, true, batch_all, 64)
+			fitq_batch_force_route_ids = nil
+			fitq_batch_force_route_weights = nil
+			testing.expectf(t, b_err == .None, "batch forced=%v count=%d: %v", forced, count, b_err)
+			sum_cos: f64 = 0
+			sum_kld: f64 = 0
+			agree := 0
+			for idx in 0 ..< count {
+				c, kld, rt, bt := fitq_parity_kld_cos(single_all[idx*vocab:(idx+1)*vocab], batch_all[idx*vocab:(idx+1)*vocab])
+				sum_cos += c
+				sum_kld += kld
+				if rt == bt { agree += 1 }
+			}
+			mean_cos := sum_cos / f64(count)
+			mean_kld := sum_kld / f64(count)
+			if forced {
+				testing.expectf(t, mean_cos >= 0.9995 && mean_kld <= 0.002 && agree*100 >= count*98,
+					"forced count=%d: mean_cos=%.6f mean_kld=%.6f top1=%d/%d", count, mean_cos, mean_kld, agree, count)
+			} else {
+				testing.expectf(t, mean_cos >= 0.995 && mean_kld <= 0.03 && agree*100 >= count*92,
+					"unforced count=%d: mean_cos=%.6f mean_kld=%.6f top1=%d/%d", count, mean_cos, mean_kld, agree, count)
+			}
 		}
 	}
-
 }

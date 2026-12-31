@@ -513,6 +513,9 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 	stream_total: [8]u64
 	token_start_tick := fp.lru_tick
 	_ = token_start_tick
+	if fitq_single_route_hook != nil {
+		fitq_single_route_hook(layer, pos, executor.selected_ids_host[:top], executor.selected_weights_host[:top])
+	}
 	for slot in 0 ..< top {
 		eid := int(executor.selected_ids_host[slot])
 		w := executor.selected_weights_host[slot]
@@ -851,6 +854,9 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	stream_total: [8]u64
 	token_start_tick := fp.lru_tick
 	_ = token_start_tick
+	if fitq_single_route_hook != nil {
+		fitq_single_route_hook(layer, pos, executor.selected_ids_host[:top], executor.selected_weights_host[:top])
+	}
 	for slot in 0 ..< top {
 		eid := int(executor.selected_ids_host[slot])
 		w := executor.selected_weights_host[slot]

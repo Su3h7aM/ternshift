@@ -1,16 +1,14 @@
 package model
 
-import "core:fmt"
 import "core:math"
 import "core:mem"
-import "core:os"
 import "core:slice"
 import "core:sync"
-import "core:time"
 import "vendor:vulkan"
 import cpu "../cpu"
 import quant "../quant"
 import tensor "../tensor"
+import tracy "../tracy"
 import vk "../vk"
 
 FITQ_BATCH_STREAM_SLOTS :: 8
@@ -1058,20 +1056,16 @@ qwen4_vk_fitq_batch_record_shared :: proc(
 	return .None
 }
 
-// qwen4_vk_fitq_batch_run_moe_layer_timed executes routed + shared experts for
-// one layer of `tokens` rows and returns per-phase wall durations.
-qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
+// qwen4_vk_fitq_batch_run_moe_layer executes routed + shared experts for one
+// layer of `tokens` rows.
+qwen4_vk_fitq_batch_run_moe_layer :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
 	batch: ^Qwen4_Vk_Hybrid_Batch,
 	layer, tokens: int,
 	route_ids: []i32,
 	route_weights: []f32,
 	ffn_mixed_host: []f32,
-) -> (
-	t_shared, t_quant, t_miss_pack, t_buckets, t_combine: time.Duration,
-	n_hits, n_misses, n_submits: int,
-	err: Qwen4_Vk_Hybrid_Error,
-) {
+) -> (n_hits, n_misses, n_submits: int, err: Qwen4_Vk_Hybrid_Error) {
 	cfg := &executor.weights.cfg
 	fv := executor.fitq_vk
 	fp := &fv.pool
@@ -1087,8 +1081,8 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 
 	// 1. Run shared expert on GPU and write raw shared-gate logits into
 	//    batch.logits_b (binding 3 of combine_pipe applies sigmoid(shared_gates[t])).
-	t_s0 := time.now()
 	{
+		tracy.zone("qwen4.fitq_batch_shared", u64(layer))
 		cmd, c_err := vk.cmd_begin(&executor.ctx)
 		if c_err != .None {
 			err = .Vulkan; return
@@ -1100,18 +1094,17 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 			err = .Vulkan; return
 		}
 		n_submits += 1
-	}
-	sh_gate_w := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
-	shared_gates := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens)
-	for t in 0 ..< tokens {
-		dot: f32 = 0
-		row_x := ffn_mixed_host[t*width : (t+1)*width]
-		for i in 0 ..< width {
-			dot += sh_gate_w[i] * row_x[i]
+		sh_gate_w := slice.reinterpret([]f32, block.ffn_gate_inp_shexp.data)
+		shared_gates := slice.from_ptr((^f32)(batch.logits_b.mapped), tokens)
+		for t in 0 ..< tokens {
+			dot: f32 = 0
+			row_x := ffn_mixed_host[t*width : (t+1)*width]
+			for i in 0 ..< width {
+				dot += sh_gate_w[i] * row_x[i]
+			}
+			shared_gates[t] = dot
 		}
-		shared_gates[t] = dot
 	}
-	t_shared = time.diff(t_s0, time.now())
 
 	// 2. Bucket routed (token, k, weight) entries by expert_id.
 	Entry :: struct {
@@ -1144,8 +1137,8 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 	}
 
 	// 3. Pre-rotate and A8-quantize all `tokens` rows of ffn_mixed_b ONCE.
-	t_q0 := time.now()
 	{
+		tracy.zone("qwen4.fitq_batch_quant", u64(layer))
 		cmd, c_err := vk.cmd_begin(&executor.ctx)
 		if c_err != .None {
 			err = .Vulkan; return
@@ -1162,7 +1155,6 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 		}
 		n_submits += 1
 	}
-	t_quant = time.diff(t_q0, time.now())
 
 	// 4. Populate per-expert packed sign buffers once per layer.
 	gu_os_dst := slice.from_ptr((^u8)(fb.moe_gu_os.mapped), n_experts * fb.moe_gu_os_stride)
@@ -1235,7 +1227,7 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 		_ = vk.cmd_end_and_submit(&cmd)
 	}
 
-	t_b0 := time.now()
+	tracy.zone("qwen4.fitq_batch_buckets", u64(layer))
 	for eid in 0 ..< n_experts {
 		entries := buckets[eid]
 		m := len(entries)
@@ -1269,13 +1261,14 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 				flush_cmd(&cmd, &cmd_open, &stream_slot, &slice_buckets, &slice_bytes) or_return
 				n_submits += 1
 			}
-			tm0 := time.now()
-			pair := block.fitq_experts[eid]
-			qwen4_vk_fitq_pack_expert(fb.moe_pack_buf[:rec.total], pair.gate_up, pair.down, em)
 			dst_off := u64(stream_slot) * fb.moe_stream_stride
-			stage_ptr := ([^]u8)(fb.moe_stream_stage.mapped)
-			mem.copy(stage_ptr[dst_off:], raw_data(fb.moe_pack_buf), int(rec.total))
-			t_miss_pack += time.diff(tm0, time.now())
+			if true {
+				tracy.zone("qwen4.fitq_batch_miss_pack", u64(layer))
+				pair := block.fitq_experts[eid]
+				qwen4_vk_fitq_pack_expert(fb.moe_pack_buf[:rec.total], pair.gate_up, pair.down, em)
+				stage_ptr := ([^]u8)(fb.moe_stream_stage.mapped)
+				mem.copy(stage_ptr[dst_off:], raw_data(fb.moe_pack_buf), int(rec.total))
+			}
 			if !cmd_open {
 				c_err: vk.Vk_Error
 				cmd, c_err = vk.cmd_begin(&executor.ctx)
@@ -1389,13 +1382,12 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 		flush_cmd(&cmd, &cmd_open, &stream_slot, &slice_buckets, &slice_bytes) or_return
 		n_submits += 1
 	}
-	t_buckets = time.diff(t_b0, time.now()) - t_miss_pack
 
 	// 6. Zero any unused tail rows of moe_out_b so 0 * NaN cannot leak into combine,
 	//    combine routed (moe_out_b) + shared (combine_shared_b) -> moe_layer_b,
 	//    then apply FFN HC post residual update.
-	t_c0 := time.now()
 	{
+		tracy.zone("qwen4.fitq_batch_combine", u64(layer))
 		c_err: vk.Vk_Error
 		cmd, c_err = vk.cmd_begin(&executor.ctx)
 		if c_err != .None {
@@ -1427,7 +1419,6 @@ qwen4_vk_fitq_batch_run_moe_layer_timed :: proc(
 		}
 		n_submits += 1
 	}
-	t_combine = time.diff(t_c0, time.now())
 	return
 }
 
@@ -1460,6 +1451,16 @@ qwen4_vk_fitq_batch_record_head :: proc(
 	return .None
 }
 
+// Optional package-private test hook for forced-route parity checks.
+@(private)
+fitq_batch_force_route_ids: []i32
+@(private)
+fitq_batch_force_route_weights: []f32
+@(private)
+fitq_batch_force_route_stride_tok: int
+@(private)
+fitq_single_route_hook: proc(layer, pos: int, ids: []u32, weights: []f32)
+
 // qwen4_vk_fitq_batch_run_layers executes one prefill chunk for FITQ models
 // reusing the verified dense blocks (PLE, HC premix, GDN, QSA), host routing
 // via `qwen4_vk_hybrid_route_host`, FITQ MoE bucket execution, and head output.
@@ -1479,91 +1480,81 @@ qwen4_vk_fitq_batch_run_layers :: proc(
 	hidden := cfg.hc_count * width
 	top_k := cfg.expert_used_count
 
-	t_dense: time.Duration
-	t_route: time.Duration
-	t_shared: time.Duration
-	t_quant: time.Duration
-	t_miss_pack: time.Duration
-	t_buckets: time.Duration
-	t_combine: time.Duration
-	t_head: time.Duration
 	n_hits: int
 	n_misses: int
 	n_submits: int
-	prof := os.get_env("FITQ_BATCH_PROFILE", context.temp_allocator) == "1"
 
 	for layer in 0 ..< cfg.trunk_block_count {
-		t0 := time.now()
-		cmd, c_err := vk.cmd_begin(&executor.ctx)
-		if c_err != .None {
-			return .Vulkan
+		{
+			tracy.zone("qwen4.fitq_batch_dense", u64(layer))
+			cmd, c_err := vk.cmd_begin(&executor.ctx)
+			if c_err != .None {
+				return .Vulkan
+			}
+			if layer == 0 {
+				qwen4_vk_hybrid_host_to_compute(&cmd)
+				qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &cmd, batch.expand_set, 2, tokens_count)
+				vk.cmd_barrier_compute(&cmd)
+			}
+			qwen4_vk_hybrid_batch_record_dense(executor, batch, &cmd, layer, start_pos, tokens_count, snap, false, nil, nil) or_return
+			qwen4_vk_hybrid_batch_record_ffn_readback(&cmd, batch, tokens_count, width)
+			vk.cmd_barrier_host_read(&cmd)
+			if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+				return .Vulkan
+			}
+			n_submits += 1
 		}
-		if layer == 0 {
-			qwen4_vk_hybrid_host_to_compute(&cmd)
-			qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &cmd, batch.expand_set, 2, tokens_count)
-			vk.cmd_barrier_compute(&cmd)
-		}
-		qwen4_vk_hybrid_batch_record_dense(executor, batch, &cmd, layer, start_pos, tokens_count, snap, false, nil, nil) or_return
-		qwen4_vk_hybrid_batch_record_ffn_readback(&cmd, batch, tokens_count, width)
-		vk.cmd_barrier_host_read(&cmd)
-		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
-			return .Vulkan
-		}
-		t_dense += time.diff(t0, time.now())
-		n_submits += 1
 
 		// Route on host using the exact same helper as the standard batch path.
-		t1 := time.now()
 		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens_count * width * size_of(f32))
 		ffn_host := batch.ffn_host_ram[:tokens_count * width]
 		route_ids := batch.route_ids[:tokens_count * top_k]
 		route_weights := batch.route_weights[:tokens_count * top_k]
-		qwen4_vk_hybrid_route_host(
-			executor, layer, ffn_host, tokens_count, batch.route_ids, batch.route_weights, batch.route_logits, work_scratch, pool,
-		) or_return
-		t_route += time.diff(t1, time.now())
+		{
+			tracy.zone("qwen4.fitq_batch_route", u64(layer))
+			qwen4_vk_hybrid_route_host(
+				executor, layer, ffn_host, tokens_count, batch.route_ids, batch.route_weights, batch.route_logits, work_scratch, pool,
+			) or_return
+		}
+		if fitq_batch_force_route_ids != nil && fitq_batch_force_route_stride_tok > 0 {
+			for t in 0 ..< tokens_count {
+				src_off := (layer*fitq_batch_force_route_stride_tok + start_pos + t) * top_k
+				copy(route_ids[t*top_k:(t+1)*top_k], fitq_batch_force_route_ids[src_off:src_off+top_k])
+				copy(route_weights[t*top_k:(t+1)*top_k], fitq_batch_force_route_weights[src_off:src_off+top_k])
+			}
+		}
 
 		// Run shared + routed experts and apply FFN HC post residual update.
-		ts, tq, tm, tb, tc, nh, nm, ns := qwen4_vk_fitq_batch_run_moe_layer_timed(executor, batch, layer, tokens_count, route_ids, route_weights, ffn_host) or_return
-		t_shared += ts
-		t_quant += tq
-		t_miss_pack += tm
-		t_buckets += tb
-		t_combine += tc
+		nh, nm, ns := qwen4_vk_fitq_batch_run_moe_layer(executor, batch, layer, tokens_count, route_ids, route_weights, ffn_host) or_return
 		n_hits += nh
 		n_misses += nm
 		n_submits += ns
 	}
 
 	// Head: copy final residual rows for state.res_hc, run head mixer + FITQ output projection.
-	th := time.now()
-	cmd, c_err := vk.cmd_begin(&executor.ctx)
-	if c_err != .None {
-		return .Vulkan
+	{
+		tracy.zone("qwen4.fitq_batch_head")
+		cmd, c_err := vk.cmd_begin(&executor.ctx)
+		if c_err != .None {
+			return .Vulkan
+		}
+		res_read_src_offset, res_read_bytes, _ := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens_count, hidden)
+		qwen4_vk_hybrid_cmd_copy_begin(&cmd)
+		qwen4_vk_hybrid_cmd_copy_raw(&cmd, &batch.res_b, res_read_src_offset, &batch.res_read_b, 0, res_read_bytes)
+		qwen4_vk_hybrid_cmd_copy_end(&cmd, true)
+		qwen4_vk_hybrid_barrier_all(&cmd)
+		if compute_logits || score_rows {
+			qwen4_vk_fitq_batch_record_head(executor, batch, &cmd, tokens_count, score_rows) or_return
+		} else {
+			vk.cmd_barrier_host_read(&cmd)
+		}
+		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+			return .Vulkan
+		}
+		n_submits += 1
 	}
-	res_read_src_offset, res_read_bytes, _ := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens_count, hidden)
-	qwen4_vk_hybrid_cmd_copy_begin(&cmd)
-	qwen4_vk_hybrid_cmd_copy_raw(&cmd, &batch.res_b, res_read_src_offset, &batch.res_read_b, 0, res_read_bytes)
-	qwen4_vk_hybrid_cmd_copy_end(&cmd, true)
-	qwen4_vk_hybrid_barrier_all(&cmd)
-	if compute_logits || score_rows {
-		qwen4_vk_fitq_batch_record_head(executor, batch, &cmd, tokens_count, score_rows) or_return
-	} else {
-		vk.cmd_barrier_host_read(&cmd)
-	}
-	if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
-		return .Vulkan
-	}
-	t_head += time.diff(th, time.now())
-	n_submits += 1
-	if prof {
-		ms :: proc(d: time.Duration) -> f64 { return f64(d) / f64(time.Millisecond) }
-		fmt.eprintfln(
-			"fitq-batch prof (tok=%d submits=%d hits=%d misses=%d): dense=%.1fms route=%.1fms shared=%.1fms quant=%.1fms miss_pack=%.1fms buckets=%.1fms combine=%.1fms head=%.1fms total=%.1fms",
-			tokens_count, n_submits, n_hits, n_misses,
-			ms(t_dense), ms(t_route), ms(t_shared), ms(t_quant), ms(t_miss_pack), ms(t_buckets), ms(t_combine), ms(t_head),
-			ms(t_dense+t_route+t_shared+t_quant+t_miss_pack+t_buckets+t_combine+t_head),
-		)
-	}
+	tracy.plot("qwen4.fitq_batch_hits", f64(n_hits))
+	tracy.plot("qwen4.fitq_batch_misses", f64(n_misses))
+	tracy.plot("qwen4.fitq_batch_submits", f64(n_submits))
 	return .None
 }
