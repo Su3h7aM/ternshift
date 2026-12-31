@@ -645,20 +645,35 @@ qwen4_mtp_vk_fitq_record_hc_premix :: proc(
 	f := &state.fitq
 	b := &state.bufs
 	dims := state.dims
-	if head {
-		mtp_hc_norm(state, cmd, b.res, b.norm_hc_head, b.normed_head)
-		mtp_barrier(cmd)
-		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_down, &b.normed_down, 0, &b.raw_head, 0)
-		mtp_barrier(cmd)
-		mtp_swiglu(state, cmd, mtp_whole(b.raw_head), mtp_whole(b.ones), mtp_whole(b.proj_head), dims.low_rank)
-		mtp_barrier(cmd)
-		qwen4_mtp_vk_fitq_record_dense(state, cmd, f.hc_head_up, &b.proj_head, 0, &b.gate_head, 0)
-		mtp_barrier(cmd)
-		mtp_hc_mix_gpu(state, cmd, b.gate_head, b.normed_head, b.head_vec)
-		return
-	}
 	down_ref := f.hc_attn_down if is_attn else f.hc_ffn_down
 	up_ref := f.hc_attn_up if is_attn else f.hc_ffn_up
+	if head || down_ref.kind != .Plain8 || up_ref.kind != .Plain8 {
+		norm, normed, raw := b.norm_hc_head, b.normed_head, b.raw_head
+		proj, gate, mixed := b.proj_head, b.gate_head, b.head_vec
+		if head {
+			down_ref, up_ref = f.hc_head_down, f.hc_head_up
+		} else if is_attn {
+			norm, normed, raw = b.norm_hc_attn, b.normed_attn, b.raw_attn
+			proj, gate, mixed = b.proj_attn, b.gate_attn, b.mixed_attn
+		} else {
+			norm, normed, raw = b.norm_hc_ffn, b.normed_ffn, b.raw_ffn
+			proj, gate, mixed = b.proj_ffn, b.gate_ffn, b.mixed_ffn
+		}
+		mtp_hc_norm(state, cmd, b.res, norm, normed)
+		mtp_barrier(cmd)
+		if !head {
+			inject := b.hc_attn_down if is_attn else b.hc_ffn_down
+			mtp_gemv(state, cmd, .BF16, mtp_whole(inject), mtp_whole(b.normed_down), mtp_whole(raw), dims.streams, dims.hidden, dims.low_rank)
+		}
+		qwen4_mtp_vk_fitq_record_dense(state, cmd, down_ref, &b.normed_down, 0, &raw, 0)
+		mtp_barrier(cmd)
+		mtp_swiglu(state, cmd, mtp_whole(raw), mtp_whole(b.ones), mtp_whole(proj), dims.low_rank)
+		mtp_barrier(cmd)
+		qwen4_mtp_vk_fitq_record_dense(state, cmd, up_ref, &proj, 0, &gate, 0)
+		mtp_barrier(cmd)
+		mtp_hc_mix_gpu(state, cmd, gate, normed, mixed)
+		return
+	}
 	norm_r := f.hc_attn_norm_bf16 if is_attn else f.hc_ffn_norm_bf16
 	inject_buf := &b.hc_attn_down if is_attn else &b.hc_ffn_down
 	normed_buf := &b.normed_attn if is_attn else &b.normed_ffn
