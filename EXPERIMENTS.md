@@ -6,6 +6,16 @@ An entry is not a prohibition. Try again when `Retry if` is true or when your id
 
 Rules: one entry for each idea, at most four lines, with the newest first in its area. Update an entry when you try the idea again; do not add a second one. Delete it when the idea becomes a gain or its code is gone. Results are for an RX 580 (RADV) unless the entry says otherwise. A gain goes in the commit message, not here. Put all the entries of one thread in one commit, at its end.
 
+## FITQ 2.0 CPU kernels
+
+### Shared window constants for V4 groups (`fitq_avx2_amd64.odin`)
+- 2026-12, microbenchmark, Ryzen 7 5700X, 1024x2048 `fq2p5` gate_up: about 225 us/call for both the old and the shared-constant form; the disassembly kept the same 16 `vpermd` instructions and spills.
+- Why: not traced. The compiler already reused the constant window indices for groups with the same bit offset.
+
+### Explicit scalar `fq5` fine extraction (`fitq_avx2_amd64.odin`)
+- 2026-12, microbenchmark, Ryzen 7 5700X, 1024x2048 `fq5` gate_up: 250.9 us/call against 251.4 us/call with `fitq_avx_fine`.
+- Why: the compiler already inlined the helper and folded the constant cases. Reverted.
+
 ## FITQ 2.0 kernels
 
 ### 8-bit row GEMV: A8 integer and FP32-unpacked forms (`fitq_gemv_row_i8.bento`)

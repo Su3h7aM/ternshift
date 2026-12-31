@@ -65,6 +65,13 @@ fitq_gemv :: proc(
 	assert(quant.fitq_valid_matrix(mat))
 	assert(len(x) >= mat.k && len(y) >= mat.n)
 
+	when ODIN_ARCH == .amd64 {
+		if fitq_avx2_available() &&
+			fitq_avx2_gemv_full(mat, x, y, x_rot, a_q, a_blocks, y_rot, sign_scratch) {
+			return
+		}
+	}
+
 	rotated_x := x[:mat.k]
 	if mat.rot_in > 1 {
 		assert(len(x_rot) >= mat.k)
