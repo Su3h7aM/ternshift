@@ -5299,7 +5299,8 @@ qwen4_vk_hybrid_allocate_buffers :: proc(
 	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.cpu_partial, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
 		return err
 	}
-	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.output, u64(cfg.embedding_length*size_of(f32)), .Host_Visible); err != .None {
+	output_kind := vk.Buffer_Kind.Host_Visible if executor.trunk_enabled else vk.Buffer_Kind.Readback
+	if err := qwen4_vk_hybrid_create_buffer(executor, &executor.buffers.output, u64(cfg.embedding_length*size_of(f32)), output_kind); err != .None {
 		return err
 	}
 	// The batched routed path: one SwiGLU row per routed slot, the expert
