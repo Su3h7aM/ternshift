@@ -1,0 +1,379 @@
+// Focused microbenchmark for FITQ 2.0 `fq2p5` and `fq3` against Ternshift
+// Q2_K, Q3_K and Q4_K GEMV kernels. It uses synthetic deterministic weights in
+// memory and reads no model files. Run with:
+//   odin run tools/fitq_bench -o:speed -define:TERNSHIFT_RUNTIME_SHADERS=true
+package main
+
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:slice"
+import "core:time"
+import cpu "../../src/cpu"
+import quant "../../src/quant"
+import vk "../../src/vk"
+
+Bench_Shape :: struct {
+	label: string,
+	n:     int,
+	k:     int,
+	iters: int,
+}
+
+BENCH_SHAPES := [?]Bench_Shape{
+	{label = "expert_down", n = 2048, k = 512, iters = 80},
+	{label = "large_proj", n = 4096, k = 4096, iters = 24},
+	{label = "dense_proj", n = 12288, k = 2048, iters = 16},
+}
+
+BENCH_WARMUP :: 24
+BENCH_PASSES :: 5
+// Theoretical GDDR5 peak for RX 580: 256-bit bus at 8000 MT/s = 256 GB/s.
+PEAK_VRAM_GBS :: 256.0
+
+QB_Gemv_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+	single_row:         u32,
+	reserved:           u32,
+}
+
+median_f64 :: proc(values: []f64) -> f64 {
+	slice.sort(values)
+	return values[len(values) / 2]
+}
+
+make_streams :: proc(n, k, words_per_tile: int) -> []u32 {
+	n_tiles := n / quant.FITQ_TILE_SIDE
+	k_tiles := k / quant.FITQ_TILE_SIDE
+	streams := make([]u32, k_tiles * n_tiles * words_per_tile)
+	seed := u32(0x9E3779B9)
+	for &w in streams {
+		seed = seed * 1664525 + 1013904223
+		w = seed
+	}
+	return streams
+}
+
+ggml_gemv_plan :: proc(n, k, unit: int) -> (groups: u32, lanes_log2: u32) {
+	units_per_row := k / unit
+	log2_lanes := 6
+	for ; log2_lanes >= 0; log2_lanes -= 1 {
+		lanes_per_row := 1 << uint(log2_lanes)
+		units_per_lane := (units_per_row + lanes_per_row - 1) / lanes_per_row
+		used := units_per_lane * lanes_per_row
+		if (used - units_per_row) * 8 <= used {
+			break
+		}
+	}
+	lanes_per_row := 1 << uint(log2_lanes)
+	rows_per_group := (64 / lanes_per_row) * 4
+	return u32((n + rows_per_group - 1) / rows_per_group), u32(log2_lanes)
+}
+
+bench_ggml_gemv :: proc(
+	ctx: ^vk.Compute_Context,
+	label: string,
+	shader_name: string,
+	block_bytes: int,
+	unit: int,
+	n, k, iters: int,
+) -> (gbs: f64, ok: bool) {
+	blocks := (n * k) / quant.QK_K
+	weight_bytes := blocks * block_bytes
+	weights := make([]u8, weight_bytes + 16)
+	defer delete(weights)
+	seed := u32(0x2468ACE1)
+	for &b in weights {
+		seed = seed * 1664525 + 1013904223
+		b = u8(seed >> 24)
+	}
+	x := make([]f32, k)
+	defer delete(x)
+	for i in 0 ..< k {
+		x[i] = math.sin(f32(i) * 0.13) * 2.0
+	}
+
+	shader, shader_err := vk.load_shader(shader_name, ctx = ctx)
+	if shader_err != .None {
+		fmt.printf("  %-8s load_shader failed: %s\n", label, vk.vk_error_string(shader_err))
+		return 0, false
+	}
+	defer vk.destroy_shader(&shader)
+	pipeline, pipe_err := vk.create_compute_pipeline(ctx, shader, 3, size_of(QB_Gemv_Params))
+	if pipe_err != .None {
+		fmt.printf("  %-8s pipeline failed: %s\n", label, vk.vk_error_string(pipe_err))
+		return 0, false
+	}
+	defer vk.destroy_compute_pipeline(ctx, &pipeline)
+	set, set_err := vk.allocate_descriptor_set(ctx, &pipeline)
+	if set_err != .None {
+		return 0, false
+	}
+
+	w_buf, _ := vk.create_buffer(ctx, u64(len(weights)), .Device_Local)
+	x_buf, _ := vk.create_buffer(ctx, u64(k * size_of(f32)), .Device_Local)
+	y_count := n * (BENCH_WARMUP + BENCH_PASSES * iters)
+	y_buf, _ := vk.create_buffer(ctx, u64(y_count * size_of(f32)), .Device_Local)
+	defer vk.destroy_buffer(ctx, &w_buf)
+	defer vk.destroy_buffer(ctx, &x_buf)
+	defer vk.destroy_buffer(ctx, &y_buf)
+
+	vk.upload_bytes(ctx, &w_buf, weights)
+	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
+
+	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
+	if q_err != .None || !queries.valid {
+		return 0, false
+	}
+	defer vk.destroy_timestamp_queries(ctx, &queries)
+
+	groups, lanes_log2 := ggml_gemv_plan(n, k, unit)
+	cmd, cmd_err := vk.cmd_begin(ctx)
+	if cmd_err != .None {
+		return 0, false
+	}
+	vk.cmd_reset_timestamps(&cmd, &queries)
+	vk.cmd_bind_pipeline(&cmd, &pipeline)
+	bufs := [3]^vk.Buffer{&w_buf, &x_buf, &y_buf}
+	vk.cmd_bind_buffers(&cmd, set, bufs[:])
+
+	params := QB_Gemv_Params {
+		n                  = u32(n),
+		k                  = u32(k),
+		lanes_per_row_log2 = lanes_log2,
+	}
+	for i in 0 ..< BENCH_WARMUP {
+		params.output_offset = u32(i * n)
+		vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+		vk.cmd_dispatch(&cmd, groups)
+	}
+	for pass in 0 ..< BENCH_PASSES {
+		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
+		for i in 0 ..< iters {
+			params.output_offset = u32((BENCH_WARMUP + pass * iters + i) * n)
+			vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+			vk.cmd_dispatch(&cmd, groups)
+		}
+		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
+	}
+	if err := vk.cmd_end_and_submit(&cmd); err != .None {
+		return 0, false
+	}
+
+	samples: [BENCH_PASSES]f64
+	for pass in 0 ..< BENCH_PASSES {
+		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
+		if elapsed_err != .None {
+			return 0, false
+		}
+		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
+	}
+	us := median_f64(samples[:])
+	gbs = f64(weight_bytes) / (us * 1000.0)
+	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB)\n",
+		label, us, gbs, 100.0 * gbs / PEAK_VRAM_GBS, f64(n) * f64(k) / (us * 1000.0),
+		f64(weight_bytes) / (1024.0 * 1024.0))
+	return gbs, true
+}
+
+bench_fitq_code :: proc(ctx: ^vk.Compute_Context, has_vk: bool, code: quant.Fitq_Code, shape: Bench_Shape) {
+	n := shape.n
+	k := shape.k
+	block_size :: 128
+	n_blocks := k / block_size
+	spec := quant.FITQ_SPECS[code]
+
+	streams := make_streams(n, k, spec.words_per_tile)
+	defer delete(streams)
+	s_row := make([]f32, n)
+	defer delete(s_row)
+	for r in 0 ..< n {
+		s_row[r] = 0.05 + f32(r % 17) * 0.01
+	}
+	x := make([]f32, k)
+	defer delete(x)
+	for i in 0 ..< k {
+		x[i] = math.sin(f32(i) * 0.13) * 2.0
+	}
+
+	mat := quant.Fitq_Matrix {
+		code          = code,
+		n             = n,
+		k             = k,
+		unit          = spec.default_unit,
+		rot_in        = 1,
+		rot_out       = 1,
+		a8_block_size = block_size,
+		streams       = streams,
+		s_row         = s_row,
+	}
+
+	x_rot := make([]f32, k)
+	defer delete(x_rot)
+	a_q := make([]i8, k)
+	defer delete(a_q)
+	a_blocks := make([]quant.Fitq_A8_Block, n_blocks)
+	defer delete(a_blocks)
+	y_cpu := make([]f32, n)
+	defer delete(y_cpu)
+
+	weight_bytes := f64(len(streams) * 4 + len(s_row) * 4)
+	cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
+	cpu_iters := max(1, shape.iters / 16)
+	t0 := time.now()
+	for _ in 0 ..< cpu_iters {
+		cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
+	}
+	cpu_ns := f64(time.duration_nanoseconds(time.since(t0))) / f64(cpu_iters)
+	fmt.printf("  cpu-%-4s %7.2f us/iter  %6.2f GB/s  (%.2f MiB, CPU 1T ref)\n",
+		spec.name, cpu_ns / 1000.0, weight_bytes / cpu_ns, weight_bytes / (1024.0 * 1024.0))
+
+	if !has_vk {
+		return
+	}
+
+	a_scales := make([]f32, n_blocks)
+	defer delete(a_scales)
+	a_sums := make([]i32, n_blocks)
+	defer delete(a_sums)
+	for b in 0 ..< n_blocks {
+		a_scales[b] = a_blocks[b].scale
+		a_sums[b] = a_blocks[b].sum
+	}
+
+	shader_name := "fitq_gemv_fq2p5.spv" if code == .FQ2P5 else "fitq_gemv_fq3.spv"
+	pipeline, set, pipe_err := vk.create_fitq_gemv_pipeline(ctx, shader_name)
+	if pipe_err != .None {
+		fmt.printf("  %-8s pipeline failed: %s\n", spec.name, vk.vk_error_string(pipe_err))
+		return
+	}
+	defer vk.destroy_compute_pipeline(ctx, &pipeline)
+
+	streams_buf, _ := vk.create_buffer(ctx, u64(len(streams) * 4), .Device_Local)
+	s_row_buf, _ := vk.create_buffer(ctx, u64(len(s_row) * 4), .Device_Local)
+	a_q_buf, _ := vk.create_buffer(ctx, u64(len(a_q)), .Device_Local)
+	a_scales_buf, _ := vk.create_buffer(ctx, u64(len(a_scales) * 4), .Device_Local)
+	a_sums_buf, _ := vk.create_buffer(ctx, u64(len(a_sums) * 4), .Device_Local)
+	y_count := n * (BENCH_WARMUP + BENCH_PASSES * shape.iters)
+	out_buf, _ := vk.create_buffer(ctx, u64(y_count * size_of(f32)), .Device_Local)
+	defer vk.destroy_buffer(ctx, &streams_buf)
+	defer vk.destroy_buffer(ctx, &s_row_buf)
+	defer vk.destroy_buffer(ctx, &a_q_buf)
+	defer vk.destroy_buffer(ctx, &a_scales_buf)
+	defer vk.destroy_buffer(ctx, &a_sums_buf)
+	defer vk.destroy_buffer(ctx, &out_buf)
+
+	vk.upload_bytes(ctx, &streams_buf, mem.slice_to_bytes(streams))
+	vk.upload_bytes(ctx, &s_row_buf, mem.slice_to_bytes(s_row))
+	vk.upload_bytes(ctx, &a_q_buf, mem.slice_to_bytes(a_q))
+	vk.upload_bytes(ctx, &a_scales_buf, mem.slice_to_bytes(a_scales))
+	vk.upload_bytes(ctx, &a_sums_buf, mem.slice_to_bytes(a_sums))
+
+	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
+	if q_err != .None || !queries.valid {
+		return
+	}
+	defer vk.destroy_timestamp_queries(ctx, &queries)
+
+	bufs := [6]^vk.Buffer{&streams_buf, &s_row_buf, &a_q_buf, &a_scales_buf, &a_sums_buf, &out_buf}
+	params: vk.Fitq_Gemv_Params
+	groups: u32
+	if code == .FQ2P5 {
+		params, groups = vk.fitq_gemv_fq2p5_params(n, k, block_size, 0, spec.default_unit, spec.centre)
+	} else {
+		params, groups = vk.fitq_gemv_fq3_params(n, k, block_size, 0, spec.default_unit, spec.centre)
+	}
+
+	cmd, cmd_err := vk.cmd_begin(ctx)
+	if cmd_err != .None {
+		return
+	}
+	vk.cmd_reset_timestamps(&cmd, &queries)
+	vk.cmd_bind_pipeline(&cmd, &pipeline)
+	vk.cmd_bind_buffers(&cmd, set, bufs[:])
+	for i in 0 ..< BENCH_WARMUP {
+		params.out_offset = u32(i * n)
+		if code == .FQ2P5 {
+			vk.cmd_fitq_gemv_fq2p5(&cmd, &pipeline, params, groups)
+		} else {
+			vk.cmd_fitq_gemv_fq3(&cmd, &pipeline, params, groups)
+		}
+	}
+	for pass in 0 ..< BENCH_PASSES {
+		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
+		for i in 0 ..< shape.iters {
+			params.out_offset = u32((BENCH_WARMUP + pass * shape.iters + i) * n)
+			if code == .FQ2P5 {
+				vk.cmd_fitq_gemv_fq2p5(&cmd, &pipeline, params, groups)
+			} else {
+				vk.cmd_fitq_gemv_fq3(&cmd, &pipeline, params, groups)
+			}
+		}
+		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
+	}
+	if err := vk.cmd_end_and_submit(&cmd); err != .None {
+		fmt.printf("  %-8s submit failed: %s\n", spec.name, vk.vk_error_string(err))
+		return
+	}
+
+	samples: [BENCH_PASSES]f64
+	for pass in 0 ..< BENCH_PASSES {
+		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
+		if elapsed_err != .None {
+			return
+		}
+		samples[pass] = (f64(ns) / f64(shape.iters)) / 1000.0
+	}
+	fq_us := median_f64(samples[:])
+	fq_gbs := weight_bytes / (fq_us * 1000.0)
+
+	y_all := make([]f32, y_count)
+	defer delete(y_all)
+	vk.download_bytes(ctx, &out_buf, mem.slice_to_bytes(y_all))
+	max_err: f32
+	for r in 0 ..< n {
+		diff := math.abs(y_all[r] - y_cpu[r])
+		if diff > max_err {
+			max_err = diff
+		}
+	}
+	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB, max_err=%.2e)\n",
+		spec.name, fq_us, fq_gbs, 100.0 * fq_gbs / PEAK_VRAM_GBS,
+		f64(n) * f64(k) / (fq_us * 1000.0), weight_bytes / (1024.0 * 1024.0), max_err)
+}
+
+bench_shape :: proc(ctx: ^vk.Compute_Context, has_vk: bool, shape: Bench_Shape) {
+	fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
+	bench_fitq_code(ctx, has_vk, .FQ2P5, shape)
+	bench_fitq_code(ctx, has_vk, .FQ3, shape)
+	if !has_vk {
+		return
+	}
+	bench_ggml_gemv(ctx, "Q2_K", "gemv_q2_k.spv", size_of(quant.Block_Q2_K), 32, shape.n, shape.k, shape.iters)
+	bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 32, shape.n, shape.k, shape.iters)
+	bench_ggml_gemv(ctx, "Q4_K", "gemv_q4_k.spv", size_of(quant.Block_Q4_K), 32, shape.n, shape.k, shape.iters)
+}
+
+main :: proc() {
+	ctx: vk.Compute_Context
+	has_vk := vk.vk_init(&ctx) == .None
+	defer if has_vk {
+		vk.vk_destroy(&ctx)
+	}
+	if has_vk {
+		fmt.printf("FITQ microbench: GPU=%s int8=%v idp=%v dp4a_s8=%v\n",
+			ctx.caps.name,
+			ctx.caps.shader_int8,
+			ctx.caps.shader_integer_dot_product,
+			ctx.caps.integer_dot_product_4x8_signed_accelerated)
+		fmt.printf("Theoretical VRAM roofline: %.1f GB/s (256-bit GDDR5 at 8000 MT/s)\n", PEAK_VRAM_GBS)
+	} else {
+		fmt.printf("FITQ microbench: GPU unavailable, CPU only\n")
+	}
+	for shape in BENCH_SHAPES {
+		bench_shape(&ctx, has_vk, shape)
+	}
+}

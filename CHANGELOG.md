@@ -6,6 +6,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+### Added
+
+- FITQ 2.0 `fq2p5` and `fq3` kernels on CPU and Vulkan (`src/quant/fitq.odin`, `src/cpu/fitq.odin`, `src/vk/fitq.odin`, `shaders/lib/fitq_decode.bento`, `shaders/kernels/fitq_gemv_fq2p5.bento`, `shaders/kernels/fitq_gemv_fq3.bento`, `scripts/lib/shaders/fitq.sh`): 16x16 input-major tiles, Q3 (`fq2p5`, 20 words/tile, centre 22.5) and Q2+1f (`fq3`, 24 words/tile, centre 19.0) decode, block-128 A8 quantization with ties-to-even rounding and a `1e-8` floor, factored-centre epilogue, optional Hadamard rotations, shared `tensor.DType` and CPU dispatch, synthetic tests, and the `tools/fitq_bench` microbenchmark.
+
 ## 26.12.29
 
 ### Added

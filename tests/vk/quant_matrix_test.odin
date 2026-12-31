@@ -20,7 +20,7 @@ matrix_test_weights :: proc(dtype: tensor.DType, weights: []u8) {
 		}
 		scale := f32(1 + block[0]%7) / 1024
 		sample := f32(i8(block[0])) / 128
-		switch dtype {
+		#partial switch dtype {
 		case .F32:
 			slice.reinterpret([]f32, block)[0] = sample
 		case .F16:
@@ -140,7 +140,7 @@ quant_matrix_shaders_match_cpu :: proc(t: ^testing.T) {
 	defer destroy_buffer(&ctx, &input)
 
 	for dtype in tensor.DType {
-		if dtype == .I32 || dtype == .U32 {
+		if dtype == .I32 || dtype == .U32 || dtype == .FQ2P5 || dtype == .FQ3 {
 			continue
 		}
 		name := strings.to_lower(tensor.dtype_name(dtype))

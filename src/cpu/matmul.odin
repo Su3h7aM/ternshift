@@ -18,6 +18,9 @@ Mat_Weight :: struct {
 	dtype: tensor.DType,
 	rows:  int,
 	cols:  int,
+	// FITQ packed matrices keep their tile stream, row scales, unit and
+	// rotations here; other dtypes leave it nil.
+	fitq:  ^quant.Fitq_Matrix,
 }
 
 // Output rows a single work tile computes. Four rows share one loaded
@@ -56,7 +59,7 @@ Matmul_Error :: enum u8 {
 
 activation_kind :: proc(dtype: tensor.DType) -> (Activation_Kind, Matmul_Error) {
 	switch dtype {
-	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
+	case .F32, .F16, .BF16, .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K, .FQ2P5, .FQ3:
 		return .None, .None
 	case .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .IQ4_NL, .PTQ1_0, .PTQ1_S:
 		return .Q8_0, .None
@@ -82,6 +85,13 @@ weight_row_bytes :: proc(weight: Mat_Weight) -> int {
 validate_weight :: proc(weight: Mat_Weight) {
 	ensure(weight.rows >= 0, "weight rows must be non-negative")
 	ensure(weight.cols >= 0, "weight cols must be non-negative")
+	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
+		expected_code: quant.Fitq_Code = .FQ2P5 if weight.dtype == .FQ2P5 else .FQ3
+		ensure(weight.fitq != nil, "FITQ weight needs a fitq matrix")
+		ensure(weight.fitq.n == weight.rows && weight.fitq.k == weight.cols, "FITQ weight shape mismatch")
+		ensure(quant.fitq_valid_matrix(weight.fitq) && weight.fitq.code == expected_code, "FITQ matrix metadata is invalid")
+		return
+	}
 	assert(
 		len(weight.data) >= weight.rows*weight_row_bytes(weight),
 		"weight payload is shorter than rows * row_bytes",
@@ -195,6 +205,8 @@ row_dot :: proc(
 	case .PTQ1_S:
 		blocks := slice.reinterpret([]quant.Block_PTQ1_S, data)
 		return quant.vec_dot_ptq1_s_q8_0(blocks, q8_0)
+	case .FQ2P5, .FQ3:
+		panic("cpu: use fitq_gemv for FITQ weights")
 	case .F8_E4M3, .TQ1_0, .TQ2_0, .MXFP4, .NVFP4, .Q1_0, .Q2_0, .Q8_K:
 		when AVX2_KERNELS {
 			if weight.dtype == .Q2_0 {
@@ -367,6 +379,8 @@ dot_row_group :: proc(
 			}
 		case .PTQ1_0, .PTQ1_S:
 			unreachable()
+		case .FQ2P5, .FQ3:
+			panic("cpu: use fitq_gemv for FITQ weights")
 		case .I32, .U32:
 			panic("cpu: unsupported weight dtype")
 		}
@@ -821,6 +835,30 @@ mat_mul :: proc(
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
 		return .None
 	}
+	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
+		assert(weight.fitq != nil, "FITQ weight needs a fitq matrix")
+		assert(len(dst) >= n_tokens*weight.rows, "dst is too small")
+		assert(len(x) >= n_tokens*weight.cols, "x is too small")
+		assert(scratch != nil, "scratch must not be nil")
+		block_size := quant.fitq_a8_effective_block_size(weight.cols, weight.fitq.a8_block_size)
+		n_blocks := weight.cols / block_size
+		assert(len(scratch.fitq_a_q) >= weight.cols, "scratch FITQ activation buffer is too small")
+		assert(len(scratch.fitq_blocks) >= n_blocks, "scratch FITQ block buffer is too small")
+		assert(len(scratch.fitq_rot) >= max(weight.cols, weight.rows), "scratch FITQ rotation buffer is too small")
+		assert(len(scratch.fitq_y_rot) >= weight.rows, "scratch FITQ output buffer is too small")
+		fitq_gemv_rows(
+			weight.fitq,
+			x,
+			dst,
+			n_tokens,
+			scratch.fitq_rot[:weight.cols],
+			scratch.fitq_a_q[:weight.cols],
+			scratch.fitq_blocks[:n_blocks],
+			scratch.fitq_y_rot[:weight.rows],
+			scratch.fitq_rot[:max(weight.cols, weight.rows)],
+		)
+		return .None
+	}
 	kind, kind_err := activation_kind(weight.dtype)
 	if kind_err != .None {
 		return kind_err
@@ -915,6 +953,23 @@ mat_mul_prepared :: proc(
 ) {
 	tracy.zone("cpu.mat_mul_prepared")
 	if n_tokens == 0 || weight.rows == 0 || weight.cols == 0 {
+		return
+	}
+	if weight.dtype == .FQ2P5 || weight.dtype == .FQ3 {
+		assert(weight.fitq != nil, "FITQ weight needs a fitq matrix")
+		block_size := quant.fitq_a8_effective_block_size(weight.cols, weight.fitq.a8_block_size)
+		n_blocks := weight.cols / block_size
+		fitq_gemv_rows(
+			weight.fitq,
+			x,
+			dst,
+			n_tokens,
+			scratch.fitq_rot[:weight.cols],
+			scratch.fitq_a_q[:weight.cols],
+			scratch.fitq_blocks[:n_blocks],
+			scratch.fitq_y_rot[:weight.rows],
+			scratch.fitq_rot[:max(weight.cols, weight.rows)],
+		)
 		return
 	}
 	cols := weight.cols
@@ -1525,6 +1580,8 @@ embed_row :: proc(
 		decode_blocks(data, dst, quant.dequantize_ptq1_0)
 	case .PTQ1_S:
 		decode_blocks(data, dst, quant.dequantize_ptq1_s)
+	case .FQ2P5, .FQ3:
+		panic("cpu: use fitq_decode_row for FITQ weights")
 	case .MXFP4:
 		decode_blocks(data, dst, quant.dequantize_mxfp4)
 	case .NVFP4:

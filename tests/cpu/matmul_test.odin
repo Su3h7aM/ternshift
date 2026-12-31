@@ -130,7 +130,7 @@ iq3_xxs_prepared_partial_tiles :: proc(t: ^testing.T) {
 			value = u8((index*71 + offset*37)%256)
 		}
 	}
-	weight := Mat_Weight{slice.reinterpret([]u8, blocks[:]), .IQ3_XXS, Rows, Cols}
+	weight := Mat_Weight{slice.reinterpret([]u8, blocks[:]), .IQ3_XXS, Rows, Cols, nil}
 	weight_pair, reference := make_test_weight(.Q8_0, Rows, Cols)
 	defer delete(weight_pair.data)
 	defer delete(reference)
@@ -537,8 +537,8 @@ mat_mul_paired_maximum_codes_do_not_overflow :: proc(t: ^testing.T) {
 			value = 255
 		}
 	}
-	weight := Mat_Weight{slice.reinterpret([]u8, low[:]), .Q4_K, rows, cols}
-	pair := Mat_Weight{slice.reinterpret([]u8, high[:]), .Q5_K, rows, cols}
+	weight := Mat_Weight{slice.reinterpret([]u8, low[:]), .Q4_K, rows, cols, nil}
+	pair := Mat_Weight{slice.reinterpret([]u8, high[:]), .Q5_K, rows, cols, nil}
 	scratch: Scratch
 	testing.expect_value(t, scratch_init(&scratch, cols, tokens), nil)
 	defer scratch_destroy(&scratch)

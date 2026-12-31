@@ -6,6 +6,18 @@ An entry is not a prohibition. Try again when `Retry if` is true or when your id
 
 Rules: one entry for each idea, at most four lines, with the newest first in its area. Update an entry when you try the idea again; do not add a second one. Delete it when the idea becomes a gain or its code is gone. Results are for an RX 580 (RADV) unless the entry says otherwise. A gain goes in the commit message, not here. Put all the entries of one thread in one commit, at its end.
 
+## FITQ 2.0 kernels
+
+### `fq2p5` GEMV: LDS staging, integer dot4, 16-bit u24 mul split, and 4 rows/lane (`fitq_gemv_fq2p5.bento`)
+- 2026-12, microbenchmark, 4096x4096 (baseline v11 2 rows/lane + `std::fma`: 43.30 us, 121.46 GB/s, 48 VGPRs): coalesced LDS staging 47.14 us; integer `dot4_u8_i32` 67.24 us (84 VGPRs); 16-bit `u24` split of `K0`/`K1` 45.71 us (+63 VALU); 4 rows/lane 47.71 us (84 VGPRs); fused output rotation 500 us; split-K on 512x2048 3.39 vs 2.59 us.
+- Why: Polaris 10 has no `dp4a_s8` and executes `v_mul_lo_u32` at quarter rate, so `fq2p5` is ALU-bound; LDS adds barriers without helping, `u24` splitting costs more VALU than hardware `v_mul_lo_u32`, and `>= 84` VGPRs cuts wave occupancy.
+- Retry if: a target GPU supports accelerated `dp4a_s8` or cooperative matrix INT8.
+
+### `fq3` GEMV: LDS staging, 64-lane 1-tile WG, subgroup shuffle in predicated loop, and 4-tile unroll (`fitq_gemv_fq3.bento`)
+- 2026-12, microbenchmark, 4096x4096 (baseline 256-lane 4-tile WG: 33.8 us, 186.7 GB/s, 32 VGPRs): 8-tile LDS staging 124 GB/s; 64-lane 1-tile WG 77.6 GB/s; 4-accumulator 4-tile unroll gave no gain; `simdgroup_shuffle` for `w_prev` was rejected by Shokado inside predicated control flow.
+- Why: 64-lane 1-tile under-fills CUs; LDS staging adds barriers and strided loads; the 256-lane 4-tile kernel is already bandwidth-bound at 8 subgroups/SIMD with 0 spills.
+- Retry if: a future shader uses uniform loop bounds for subgroup shuffles or targets a GPU with different wave/LDS balance.
+
 ## Qwen4 decode
 
 ### Release experts that are not used, to free VRAM (`qwen4_vram.odin`)

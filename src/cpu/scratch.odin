@@ -19,6 +19,11 @@ Scratch :: struct {
 	q8_k: []quant.Block_Q8_K,
 	// Q8_0 activations, `max_rows * ceil(max_cols / QK8_0)` blocks.
 	q8_0: []quant.Block_Q8_0,
+	// FITQ A8 activations and per-block scales/sums for one token.
+	fitq_a_q:   []i8,
+	fitq_blocks: []quant.Fitq_A8_Block,
+	fitq_rot:   []f32,
+	fitq_y_rot: []f32,
 	max_cols: int,
 	max_rows: int,
 	allocator: mem.Allocator,
@@ -60,6 +65,27 @@ scratch_init :: proc(
 		scratch_destroy(scratch)
 		return
 	}
+	fitq_blocks := max(1, max_cols/quant.FITQ_A8_DEFAULT_BLOCK_SIZE)
+	scratch.fitq_a_q, err = make([]i8, max_cols, allocator, loc)
+	if err != nil {
+		scratch_destroy(scratch)
+		return
+	}
+	scratch.fitq_blocks, err = make([]quant.Fitq_A8_Block, fitq_blocks, allocator, loc)
+	if err != nil {
+		scratch_destroy(scratch)
+		return
+	}
+	scratch.fitq_rot, err = make([]f32, max(max_cols, max_rows), allocator, loc)
+	if err != nil {
+		scratch_destroy(scratch)
+		return
+	}
+	scratch.fitq_y_rot, err = make([]f32, max(max_cols, max_rows), allocator, loc)
+	if err != nil {
+		scratch_destroy(scratch)
+		return
+	}
 	return nil
 }
 
@@ -72,5 +98,9 @@ scratch_destroy :: proc(scratch: ^Scratch) {
 	allocator := scratch.allocator
 	delete(scratch.q8_k, allocator)
 	delete(scratch.q8_0, allocator)
+	delete(scratch.fitq_a_q, allocator)
+	delete(scratch.fitq_blocks, allocator)
+	delete(scratch.fitq_rot, allocator)
+	delete(scratch.fitq_y_rot, allocator)
 	scratch^ = {}
 }

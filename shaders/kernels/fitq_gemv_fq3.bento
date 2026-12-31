@@ -1,0 +1,121 @@
+import std;
+import fitq_decode;
+import subgroups;
+
+[[layout(.Std430)]]
+struct Params {
+	n: u32,
+	k: u32,
+	a8_block_size: u32,
+	unit: f32,
+	centre: f32,
+	out_offset: u32,
+	reserved: u32,
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] a_q: [array; _]u32,
+	[[storage(3)]] a_scales: [array; _]f32,
+	[[storage(4)]] a_sums: [array; _]i32,
+	[[storage(5)]] output_data: [array; _]f32,
+}
+
+// One 256-lane workgroup covers four 16-row n-tiles (64 rows). Lanes are laid
+// out as `split = tid >> 6` (0..3) and `slot = tid & 63`, where slot
+// addresses four 16-row tiles. The 16 lanes of each tile row group read
+// adjacent words of the same 24-word tile, which coalesces to one 64-byte
+// transaction. The four splits handle every fourth k-tile of an A8 block.
+[[stage(.Compute), workgroup_size(256)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let s_dot: workgroup [array; 256]f32;
+
+	let tid = wg.thread.id.x;
+	let split: u32 = tid >> 6;
+	let slot: u32 = tid & 63;
+	let tile_slot: u32 = slot >> 4;
+	let r_local: u32 = slot & 15;
+	let n_tile: u32 = wg.id.x * 4 + tile_slot;
+	let row_base: u32 = n_tile * 16;
+	let row: u32 = row_base + r_local;
+	let n_tiles: u32 = b.pc.n >> 4;
+	let tile_prev: u32 = (r_local + 15) & 15;
+	let fine_word_index: u32 = 16 + (r_local >> 1);
+	let fine_shift: u32 = (r_local & 1) << 2;
+	let tiles_per_block: u32 = b.pc.a8_block_size >> 4;
+	let n_blocks: u32 = b.pc.k / b.pc.a8_block_size;
+
+	let weighted_dot: f32 = 0.0;
+
+	thread if row < b.pc.n {
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			let acc0: i32 = 0;
+			let acc1: i32 = 0;
+			let block_kt_base = blk * tiles_per_block;
+			if tiles_per_block >= 8 {
+				let lt0 = split;
+				let lt1 = split + 4;
+				let tile_base0 = fitq_decode::tile_offset(block_kt_base + lt0, n_tile, n_tiles, fitq_decode::FQ3_WORDS);
+				let tile_base1 = fitq_decode::tile_offset(block_kt_base + lt1, n_tile, n_tiles, fitq_decode::FQ3_WORDS);
+				let a_base0 = (block_kt_base + lt0) << 2;
+				let a_base1 = (block_kt_base + lt1) << 2;
+				let wc0 = b.streams[tile_base0 + r_local];
+				let wp0 = b.streams[tile_base0 + tile_prev];
+				let wf0 = b.streams[tile_base0 + fine_word_index];
+				let fw0 = (wf0 >> fine_shift) << 3;
+				acc0 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp0 << 8) | (wc0 >> 24), 0) + (fw0 & 0x08080808), b.a_q[a_base0 + 0], acc0);
+				acc0 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp0 << 16) | (wc0 >> 16), 1) + ((fw0 >> 1) & 0x08080808), b.a_q[a_base0 + 1], acc0);
+				acc0 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp0 << 24) | (wc0 >> 8), 2) + ((fw0 >> 2) & 0x08080808), b.a_q[a_base0 + 2], acc0);
+				acc0 = std::dot4_add_i8(fitq_decode::decode_q2_word(wc0, 3) + ((fw0 >> 3) & 0x08080808), b.a_q[a_base0 + 3], acc0);
+				let wc1 = b.streams[tile_base1 + r_local];
+				let wp1 = b.streams[tile_base1 + tile_prev];
+				let wf1 = b.streams[tile_base1 + fine_word_index];
+				let fw1 = (wf1 >> fine_shift) << 3;
+				acc1 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp1 << 8) | (wc1 >> 24), 0) + (fw1 & 0x08080808), b.a_q[a_base1 + 0], acc1);
+				acc1 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp1 << 16) | (wc1 >> 16), 1) + ((fw1 >> 1) & 0x08080808), b.a_q[a_base1 + 1], acc1);
+				acc1 = std::dot4_add_i8(fitq_decode::decode_q2_word((wp1 << 24) | (wc1 >> 8), 2) + ((fw1 >> 2) & 0x08080808), b.a_q[a_base1 + 2], acc1);
+				acc1 = std::dot4_add_i8(fitq_decode::decode_q2_word(wc1, 3) + ((fw1 >> 3) & 0x08080808), b.a_q[a_base1 + 3], acc1);
+			}
+			for let lt: u32 = split + 8; lt < tiles_per_block; lt += 8 {
+				let k_tile = block_kt_base + lt;
+				let tile_base = fitq_decode::tile_offset(k_tile, n_tile, n_tiles, fitq_decode::FQ3_WORDS);
+				let w_cur = b.streams[tile_base + r_local];
+				let w_prev = b.streams[tile_base + tile_prev];
+				let w_fine = b.streams[tile_base + fine_word_index];
+				let fw = (w_fine >> fine_shift) << 3;
+				let cw0 = fitq_decode::decode_q2_word((w_prev << 8) | (w_cur >> 24), 0) + (fw & 0x08080808);
+				let cw1 = fitq_decode::decode_q2_word((w_prev << 16) | (w_cur >> 16), 1) + ((fw >> 1) & 0x08080808);
+				let cw2 = fitq_decode::decode_q2_word((w_prev << 24) | (w_cur >> 8), 2) + ((fw >> 2) & 0x08080808);
+				let cw3 = fitq_decode::decode_q2_word(w_cur, 3) + ((fw >> 3) & 0x08080808);
+				let a_base = k_tile << 2;
+				acc0 = std::dot4_add_i8(cw0, b.a_q[a_base + 0], acc0);
+				acc0 = std::dot4_add_i8(cw1, b.a_q[a_base + 1], acc0);
+				acc0 = std::dot4_add_i8(cw2, b.a_q[a_base + 2], acc0);
+				acc0 = std::dot4_add_i8(cw3, b.a_q[a_base + 3], acc0);
+			}
+			let sc = b.a_scales[blk];
+			weighted_dot = std::fma(sc, (acc0 + acc1) as f32, weighted_dot);
+		}
+	}
+
+	s_dot[tid] = weighted_dot;
+	subgroups::wg_barrier();
+
+	thread if split == 0 && row < b.pc.n {
+		let base = tile_slot * 16 + r_local;
+		let total_dot = s_dot[base] + s_dot[64 + base] + s_dot[128 + base] + s_dot[192 + base];
+		let total_sum_a: f32 = 0.0;
+		for let blk: u32 = 0; blk < n_blocks; blk += 1 {
+			total_sum_a = std::fma(b.a_scales[blk], b.a_sums[blk] as f32, total_sum_a);
+		}
+		b.output_data[b.pc.out_offset + row] = fitq_decode::factored_centre_epilogue(
+			total_dot,
+			total_sum_a,
+			b.s_row[row],
+			b.pc.unit,
+			b.pc.centre,
+		);
+	}
+}

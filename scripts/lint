@@ -110,7 +110,7 @@ lint_instructions() {
 	{
 		[ ! -f AGENTS.md ] || [ "$(wc -c <AGENTS.md)" -le 5000 ] || echo "AGENTS.md: $(wc -c <AGENTS.md) bytes, limit 5000"
 		files 'docs/*.md'
-		files 'CLAUDE.md' '.cursorrules' '.cursor/*' '.claude/*' '.agents/*'
+		files 'CLAUDE.md' '.cursorrules' '.cursor/*' '.claude/*' '.agents/*' ':!.agents/skills/*'
 	} | report instructions "turn a rule into a check, or document the package in its doc.odin"
 }
 
@@ -198,6 +198,7 @@ self_test() {
 	expect test-isolation tests/a/a_test.odin 'package a\nf :: proc() {\n\tos.set_env("A", "b")\n}\n'
 	expect license src/a/a.odin 'package a\n// Ported from https://example.org/x\n'
 	expect instructions docs/new_spec.md 'notes\n'
+	expect none .agents/skills/example/SKILL.md '---\nname: example\n---\n'
 	expect instructions AGENTS.md "$(printf 'a%.0s' {1..5100})"
 	expect fixture-hash testdata/x/README.md "$(printf 'a%.0s' {1..64})\n"
 	[ "$bad" = 0 ] && echo "self-test passed"

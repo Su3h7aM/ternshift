@@ -16,7 +16,7 @@ hadamard_apply :: proc(
 	signs_after: bool,
 ) {
 	assert(width > 0, "hadamard_apply requires width > 0")
-	assert(block_size >= 2 && (block_size & (block_size - 1)) == 0, "hadamard_apply requires power-of-two block_size >= 2")
+	assert(block_size >= 1 && (block_size & (block_size - 1)) == 0, "hadamard_apply requires power-of-two block_size >= 1")
 	assert(width % block_size == 0, "hadamard_apply requires width divisible by block_size")
 	assert(len(src) % width == 0, "hadamard_apply requires len(src) divisible by width")
 	assert(len(dst) >= len(src), "hadamard_apply dst is shorter than src")
