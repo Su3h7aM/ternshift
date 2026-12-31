@@ -6,6 +6,7 @@ import "core:slice"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import "vendor:vulkan"
 import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
@@ -71,7 +72,7 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	promo_cond:         sync.Cond,
 	promo_thread:       ^thread.Thread,
 	promo_stop:         bool,
-	promo_cur_pos:      u64,
+	promo_cur_epoch:    u64,
 	promo_q:            [256]Qwen4_Vk_Fitq_Promo_Item,
 	promo_head:         int,
 	promo_tail:         int,
@@ -535,7 +536,18 @@ qwen4_vk_fitq_pool_destroy :: proc(
 		p.promo_thread = nil
 	}
 	if p.promo_ring.timeline != 0 {
-		_ = vk.transfer_ring_wait(ctx, &p.promo_ring)
+		// Wait directly on the timeline semaphore without touching shared ctx state.
+		if p.promo_ring.retired < p.promo_ring.submitted {
+			val := p.promo_ring.submitted
+			wait := vulkan.SemaphoreWaitInfo{
+				sType          = .SEMAPHORE_WAIT_INFO,
+				semaphoreCount = 1,
+				pSemaphores    = &p.promo_ring.timeline,
+				pValues        = &val,
+			}
+			_ = vulkan.WaitSemaphores(ctx.device, &wait, max(u64))
+			p.promo_ring.retired = p.promo_ring.submitted
+		}
 		_ = vk.transfer_ring_destroy(ctx, &p.promo_ring)
 	}
 	if p.hits + p.misses > 0 {
@@ -672,6 +684,65 @@ qwen4_vk_fitq_promo_retire :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
 	}
 }
 
+// qwen4_vk_fitq_promo_submit records and submits a single BufferCopy on the
+// dedicated transfer queue without touching shared `ctx` tracing, sample, or
+// `last_result` state used concurrently by the decode thread.
+@(private)
+qwen4_vk_fitq_promo_submit :: proc(
+	ctx: ^vk.Compute_Context,
+	ring: ^vk.Transfer_Ring,
+	dst: ^vk.Buffer,
+	offset: u64,
+	tag: int,
+	layer: int,
+	copy_bytes: u64,
+) -> bool {
+	if vk.transfer_ring_available(ring) == 0 || dst.handle == 0 || offset > dst.size ||
+	   copy_bytes == 0 || copy_bytes > ring.slot_bytes || copy_bytes > dst.size-offset ||
+	   (offset|copy_bytes)%4 != 0 {
+		return false
+	}
+	slot := ring.submitted % u64(max(ring.slots, vk.TRANSFER_RING_SLOTS))
+	command := &ring.commands[slot]
+	if vulkan.ResetCommandBuffer(command^, {}) != .SUCCESS {
+		return false
+	}
+	begin := vulkan.CommandBufferBeginInfo{sType = .COMMAND_BUFFER_BEGIN_INFO}
+	if vulkan.BeginCommandBuffer(command^, &begin) != .SUCCESS {
+		return false
+	}
+	region := vulkan.BufferCopy{
+		srcOffset = vulkan.DeviceSize(slot * ring.slot_bytes),
+		dstOffset = vulkan.DeviceSize(dst.base + offset),
+		size      = vulkan.DeviceSize(copy_bytes),
+	}
+	vulkan.CmdCopyBuffer(command^, ring.staging.handle, dst.handle, 1, &region)
+	if vulkan.EndCommandBuffer(command^) != .SUCCESS {
+		return false
+	}
+	value := ring.submitted + 1
+	timeline := vulkan.TimelineSemaphoreSubmitInfo{
+		sType                     = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		signalSemaphoreValueCount = 1,
+		pSignalSemaphoreValues    = &value,
+	}
+	info := vulkan.SubmitInfo{
+		sType                = .SUBMIT_INFO,
+		pNext                = &timeline,
+		commandBufferCount   = 1,
+		pCommandBuffers      = command,
+		signalSemaphoreCount = 1,
+		pSignalSemaphores    = &ring.timeline,
+	}
+	if vulkan.QueueSubmit(ring.queue, 1, &info, 0) != .SUCCESS {
+		return false
+	}
+	ring.tags[slot] = tag
+	ring.layers[slot] = layer
+	ring.submitted = value
+	return true
+}
+
 @(private)
 qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 	p := (^Qwen4_Vk_Fitq_Pool)(data)
@@ -711,7 +782,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 			sync.mutex_unlock(&p.promo_mu)
 			continue
 		}
-		slab := qwen4_vk_fitq_pool_lru_victim(p, rec.class, max(u64), p.promo_cur_pos)
+		slab := qwen4_vk_fitq_pool_lru_victim(p, rec.class, max(u64), p.promo_cur_epoch)
 		if slab < 0 {
 			sync.mutex_unlock(&p.promo_mu)
 			continue
@@ -742,7 +813,7 @@ qwen4_vk_fitq_promo_worker :: proc(data: rawptr) {
 		slot_off := u64(local) * cls.stride
 		ring_slot := int(p.promo_ring.submitted % u64(p.promo_ring.slots))
 		p.ring_flat[ring_slot] = i32(flat)
-		if vk.transfer_ring_submit(p.promo_ctx, &p.promo_ring, &p.pool_bufs[rec.class], slot_off, slab, item.layer, rec.total) != .None {
+		if !qwen4_vk_fitq_promo_submit(p.promo_ctx, &p.promo_ring, &p.pool_bufs[rec.class], slot_off, slab, item.layer, rec.total) {
 			p.ring_flat[ring_slot] = -1
 			sync.mutex_lock(&p.promo_mu)
 			p.slot_in_flight[slab] = false
@@ -786,7 +857,8 @@ qwen4_vk_fitq_pool_slot :: proc(
 		if slab < 0 || p.slot_in_flight[slab] {
 			return nil, 0, nil, false
 		}
-		p.slot_in_use_pos[slab] = p.promo_cur_pos
+		assert(int(p.slot_owner[slab]) == flat, "FITQ pool slot owner mismatch")
+		p.slot_in_use_pos[slab] = p.promo_cur_epoch
 		qwen4_vk_fitq_pool_touch(p, flat)
 		rec := &p.records[flat]
 		cls := &p.residency.pools[rec.class]

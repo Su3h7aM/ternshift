@@ -769,6 +769,36 @@ residency_sketch_add :: proc(manager: ^Residency_Manager, layer, expert: int, co
 // `promote_cooldown_steps` since the expert was last evicted, and a free slot in
 // the per-step promotion allowance. When every slab is taken the victim is the
 // resident expert with the lowest decaying-LFU-plus-recency score.
+// residency_record_stat updates only frequency/recency statistics for disk
+// profile persistence. Unlike `residency_record_access`, it never places or
+// evicts experts in `slab_for_expert` or `slabs`, so an external slot owner
+// (such as the FITQ LRU pool) stays authoritative.
+residency_record_stat :: proc(
+	manager: ^Residency_Manager,
+	layer, expert: int,
+	step: u64,
+) {
+	if manager == nil || manager.access == nil {
+		return
+	}
+	if layer < 0 || layer >= manager.layer_count || expert < 0 || expert >= manager.expert_count {
+		return
+	}
+	residency_sketch_add(manager, layer, expert)
+	if step != manager.step {
+		manager.step = step
+		manager.promotions_this_step = 0
+		manager.fills_this_step = 0
+	}
+	index := layer * manager.expert_count + expert
+	stat := &manager.access[index]
+	if stat.hits < max(u32) {
+		stat.hits += 1
+	}
+	stat.touched = true
+	stat.last_step = step
+}
+
 residency_record_access :: proc(
 	manager: ^Residency_Manager,
 	layer, expert: int,

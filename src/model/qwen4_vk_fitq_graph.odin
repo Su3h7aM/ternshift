@@ -518,7 +518,7 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 		w := executor.selected_weights_host[slot]
 		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
 		if ok && n_hits < len(hits) {
-			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
+			residency_record_stat(&fp.residency, layer, eid, u64(pos))
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
 			fp.hits += 1
@@ -767,7 +767,7 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 		for i in 0 ..< n_stream {
 			eid := stream_eids[i]
 			flat := layer * fp.expert_count + eid
-			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
+			residency_record_stat(&fp.residency, layer, eid, u64(pos))
 			if fp.promo_thread != nil {
 				sync.mutex_lock(&fp.promo_mu)
 				if fp.uploaded[flat] || fp.expert_in_flight[flat] {
@@ -775,7 +775,7 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 					continue
 				}
 				rec := &fp.records[flat]
-				slab := qwen4_vk_fitq_pool_lru_victim(fp, rec.class, token_start_tick, fp.promo_cur_pos)
+				slab := qwen4_vk_fitq_pool_lru_victim(fp, rec.class, token_start_tick, fp.promo_cur_epoch)
 				if slab < 0 {
 					sync.mutex_unlock(&fp.promo_mu)
 					continue
@@ -784,7 +784,7 @@ qwen4_vk_fitq_graph_moe_record :: proc(
 				local := slab - cls.first
 				slot_off := u64(local) * cls.stride
 				qwen4_vk_fitq_pool_install(fp, flat, slab)
-				fp.slot_in_use_pos[slab] = fp.promo_cur_pos
+				fp.slot_in_use_pos[slab] = fp.promo_cur_epoch
 				sync.mutex_unlock(&fp.promo_mu)
 				if !promo_recorded {
 					qwen4_vk_hybrid_barrier_all(command)
@@ -864,7 +864,7 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 		w := executor.selected_weights_host[slot]
 		buf, off, em, ok := qwen4_vk_fitq_pool_slot(fp, layer, eid)
 		if ok && n_hits < len(hits) {
-			_ = residency_record_access(&fp.residency, layer, eid, u64(pos))
+			residency_record_stat(&fp.residency, layer, eid, u64(pos))
 			hits[n_hits] = {expert_id = eid, weight = w, buf = buf, slot_off = off, em = em}
 			n_hits += 1
 			fp.hits += 1
@@ -1306,7 +1306,7 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 	_ = token_start_tick
 	if fv.pool.promo_thread != nil {
 		sync.mutex_lock(&fv.pool.promo_mu)
-		fv.pool.promo_cur_pos = u64(pos) + 1
+		fv.pool.promo_cur_epoch += 1
 		sync.mutex_unlock(&fv.pool.promo_mu)
 	}
 	cpu_miss_list: [160]struct{layer, eid: int}
@@ -1348,7 +1348,7 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 			for m in 0 ..< n_miss {
 				eid := fv.expert_refs[m].expert_id
 				flat := layer * fv.pool.expert_count + eid
-				_ = residency_record_access(&fv.pool.residency, layer, eid, u64(pos))
+				residency_record_stat(&fv.pool.residency, layer, eid, u64(pos))
 				if fv.pool.promo_thread != nil {
 					qwen4_vk_fitq_promo_enqueue(&fv.pool, layer, eid, flat)
 				} else if n_cpu_miss_list < len(cpu_miss_list) {
@@ -1462,7 +1462,7 @@ qwen4_vk_fitq_graph_decode_persistent :: proc(
 
 		for item in cpu_miss_list[:n_cpu_miss_list] {
 			flat := item.layer * fp.expert_count + item.eid
-			_ = residency_record_access(&fp.residency, item.layer, item.eid, u64(pos))
+			residency_record_stat(&fp.residency, item.layer, item.eid, u64(pos))
 			if fp.uploaded[flat] {
 				qwen4_vk_fitq_pool_touch(fp, flat)
 				continue
