@@ -116,8 +116,9 @@ test_fitq_batch_dense_parity_real_model :: proc(t: ^testing.T) {
 		total, verbose = value, true
 	}
 	max_seq := total + 156
-	model_path := "/home/su3h7am/Models/Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw.gguf"
-	ngram_path := "/home/su3h7am/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-BF16.gguf"
+	home := os.get_env("HOME", context.temp_allocator)
+	model_path := fmt.tprintf("%s/Models/Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw.gguf", home)
+	ngram_path := fmt.tprintf("%s/Models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-BF16.gguf", home)
 	if !os.exists(model_path) || !os.exists(ngram_path) {
 		fmt.println("SKIP: model missing:", model_path)
 		return
