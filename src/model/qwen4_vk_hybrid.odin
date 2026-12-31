@@ -1104,6 +1104,8 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	router_fast_suspended: bool,
 	saved_router_mode:     Qwen4_Router_Mode,
 	saved_router_bf16:     bool,
+	// fitq_vk holds the FITQ 2.0 dense GPU executor when weights.is_fitq is true.
+	fitq_vk:               ^Qwen4_Vk_Fitq,
 }
 
 // qwen4_vk_hybrid_error_string names an initialization or forward failure.
@@ -1197,6 +1199,13 @@ qwen4_vk_hybrid_init :: proc(
 	if issue := vk.inference_device_issue(&built.ctx.caps); issue != "" {
 		fmt.eprintfln("ternshift: %s: %s", vk.device_name(&built.ctx), issue)
 		return .Unsupported_Device
+	}
+	if built.weights.is_fitq {
+		if fitq_err := qwen4_vk_fitq_init(&built, weights, options, allocator, loc); fitq_err != .None {
+			return fitq_err
+		}
+		executor^ = built
+		return .None
 	}
 	if !qwen4_vk_hybrid_weights_supported(&built) {
 		return .Unsupported_Weights
@@ -1400,6 +1409,9 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		}
 		if err := qwen4_vk_hybrid_wait_pending(executor); err != .None && executor.last_vk_error != .Device_Lost {
 			return err
+		}
+		if executor.fitq_vk != nil {
+			qwen4_vk_fitq_destroy(executor, loc)
 		}
 		qwen4_lookahead_destroy(executor)
 		if err := vk.transfer_ring_destroy(&executor.ctx, &executor.promotion_ring); err != .None {
@@ -3466,6 +3478,9 @@ qwen4_vk_hybrid_forward_token :: proc(
 	compute_logits := true,
 ) -> (logits: []f32, err: Qwen4_Vk_Hybrid_Error) {
 	qwen4_vk_hybrid_slab_borrow_release(executor) or_return
+	if executor != nil && executor.fitq_vk != nil {
+		return qwen4_vk_fitq_forward_token(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
+	}
 	if executor != nil && executor.trunk_enabled {
 		return qwen4_vk_hybrid_forward_token_gpu(weights, state, scratch, pool, executor, token_id, pos, compute_logits)
 	}

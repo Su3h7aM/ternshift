@@ -3,6 +3,7 @@ package model
 import "core:mem"
 import "core:sync"
 import cpu "../cpu"
+import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
 
@@ -1412,5 +1413,169 @@ qwen4_moe_cpu_aligned :: proc(raw: []f32, count: int) -> []f32 {
 qwen4_moe_cpu_clear :: proc(values: []f32) {
 	for &value in values {
 		value = 0
+	}
+}
+
+@(private)
+Fitq_Moe_Tile_Job :: struct {
+	mat:        ^quant.Fitq_Matrix,
+	a_q:        []i8,
+	a_blocks:   []quant.Fitq_A8_Block,
+	block_size: int,
+	y:          []f32,
+}
+
+@(private)
+qwen4_moe_cpu_fitq_tile_worker :: proc(start, end, thread_idx: int, user_data: rawptr) {
+	_ = thread_idx
+	job := (^Fitq_Moe_Tile_Job)(user_data)
+	cpu.fitq_avx2_gemv_tiles(
+		job.mat, job.a_q, job.a_blocks, 1, job.block_size,
+		start * quant.FITQ_TILE_SIDE, end * quant.FITQ_TILE_SIDE, job.y,
+	)
+}
+
+// qwen4_moe_cpu_run_decode_fitq runs the missed routed experts of one FITQ 2.0
+// token on the CPU: prepares the shared `gate_up` input once per layer, splits
+// 16-row tiles across `pool`, applies SwiGLU, and accumulates weighted `down`
+// projections into `dst`.
+qwen4_moe_cpu_run_decode_fitq :: proc(
+	dst: []f32,
+	weights: ^Qwen4_Weights,
+	state: ^Qwen4_State,
+	block: ^Qwen4_Block_Weights,
+	x: []f32,
+	experts: []Qwen4_Moe_Cpu_Expert_Ref,
+	pool: ^tensor.Thread_Pool,
+) {
+	width := weights.cfg.embedding_length
+	ff := weights.cfg.expert_ff_len
+	ensure(len(dst) >= width && len(x) >= width, "FITQ CPU MoE buffer too short")
+	qwen4_moe_cpu_clear(dst[:width])
+	if len(experts) == 0 {
+		return
+	}
+
+	fs := &state.fitq
+	s := &state.scratch
+	when ODIN_ARCH == .amd64 {
+		if cpu.fitq_avx2_available() {
+			first_gu := block.fitq_experts[experts[0].expert_id].gate_up
+			gu_bs := quant.fitq_a8_effective_block_size(first_gu.k, weights.fitq.a8_block_size)
+			gu_nblocks := first_gu.k / gu_bs
+			gu_sign_id := first_gu.sign_in_id
+			gu_signs: []u32
+			if first_gu.rot_in > 1 {
+				gu_signs = fitq_bytes_as_u32(weights.fitq.entries[gu_sign_id].bits)
+			}
+			// Prepare the shared gate_up input once for the layer.
+			ok := cpu.fitq_avx2_prepare(
+				x[:first_gu.k], 1, first_gu.k, gu_bs, first_gu.rot_in,
+				gu_signs, fs.x_rot[:first_gu.k], fs.a_q[:first_gu.k], fs.a_blocks[:gu_nblocks],
+			)
+			ensure(ok, "FITQ MoE AVX2 prepare failed")
+
+			// Stage SwiGLU per active expert inside `state.scratch.expert_outputs`
+			// when it fits, else run gate_up+down using separate buffers.
+			max_stage := len(s.expert_outputs) / ff
+			can_stage := max_stage >= len(experts)
+			gu_tiles := (2 * ff) / quant.FITQ_TILE_SIDE
+			dn_tiles := width / quant.FITQ_TILE_SIDE
+
+			if can_stage {
+				for ref, slot in experts {
+					gu := block.fitq_experts[ref.expert_id].gate_up
+					gu_out_signs := fitq_bytes_as_u32(gu.out_signs) if gu.rot_out > 1 else nil
+					gu_mat := quant.Fitq_Matrix{
+						code          = gu.code,
+						n             = gu.n,
+						k             = gu.k,
+						unit          = gu.unit,
+						rot_in        = gu.rot_in,
+						rot_out       = gu.rot_out,
+						a8_block_size = gu_bs,
+						streams       = fitq_bytes_as_u32(gu.streams),
+						s_row         = fitq_bytes_as_f32(gu.s_row),
+						sign_in       = gu_signs,
+						out_signs     = gu_out_signs,
+					}
+					job := Fitq_Moe_Tile_Job{
+						mat        = &gu_mat,
+						a_q        = fs.a_q[:gu.k],
+						a_blocks   = fs.a_blocks[:gu_nblocks],
+						block_size = gu_bs,
+						y          = fs.y_tmp[:gu.n],
+					}
+					if pool != nil && gu_tiles >= 4 {
+						tensor.parallel_for(pool, gu_tiles, rawptr(&job), qwen4_moe_cpu_fitq_tile_worker)
+					} else {
+						cpu.fitq_avx2_gemv_tiles(&gu_mat, job.a_q, job.a_blocks, 1, gu_bs, 0, gu.n, job.y)
+					}
+					if gu.rot_out > 1 {
+						cpu.fitq_avx2_finish(fs.y_tmp[:gu.n], 1, gu.n, gu.rot_out, gu_out_signs)
+					}
+					cpu.swiglu(s.expert_outputs[slot * ff : (slot + 1) * ff], fs.y_tmp[:ff], fs.y_tmp[ff : 2 * ff])
+				}
+				for ref, slot in experts {
+					dn := block.fitq_experts[ref.expert_id].down
+					dn_bs := quant.fitq_a8_effective_block_size(dn.k, weights.fitq.a8_block_size)
+					dn_nblocks := dn.k / dn_bs
+					dn_signs := fitq_bytes_as_u32(weights.fitq.entries[dn.sign_in_id].bits) if dn.rot_in > 1 else nil
+					dn_out_signs := fitq_bytes_as_u32(dn.out_signs) if dn.rot_out > 1 else nil
+					act := s.expert_outputs[slot * ff : (slot + 1) * ff]
+					ok_dn := cpu.fitq_avx2_prepare(
+						act, 1, dn.k, dn_bs, dn.rot_in,
+						dn_signs, fs.x_rot[:dn.k], fs.a_q[:dn.k], fs.a_blocks[:dn_nblocks],
+					)
+					ensure(ok_dn, "FITQ MoE down AVX2 prepare failed")
+					dn_mat := quant.Fitq_Matrix{
+						code          = dn.code,
+						n             = dn.n,
+						k             = dn.k,
+						unit          = dn.unit,
+						rot_in        = dn.rot_in,
+						rot_out       = dn.rot_out,
+						a8_block_size = dn_bs,
+						streams       = fitq_bytes_as_u32(dn.streams),
+						s_row         = fitq_bytes_as_f32(dn.s_row),
+						sign_in       = dn_signs,
+						out_signs     = dn_out_signs,
+					}
+					job := Fitq_Moe_Tile_Job{
+						mat        = &dn_mat,
+						a_q        = fs.a_q[:dn.k],
+						a_blocks   = fs.a_blocks[:dn_nblocks],
+						block_size = dn_bs,
+						y          = fs.y_tmp[:dn.n],
+					}
+					if pool != nil && dn_tiles >= 4 {
+						tensor.parallel_for(pool, dn_tiles, rawptr(&job), qwen4_moe_cpu_fitq_tile_worker)
+					} else {
+						cpu.fitq_avx2_gemv_tiles(&dn_mat, job.a_q, job.a_blocks, 1, dn_bs, 0, dn.n, job.y)
+					}
+					if dn.rot_out > 1 {
+						cpu.fitq_avx2_finish(fs.y_tmp[:dn.n], 1, dn.n, dn.rot_out, dn_out_signs)
+					}
+					w := ref.weight
+					for i in 0 ..< width {
+						dst[i] += w * fs.y_tmp[i]
+					}
+				}
+				fs.last_sign_id = -2
+				return
+			}
+		}
+	}
+
+	// Scalar / non-staged fallback.
+	for ref in experts {
+		pair := block.fitq_experts[ref.expert_id]
+		qwen4_fitq_project_vec(weights, state, fs.y_tmp[:2 * ff], pair.gate_up, x, pool)
+		cpu.swiglu(s.expert_buf[:ff], fs.y_tmp[:ff], fs.y_tmp[ff : 2 * ff])
+		qwen4_fitq_project_vec(weights, state, s.expert_down[:width], pair.down, s.expert_buf[:ff], pool)
+		w := ref.weight
+		for i in 0 ..< width {
+			dst[i] += w * s.expert_down[i]
+		}
 	}
 }
