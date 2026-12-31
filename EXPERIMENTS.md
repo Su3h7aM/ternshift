@@ -173,6 +173,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: it kept the limit of one move for each token. Its prediction with the adaptive moves was not measured.
 - Retry if: the misses that remain are experts that the last token did not use.
 
+### Residency read with the logits, ranks of the MTP drafter in registers (`moe_route.bento`)
+- 2026-12, microbenchmark, RX 580, one token: `moe_route_fused`, `_coded`, `_sigmoid_fused` and `_resident` all gave 2.56 us before and after.
+- Why: not known. Four different shaders with one time, far below the 12 to 20 us of the engine traces, make these rows doubtful.
+- Retry if: a trace of decode shows that `moe_route` waits for the residency read.
+
 ### Other forms of the fused HC pre-mix (`hc_premix_down.bento`, `hc_premix_up.bento`)
 - 2026-12, trace, q8_0, down pass; the form in use needs 19.8 us. Three passes with the columns split across four waves 23.8 us; four streams in one wave 27 to 33 us; input row read by each wave 22.8 us. Merge shared by four waves in `up`: no gain.
 - Why: each wave read the residual, norm and input again, and long unrolled code costs instruction fetch.

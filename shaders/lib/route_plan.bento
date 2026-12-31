@@ -224,6 +224,9 @@ export struct CodedPlanParams {
 
 // Words of one pool granule: 64 KiB.
 const GRANULE_WORDS: u32 = 16384;
+// CPU and INVALID in the 16 bits that a coded plan has for each class.
+const CPU_16: u32 = 0xfffe;
+const NONE_16: u32 = 0xffff;
 
 // plan_coded_tile is the plan for experts whose gate/up and down matrices have
 // different codes and sizes (FITQ 2.0), for up to 64 routes of one or more tokens.
@@ -231,7 +234,9 @@ const GRANULE_WORDS: u32 = 16384;
 // separate classes: one indirect dispatch for each code runs all its matrices, in
 // all pool buffers.
 //
-// residency[layer][expert] is the pool place, buffer << 16 | granule, or negative.
+// residency[layer][expert] is the pool place, buffer << 16 | granule, or negative. All
+// loads come before the first store: a GCN wave that waits for a load also waits for
+// the stores before it.
 // `codes` has 8 words for each expert: the word offsets of streams and row scales
 // and the unit of gate/up, the same for down, and gate code | down code << 8.
 //
@@ -263,52 +268,60 @@ export fn plan_coded_tile(
 	let live = lane < routes;
 	let base = pc.layer * pc.readback_stride;
 	let flat = pc.layer * pc.experts + expert;
-	let gate_class = INVALID;
-	let down_class = INVALID;
-	let place: u32 = 0;
+	let gate_class = NONE_16;
+	let down_class = NONE_16;
+	let record: [array; 7]u32;
+	let slab: i32 = 0;
 	thread if live && expert < pc.experts {
-		let location = residency[flat];
-		thread if location < 0 {
-			gate_class = CPU;
-			down_class = CPU;
-		} else {
-			place = location as u32;
-			let code = codes[8 * flat + 6];
-			gate_class = code & 255;
-			down_class = code >> 8;
+		slab = residency[flat];
+		const for let word: u32 = 0; word < 7; word += 1 {
+			record[word] = codes[8 * flat + word];
 		}
+		gate_class = slab < 0 ? CPU_16 : record[6] & 255;
+		down_class = slab < 0 ? CPU_16 : record[6] >> 8;
 	}
+	let on_gpu = gate_class < CPU_16;
+	let place = on_gpu ? slab as u32 : 0;
 	let pool = (place & 65535) * GRANULE_WORDS;
 	let slot = (place >> 16) << 24 | lane;
-	let on_gpu = gate_class < CPU;
 
-	classes[lane] = gate_class;
+	// One walk ranks both matrices of the route and counts the matrices of code `lane`.
+	classes[lane] = gate_class | down_class << 16;
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	let ranks = prefix_ranks(classes, routes, lane, gate_class, INVALID, Totals { 0, 0, 0, 1 });
+	let gate_rank: u32 = 0;
+	let down_rank: u32 = 0;
+	let cpu_rank: u32 = 0;
+	let gate_count: u32 = 0;
+	let down_count: u32 = 0;
+	let cpu_count: u32 = 0;
+	let valid: u32 = 1;
+	workgroup for let rank: u32 = 0; rank < routes; rank += 1 {
+		let gate = classes[rank] & 65535;
+		let down = classes[rank] >> 16;
+		let before = rank < lane;
+		gate_rank += before && gate == gate_class ? 1 : 0;
+		down_rank += before && down == down_class ? 1 : 0;
+		cpu_rank += before && gate == CPU_16 ? 1 : 0;
+		gate_count += gate == lane ? 1 : 0;
+		down_count += down == lane ? 1 : 0;
+		cpu_count += gate == CPU_16 ? 1 : 0;
+		valid &= gate == NONE_16 ? 0 : 1;
+	}
 	thread if lane < pc.classes {
 		indirect[6 * lane] = pc.gate_groups;
-		indirect[6 * lane + 1] = class_count(classes, routes, lane);
+		indirect[6 * lane + 1] = gate_count;
 		indirect[6 * lane + 2] = 1;
-	}
-	thread if on_gpu {
-		plan[gate_class * routes + ranks.chunk] = PlanEntry {
-			.gate = pool + codes[8 * flat], .up = pool + codes[8 * flat + 1], .down = codes[8 * flat + 2],
-			.slot = slot, .input_row = quotient(lane, pc.top_k, pc.top_k_reciprocal),
-		};
-	}
-	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-
-	classes[lane] = down_class;
-	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
-	let down_ranks = prefix_ranks(classes, routes, lane, down_class, INVALID, Totals { 0, 0, 0, 1 });
-	thread if lane < pc.classes {
 		indirect[6 * lane + 3] = pc.down_groups;
-		indirect[6 * lane + 4] = class_count(classes, routes, lane);
+		indirect[6 * lane + 4] = down_count;
 		indirect[6 * lane + 5] = 1;
 	}
 	thread if on_gpu {
-		plan[(pc.classes + down_class) * routes + down_ranks.chunk] = PlanEntry {
-			.gate = pool + codes[8 * flat + 3], .up = pool + codes[8 * flat + 4], .down = codes[8 * flat + 5],
+		plan[gate_class * routes + gate_rank] = PlanEntry {
+			.gate = pool + record[0], .up = pool + record[1], .down = record[2],
+			.slot = slot, .input_row = quotient(lane, pc.top_k, pc.top_k_reciprocal),
+		};
+		plan[(pc.classes + down_class) * routes + down_rank] = PlanEntry {
+			.gate = pool + record[3], .up = pool + record[4], .down = record[5],
 			.slot = slot, .input_row = lane,
 		};
 	}
@@ -321,8 +334,8 @@ export fn plan_coded_tile(
 			.gate = on_gpu ? flat : INVALID, .up = weight_bits, .down = 0, .slot = 0, .input_row = 0,
 		};
 		readback[base + 2 + miss_stride * routes + lane] = expert;
-		thread if gate_class == CPU {
-			let miss = base + 2 + miss_stride * ranks.cpu;
+		thread if gate_class == CPU_16 {
+			let miss = base + 2 + miss_stride * cpu_rank;
 			const if BATCH {
 				readback[miss] = lane;
 			}
@@ -331,8 +344,8 @@ export fn plan_coded_tile(
 		}
 	}
 	thread if lane == 0 {
-		readback[base] = ranks.totals.cpu;
-		readback[base + 1] = ranks.totals.valid;
+		readback[base] = cpu_count;
+		readback[base + 1] = valid;
 	}
 	const if BATCH {
 		thread if lane < pc.tokens {
@@ -343,8 +356,8 @@ export fn plan_coded_tile(
 		thread if lane == 0 {
 			combine[0] = std::float_bits_to_uint(1.0);
 			combine[pc.top_k] = std::float_bits_to_uint(1.0);
-			combine[pc.top_k + 1] = std::float_bits_to_uint(ranks.totals.cpu as f32);
-			layer_ready[pc.layer + 1] = ranks.totals.cpu == 0 && ranks.totals.valid == 1 ? 1 : 0;
+			combine[pc.top_k + 1] = std::float_bits_to_uint(cpu_count as f32);
+			layer_ready[pc.layer + 1] = cpu_count == 0 && valid == 1 ? 1 : 0;
 		}
 	}
 }

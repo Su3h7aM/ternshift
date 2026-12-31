@@ -67,18 +67,23 @@ fn clear_winner(mask: u32, winner: u32, lane: u32) -> u32 {
 	return (winner & 63) == lane ? mask & ~(1 << (winner >> 6)) : mask;
 }
 
+// Pick is the selected expert of one rank. Lane r keeps rank r in registers (top_k
+// <= 64), so no step reads back a route buffer: they are often in system memory,
+// where each read is a round trip over PCIe.
+struct Pick {
+	expert: u32,
+	weight: f32,
+}
+
 fn route(
 	pc: Params,
 	logits: &storage [array; _]f32,
-	ids: &storage [array; _]u32,
-	result: &storage [array; _]u32,
 	row: u32,
 	lane: u32,
 	score_scratch: &workgroup [array; 64]f32,
 	index_scratch: &workgroup [array; 64]u32,
-) with (simd: std::SimdGroup) {
+) -> Pick with (simd: std::SimdGroup) {
 	let logits_base = row * pc.experts;
-	let top_base = row * pc.top_k;
 	let scores = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let mask: u32 = 0;
 	let local_max = topk::LOWEST;
@@ -122,42 +127,35 @@ fn route(
 		subgroups::wg_barrier();
 	}
 
+	let pick = Pick { topk::MISSING, 0.0 };
 	let selected_sum: f32 = 0.0;
 	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
 		let best = topk::select_64(scores, mask, lane, -1.0, score_scratch, index_scratch);
 		thread if best.index != topk::MISSING {
 			mask = clear_winner(mask, best.index, lane);
 		}
-		thread if lane == 0 {
-			let weight = best.index == topk::MISSING ? 0.0 : best.score;
-			ids[top_base + rank] = best.index;
-			result[top_base + rank] = std::float_bits_to_uint(weight);
-			selected_sum += weight;
+		let weight = best.index == topk::MISSING ? 0.0 : best.score;
+		selected_sum += weight;
+		thread if lane == rank {
+			pick = Pick { best.index, weight };
 		}
 	}
-	thread if lane == 0 {
-		let denom = std::max(selected_sum, std::uint_bits_to_float(pc.floor_bits));
-		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
-			let at = top_base + rank;
-			result[at] = std::float_bits_to_uint(denom > 0.0 ? std::uint_bits_to_float(result[at]) / denom : 0.0);
-		}
-	}
+	let denom = std::max(selected_sum, std::uint_bits_to_float(pc.floor_bits));
+	pick.weight = denom > 0.0 ? pick.weight / denom : 0.0;
+	return pick;
 }
 
 fn route_sigmoid(
 	pc: Params,
 	logits: &storage [array; _]f32,
 	bias: &storage [array; _]f32,
-	ids: &storage [array; _]u32,
-	result: &storage [array; _]u32,
 	row: u32,
 	lane: u32,
 	score_scratch: &workgroup [array; 64]f32,
 	index_scratch: &workgroup [array; 64]u32,
 	probs: &workgroup [array; 256]f32,
-) with (simd: std::SimdGroup) {
+) -> Pick with (simd: std::SimdGroup) {
 	let logits_base = row * pc.experts;
-	let top_base = row * pc.top_k;
 	let selection = f32x4 { topk::LOWEST, topk::LOWEST, topk::LOWEST, topk::LOWEST };
 	let mask: u32 = 0;
 	let invalid: f32 = 0.0;
@@ -181,28 +179,23 @@ fn route_sigmoid(
 	}
 	subgroups::wg_barrier();
 
+	let pick = Pick { topk::MISSING, 0.0 };
 	let selected_sum: f32 = 0.0;
 	workgroup for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
 		let best = topk::select_64(selection, mask, lane, topk::LOWEST, score_scratch, index_scratch);
 		thread if best.index != topk::MISSING {
 			mask = clear_winner(mask, best.index, lane);
 		}
-		thread if lane == 0 {
-			let weight = best.index == topk::MISSING ? 0.0 : probs[best.index & 255];
-			ids[top_base + rank] = best.index;
-			result[top_base + rank] = std::float_bits_to_uint(weight);
-			selected_sum += weight;
+		let weight = best.index == topk::MISSING ? 0.0 : probs[best.index & 255];
+		selected_sum += weight;
+		thread if lane == rank {
+			pick = Pick { best.index, weight };
 		}
 	}
-	thread if lane == 0 {
-		let raw_scale = std::uint_bits_to_float(pc.floor_bits);
-		let scale = raw_scale == 0.0 ? 1.0 : raw_scale;
-		let factor = scale / (selected_sum + 1e-20);
-		for let rank: u32 = 0; rank < pc.top_k; rank += 1 {
-			let at = top_base + rank;
-			result[at] = std::float_bits_to_uint(std::uint_bits_to_float(result[at]) * factor);
-		}
-	}
+	let raw_scale = std::uint_bits_to_float(pc.floor_bits);
+	let scale = raw_scale == 0.0 ? 1.0 : raw_scale;
+	pick.weight *= scale / (selected_sum + 1e-20);
+	return pick;
 }
 
 fn write_entry(entries: &storage [array; _]u32, index: u32, offset: u32, rank: u32) {
@@ -309,9 +302,6 @@ fn route_resident(
 	}
 }
 
-const INVALID: u32 = route_plan::INVALID;
-const CPU_CLASS: u32 = route_plan::CPU;
-
 // plan_tail folds the decode-graph residency plan (moe_plan single mode)
 // into the route workgroup through the same route_plan helpers: classes are
 // packed per workgroup tile of 64, ranks are prefix counts over the tile
@@ -326,17 +316,12 @@ const CPU_CLASS: u32 = route_plan::CPU;
 // `gpu_weights` its weight and the GPU and CPU counts after `top_k`,
 // `readback` the miss count, validity and (expert, weight) misses, and
 // `layer_ready[layer + 1]` 1 only when every route is resident and valid.
-fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _]u32, residency: &storage [array; _]i32, expert_table: &storage [array; _]route_plan::PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, codes: &storage [array; _]u32, lane: u32) {
+fn plan_tail(pc: Params, pick: Pick, residency: &storage [array; _]i32, expert_table: &storage [array; _]route_plan::PlanEntry, indirect: &storage [array; _]u32, gpu_weights: &storage [array; _]u32, readback: &storage [array; _]u32, layer_ready: &storage [array; _]u32, codes: &storage [array; _]u32, lane: u32) {
 	let classes: workgroup [array; 64]u32;
 	workgroup if pc.top_k > 64 {
 		return;
 	}
-	let expert = INVALID;
-	let weight_bits: u32 = 0;
-	thread if lane < pc.top_k {
-		expert = ids[lane];
-		weight_bits = result[lane];
-	}
+	let weight_bits = std::float_bits_to_uint(pick.weight);
 	const if RouteSpec.Coded {
 		let coded_pc = route_plan::CodedPlanParams {
 			.layer = pc.layer,
@@ -350,7 +335,7 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 			.readback_stride = 2 + 3 * pc.top_k,
 		};
 		route_plan::plan_coded_tile(
-			coded_pc, expert, weight_bits, residency, codes, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane, false,
+			coded_pc, pick.expert, weight_bits, residency, codes, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane, false,
 		);
 		return;
 	}
@@ -369,7 +354,7 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 		.stream_chunk = pc.stream_chunk,
 	};
 	route_plan::plan_single_tile(
-		single_pc, expert, weight_bits, residency, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane,
+		single_pc, pick.expert, weight_bits, residency, expert_table, indirect, gpu_weights, readback, layer_ready, &classes, lane,
 	);
 }
 
@@ -377,23 +362,29 @@ fn plan_tail(pc: Params, ids: &storage [array; _]u32, result: &storage [array; _
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	let score_scratch: workgroup [array; 64]f32;
 	let index_scratch: workgroup [array; 64]u32;
-	const if RouteSpec.Gating == .Sigmoid {
-		let probs: workgroup [array; 256]f32;
+	let lane = wg.thread.id.x;
+	const if RouteSpec.Mode == .Resident {
+		route_resident(cs.pc, &cs.logits, &cs.ids, &cs.result, &cs.weights, &cs.shared_gate, &cs.heat,
+			lane, &score_scratch, &index_scratch);
+	} else {
 		let row: u32 = 0;
 		const if RouteSpec.Mode == .Batch {
 			row = wg.id.x;
 		}
-		route_sigmoid(cs.pc, &cs.logits, &cs.bias, &cs.ids, &cs.result, row, wg.thread.id.x, &score_scratch, &index_scratch, &probs);
-	} else const if RouteSpec.Mode == .Resident {
-		route_resident(cs.pc, &cs.logits, &cs.ids, &cs.result, &cs.weights, &cs.shared_gate, &cs.heat,
-			wg.thread.id.x, &score_scratch, &index_scratch);
-	} else const if RouteSpec.Mode == .Batch {
-		route(cs.pc, &cs.logits, &cs.ids, &cs.result, wg.id.x, wg.thread.id.x, &score_scratch, &index_scratch);
-	} else {
-		route(cs.pc, &cs.logits, &cs.ids, &cs.result, 0, wg.thread.id.x, &score_scratch, &index_scratch);
-	}
-	const if RouteSpec.Fused {
-		std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::STORAGE_MEMORY);
-		plan_tail(cs.pc, &cs.ids, &cs.result, &cs.residency, &cs.expert_table, &cs.indirect, &cs.gpu_weights, &cs.readback, &cs.layer_ready, &cs.codes, wg.thread.id.x);
+		let pick: Pick;
+		const if RouteSpec.Gating == .Sigmoid {
+			let probs: workgroup [array; 256]f32;
+			pick = route_sigmoid(cs.pc, &cs.logits, &cs.bias, row, lane, &score_scratch, &index_scratch, &probs);
+		} else {
+			pick = route(cs.pc, &cs.logits, row, lane, &score_scratch, &index_scratch);
+		}
+		const if RouteSpec.Fused {
+			plan_tail(cs.pc, pick, &cs.residency, &cs.expert_table, &cs.indirect, &cs.gpu_weights, &cs.readback, &cs.layer_ready, &cs.codes, lane);
+		}
+		// After the plan: its loads must not wait for these writes.
+		thread if lane < cs.pc.top_k {
+			cs.ids[row * cs.pc.top_k + lane] = pick.expert;
+			cs.result[row * cs.pc.top_k + lane] = std::float_bits_to_uint(pick.weight);
+		}
 	}
 }

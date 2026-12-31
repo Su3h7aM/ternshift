@@ -3648,7 +3648,8 @@ qwen4_vk_hybrid_weights_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) -
 	ff := cfg.expert_ff_len
 	// `qwen4_moe_route.comp` keeps the expert probabilities in a 256-entry
 	// workgroup table, so the router cannot serve a wider expert set.
-	if cfg.expert_count > 256 || width%4 != 0 {
+	// `moe_route.bento` keeps each selected expert in one lane of 64.
+	if cfg.expert_count > 256 || cfg.expert_used_count > QWEN4_VK_DECODE_ROUTE_FUSED_MAX_TOP_K || width%4 != 0 {
 		return false
 	}
 	if cfg.hadamard.enabled {
