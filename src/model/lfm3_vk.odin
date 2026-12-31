@@ -1395,7 +1395,6 @@ lfm3_vk_destroy :: proc(ex: ^LFM3_Vk_Executor) {
 	}
 
 	allocator := ex.allocator
-	delete(ex.host_logits, allocator)
 	delete(ex.layers, allocator)
 	// `ex.cfg` holds borrowed slices that the caller's weights own, so it is
 	// dropped without a config destroy.
@@ -2179,6 +2178,7 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		return .Buffer_Failed
 	}
 	ex.logits_staging = logits_staging
+	ex.host_logits = (cast([^]f32)logits_staging.mapped)[:cfg.vocab_size]
 
 	// One argmax candidate per workgroup of LANES * PER_THREAD logits.
 	ex.argmax_groups = (cfg.vocab_size + LFM3_VK_ARGMAX_LANES*LFM3_VK_ARGMAX_PER_THREAD - 1) /
@@ -2209,12 +2209,6 @@ lfm3_vk_build_graph :: proc(ex: ^LFM3_Vk_Executor) -> LFM3_Vk_Error {
 		}
 		ex.scope_buffer = scope_buffer
 	}
-
-	host_logits := make([]f32, cfg.vocab_size, ex.allocator)
-	if host_logits == nil {
-		return .Out_Of_Memory
-	}
-	ex.host_logits = host_logits
 
 	// Clear the arenas: a GEMM tail tile reads past the live rows, and a zero
 	// baseline keeps those reads deterministic.
@@ -6059,16 +6053,7 @@ lfm3_vk_forward_batch :: proc(
 	if !compute_last_logits {
 		return nil, .None
 	}
-	// The command buffer copied the device-local logits into the host-visible
-	// mirror, and the fence above published that copy.
-	bytes := ex.cfg.vocab_size * size_of(f32)
-	if ex.logits_staging.mapped != nil {
-		{
-			tracy.zone("lfm3.logits_copy")
-			mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, bytes)
-		}
-	}
-	return ex.host_logits[:ex.cfg.vocab_size], .None
+	return ex.host_logits, .None
 }
 
 // lfm3_vk_forward_batch_logits runs `tokens` as one prefill batch starting at

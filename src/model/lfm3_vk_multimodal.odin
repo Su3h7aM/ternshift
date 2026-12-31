@@ -169,9 +169,5 @@ lfm3_vk_forward_multimodal :: proc(
 	if !compute_logits {
 		return nil, .None
 	}
-	if ex.logits_staging.mapped != nil {
-		tracy.zone("lfm3.logits_copy")
-		mem.copy(raw_data(ex.host_logits), ex.logits_staging.mapped, ex.cfg.vocab_size * size_of(f32))
-	}
-	return ex.host_logits[:ex.cfg.vocab_size], .None
+	return ex.host_logits, .None
 }
