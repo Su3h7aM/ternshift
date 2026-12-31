@@ -74,7 +74,10 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	}
 }
 
-qwen4_vk_fitq_batch_ensure_scratch :: proc(
+// qwen4_vk_fitq_batch_alloc_scratch allocates reusable scratch buffers for up to
+// `rows` activations of width `k` and output width `n`. Call before command
+// recording; never call while a command buffer referencing `fb` is open.
+qwen4_vk_fitq_batch_alloc_scratch :: proc(
 	ctx: ^vk.Compute_Context,
 	fb: ^Qwen4_Vk_Fitq_Batch,
 	rows, k, n: int,
@@ -82,12 +85,12 @@ qwen4_vk_fitq_batch_ensure_scratch :: proc(
 	if rows <= 0 || k <= 0 || n <= 0 {
 		return .Invalid_Argument
 	}
+	if fb.a_q.handle != 0 && rows <= fb.max_rows && k <= fb.max_k && n <= fb.max_n {
+		return .None
+	}
 	need_rows := max(fb.max_rows, rows)
 	need_k := max(fb.max_k, k)
 	need_n := max(fb.max_n, n)
-	if fb.a_q.handle != 0 && need_rows == fb.max_rows && need_k == fb.max_k && need_n == fb.max_n {
-		return .None
-	}
 	aq_bytes := u64(need_rows) * u64(need_k)
 	blocks := u64((need_k + 127) / 128)
 	as_bytes := u64(need_rows) * blocks * size_of(f32)
@@ -118,6 +121,20 @@ qwen4_vk_fitq_batch_ensure_scratch :: proc(
 	fb.max_rows = need_rows
 	fb.max_k = need_k
 	fb.max_n = need_n
+	return .None
+}
+
+@(private)
+qwen4_vk_fitq_batch_check_scratch :: proc(
+	fb: ^Qwen4_Vk_Fitq_Batch,
+	rows, k, n: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if fb == nil || fb.a_q.handle == 0 {
+		return .Invalid_Argument
+	}
+	if rows > fb.max_rows || k > fb.max_k || n > fb.max_n {
+		return .Invalid_Argument
+	}
 	return .None
 }
 
@@ -203,9 +220,10 @@ Qwen4_Vk_Fitq_Perm :: struct {
 }
 
 // qwen4_vk_fitq_batch_quantize_rows rotates (if `rot_in > 1`) and A8-quantizes
-// `rows` activations of width `k` into `fb`'s A8 scratch buffers. Callers
-// that share the input across multiple matrices (e.g. GDN qkv+z, QSA q/k/v/idx,
-// MoE gate_up) call this once and then call `qwen4_vk_fitq_batch_gemm_packed`.
+// `rows` activations of width `k` into `fb`'s shared A8 scratch buffers.
+// Scratch (`a_q`, `a_scales`, `a_sums`, `rot`) is shared across calls, so the
+// caller must insert a compute barrier before any call that overwrites it.
+// Requires `qwen4_vk_fitq_batch_alloc_scratch` before recording.
 qwen4_vk_fitq_batch_quantize_rows :: proc(
 	ctx: ^vk.Compute_Context,
 	command: ^vk.Command,
@@ -219,7 +237,7 @@ qwen4_vk_fitq_batch_quantize_rows :: proc(
 	if rows <= 0 || k <= 0 || k % block_size != 0 {
 		return .Invalid_Argument
 	}
-	qwen4_vk_fitq_batch_ensure_scratch(ctx, fb, rows, k, 1) or_return
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, 0) or_return
 	nb := k / block_size
 	aq_r := vk.Buffer_Range{buffer = &fb.a_q, size = u64(rows) * u64(k)}
 	as_r := vk.Buffer_Range{buffer = &fb.a_scales, size = u64(rows) * u64(nb) * size_of(f32)}
@@ -262,7 +280,9 @@ qwen4_vk_fitq_batch_quantize_rows :: proc(
 
 // qwen4_vk_fitq_batch_gemm_packed dispatches the packed-code FITQ GEMM for
 // `rows` pre-quantized activations stored in `fb.a_q/a_scales/a_sums`, and
-// unrotates into `dst_r` when `rot_out > 1`.
+// unrotates into `dst_r` when `rot_out > 1`. Scratch (`y`) is shared across
+// calls; insert a compute barrier before reusing `fb` if `rot_out > 1`.
+// Requires `qwen4_vk_fitq_batch_alloc_scratch` before recording.
 qwen4_vk_fitq_batch_gemm_packed :: proc(
 	ctx: ^vk.Compute_Context,
 	command: ^vk.Command,
@@ -281,7 +301,7 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 	if rows <= 0 || n <= 0 || k <= 0 {
 		return .Invalid_Argument
 	}
-	qwen4_vk_fitq_batch_ensure_scratch(ctx, fb, rows, k, n) or_return
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n) or_return
 	nb := k / block_size
 	aq_r := vk.Buffer_Range{buffer = &fb.a_q, size = u64(rows) * u64(k)}
 	as_r := vk.Buffer_Range{buffer = &fb.a_scales, size = u64(rows) * u64(nb) * size_of(f32)}
@@ -343,6 +363,9 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 // qwen4_vk_fitq_batch_project_rows projects `rows` FP32 activations through
 // one FITQ matrix (`Packed` or `Plain8`), handling optional input rotation,
 // A8 quantization, GEMM tier selection, and optional output unrotation.
+// Scratch (`a_q`, `a_scales`, `a_sums`, `rot`, `y`) is shared across calls;
+// insert a compute barrier between consecutive calls on the same `fb`.
+// Requires `qwen4_vk_fitq_batch_alloc_scratch` before recording.
 qwen4_vk_fitq_batch_project_rows :: proc(
 	ctx: ^vk.Compute_Context,
 	command: ^vk.Command,
@@ -362,7 +385,7 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 	if rows <= 0 || n <= 0 || k <= 0 {
 		return .Invalid_Argument
 	}
-	qwen4_vk_fitq_batch_ensure_scratch(ctx, fb, rows, k, n) or_return
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n) or_return
 
 	if ref.kind == .Plain8 {
 		act_r := src_r
