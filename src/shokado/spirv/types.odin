@@ -182,7 +182,24 @@ emit_constant :: proc(writer: ^Writer, scalar: ir.Scalar, bits: u64, spec: Maybe
 	return id
 }
 
+can_replicate :: proc(writer: ^Writer, constituents: []u32) -> bool {
+	if !writer.target.options.replicated_composites || len(constituents) <= 1 {
+		return false
+	}
+	first := constituents[0]
+	for item in constituents[1:] {
+		if item != first { return false }
+	}
+	return true
+}
+
 emit_composite :: proc(writer: ^Writer, result: u32, constituents: ..u32) -> u32 {
+	if can_replicate(writer, constituents) {
+		require_extension(writer, "SPV_EXT_replicated_composites")
+		require_capability(writer, 6024)
+		id, _ := declare(writer, 4461, result, 0, constituents[0])
+		return id
+	}
 	id, _ := declare(writer, 44, result, 0, ..constituents)
 	return id
 }

@@ -1349,6 +1349,11 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		}
 		ids: [16]u32
 		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		if vec, is_vec := ir.type_get(&ctx.module.types, inst.type).(ir.Vector); is_vec && int(vec.lanes) == len(operands) && can_replicate(ctx.writer, ids[:len(operands)]) {
+			require_extension(ctx.writer, "SPV_EXT_replicated_composites")
+			require_capability(ctx.writer, 6024)
+			return emit_result_op(ctx, inst, 4463, ids[:1])
+		}
 		return emit_result_op(ctx, inst, 80, ids[:len(operands)])
 	case .EXTRACT:
 		return emit_extract(ctx, inst, operands)
@@ -1798,6 +1803,11 @@ is_scalar_ir_type :: proc(table: ^ir.Type_Table, type: ir.Type_Id) -> bool {
 splat_scalar :: proc(ctx: ^Emit_Context, result_type: ir.Type_Id, value: u32, lanes: int) -> u32 {
 	if value == 0 || lanes <= 0 || lanes > 16 {return 0}
 	if lanes == 1 {return value}
+	if ctx.writer.target.options.replicated_composites {
+		require_extension(ctx.writer, "SPV_EXT_replicated_composites")
+		require_capability(ctx.writer, 6024)
+		return emit_temp_op(ctx, result_type, 4463, []u32{value})
+	}
 	parts: [16]u32
 	for lane in 0 ..< lanes {parts[lane] = value}
 	return emit_temp_op(ctx, result_type, 80, parts[:lanes])
@@ -1898,7 +1908,12 @@ emit_int_splat :: proc(ctx: ^Emit_Context, type: ir.Type_Id, bits: u64) -> u32 {
 	elem := emit_constant(ctx.writer, scalar, bits)
 	if elem == 0 {return 0}
 	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
-		return splat_scalar(ctx, type, elem, int(vec.lanes))
+		vec_id := emit_type(ctx.writer, table, type)
+		if vec_id == 0 {return 0}
+		if bits == 0 {return emit_null(ctx.writer, vec_id)}
+		parts: [16]u32
+		for lane in 0 ..< int(vec.lanes) {parts[lane] = elem}
+		return emit_composite(ctx.writer, vec_id, ..parts[:int(vec.lanes)])
 	}
 	return elem
 }
@@ -1922,7 +1937,12 @@ emit_float_splat :: proc(ctx: ^Emit_Context, type: ir.Type_Id, value: f64) -> u3
 	elem := emit_constant(ctx.writer, scalar, raw)
 	if elem == 0 {return 0}
 	if vec, is_vec := ir.type_get(table, type).(ir.Vector); is_vec {
-		return splat_scalar(ctx, type, elem, int(vec.lanes))
+		vec_id := emit_type(ctx.writer, table, type)
+		if vec_id == 0 {return 0}
+		if raw == 0 {return emit_null(ctx.writer, vec_id)}
+		parts: [16]u32
+		for lane in 0 ..< int(vec.lanes) {parts[lane] = elem}
+		return emit_composite(ctx.writer, vec_id, ..parts[:int(vec.lanes)])
 	}
 	return elem
 }

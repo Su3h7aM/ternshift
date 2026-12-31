@@ -333,3 +333,47 @@ lowered_arith_p1 :: proc(t: ^testing.T) {
 		testing.expect(t, instr_has_opcode(writer.functions[start:], c.expect))
 	}
 }
+
+@(test)
+composites_and_issue65 :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+
+	// Issue #65: single-operand non-identity vector CONSTRUCT must fail instead
+	// of emitting invalid OpCompositeConstruct with 1 constituent.
+	bad := ir.Inst{op = .CONSTRUCT, type = types.vec4_u32, result = 1}
+	testing.expect(t, !emit_instruction(&ctx, bad, {ir.Value_Id(900)}))
+
+	// Constant float splat emits OpConstantNull for zero (no runtime construct).
+	g_start := len(writer.types_consts_globals)
+	f_start := len(writer.functions)
+	zero_vec := emit_float_splat(&ctx, types.vec3_f32, 0.0)
+	testing.expect(t, zero_vec != 0)
+	testing.expect(t, len(writer.functions) == f_start)
+	testing.expect(t, instr_has_opcode(writer.types_consts_globals[g_start:], 46))
+
+	// Replicated composites stay disabled by default; emit only when opted in.
+	rep_mod: ir.Module
+	rep_writer: Writer
+	rep_ctx: Emit_Context
+	rep_types: Instr_Types
+	instr_setup(&rep_mod, &rep_writer, &rep_ctx, &rep_types, {replicated_composites = true})
+	defer ir.module_destroy(&rep_mod)
+	defer writer_destroy(&rep_writer)
+
+	rep_inst := ir.Inst{op = .CONSTRUCT, type = rep_types.vec4_u32, result = 2}
+	rep_start := len(rep_writer.functions)
+	testing.expect(t, emit_instruction(&rep_ctx, rep_inst, {ir.Value_Id(900), ir.Value_Id(900), ir.Value_Id(900), ir.Value_Id(900)}))
+	testing.expect(t, instr_has_opcode(rep_writer.functions[rep_start:], 4463))
+	testing.expect(t, rep_writer.caps[6024])
+	c_id := emit_constant(&rep_writer, .U32, 7)
+	vec_id := emit_type(&rep_writer, &rep_mod.types, rep_types.vec4_u32)
+	cg_start := len(rep_writer.types_consts_globals)
+	testing.expect(t, emit_composite(&rep_writer, vec_id, c_id, c_id, c_id, c_id) != 0)
+	testing.expect(t, instr_has_opcode(rep_writer.types_consts_globals[cg_start:], 4461))
+}

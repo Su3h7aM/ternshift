@@ -7,7 +7,7 @@ Target_Options :: struct {
 	scalar_block_layout, integer_dot_product, trinary_minmax: bool,
 	subgroup_rotate, mixed_float_dot_product, atomic_float: bool,
 	signed_zero_inf_nan_preserve, float_controls2, maintenance4: bool,
-	zero_initialize_workgroup_memory, expect_assume: bool,
+	zero_initialize_workgroup_memory, expect_assume, replicated_composites: bool,
 }
 
 Target :: struct {
