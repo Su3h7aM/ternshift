@@ -7,6 +7,7 @@ import "core:sync"
 import "vendor:vulkan"
 import cpu "../cpu"
 import quant "../quant"
+import tensor "../tensor"
 import vk "../vk"
 
 FITQ_BATCH_STREAM_SLOTS :: 8
@@ -347,7 +348,7 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 	if rows <= 0 || n <= 0 || k <= 0 {
 		return .Invalid_Argument
 	}
-	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n) or_return
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n if ref.rot_out > 1 else 0) or_return
 	nb := k / block_size
 	aq_r := vk.Buffer_Range{buffer = &fb.a_q, size = u64(rows) * u64(k)}
 	as_r := vk.Buffer_Range{buffer = &fb.a_scales, size = u64(rows) * u64(nb) * size_of(f32)}
@@ -431,7 +432,7 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 	if rows <= 0 || n <= 0 || k <= 0 {
 		return .Invalid_Argument
 	}
-	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n) or_return
+	qwen4_vk_fitq_batch_check_scratch(fb, rows, k, n if ref.rot_out > 1 else 0) or_return
 
 	if ref.kind == .Plain8 {
 		act_r := src_r
@@ -1105,18 +1106,22 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 		}
 	}
 
-	// 2. Bucket routed (token, weight) entries by expert_id.
+	// 2. Bucket routed (token, k, weight) entries by expert_id.
 	Entry :: struct {
 		token:  u32,
+		k:      u32,
 		weight: f32,
 	}
 	buckets := make([][dynamic]Entry, n_experts, context.temp_allocator)
+	for eid in 0 ..< n_experts {
+		buckets[eid] = make([dynamic]Entry, context.temp_allocator)
+	}
 	for t in 0 ..< tokens {
 		for k in 0 ..< top_k {
 			eid := int(route_ids[t*top_k + k])
 			w := route_weights[t*top_k + k]
 			if eid >= 0 && eid < n_experts && w != 0 {
-				append(&buckets[eid], Entry{token = u32(t), weight = w})
+				append(&buckets[eid], Entry{token = u32(t), k = u32(k), weight = w})
 			}
 		}
 	}
@@ -1169,22 +1174,51 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 	}
 
 	// 5. Execute each non-empty bucket; stream misses into moe_stream_dev slots.
-	combine_routes := slice.from_ptr((^u32)(batch.combine_routes_b.mapped), tokens * top_k * 2)
-	for i in 0 ..< len(combine_routes) {
-		combine_routes[i] = 0
+	combine_routes := slice.from_ptr((^Qwen4_Vk_Hybrid_Batch_Combine_Route)(batch.combine_routes_b.mapped), tokens * top_k)
+	for &route in combine_routes {
+		route = {weight = 0, output_index = 0}
+	}
+
+	FITQ_BATCH_SLICE_BUCKETS :: 16
+	FITQ_BATCH_SLICE_BYTES :: u64(192) << 20
+
+	// Bump epoch once per layer so pins expire after the layer finishes
+	// and promotions do not stall during long prompts.
+	sync.mutex_lock(&fp.promo_mu)
+	fp.promo_cur_epoch += 1
+	sync.mutex_unlock(&fp.promo_mu)
+
+	fitq_rw_barrier :: proc(command: ^vk.Command, bufs: []^vk.Buffer) {
+		vk.cmd_barrier_buffers(
+			command, bufs,
+			{.SHADER_READ, .SHADER_WRITE, .TRANSFER_WRITE},
+			{.SHADER_READ, .SHADER_WRITE, .TRANSFER_WRITE},
+			{.COMPUTE_SHADER, .TRANSFER},
+			{.COMPUTE_SHADER, .TRANSFER},
+		)
 	}
 
 	gpu_offset := 0
 	stream_slot := 0
+	slice_buckets := 0
+	slice_bytes: u64 = 0
 	cmd: vk.Command
 	cmd_open := false
-	flush_cmd :: proc(ctx: ^vk.Compute_Context, cmd: ^vk.Command, open: ^bool, stream_slot: ^int) -> Qwen4_Vk_Hybrid_Error {
+	flush_cmd :: proc(
+		cmd: ^vk.Command,
+		open: ^bool,
+		stream_slot: ^int,
+		slice_buckets: ^int,
+		slice_bytes: ^u64,
+	) -> Qwen4_Vk_Hybrid_Error {
 		if !open^ {
 			return .None
 		}
 		err := vk.cmd_end_and_submit(cmd)
 		open^ = false
 		stream_slot^ = 0
+		slice_buckets^ = 0
+		slice_bytes^ = 0
 		return .Vulkan if err != .None else .None
 	}
 	defer if cmd_open {
@@ -1198,19 +1232,24 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 			continue
 		}
 
-		// Pin/lookup resident slot strictly via qwen4_vk_fitq_pool_slot under promo_mu.
-		sync.mutex_lock(&fp.promo_mu)
-		buf, slot_off, em, resident := qwen4_vk_fitq_pool_slot(fp, layer, eid)
-		sync.mutex_unlock(&fp.promo_mu)
+		flat := layer * n_experts + eid
+		em := &fp.meta[flat]
+		rec := &fp.records[flat]
+
+		// qwen4_vk_fitq_pool_slot locks promo_mu internally when promotion thread runs.
+		buf, slot_off, _, resident := qwen4_vk_fitq_pool_slot(fp, layer, eid)
+
+		est_bytes := u64(m) * rec.total
+		if slice_buckets >= FITQ_BATCH_SLICE_BUCKETS || (slice_buckets > 0 && slice_bytes + est_bytes > FITQ_BATCH_SLICE_BYTES) {
+			flush_cmd(&cmd, &cmd_open, &stream_slot, &slice_buckets, &slice_bytes) or_return
+		}
 
 		if !resident {
-			flat := layer * n_experts + eid
-			rec := &fp.records[flat]
 			if fb.moe_stream_dev.handle == 0 || rec.total > fb.moe_stream_stride {
 				return .Unsupported_Weights
 			}
 			if stream_slot >= FITQ_BATCH_STREAM_SLOTS {
-				flush_cmd(&executor.ctx, &cmd, &cmd_open, &stream_slot) or_return
+				flush_cmd(&cmd, &cmd_open, &stream_slot, &slice_buckets, &slice_bytes) or_return
 			}
 			pair := block.fitq_experts[eid]
 			qwen4_vk_fitq_pack_expert(fb.moe_pack_buf[:rec.total], pair.gate_up, pair.down, em)
@@ -1225,6 +1264,7 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 				}
 				cmd_open = true
 			}
+			fitq_rw_barrier(&cmd, {&fb.moe_stream_dev})
 			qwen4_vk_hybrid_cmd_copy_raw(&cmd, &fb.moe_stream_stage, dst_off, &fb.moe_stream_dev, dst_off, rec.total)
 			qwen4_vk_fitq_barrier_bufs(&cmd, {&fb.moe_stream_dev})
 			buf = &fb.moe_stream_dev
@@ -1241,14 +1281,17 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 			cmd_open = true
 		}
 
-		// Record combine route metadata for this bucket's rows.
+		// Record combine route metadata at [token * top_k + k] -> (weight, moe_out_b row).
 		for entry, r in entries {
 			slot := gpu_offset + r
-			combine_routes[slot*2 + 0] = entry.token
-			combine_routes[slot*2 + 1] = transmute(u32)entry.weight
+			idx := int(entry.token) * top_k + int(entry.k)
+			combine_routes[idx] = {weight = entry.weight, output_index = u32(slot)}
 		}
 
 		// Gather pre-quantized A8 rows into fb.a_q/a_scales/a_sums.
+		// Full RW compute<->transfer barrier ensures prior bucket's down GEMM
+		// finished reading a_q/a_scales/a_sums before transfer overwrites them.
+		fitq_rw_barrier(&cmd, {&fb.a_q, &fb.a_scales, &fb.a_sums})
 		aq_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
 		as_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
 		am_copies := make([]vulkan.BufferCopy, m, context.temp_allocator)
@@ -1318,11 +1361,14 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 		vk.cmd_barrier_compute(&cmd)
 
 		gpu_offset += m
+		slice_buckets += 1
+		slice_bytes += est_bytes
 	}
 
-	flush_cmd(&executor.ctx, &cmd, &cmd_open, &stream_slot) or_return
+	flush_cmd(&cmd, &cmd_open, &stream_slot, &slice_buckets, &slice_bytes) or_return
 
-	// 6. Combine routed (moe_out_b) + shared (combine_shared_b) -> moe_layer_b,
+	// 6. Zero any unused tail rows of moe_out_b so 0 * NaN cannot leak into combine,
+	//    combine routed (moe_out_b) + shared (combine_shared_b) -> moe_layer_b,
 	//    then apply FFN HC post residual update.
 	{
 		c_err: vk.Vk_Error
@@ -1330,16 +1376,24 @@ qwen4_vk_fitq_batch_run_moe_layer :: proc(
 		if c_err != .None {
 			return .Vulkan
 		}
+		total_slots := tokens * top_k
+		if gpu_offset < total_slots {
+			fill_off := batch.moe_out_b.base + u64(gpu_offset * width) * size_of(f32)
+			fill_size := u64((total_slots - gpu_offset) * width) * size_of(f32)
+			vulkan.CmdFillBuffer(cmd.buffer, batch.moe_out_b.handle, vulkan.DeviceSize(fill_off), vulkan.DeviceSize(fill_size), 0)
+			qwen4_vk_fitq_barrier_bufs(&cmd, {&batch.moe_out_b})
+		}
 		combine_params := Qwen4_Vk_Hybrid_Batch_Combine_Params{
 			width           = u32(width),
 			tokens          = u32(tokens),
 			top_k           = u32(top_k),
 			has_cpu_partial = 0,
 		}
+		qwen4_vk_hybrid_host_to_compute(&cmd)
 		vk.cmd_bind_pipeline(&cmd, &batch.combine_pipe)
 		qwen4_vk_hybrid_bind_set(&cmd, &batch.combine_pipe, batch.combine_set)
 		vk.cmd_push_constants(&cmd, &batch.combine_pipe, &combine_params, u32(size_of(combine_params)))
-		vk.cmd_dispatch(&cmd, u32(qwen4_vk_hybrid_batch_ceil(width, 256)), u32(tokens))
+		vk.cmd_dispatch(&cmd, u32(qwen4_vk_hybrid_batch_ceil(width, 64)), u32(tokens))
 		vk.cmd_barrier_compute(&cmd)
 		qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &cmd, batch.hc_post[layer*2+1], 1, tokens)
 		vk.cmd_barrier_compute(&cmd)
@@ -1376,5 +1430,75 @@ qwen4_vk_fitq_batch_record_head :: proc(
 		qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fv.output, head_r, out_r, 1, bs) or_return
 	}
 	vk.cmd_barrier_host_read(command)
+	return .None
+}
+
+// qwen4_vk_fitq_batch_run_layers executes one prefill chunk for FITQ models
+// reusing the verified dense blocks (PLE, HC premix, GDN, QSA), host routing
+// via `qwen4_vk_hybrid_route_host`, FITQ MoE bucket execution, and head output.
+qwen4_vk_fitq_batch_run_layers :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	work_scratch: ^cpu.Scratch,
+	pool: ^tensor.Thread_Pool,
+	start_pos, tokens_count: int,
+	compute_logits: bool,
+	mode: Qwen4_Vk_Hybrid_Batch_Mode,
+	snap: ^Qwen4_Vk_Hybrid_Snapshot,
+	score_rows: bool,
+) -> (err: Qwen4_Vk_Hybrid_Error) {
+	cfg := &executor.weights.cfg
+	batch := executor.batch
+	width := cfg.embedding_length
+	hidden := cfg.hc_count * width
+	top_k := cfg.expert_used_count
+
+	for layer in 0 ..< cfg.trunk_block_count {
+		cmd, c_err := vk.cmd_begin(&executor.ctx)
+		if c_err != .None {
+			return .Vulkan
+		}
+		if layer == 0 {
+			qwen4_vk_hybrid_host_to_compute(&cmd)
+			qwen4_vk_hybrid_batch_dispatch_hc_fused(executor, &cmd, batch.expand_set, 2, tokens_count)
+			vk.cmd_barrier_compute(&cmd)
+		}
+		qwen4_vk_hybrid_batch_record_dense(executor, batch, &cmd, layer, start_pos, tokens_count, snap, false, nil, nil) or_return
+		qwen4_vk_hybrid_batch_record_ffn_readback(&cmd, batch, tokens_count, width)
+		vk.cmd_barrier_host_read(&cmd)
+		if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+			return .Vulkan
+		}
+
+		// Route on host using the exact same helper as the standard batch path.
+		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens_count * width * size_of(f32))
+		ffn_host := batch.ffn_host_ram[:tokens_count * width]
+		route_ids := batch.route_ids[:tokens_count * top_k]
+		route_weights := batch.route_weights[:tokens_count * top_k]
+		qwen4_vk_hybrid_route_host(
+			executor, layer, ffn_host, tokens_count, batch.route_ids, batch.route_weights, batch.route_logits, work_scratch, pool,
+		) or_return
+
+		// Run shared + routed experts and apply FFN HC post residual update.
+		qwen4_vk_fitq_batch_run_moe_layer(executor, batch, layer, tokens_count, route_ids, route_weights, ffn_host) or_return
+	}
+
+	// Head: copy final residual rows for state.res_hc, run head mixer + FITQ output projection.
+	cmd, c_err := vk.cmd_begin(&executor.ctx)
+	if c_err != .None {
+		return .Vulkan
+	}
+	res_read_src_offset, res_read_bytes, _ := qwen4_vk_hybrid_batch_res_read_plan(mode, tokens_count, hidden)
+	qwen4_vk_hybrid_cmd_copy_begin(&cmd)
+	qwen4_vk_hybrid_cmd_copy_raw(&cmd, &batch.res_b, res_read_src_offset, &batch.res_read_b, 0, res_read_bytes)
+	qwen4_vk_hybrid_cmd_copy_end(&cmd, true)
+	qwen4_vk_hybrid_barrier_all(&cmd)
+	if compute_logits || score_rows {
+		qwen4_vk_fitq_batch_record_head(executor, batch, &cmd, tokens_count, score_rows) or_return
+	} else {
+		vk.cmd_barrier_host_read(&cmd)
+	}
+	if s_err := vk.cmd_end_and_submit(&cmd); s_err != .None {
+		return .Vulkan
+	}
 	return .None
 }

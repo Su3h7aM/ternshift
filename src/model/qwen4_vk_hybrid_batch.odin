@@ -6784,8 +6784,9 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	attn_mixer := qwen4_vk_hybrid_batch_mixer_for(executor, batch, layer, false)
 	if executor.fitq_vk != nil {
 		fl := &executor.fitq_vk.layers[layer]
-		attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject
-		qwen4_vk_fitq_batch_record_premix(executor, batch, command, attn_mixer, fl.hc_attn_down, fl.hc_attn_up, &batch.attn_mixed_b, tokens, inject = attn_inject) or_return
+		// run_moe_layer already applies hc_post[layer*2+1] after combine_pipe,
+		// so attn premix must not inject the previous layer's FFN output again.
+		qwen4_vk_fitq_batch_record_premix(executor, batch, command, attn_mixer, fl.hc_attn_down, fl.hc_attn_up, &batch.attn_mixed_b, tokens, inject = false) or_return
 	} else {
 		attn_inject := layer > 0 && !block.has_ple && attn_mixer.has_inject && qwen4_vk_hybrid_batch_fused_premix_active(executor, batch, attn_mixer, tokens)
 		qwen4_vk_hybrid_batch_record_premix(executor, batch, command, attn_mixer, tokens, inject = attn_inject) or_return
@@ -7086,6 +7087,9 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 	score_rows: bool,
 	skip_argmax := false,
 ) -> (err: Qwen4_Vk_Hybrid_Error) {
+	if executor.fitq_vk != nil {
+		return qwen4_vk_fitq_batch_run_layers(executor, work_scratch, pool, start_pos, tokens_count, compute_logits, mode, snap, score_rows)
+	}
 	cfg := &executor.weights.cfg
 	batch := executor.batch
 	trunk_submitted := false
@@ -7343,7 +7347,7 @@ qwen4_vk_hybrid_forward_batch :: proc(
 	if all_logits != nil && len(all_logits) < len(tokens)*weights.cfg.vocab_size {
 		return nil, .Invalid_Argument
 	}
-	if !executor.trunk_enabled || executor.fitq_vk != nil {
+	if !executor.trunk_enabled {
 		if all_logits != nil {
 			previous_phase := executor.residency_phase
 			executor.residency_phase = .Prefill
