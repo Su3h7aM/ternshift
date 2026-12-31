@@ -6896,7 +6896,8 @@ qwen4_vk_hybrid_allocate_trunk_buffers :: proc(
 		{&executor.trunk_buffers.ple_emb_buf, host, ple_in},
 		{&executor.trunk_buffers.ffn_readback, .Readback, width},
 		{&executor.trunk_buffers.res_readback, .Readback, hidden},
-		{&executor.trunk_buffers.logits_buf, host, cfg.vocab_size},
+		// Sampling reads the whole row on the host: uncached memory makes that take milliseconds.
+		{&executor.trunk_buffers.logits_buf, .Readback, cfg.vocab_size},
 	}
 	for spec in specs {
 		if spec.elems <= 0 {

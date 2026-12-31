@@ -41,6 +41,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- Qwen4 decode on Vulkan with sampling (a temperature above 0) and no `--mtp` reads the logits from cached host memory. Before, the CPU read about 1 MB of uncached memory for each token, which took 5 to 7 ms on an RX 580 system. Greedy decode and `bench` do not read it. The selected tokens do not change.
 - The expert cache of FITQ 2.0 on Vulkan no longer takes the VRAM that the KV cache and the prefill need. It follows the free VRAM as the other formats do, and the driver moves no memory of the process to system memory at a long context. On an RX 580, Qwen4-35B-A3B FITQ2 after a prompt of 32768 tokens decodes at 27.5 and not 23.3 tok/s, and reads the prompt at 345 and not 316 tok/s (plain decode, one traced run each). With 512 tokens the decode speed is the same and the prefill is about 4% slower.
 - `--freeze-residency` also stops the expert uploads of FITQ 2.0 decode on Vulkan. Before, the decode ignored it.
 - Qwen4 FITQ 2.0 on Vulkan could stop with `Qwen4 decode failed: Vulkan operation failed (ok)` at the first generated token: the runtimes and the promotion thread kept the address of an executor that init had moved. Init now builds the executor in place.
