@@ -6,6 +6,10 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ## Unreleased
 
+### Changed
+
+- `scripts/eval` (suite v2) expands the evaluation to 346 items (69 in `--quick`): adds 10-option `supergpqa` (120 hard items, ODC-BY), `mmlu-pro` (80 items, MIT), 40 original `systems-mc` items (Vulkan/GPU, Linux kernel, concurrency, asm/SIMD), and 24 original compiled Odin/C11/Go tasks verified in bubblewrap; removes trivial arithmetic, factual and Python items. Adds continuous `mean_logprob` scoring of the correct option and paired 95% bootstrap confidence intervals alongside exact McNemar p-values.
+
 ### Added
 
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan accepts `--mtp N` (`src/model/qwen4_mtp_cpu.odin`, `src/model/qwen4_fitq.odin`, `src/model/qwen4_mtp_vk_fitq.odin`, `src/model/qwen4_mtp_vk.odin`, `src/model/qwen4_vk_hybrid_batch.odin`, `src/model/qwen4_vk_spec.odin`): it loads the `mtp.*` tensors, runs the FITQ2 drafter inside the shared MTP state with shared `output.weight` and adaptive SpecGate/confidence depth, and verifies through the shared batch path (`qwen4_vk_hybrid_batch_run_layers`) with GPU argmax and snapshots.
