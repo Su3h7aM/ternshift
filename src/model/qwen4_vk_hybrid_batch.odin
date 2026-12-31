@@ -6814,11 +6814,10 @@ qwen4_vk_hybrid_batch_record_prefill_moe_stats :: proc(
 	} else {
 		batch.prefill_expert_ns_ewma = (3*batch.prefill_expert_ns_ewma+expert_ns)/4
 	}
-	if executor.prefill_debug {
-		fmt.eprintfln("prefill moe L%d: cpu %d rows, offload %d rows, permille %d, cpu %.2f ms, experts %.2f ms",
-			moe.layer, moe.cpu_entries, batch.prefill_offload_rows, executor.prefill_cpu_permille,
-			f64(cpu_ns)/1e6, f64(expert_ns)/1e6)
-	}
+	tracy.plot("qwen4.prefill_cpu_rows", f64(moe.cpu_entries))
+	tracy.plot("qwen4.prefill_offload_rows", f64(batch.prefill_offload_rows))
+	tracy.plot("qwen4.prefill_cpu_ms", f64(cpu_ns)/1e6)
+	tracy.plot("qwen4.prefill_expert_ms", f64(expert_ns)/1e6)
 }
 
 @(private)

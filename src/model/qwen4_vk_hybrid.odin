@@ -1083,7 +1083,6 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// is opt-in via `TERNSHIFT_QWEN4_PREFILL_CPU_ADAPT=1`.
 	prefill_cpu_permille:            int,
 	prefill_cpu_fixed:               bool,
-	prefill_debug:                   bool,
 	last_vk_error:     vk.Vk_Error,
 	// residency_profile/profile_path borrow the caller's heat profile (see
 	// Qwen4_Vk_Hybrid_Options); saved on clean destroy when tokens were
@@ -1179,7 +1178,6 @@ qwen4_vk_hybrid_init :: proc(
 			built.prefill_cpu_fixed = true
 		}
 	}
-	built.prefill_debug = os.get_env("TERNSHIFT_QWEN4_PREFILL_DEBUG", context.temp_allocator) == "1"
 	built.decode_max_promotions_per_token = 1
 	built.stream_decode_misses = options.stream_decode_misses ||
 		os.get_env("TERNSHIFT_QWEN4_STREAM_EXPERTS", context.temp_allocator) == "1"
@@ -1421,8 +1419,6 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 		if executor.fitq_vk != nil {
 			qwen4_vk_hybrid_save_residency_profile(executor)
 			qwen4_vk_fitq_destroy(executor, loc)
-		} else {
-			qwen4_vram_log_fdinfo("vk", always = true)
 		}
 		qwen4_lookahead_destroy(executor)
 		if err := vk.transfer_ring_destroy(&executor.ctx, &executor.promotion_ring); err != .None {

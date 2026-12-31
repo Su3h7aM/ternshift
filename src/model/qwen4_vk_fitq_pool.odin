@@ -1,6 +1,5 @@
 package model
 
-import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:sync"
@@ -376,7 +375,6 @@ qwen4_vk_fitq_pool_init :: proc(
 		rf = -1
 	}
 
-	n_pools := len(p.residency.pools)
 	total_pool_bytes: u64 = 0
 	for &cls in p.residency.pools {
 		if cls.count > 0 {
@@ -521,21 +519,7 @@ qwen4_vk_fitq_pool_init :: proc(
 			}
 		}
 	}
-	fmt.eprintfln("fitq-vk: VRAM table (MiB): size=%.1f budget=%.1f vram_opt=%.1f reserve=%.1f stream_est=%.1f usage=%.1f free=%.1f dense_w=%.1f dense_s=%.1f exp_s=%.2f hc_n=%.2f scratch=%.1f pool=%.1f resident=%d/%d (%d classes)",
-		f64(budget.device_local_size_bytes)/(1024*1024),
-		f64(budget.device_local_budget_bytes)/(1024*1024),
-		f64(options.vram_total_bytes)/(1024*1024),
-		f64(reserve)/(1024*1024),
-		f64(stream_bytes_est)/(1024*1024),
-		f64(budget.device_local_usage_bytes)/(1024*1024),
-		f64(usable_free)/(1024*1024),
-		f64(fv.weight_buf.size)/(1024*1024),
-		f64(fv.signs_buf.size)/(1024*1024),
-		f64(sign_total)/(1024*1024),
-		f64(fv.hc_norms_buf.size)/(1024*1024),
-		f64(fv.vram_bytes - fv.weight_buf.size - fv.signs_buf.size - fv.hc_norms_buf.size)/(1024*1024),
-		f64(total_pool_bytes)/(1024*1024),
-		p.resident, total_experts, n_pools)
+	expert_trace_cache(total_pool_bytes, dev_total, reserve, p.resident, total_experts)
 	if pack_cap > 0 && ctx.has_dedicated_transfer && ctx.caps.timeline_semaphore &&
 	   vk.transfer_ring_init(ctx, &p.promo_ring, pack_cap, vk.TRANSFER_RING_MAX_SLOTS) == .None {
 		if t := thread.create_and_start_with_data(rawptr(p), qwen4_vk_fitq_promo_worker); t != nil {
@@ -586,12 +570,6 @@ qwen4_vk_fitq_pool_destroy :: proc(
 		}
 		_ = vk.transfer_ring_destroy(ctx, &p.promo_ring)
 	}
-	if p.hits + p.misses > 0 {
-		total_acc := p.hits + p.misses
-		fmt.eprintfln("fitq-vk: expert cache hits=%d misses=%d (streamed=%d cpu=%d miss_rate=%.1f%%) promotions=%d",
-			p.hits, p.misses, p.streamed, p.cpu_misses, 100.0 * f64(p.misses) / f64(total_acc), p.promotions)
-	}
-	qwen4_vram_log_fdinfo("fitq-vk", always = true)
 	for &buf in p.arena_chunks {
 		vk.destroy_buffer(ctx, &buf)
 	}
