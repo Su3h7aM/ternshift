@@ -44,8 +44,8 @@ usage: scripts/test [package...] [--changed [--base REF]] [--filter TEXT] [--lis
                  useful for CPU-only --filter runs in GPU packages.
 Tests run on several threads, except with --models. A test that changes process state
 calls vk.test_exclusive(). The tests of src/X are in tests/X, and those of src itself in
-tests/cli; scripts/lib/test-overlay.sh compiles them into the package. Packages build and run in parallel (serially with
---models); GPU packages always run one at a time. Logs: build/tests/.
+tests/cli; scripts/lib/test-overlay.sh compiles them into the package. Build one package
+at a time, then run one at a time. Logs: build/tests/.
 USAGE
 		exit 0
 		;;
@@ -214,7 +214,7 @@ for package in src/vk src src/model; do
 	case " ${packages[*]} " in *" $package "*) gpu_packages+=("$package") ;; esac
 done
 for package in "${packages[@]}"; do
-	case " src/vk src src/model " in *" $package "*) continue ;; esac
+	case "$package" in src/vk | src | src/model) continue ;; esac
 	cpu_packages+=("$package")
 done
 if ((${#gpu_packages[@]} && !no_gpu_check)) && [ "${TERNSHIFT_SKIP_GPU_CHECK:-0}" != 1 ]; then
@@ -226,30 +226,48 @@ fi
 for package in "${packages[@]}"; do
 	case "$vk_dependents" in
 	*" $package "*)
-		scripts/bento-lib
-		scripts/shaders
-		scripts/shaders --prepare
+		nice -n 10 scripts/bento-lib
+		nice -n 10 scripts/shaders
+		nice -n 10 scripts/shaders --prepare
 		break
 		;;
 	esac
 done
 
 out=build/tests
-rm -rf -- "$out"
 mkdir -p "$out"
+rm -f -- "$out/failed" "$out"/*.log
 trap 'trap - INT TERM; kill 0' INT TERM
 
-# build_package PACKAGE [PREFIX]: PREFIX is a command that runs the compiler, such as nice.
+cores=$(nproc)
+threads=$((cores > 1 ? cores / 2 : 1))
+if ((models)); then threads=1; fi
+flags="$flags -thread-count:$((cores > 2 ? cores - 2 : 1)) -define:ODIN_TEST_THREADS=$threads"
+inputs=$({
+	printf '%s\n' "$PWD" "$flags" "$(odin root)"
+	sha256sum "$(command -v odin)" build/test-overlay.json scripts/test
+	find src tests -name '*.odin' -print0 | sort -z | xargs -0 sha256sum
+	find testdata/chat testdata/baselines/ppl_corpus.txt testdata/models.tsv -type f -print0 | sort -z | xargs -0 sha256sum
+} | sha256sum)
+shaders=
+if ((${#gpu_packages[@]})); then
+	shaders=$(find build/shader-recipes/bundle -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
+fi
+
 build_package() {
-	local package=$1 name=${1//\//_} threads=$(($(nproc) / 2 > 1 ? $(nproc) / 2 : 1))
-	# A real model fills the memory of the card.
-	if [ "$models" = 1 ]; then threads=1; fi
+	local package=$1 name=${1//\//_} key="$inputs:${names[$1]:-}"
+	case "$vk_dependents" in *" $package "*) key+=":$shaders" ;; esac
+	: >"$out/$name.log"
+	if [[ -x $out/$name.bin && -f $out/$name.key && $(<"$out/$name.key") == "$key" ]]; then
+		return 0
+	fi
+	rm -f -- "$out/$name.key" || return 1
 	# shellcheck disable=SC2086
-	${2:-} odin build "$package" -build-mode:test -define:ODIN_TEST_THREADS=$threads $flags ${names[$package]:+"-define:ODIN_TEST_NAMES=${names[$package]}"} \
-		-out:"$out/$name.bin" >"$out/$name.log" 2>&1
+	nice -n 10 odin build "$package" -build-mode:test $flags ${names[$package]:+"-define:ODIN_TEST_NAMES=${names[$package]}"} \
+		-out:"$out/$name.bin" >"$out/$name.log" 2>&1 || return 1
+	echo "$key" >"$out/$name.key"
 }
 
-# Runs one built package and prints its whole log at once, so parallel output never mixes.
 run_package() {
 	local name=${1//\//_} status=ok limit=300 code=0
 	# A package takes seconds, so a longer run is a hang. Real models have no limit.
@@ -266,42 +284,17 @@ run_package() {
 report_package() {
 	local name=${1//\//_}
 	[ "$2" = ok ] || echo "$1" >>"$out/failed"
-	{
-		flock 9
-		echo "=== $1: $2"
-		cat "$out/$name.log"
-	} 9>"$out/print.lock"
+	echo "=== $1: $2"
+	cat "$out/$name.log"
 }
 
-test_package() {
-	if build_package "$1" "${2:-}"; then run_package "$1"; else report_package "$1" "BUILD FAILED"; fi
-}
-
-if [ "$models" = 1 ]; then
-	# Real models need the whole machine: nothing runs beside them.
-	for package in "${gpu_packages[@]}" "${cpu_packages[@]}"; do
-		test_package "$package"
-	done
-else
-	# vk is the critical path: everything it does not wait for builds at lower priority.
-	low="nice -n 10"
-	declare -A builds=()
-	for package in "${gpu_packages[@]}"; do
-		priority=$low
-		if [ "$package" = src/vk ]; then priority=; fi
-		build_package "$package" "$priority" &
-		builds[$package]=$!
-	done
-	for lane in 0 1 2 3; do
-		for ((i = lane; i < ${#cpu_packages[@]}; i += 4)); do
-			test_package "${cpu_packages[i]}" "$low"
-		done &
-	done
-	for package in "${gpu_packages[@]}"; do
-		if wait "${builds[$package]}"; then run_package "$package"; else report_package "$package" "BUILD FAILED"; fi
-	done
-	wait
-fi
+built=()
+for package in "${gpu_packages[@]}" "${cpu_packages[@]}"; do
+	if build_package "$package"; then built+=("$package"); else report_package "$package" "BUILD FAILED"; fi
+done
+for package in "${built[@]}"; do
+	run_package "$package"
+done
 
 if [ "$models" = 1 ] && [ -z "$filter" ]; then scripts/lib/gpu-ceiling.sh || echo "GPU submission ceiling" >>"$out/failed"; fi
 
