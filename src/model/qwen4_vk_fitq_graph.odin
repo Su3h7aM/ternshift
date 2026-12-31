@@ -1095,3 +1095,161 @@ qwen4_vk_fitq_graph_moe_step :: proc(
 	return .None
 }
 
+
+@(private)
+qwen4_vk_fitq_ensure_dense_cmd :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	layer, pos: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	fv := executor.fitq_vk
+	block := &executor.weights.blocks[layer]
+	cacheable := block.kind == .Recurrent && !block.has_ple
+	if cacheable && fv.dense_cached[layer] {
+		return .None
+	}
+	slot := &fv.dense_cmds[layer]
+	slot.layer = layer
+	cmd, err := vk.cmd_begin_reuse(&executor.ctx, slot)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	qwen4_vk_hybrid_host_to_compute(&cmd)
+	if layer == 0 {
+		vk.cmd_trace_layer(&cmd, nil)
+		qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.expand_set, 2)
+		vk.cmd_barrier_compute(&cmd)
+	} else {
+		qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
+		if block.has_ple {
+			qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[layer-1].hc_ffn.post, 1)
+			vk.cmd_barrier_compute(&cmd)
+		}
+	}
+	inject_attn := layer != 0 && !block.has_ple
+	if dense_err := qwen4_vk_hybrid_record_dense_block(executor, &cmd, layer, pos, inject_attn); dense_err != .None {
+		vk.cmd_abandon_reuse(&cmd)
+		return dense_err
+	}
+	vk.cmd_barrier_host_read(&cmd)
+	if end_err := vk.cmd_end_reuse(&executor.ctx, &cmd, slot); end_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, end_err)
+	}
+	fv.dense_cached[layer] = cacheable
+	return .None
+}
+
+@(private)
+qwen4_vk_fitq_ensure_tail_cmd :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	hidden: int,
+	compute_logits, argmax: bool,
+) -> Qwen4_Vk_Hybrid_Error {
+	fv := executor.fitq_vk
+	if fv.tail_cached && fv.tail_hidden == hidden && fv.tail_logits == compute_logits && fv.tail_argmax == argmax {
+		return .None
+	}
+	slot := &fv.tail_cmd
+	slot.layer = len(executor.layers) - 1
+	cmd, err := vk.cmd_begin_reuse(&executor.ctx, slot)
+	if err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, err)
+	}
+	qwen4_vk_hybrid_host_to_compute(&cmd)
+	qwen4_vk_hybrid_barrier_compute_buffers(&cmd, {&executor.buffers.output, &executor.trunk_buffers.res_hc, &executor.trunk_buffers.proj})
+	qwen4_vk_hybrid_dispatch_hc_fused(executor, &cmd, executor.layers[len(executor.layers)-1].hc_ffn.post, 1)
+	vk.cmd_barrier_compute(&cmd)
+	if tail_err := qwen4_vk_hybrid_record_decode_tail(executor, &cmd, hidden, compute_logits, argmax); tail_err != .None {
+		vk.cmd_abandon_reuse(&cmd)
+		return tail_err
+	}
+	vk.cmd_barrier_host_read(&cmd)
+	if end_err := vk.cmd_end_reuse(&executor.ctx, &cmd, slot); end_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, end_err)
+	}
+	fv.tail_cached = true
+	fv.tail_hidden = hidden
+	fv.tail_logits = compute_logits
+	fv.tail_argmax = argmax
+	return .None
+}
+
+// qwen4_vk_fitq_graph_decode_persistent runs one FITQ token using persistent
+// command buffers for all 30 recurrent dense layers and the tail, chaining
+// [moe(L), dense(L+1)] (or [moe(39), tail]) in one vkQueueSubmit per layer.
+@(private)
+qwen4_vk_fitq_graph_decode_persistent :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	state: ^Qwen4_State,
+	token_id: i32,
+	pos: int,
+	compute_logits, argmax: bool,
+	trunk_submitted: ^bool,
+) -> Qwen4_Vk_Hybrid_Error {
+	weights := executor.weights
+	cfg := &weights.cfg
+	fv := executor.fitq_vk
+	tb := &executor.trunk_buffers
+	width := cfg.embedding_length
+	n_layers := cfg.trunk_block_count
+
+	if weights.blocks[0].has_ple {
+		qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id) or_return
+	}
+	qwen4_vk_fitq_ensure_dense_cmd(executor, 0, pos) or_return
+	if sub_err := vk.cmd_submit_reuse(&executor.ctx, &fv.dense_cmds[0]); sub_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+	}
+	trunk_submitted^ = true
+	if wait_err := vk.cmd_wait_reuse(&executor.ctx, &fv.dense_cmds[0]); wait_err != .None {
+		return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+	}
+	copy(state.scratch.mixed[:width], (cast([^]f32)tb.ffn_readback.mapped)[:width])
+	if qwen4_router_on_gpu(executor.router_mode) {
+		qwen4_vk_hybrid_read_gpu_route(executor)
+	}
+
+	for layer in 0 ..< n_layers {
+		last := layer + 1 == n_layers
+		next_has_ple := !last && weights.blocks[layer+1].has_ple
+		if next_has_ple {
+			qwen4_vk_hybrid_compute_ple_emb(executor, state, token_id) or_return
+		}
+		if !last {
+			qwen4_vk_fitq_ensure_dense_cmd(executor, layer+1, pos) or_return
+		} else {
+			qwen4_vk_fitq_ensure_tail_cmd(executor, state.hidden, compute_logits, argmax) or_return
+		}
+
+		fv.moe_cmd.layer = layer
+		moe_cmd, m_err := vk.cmd_begin_reuse(&executor.ctx, &fv.moe_cmd)
+		if m_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, m_err)
+		}
+		qwen4_vk_hybrid_host_to_compute(&moe_cmd)
+		_, rec_err := qwen4_vk_fitq_graph_moe_record(executor, &moe_cmd, state, layer, pos)
+		if rec_err != .None {
+			vk.cmd_abandon_reuse(&moe_cmd)
+			return rec_err
+		}
+		vk.cmd_barrier_compute(&moe_cmd)
+		if end_err := vk.cmd_end_reuse(&executor.ctx, &moe_cmd, &fv.moe_cmd); end_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, end_err)
+		}
+
+		next_slot := &fv.tail_cmd if last else &fv.dense_cmds[layer+1]
+		pair := [2]vulkan.CommandBuffer{fv.moe_cmd.buffer, next_slot.buffer}
+		if sub_err := vk.cmd_submit_reuse_chain(&executor.ctx, pair[:], next_slot); sub_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, sub_err)
+		}
+		if wait_err := vk.cmd_wait_reuse(&executor.ctx, next_slot); wait_err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+		}
+		if !last {
+			copy(state.scratch.mixed[:width], (cast([^]f32)tb.ffn_readback.mapped)[:width])
+			if qwen4_router_on_gpu(executor.router_mode) {
+				qwen4_vk_hybrid_read_gpu_route(executor)
+			}
+		}
+	}
+	return .None
+}

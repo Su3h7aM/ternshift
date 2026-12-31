@@ -73,6 +73,16 @@ Qwen4_Vk_Fitq :: struct {
 	max_y:          int,
 	expert_refs:    []Qwen4_Moe_Cpu_Expert_Ref,
 	pool:           Qwen4_Vk_Fitq_Pool,
+	// Persistent command buffers for the FITQ decode graph (30 recurrent dense
+	// layers and the tail are recorded once and resubmitted every token).
+	dense_cmds:     []vk.Command_Resources,
+	dense_cached:   []bool,
+	moe_cmd:        vk.Command_Resources,
+	tail_cmd:       vk.Command_Resources,
+	tail_cached:    bool,
+	tail_hidden:    int,
+	tail_logits:    bool,
+	tail_argmax:    bool,
 }
 
 @(private)
@@ -405,6 +415,32 @@ qwen4_vk_fitq_init :: proc(
 		executor.last_vk_error = cmd_err
 		return .Vulkan
 	}
+	if !init_pool {
+		n_l := len(weights.blocks)
+		d_cmds, dc_err := make([]vk.Command_Resources, n_l, allocator, loc)
+		d_cached, dca_err := make([]bool, n_l, allocator, loc)
+		if dc_err != nil || dca_err != nil {
+			delete(d_cmds, allocator, loc)
+			delete(d_cached, allocator, loc)
+			return .Out_Of_Memory
+		}
+		fv.dense_cmds = d_cmds
+		fv.dense_cached = d_cached
+		for l in 0 ..< n_l {
+			if e := vk.create_command_resources(ctx, &fv.dense_cmds[l]); e != .None {
+				executor.last_vk_error = e
+				return .Vulkan
+			}
+		}
+		if e := vk.create_command_resources(ctx, &fv.moe_cmd); e != .None {
+			executor.last_vk_error = e
+			return .Vulkan
+		}
+		if e := vk.create_command_resources(ctx, &fv.tail_cmd); e != .None {
+			executor.last_vk_error = e
+			return .Vulkan
+		}
+	}
 
 	refs, refs_err := make([]Qwen4_Moe_Cpu_Expert_Ref, cfg.expert_used_count, allocator, loc)
 	if refs_err != nil {
@@ -445,6 +481,13 @@ qwen4_vk_fitq_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #calle
 	}
 	ctx := &executor.ctx
 	qwen4_vk_fitq_pool_destroy(ctx, &fv.pool, loc)
+	for &c in fv.dense_cmds {
+		vk.destroy_command_resources(ctx, &c)
+	}
+	delete(fv.dense_cmds, fv.allocator, loc)
+	delete(fv.dense_cached, fv.allocator, loc)
+	vk.destroy_command_resources(ctx, &fv.moe_cmd)
+	vk.destroy_command_resources(ctx, &fv.tail_cmd)
 	vk.destroy_command_resources(ctx, &fv.cmd_res)
 	vk.destroy_buffer(ctx, &fv.weight_buf)
 	vk.destroy_buffer(ctx, &fv.signs_buf)
