@@ -9,6 +9,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Added
 
 - All 15 FITQ 2.0 quantization kernels (`fq0p5` through `fq6`) on CPU and Vulkan (`src/quant/fitq.odin`, `src/cpu/fitq.odin`, `src/vk/fitq.odin`, `shaders/lib/fitq_decode.bento`, `shaders/lib/fitq_<code>.bento`, `shaders/kernels/fitq_gemv_<code>.bento`, `scripts/lib/shaders/fitq.sh`): 16x16 input-major tiles, 3-layer Bento shaders (shared decode library, per-code tile library, decode GEMV kernel), block-128 A8 quantization with ties-to-even rounding and a `1e-8` floor, factored-centre epilogue, optional Hadamard rotations, shared `tensor.DType` and CPU dispatch, synthetic Vulkan parity tests, and `tools/fitq_bench`.
+- `ternshift convert <fitq2-dir> --out <model.gguf>` converts FITQ 2.0 safetensors checkpoints into streaming GGUF v3 files (`src/gguf/writer.odin`, `src/gguf/fitq_convert.odin`, `src/cli_convert.odin`), preserving packed streams, row scales, Hadamard signs, and canonical manifest metadata with `fitq.tensor_map`.
 
 ## 26.12.29
 

@@ -60,6 +60,8 @@ main :: proc() {
 		vk.print_device_caps(&ctx, os.stdout)
 	case "inspect":
 		command_inspect(rest)
+	case "convert":
+		command_convert(rest)
 	case "tokenize":
 		command_tokenize(rest)
 	case "run":
@@ -99,6 +101,8 @@ usage :: proc(stream: ^os.File) {
 usage:
   ternshift devices
   ternshift inspect <model.gguf> [--ngram <file.gguf>]
+  ternshift convert <fitq2-dir> --out <model.gguf> [--skip-vision] [--skip-tables]
+      [--alignment 32] [--name <name>]
   ternshift tokenize <model.gguf> <text> [--ngram <file.gguf>]
   ternshift speak <model.gguf> --prompt <text> --out <file.wav> --mmproj <path>
       [--voice female|male] [--lang en] [--mixed] [--seed 42] [--max-tokens 150]
@@ -319,7 +323,7 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, KV_RAM_OPTION}
+OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", "skip-vision", "skip-tables", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, KV_RAM_OPTION}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
