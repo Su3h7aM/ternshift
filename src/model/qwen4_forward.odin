@@ -282,7 +282,7 @@ qwen4_forward_token :: proc(
 		if block.has_ple {
 			qwen4_ple_apply(weights, state, scratch, pool, token_id, layer, pos)
 		}
-		qwen4_hc_mix_layer(state, scratch, block, attn = true, pool = pool, lora = weights.lora, layer = layer)
+		qwen4_hc_mix_layer(state, scratch, block, attn = true, pool = pool, lora = weights.lora, layer = layer, weights = weights)
 		switch block.kind {
 		case .Recurrent:
 			qwen4_gdn_layer(weights, state, scratch, pool, block, layer)
@@ -291,7 +291,7 @@ qwen4_forward_token :: proc(
 		}
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 
-		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool, lora = weights.lora, layer = layer)
+		qwen4_hc_mix_layer(state, scratch, block, attn = false, pool = pool, lora = weights.lora, layer = layer, weights = weights)
 		qwen4_moe_layer(weights, state, scratch, pool, block, layer, pos, residency) or_return
 		cpu.qwen4_hc_inject(state.res_hc, state.scratch.layer_out, state.scratch.inject, state.streams, state.width)
 	}
@@ -305,7 +305,11 @@ qwen4_forward_token :: proc(
 	if !compute_logits {
 		return nil, true
 	}
-	qwen4_project_vec(weights, state.scratch.logits, weights.output, state.scratch.head, scratch, pool)
+	if weights.is_fitq {
+		qwen4_fitq_project_vec(weights, state, state.scratch.logits, weights.fitq_output, state.scratch.head, pool)
+	} else {
+		qwen4_project_vec(weights, state.scratch.logits, weights.output, state.scratch.head, scratch, pool)
+	}
 	return state.scratch.logits, true
 }
 
@@ -346,7 +350,7 @@ qwen4_forward_tokens :: proc(
 			ple_layers += 1
 		}
 	}
-	if residency == nil && ple_layers <= 1 {
+	if !weights.is_fitq && residency == nil && ple_layers <= 1 {
 		batch: Qwen4_Cpu_Prefill
 		defer qwen4_cpu_prefill_destroy(&batch, state.allocator)
 		if qwen4_cpu_prefill_init(&batch, state, pool, min(len(tokens), QWEN4_CPU_PREFILL_ROWS)) {
@@ -394,8 +398,13 @@ qwen4_ple_apply :: proc(
 	s := &state.scratch
 	block := &weights.blocks[layer]
 	qwen4_ple_embed(state, s.ple_emb, token_id, state.ple.history)
-	qwen4_project_vec(weights, s.ple_key, block.ple_key, s.ple_emb, scratch, pool)
-	qwen4_project_vec(weights, s.ple_value, block.ple_value, s.ple_emb, scratch, pool)
+	if weights.is_fitq {
+		qwen4_fitq_project_vec(weights, state, s.ple_key, block.fitq_ple_key, s.ple_emb, pool)
+		qwen4_fitq_project_vec(weights, state, s.ple_value, block.fitq_ple_value, s.ple_emb, pool, reuse_prep = true)
+	} else {
+		qwen4_project_vec(weights, s.ple_key, block.ple_key, s.ple_emb, scratch, pool)
+		qwen4_project_vec(weights, s.ple_value, block.ple_value, s.ple_emb, scratch, pool)
+	}
 	qwen4_ple_apply_projected(state, block, state.res_hc, s.ple_key, s.ple_value)
 }
 
@@ -477,18 +486,50 @@ qwen4_hc_mix_layer :: proc(
 	pool: ^tensor.Thread_Pool = nil,
 	lora: ^LoRA_Adapter = nil,
 	layer := -1,
+	weights: ^Qwen4_Weights = nil,
 ) {
 	cfg := &state.cfg
 	s := &state.scratch
 	norm := block.hc_ffn_norm
 	down_inject := block.hc_ffn_down_inject
 	up := block.hc_ffn_up
+	fitq_down := block.fitq_hc_ffn_down
+	fitq_up := block.fitq_hc_ffn_up
+	inject_view := block.hc_ffn_inject
 	hc_mixer := Qwen4_HC_Mixer.Ffn
 	if attn {
 		norm = block.hc_attn_norm
 		down_inject = block.hc_attn_down_inject
 		up = block.hc_attn_up
+		fitq_down = block.fitq_hc_attn_down
+		fitq_up = block.fitq_hc_attn_up
+		inject_view = block.hc_attn_inject
 		hc_mixer = .Attn
+	}
+	if weights != nil && fitq_down != nil && fitq_up != nil {
+		width := state.width
+		streams := state.streams
+		low_rank := cfg.hc_low_rank
+		flat_width := streams * width
+		cpu.qwen4_rms_norm_streams(s.hc_normed, state.res_hc, qwen4_f32_tensor(norm), streams, width, cfg.rms_epsilon)
+		qwen4_fitq_project_vec(weights, state, s.hc_projection[:low_rank], fitq_down, s.hc_normed[:flat_width], pool)
+		cpu.mat_vec(s.inject[:streams], qwen4_mat_weight(inject_view), s.hc_normed[:flat_width], scratch, pool)
+		for i in 0 ..< low_rank {
+			s.hc_projection[i] = cpu.silu(s.hc_projection[i] / f32(streams))
+		}
+		for i in 0 ..< streams {
+			s.inject[i] /= f32(streams)
+		}
+		qwen4_fitq_project_vec(weights, state, s.hc_gate[:flat_width], fitq_up, s.hc_projection[:low_rank], pool)
+		for channel in 0 ..< width {
+			acc := f32(0)
+			for stream in 0 ..< streams {
+				index := stream * width + channel
+				acc += s.hc_normed[index] * cpu.sigmoid(s.hc_gate[index])
+			}
+			s.mixed[channel] = acc / f32(streams)
+		}
+		return
 	}
 	delta_ctx := Qwen4_HC_LoRA_Context {
 		adapter  = lora,
@@ -576,18 +617,42 @@ qwen4_gdn_layer :: proc(
 ) {
 	tracy.zone("qwen4.recurrent", u64(layer))
 	s := &state.scratch
-	qwen4_project_vec(weights, s.gdn_projected, block.attn_qkv_gate, s.mixed, scratch, pool)
+	cfg := &state.cfg
+	if weights.is_fitq {
+		nk := cfg.head_count
+		nv := cfg.ssm_time_step_rank
+		sd := cfg.ssm_state_size
+		qk_dim := 2 * nk * sd
+		v_dim := nv * sd
+		qwen4_fitq_project_vec(weights, state, s.gdn_projected[:qk_dim + v_dim], block.fitq_attn_qkv, s.mixed, pool)
+		qwen4_fitq_project_vec(weights, state, s.gdn_projected[qk_dim + v_dim:qk_dim + 2 * v_dim], block.fitq_attn_z, s.mixed, pool, reuse_prep = true)
+		// FITQ stores V and Z in grouped order; reorder to tiled order for GDN kernels.
+		copy(state.fitq.y_tmp[:v_dim], s.gdn_projected[qk_dim:qk_dim + v_dim])
+		qwen4_fitq_reorder_v_heads(s.gdn_projected[qk_dim:qk_dim + v_dim], state.fitq.y_tmp[:v_dim], nk, nv, sd)
+		copy(state.fitq.y_tmp[:v_dim], s.gdn_projected[qk_dim + v_dim:qk_dim + 2 * v_dim])
+		qwen4_fitq_reorder_v_heads(s.gdn_projected[qk_dim + v_dim:qk_dim + 2 * v_dim], state.fitq.y_tmp[:v_dim], nk, nv, sd)
+	} else {
+		qwen4_project_vec(weights, s.gdn_projected, block.attn_qkv_gate, s.mixed, scratch, pool)
+	}
 	qwen4_project_vec(weights, s.gdn_beta_alpha, block.ssm_beta_alpha, s.mixed, scratch, pool)
 	input := Qwen4_Gdn_Input{s.gdn_q, s.gdn_k, s.gdn_v, s.gdn_z, s.gdn_beta, s.gdn_decay}
 	recurrent := &state.recurrent[layer]
-	cfg := &state.cfg
 	qwen4_gdn_prepare(state, block, recurrent, s.gdn_projected, s.gdn_beta_alpha, input)
 	cpu.qwen4_gdn_recurrent_step(
 		s.gdn_rec, recurrent.state, input.q, input.k, input.v, input.decay, input.beta,
 		cfg.head_count, cfg.ssm_time_step_rank, cfg.ssm_state_size, pool, .Interleaved,
 	)
 	qwen4_gdn_finish(cfg, block, s.gdn_gated, s.gdn_rec, input.z)
-	qwen4_project_vec(weights, s.layer_out, block.ssm_out, s.gdn_gated, scratch, pool)
+	if weights.is_fitq {
+		nk := cfg.head_count
+		nv := cfg.ssm_time_step_rank
+		sd := cfg.ssm_state_size
+		v_dim := nv * sd
+		qwen4_fitq_unreorder_v_heads(state.fitq.y_tmp[:v_dim], s.gdn_gated[:v_dim], nk, nv, sd)
+		qwen4_fitq_project_vec(weights, state, s.layer_out, block.fitq_ssm_out, state.fitq.y_tmp[:v_dim], pool)
+	} else {
+		qwen4_project_vec(weights, s.layer_out, block.ssm_out, s.gdn_gated, scratch, pool)
+	}
 }
 
 @(private)
@@ -668,13 +733,28 @@ qwen4_attention_layer :: proc(
 	tracy.zone("qwen4.attention", u64(layer))
 	s := &state.scratch
 	projected := Qwen4_Attention_Projected{s.attn_q_packed, s.attn_k, s.attn_v, s.idx_q, s.idx_k_raw}
-	qwen4_project_vec(weights, projected.q_packed, block.attn_q, s.mixed, scratch, pool)
-	qwen4_project_vec(weights, projected.k, block.attn_k, s.mixed, scratch, pool)
-	qwen4_project_vec(weights, projected.v, block.attn_v, s.mixed, scratch, pool)
-	qwen4_project_vec(weights, projected.idx_q, block.indexer_q_proj, s.mixed, scratch, pool)
-	qwen4_project_vec(weights, projected.idx_k, block.indexer_k_proj, s.mixed, scratch, pool)
+	if weights.is_fitq {
+		qwen4_fitq_project_vec(weights, state, projected.q_packed, block.fitq_attn_q, s.mixed, pool)
+		qwen4_fitq_project_vec(weights, state, projected.k, block.fitq_attn_k, s.mixed, pool, reuse_prep = true)
+		qwen4_fitq_project_vec(weights, state, projected.v, block.fitq_attn_v, s.mixed, pool, reuse_prep = true)
+		idx_q_dim := len(projected.idx_q)
+		idx_k_dim := len(projected.idx_k)
+		qwen4_fitq_project_vec(weights, state, state.fitq.y_tmp[:idx_q_dim + idx_k_dim], block.fitq_indexer_qk, s.mixed, pool, reuse_prep = true)
+		copy(projected.idx_q, state.fitq.y_tmp[:idx_q_dim])
+		copy(projected.idx_k, state.fitq.y_tmp[idx_q_dim:idx_q_dim + idx_k_dim])
+	} else {
+		qwen4_project_vec(weights, projected.q_packed, block.attn_q, s.mixed, scratch, pool)
+		qwen4_project_vec(weights, projected.k, block.attn_k, s.mixed, scratch, pool)
+		qwen4_project_vec(weights, projected.v, block.attn_v, s.mixed, scratch, pool)
+		qwen4_project_vec(weights, projected.idx_q, block.indexer_q_proj, s.mixed, scratch, pool)
+		qwen4_project_vec(weights, projected.idx_k, block.indexer_k_proj, s.mixed, scratch, pool)
+	}
 	qwen4_attention_step(state, block, layer, pos, projected, s.attn_out)
-	qwen4_project_vec(weights, s.layer_out, block.attn_output, s.attn_out, scratch, pool)
+	if weights.is_fitq {
+		qwen4_fitq_project_vec(weights, state, s.layer_out, block.fitq_attn_output, s.attn_out, pool)
+	} else {
+		qwen4_project_vec(weights, s.layer_out, block.attn_output, s.attn_out, scratch, pool)
+	}
 }
 
 @(private)
@@ -863,6 +943,37 @@ qwen4_moe_layer :: proc(
 		}
 	}
 	top := cpu.qwen4_moe_route(s.experts, s.expert_weights, s.router_logits, s.router_probs)
+	if weights.is_fitq {
+		ff := cfg.expert_ff_len
+		state.fitq.last_sign_id = -2
+		// Run shared expert gate/up first while s.mixed prep is cached, then routed experts.
+		qwen4_fitq_project_vec(weights, state, s.shared_gate, block.fitq_ffn_gate_shexp, s.mixed, pool)
+		qwen4_fitq_project_vec(weights, state, s.shared_up, block.fitq_ffn_up_shexp, s.mixed, pool, reuse_prep = true)
+		cpu.swiglu(s.shared_buf, s.shared_gate, s.shared_up)
+		qwen4_fitq_project_vec(weights, state, s.shared_out, block.fitq_ffn_down_shexp, s.shared_buf, pool)
+		for slot in 0 ..< top {
+			expert := s.experts[slot]
+			pair := block.fitq_experts[expert]
+			qwen4_fitq_project_vec(weights, state, state.fitq.y_tmp[:2 * ff], pair.gate_up, s.mixed, pool, reuse_prep = false)
+			copy(s.expert_gate[:ff], state.fitq.y_tmp[:ff])
+			copy(s.expert_up[:ff], state.fitq.y_tmp[ff:2 * ff])
+			cpu.swiglu(s.expert_buf, s.expert_gate, s.expert_up)
+			expert_output := s.expert_outputs[slot*width:(slot+1)*width]
+			qwen4_fitq_project_vec(weights, state, expert_output, pair.down, s.expert_buf, pool)
+			if residency != nil {
+				_ = residency_record_access(residency, layer, expert, u64(pos))
+			}
+		}
+		cpu.qwen4_moe_accumulate(s.routed, s.expert_outputs, s.expert_weights, top, width)
+		cpu.qwen4_moe_add_shared(
+			s.routed,
+			s.shared_out,
+			qwen4_f32_tensor(block.ffn_gate_inp_shexp),
+			s.mixed,
+		)
+		copy(s.layer_out, s.routed)
+		return true
+	}
 	for slot in 0 ..< top {
 		expert := s.experts[slot]
 		gate := qwen4_expert_weight(block.ffn_gate_exps, expert, cfg.expert_ff_len)

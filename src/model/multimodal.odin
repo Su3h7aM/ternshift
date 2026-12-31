@@ -169,6 +169,10 @@ qwen4_embed_token :: proc(weights: ^Qwen4_Weights, state: ^Qwen4_State, token: i
 			return
 		}
 	}
+	if weights.is_fitq {
+		qwen4_fitq_embed_row(weights.fitq_token_embd, int(token), state.width, dst)
+		return
+	}
 	cpu.embed_row(weights.token_embd.data, weights.token_embd.dtype, int(token), state.width, dst)
 }
 

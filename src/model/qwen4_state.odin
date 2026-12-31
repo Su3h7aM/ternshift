@@ -159,6 +159,7 @@ Qwen4_State :: struct {
 	attention: []Qwen4_Attention_State,
 	ple:       Qwen4_Ple_State,
 	scratch:   Qwen4_Scratch,
+	fitq:      Qwen4_Fitq_Scratch,
 }
 
 // qwen4_state_geometry reports whether the config's independent fields agree on
@@ -454,6 +455,11 @@ qwen4_state_init :: proc(
 	if err = qwen4_ple_state_init(&built, weights, cache_bytes, loc); err != .None {
 		return {}, err
 	}
+	if weights.is_fitq {
+		if err = qwen4_fitq_scratch_init(&built, weights, loc); err != .None {
+			return {}, err
+		}
+	}
 	return built, .None
 }
 
@@ -745,6 +751,7 @@ qwen4_state_destroy :: proc(state: ^Qwen4_State, loc := #caller_location) {
 	delete(state.scratch.mask_arena, allocator, loc)
 	delete(state.scratch.index_arena, allocator, loc)
 	delete(state.scratch.row_arena, allocator, loc)
+	qwen4_fitq_scratch_destroy(&state.fitq, allocator, loc)
 	state^ = {}
 }
 

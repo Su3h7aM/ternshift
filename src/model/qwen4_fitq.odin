@@ -3,6 +3,7 @@ package model
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import cpu "../cpu"
 import gguf "../gguf"
 import quant "../quant"
 import tensor "../tensor"
@@ -11,6 +12,303 @@ import tensor "../tensor"
 Fitq_Expert_Pair :: struct {
 	gate_up: ^Fitq_Entry,
 	down:    ^Fitq_Entry,
+}
+
+// Qwen4_Fitq_Scratch holds caller-owned activation rotation, A8 quantization,
+// and temporary output buffers for CPU FITQ 2.0 forward passes.
+Qwen4_Fitq_Scratch :: struct {
+	x_rot:           []f32,
+	a_q:             []i8,
+	a_blocks:        []quant.Fitq_A8_Block,
+	y_tmp:           []f32,
+	sign_scratch:    []f32,
+	last_sign_id:    int,
+	last_k:          int,
+	last_block_size: int,
+}
+
+@(private)
+qwen4_fitq_scratch_init :: proc(
+	state: ^Qwen4_State,
+	weights: ^Qwen4_Weights,
+	loc := #caller_location,
+) -> Qwen4_Error {
+	cfg := &weights.cfg
+	emb := cfg.embedding_length
+	streams := cfg.hc_count * emb
+	v_dim := cfg.ssm_time_step_rank * cfg.ssm_state_size
+	qk_dim := 2 * cfg.head_count * cfg.ssm_state_size
+	idx_q := cfg.indexer_head_count * cfg.indexer_key_length
+	idx_k := cfg.indexer_key_length
+
+	max_k := max(streams, max(emb, max(v_dim, max(cfg.expert_ff_len, cfg.shared_ff_len))))
+	max_y := max(cfg.vocab_size, max(qk_dim + v_dim, max(2 * cfg.expert_ff_len, max(streams, max(emb, idx_q + idx_k)))))
+	max_sign := max(max_k, max_y)
+
+	alloc := state.allocator
+	s := &state.fitq
+	var_err: mem.Allocator_Error
+	s.x_rot, var_err = make([]f32, max_k, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.a_q, var_err = make([]i8, max_k, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.a_blocks, var_err = make([]quant.Fitq_A8_Block, max_k / 16 + 1, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.y_tmp, var_err = make([]f32, max_y, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.sign_scratch, var_err = make([]f32, max_sign, alloc, loc)
+	if var_err != nil {
+		return .Out_Of_Memory
+	}
+	s.last_sign_id = -2
+	return .None
+}
+
+@(private)
+qwen4_fitq_scratch_destroy :: proc(
+	s: ^Qwen4_Fitq_Scratch,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) {
+	if s == nil {
+		return
+	}
+	delete(s.x_rot, allocator, loc)
+	delete(s.a_q, allocator, loc)
+	delete(s.a_blocks, allocator, loc)
+	delete(s.y_tmp, allocator, loc)
+	delete(s.sign_scratch, allocator, loc)
+	s^ = {}
+}
+
+@(private)
+fitq_bytes_as_u32 :: #force_inline proc "contextless" (b: []u8) -> []u32 {
+	if len(b) == 0 {
+		return nil
+	}
+	return (cast([^]u32)raw_data(b))[:len(b) / 4]
+}
+
+@(private)
+fitq_bytes_as_f32 :: #force_inline proc "contextless" (b: []u8) -> []f32 {
+	if len(b) == 0 {
+		return nil
+	}
+	return (cast([^]f32)raw_data(b))[:len(b) / 4]
+}
+
+@(private)
+fitq_bytes_as_u16 :: #force_inline proc "contextless" (b: []u8) -> []u16 {
+	if len(b) == 0 {
+		return nil
+	}
+	return (cast([^]u16)raw_data(b))[:len(b) / 2]
+}
+
+// qwen4_fitq_embed_row dequantizes one row of an `int8row` embedding table:
+// `w = fp32(scale[row]) * fp32(u8[row, c] - 128)`.
+@(private)
+qwen4_fitq_embed_row :: proc(entry: ^Fitq_Entry, row, width: int, dst: []f32) {
+	ensure(entry != nil && entry.kind == .Int8row, "FITQ embedding must be int8row")
+	ensure(row >= 0 && row < entry.n && width <= entry.k && len(dst) >= width, "FITQ embedding index out of range")
+	scale_u16 := fitq_bytes_as_u16(entry.scale)
+	sc := quant.f16_to_f32(scale_u16[row])
+	base := row * entry.k
+	for c in 0 ..< width {
+		dst[c] = sc * f32(int(entry.u8_data[base + c]) - 128)
+	}
+}
+
+@(private)
+Fitq_Tile_Job :: struct {
+	packed:     ^quant.Fitq_Matrix,
+	plain:      ^cpu.Fitq_Plain8,
+	is_plain8:  bool,
+	a_q:        []i8,
+	a_blocks:   []quant.Fitq_A8_Block,
+	block_size: int,
+	y:          []f32,
+}
+
+@(private)
+qwen4_fitq_tile_worker :: proc(start, end, thread_idx: int, user_data: rawptr) {
+	_ = thread_idx
+	job := (^Fitq_Tile_Job)(user_data)
+	row_start := start * quant.FITQ_TILE_SIDE
+	row_end := end * quant.FITQ_TILE_SIDE
+	if job.is_plain8 {
+		cpu.fitq_avx2_plain8_gemv_tiles(job.plain, job.a_q, job.a_blocks, 1, job.block_size, row_start, row_end, job.y)
+	} else {
+		cpu.fitq_avx2_gemv_tiles(job.packed, job.a_q, job.a_blocks, 1, job.block_size, row_start, row_end, job.y)
+	}
+}
+
+// qwen4_fitq_project_vec runs one FITQ 2.0 `packed` or `plain8` matrix-vector
+// projection using the AVX2 split API and the thread pool. When `reuse_prep`
+// is true and `entry.sign_in_id` matches the last prepared rotation, the
+// cached rotated + A8-quantized activation is reused directly.
+@(private)
+qwen4_fitq_project_vec :: proc(
+	weights: ^Qwen4_Weights,
+	state: ^Qwen4_State,
+	dst: []f32,
+	entry: ^Fitq_Entry,
+	src: []f32,
+	pool: ^tensor.Thread_Pool,
+	reuse_prep := false,
+) {
+	ensure(entry != nil && (entry.kind == .Packed || entry.kind == .Plain8), "FITQ projection requires packed or plain8 entry")
+	ensure(len(src) >= entry.k && len(dst) >= entry.n, "FITQ projection buffer is too short")
+	fs := &state.fitq
+	block_size := quant.fitq_a8_effective_block_size(entry.k, weights.fitq.a8_block_size)
+	n_blocks := entry.k / block_size
+
+	sign_in: []u32
+	if entry.rot_in > 1 {
+		ensure(entry.sign_in_id >= 0 && entry.sign_in_id < len(weights.fitq.entries), "FITQ sign_in_id out of range")
+		sign_in = fitq_bytes_as_u32(weights.fitq.entries[entry.sign_in_id].bits)
+	}
+	out_signs: []u32
+	if entry.rot_out > 1 {
+		out_signs = fitq_bytes_as_u32(entry.out_signs)
+	}
+	s_row := fitq_bytes_as_f32(entry.s_row)
+
+	when ODIN_ARCH == .amd64 {
+		if cpu.fitq_avx2_available() {
+			can_reuse := reuse_prep &&
+				entry.sign_in_id >= 0 &&
+				fs.last_sign_id == entry.sign_in_id &&
+				fs.last_k == entry.k &&
+				fs.last_block_size == block_size
+			if !can_reuse {
+				ok := cpu.fitq_avx2_prepare(
+					src[:entry.k], 1, entry.k, block_size, entry.rot_in,
+					sign_in, fs.x_rot[:entry.k], fs.a_q[:entry.k], fs.a_blocks[:n_blocks],
+				)
+				ensure(ok, "FITQ AVX2 prepare failed")
+				fs.last_sign_id = entry.sign_in_id
+				fs.last_k = entry.k
+				fs.last_block_size = block_size
+			}
+
+			n_tiles := entry.n / quant.FITQ_TILE_SIDE
+			if entry.kind == .Packed {
+				mat := quant.Fitq_Matrix{
+					code          = entry.code,
+					n             = entry.n,
+					k             = entry.k,
+					unit          = entry.unit,
+					rot_in        = entry.rot_in,
+					rot_out       = entry.rot_out,
+					a8_block_size = block_size,
+					streams       = fitq_bytes_as_u32(entry.streams),
+					s_row         = s_row,
+					sign_in       = sign_in,
+					out_signs     = out_signs,
+				}
+				job := Fitq_Tile_Job{
+					packed     = &mat,
+					is_plain8  = false,
+					a_q        = fs.a_q[:entry.k],
+					a_blocks   = fs.a_blocks[:n_blocks],
+					block_size = block_size,
+					y          = dst[:entry.n],
+				}
+				if pool != nil && n_tiles >= 4 {
+					tensor.parallel_for(pool, n_tiles, rawptr(&job), qwen4_fitq_tile_worker)
+				} else {
+					cpu.fitq_avx2_gemv_tiles(&mat, job.a_q, job.a_blocks, 1, block_size, 0, entry.n, dst[:entry.n])
+				}
+			} else {
+				plain := cpu.Fitq_Plain8{
+					n         = entry.n,
+					k         = entry.k,
+					s_row     = s_row,
+					rot_in    = entry.rot_in,
+					rot_out   = entry.rot_out,
+					sign_in   = sign_in,
+					out_signs = out_signs,
+					q         = entry.u8_data,
+				}
+				job := Fitq_Tile_Job{
+					plain      = &plain,
+					is_plain8  = true,
+					a_q        = fs.a_q[:entry.k],
+					a_blocks   = fs.a_blocks[:n_blocks],
+					block_size = block_size,
+					y          = dst[:entry.n],
+				}
+				if pool != nil && n_tiles >= 4 {
+					tensor.parallel_for(pool, n_tiles, rawptr(&job), qwen4_fitq_tile_worker)
+				} else {
+					cpu.fitq_avx2_plain8_gemv_tiles(&plain, job.a_q, job.a_blocks, 1, block_size, 0, entry.n, dst[:entry.n])
+				}
+			}
+			if entry.rot_out > 1 {
+				cpu.fitq_avx2_finish(dst[:entry.n], 1, entry.n, entry.rot_out, out_signs)
+			}
+			return
+		}
+	}
+
+	// Scalar fallback.
+	if entry.kind == .Packed {
+		mat := quant.Fitq_Matrix{
+			code          = entry.code,
+			n             = entry.n,
+			k             = entry.k,
+			unit          = entry.unit,
+			rot_in        = entry.rot_in,
+			rot_out       = entry.rot_out,
+			a8_block_size = block_size,
+			streams       = fitq_bytes_as_u32(entry.streams),
+			s_row         = s_row,
+			sign_in       = sign_in,
+			out_signs     = out_signs,
+		}
+		cpu.fitq_gemv(&mat, src[:entry.k], dst[:entry.n], fs.x_rot[:entry.k], fs.a_q[:entry.k], fs.a_blocks[:n_blocks], fs.y_tmp[:entry.n], fs.sign_scratch)
+	} else {
+		rotated := src[:entry.k]
+		if entry.rot_in > 1 {
+			cpu.fitq_rotate_in(fs.x_rot[:entry.k], src[:entry.k], entry.k, entry.rot_in, sign_in, fs.sign_scratch)
+			rotated = fs.x_rot[:entry.k]
+		}
+		quant.fitq_quantize_a8(rotated, fs.a_q[:entry.k], fs.a_blocks[:n_blocks], block_size)
+		out_buf := dst[:entry.n]
+		if entry.rot_out > 1 {
+			out_buf = fs.y_tmp[:entry.n]
+		}
+		weighted_sum_a: f32
+		for b in 0 ..< n_blocks {
+			weighted_sum_a += fs.a_blocks[b].scale * f32(fs.a_blocks[b].sum)
+		}
+		centre_term := f32(128.0) * weighted_sum_a
+		for r in 0 ..< entry.n {
+			row_off := r * entry.k
+			weighted_dot: f32
+			for b in 0 ..< n_blocks {
+				base := b * block_size
+				acc: i32
+				for c in 0 ..< block_size {
+					acc += i32(entry.u8_data[row_off + base + c]) * i32(fs.a_q[base + c])
+				}
+				weighted_dot += fs.a_blocks[b].scale * f32(acc)
+			}
+			out_buf[r] = s_row[r] * (weighted_dot - centre_term)
+		}
+		if entry.rot_out > 1 {
+			cpu.fitq_unrotate_out(dst[:entry.n], out_buf, entry.n, entry.rot_out, out_signs, fs.sign_scratch)
+		}
+	}
 }
 
 // qwen4_fitq_reorder_v_heads reorders V-head slices from original grouped order
