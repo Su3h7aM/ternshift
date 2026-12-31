@@ -2089,7 +2089,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		batch.expand_set = set
 	}
 	// Output sets.
-	{
+	if executor.output_weight.handle != 0 {
 		set, set_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, executor.output_kernel, &executor.output_weight, 0, &batch.head_b, &batch.logits_b)
 		if set_err != .None {
 			return set_err
@@ -2222,11 +2222,13 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		for mixer, mixer_index in mixers {
 			set_index := layer*2+mixer_index
 			row_bytes := qwen4_vk_hybrid_weight_row_bytes(mixer.down_v.dtype, mixer.down_v.cols)
-			low_set, low_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.down_k, mixer.down_w, 0, &batch.normed_down_b, &batch.proj_low_b)
-			if low_err != .None {
-				return low_err
+			if executor.fitq_vk == nil {
+				low_set, low_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.down_k, mixer.down_w, 0, &batch.normed_down_b, &batch.proj_low_b)
+				if low_err != .None {
+					return low_err
+				}
+				batch.hc_down_low[set_index] = low_set
 			}
-			batch.hc_down_low[set_index] = low_set
 			inj_offset := u64(0) if executor.fitq_vk != nil else u64(low)*row_bytes
 			if (executor.fitq_vk != nil && mixer.down_w.size > 0) || (inj_offset > 0 && inj_offset < mixer.down_w.size) {
 				inj_set, inj_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.down_k, mixer.down_w, inj_offset, &batch.normed_down_b, &batch.inject_b)
@@ -2235,16 +2237,19 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				}
 				batch.hc_down_inj[set_index] = inj_set
 			}
-			up_set, up_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.up_k, mixer.up_w, 0, &batch.proj_low_b, &batch.gate_b)
-			if up_err != .None {
-				return up_err
+			if executor.fitq_vk == nil {
+				up_set, up_err := qwen4_vk_hybrid_batch_make_gemm_set(executor, batch, mixer.up_k, mixer.up_w, 0, &batch.proj_low_b, &batch.gate_b)
+				if up_err != .None {
+					return up_err
+				}
+				batch.hc_up[set_index] = up_set
 			}
-			batch.hc_up[set_index] = up_set
+			up_or_dummy := mixer.down_w if executor.fitq_vk != nil else mixer.up_w
 			norm_ranges := [9]vk.Buffer_Range{
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(mixer.norm_s),
 				qwen4_vk_hybrid_batch_whole(mixer.norm),
-				qwen4_vk_hybrid_batch_whole(mixer.up_w),
+				qwen4_vk_hybrid_batch_whole(up_or_dummy),
 				qwen4_vk_hybrid_batch_whole(&batch.normed_down_b),
 				qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
 				qwen4_vk_hybrid_batch_whole(mixer.mixed),
@@ -2260,7 +2265,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				qwen4_vk_hybrid_batch_whole(&batch.res_b),
 				qwen4_vk_hybrid_batch_whole(mixer.norm),
 				qwen4_vk_hybrid_batch_whole(mixer.down_w),
-				qwen4_vk_hybrid_batch_whole(mixer.up_w),
+				qwen4_vk_hybrid_batch_whole(up_or_dummy),
 				qwen4_vk_hybrid_batch_whole(&batch.normed_mix_b),
 				qwen4_vk_hybrid_batch_whole(&batch.proj_low_b),
 				qwen4_vk_hybrid_batch_whole(mixer.mixed),
@@ -2272,7 +2277,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 				return post_err
 			}
 			batch.hc_post[set_index] = post_set
-			if qwen4_vk_hybrid_hc_premix_available(executor, mixer.down_k, mixer.up_k) {
+			if executor.fitq_vk == nil && qwen4_vk_hybrid_hc_premix_available(executor, mixer.down_k, mixer.up_k) {
 				down_ranges := [6]vk.Buffer_Range{
 					qwen4_vk_hybrid_batch_whole(&batch.res_b),
 					qwen4_vk_hybrid_batch_whole(mixer.norm_s),
@@ -2496,7 +2501,7 @@ qwen4_vk_hybrid_batch_create_sets :: proc(
 		}
 	}
 	// Head mixer sets.
-	{
+	if executor.head_down.handle != 0 && executor.head_up.handle != 0 {
 		set_index := layers*2
 		row_bytes := qwen4_vk_hybrid_weight_row_bytes(executor.weights.output_hc_down.dtype, executor.weights.output_hc_down.cols)
 		_ = row_bytes

@@ -541,10 +541,12 @@ qwen4_vk_fitq_batch_record_premix :: proc(
 	proj_low_r := vk.Buffer_Range{buffer = &batch.proj_low_b, size = u64(tokens * low) * size_of(f32)}
 	qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, down_ref, normed_r, proj_low_r, tokens, bs) or_return
 	if mixer.has_inject && batch.hc_down_inj[mixer.set_index] != 0 {
+		batch.gemm_merge_count = 0
 		qwen4_vk_hybrid_batch_dispatch_gemm_or_gemv_m(
 			executor, batch, command, mixer.down_kernel,
 			batch.hc_down_inj[mixer.set_index], streams, hidden, tokens, &batch.inject_b,
 		) or_return
+		qwen4_vk_hybrid_batch_merge_gemms(batch, command)
 	}
 	vk.cmd_barrier_compute(command)
 	qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.hc_silu_set, tokens * low)
@@ -586,7 +588,7 @@ qwen4_vk_fitq_batch_record_ple :: proc(
 	key_r := vk.Buffer_Range{buffer = &batch.ple_key_b, size = u64(tokens * hidden) * size_of(f32)}
 	val_r := vk.Buffer_Range{buffer = &batch.ple_val_b, size = u64(tokens * width) * size_of(f32)}
 	qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fl.ple_key, emb_r, key_r, tokens, bs) or_return
-	vk.cmd_barrier_compute_buffers(command, {&fb.a_q, &fb.a_scales, &fb.a_sums, &fb.rot, &fb.y})
+	vk.cmd_barrier_compute(command)
 	qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, fl.ple_value, emb_r, val_r, tokens, bs) or_return
 	vk.cmd_barrier_compute(command)
 	for operation in ([?]u32{5, 2, 3}) {
@@ -634,7 +636,7 @@ qwen4_vk_fitq_batch_record_gdn :: proc(
 
 	qwen4_vk_fitq_batch_quantize_rows(&executor.ctx, command, &fv.rt, fb, act_r, fl.attn_qkv.in_signs_packed, width, tokens, fl.attn_qkv.rot_in, bs) or_return
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.attn_qkv, qkv_r, tokens, bs, 0, 0, 1.0, false, perm_qkv) or_return
-	vk.cmd_barrier_compute_buffers(command, {&fb.y})
+	vk.cmd_barrier_compute(command)
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.attn_z, z_r, tokens, bs, 0, 0, 1.0, false, perm_v) or_return
 	qwen4_vk_fitq_barrier_bufs(command, {&fb.gdn_qkv, &fb.gdn_z})
 
@@ -645,18 +647,19 @@ qwen4_vk_fitq_batch_record_gdn :: proc(
 	z_copies := make([]vulkan.BufferCopy, tokens, context.temp_allocator)
 	for t in 0 ..< tokens {
 		qkv_copies[t] = vulkan.BufferCopy{
-			srcOffset = vulkan.DeviceSize(u64(t) * qkv_bytes),
-			dstOffset = vulkan.DeviceSize(u64(t) * stride_bytes),
+			srcOffset = vulkan.DeviceSize(fb.gdn_qkv.base + u64(t) * qkv_bytes),
+			dstOffset = vulkan.DeviceSize(batch.gdn_conv_in_b.base + u64(t) * stride_bytes),
 			size      = vulkan.DeviceSize(qkv_bytes),
 		}
 		z_copies[t] = vulkan.BufferCopy{
-			srcOffset = vulkan.DeviceSize(u64(t) * z_bytes),
-			dstOffset = vulkan.DeviceSize(u64(t) * stride_bytes + qkv_bytes),
+			srcOffset = vulkan.DeviceSize(fb.gdn_z.base + u64(t) * z_bytes),
+			dstOffset = vulkan.DeviceSize(batch.gdn_conv_in_b.base + u64(t) * stride_bytes + qkv_bytes),
 			size      = vulkan.DeviceSize(z_bytes),
 		}
 	}
 	vulkan.CmdCopyBuffer(command.buffer, fb.gdn_qkv.handle, batch.gdn_conv_in_b.handle, u32(tokens), raw_data(qkv_copies))
 	vulkan.CmdCopyBuffer(command.buffer, fb.gdn_z.handle, batch.gdn_conv_in_b.handle, u32(tokens), raw_data(z_copies))
+	qwen4_vk_fitq_barrier_bufs(command, {&batch.gdn_conv_in_b})
 
 	ts := &layer_data.trunk_sets
 	tb := &executor.trunk_buffers
@@ -746,11 +749,11 @@ qwen4_vk_fitq_batch_record_qsa :: proc(
 
 	qwen4_vk_fitq_batch_quantize_rows(&executor.ctx, command, &fv.rt, fb, act_r, fl.attn_q.in_signs_packed, width, tokens, fl.attn_q.rot_in, bs) or_return
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.attn_q, q_r, tokens, bs) or_return
-	vk.cmd_barrier_compute_buffers(command, {&fb.y})
+	vk.cmd_barrier_compute(command)
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.attn_k, k_r, tokens, bs) or_return
-	vk.cmd_barrier_compute_buffers(command, {&fb.y})
+	vk.cmd_barrier_compute(command)
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.attn_v, v_r, tokens, bs) or_return
-	vk.cmd_barrier_compute_buffers(command, {&fb.y})
+	vk.cmd_barrier_compute(command)
 	qwen4_vk_fitq_batch_gemm_packed(&executor.ctx, command, fb, fl.indexer_qk, idx_qk_r, tokens, bs) or_return
 	qwen4_vk_fitq_barrier_bufs(command, {&fb.idx_qk})
 
@@ -761,19 +764,19 @@ qwen4_vk_fitq_batch_record_qsa :: proc(
 	ik_copies := make([]vulkan.BufferCopy, tokens, context.temp_allocator)
 	for t in 0 ..< tokens {
 		iq_copies[t] = vulkan.BufferCopy{
-			srcOffset = vulkan.DeviceSize(u64(t) * iqk_stride),
-			dstOffset = vulkan.DeviceSize(u64(t) * iq_bytes),
+			srcOffset = vulkan.DeviceSize(fb.idx_qk.base + u64(t) * iqk_stride),
+			dstOffset = vulkan.DeviceSize(batch.idx_q_b.base + u64(t) * iq_bytes),
 			size      = vulkan.DeviceSize(iq_bytes),
 		}
 		ik_copies[t] = vulkan.BufferCopy{
-			srcOffset = vulkan.DeviceSize(u64(t) * iqk_stride + iq_bytes),
-			dstOffset = vulkan.DeviceSize(u64(t) * ik_bytes),
+			srcOffset = vulkan.DeviceSize(fb.idx_qk.base + u64(t) * iqk_stride + iq_bytes),
+			dstOffset = vulkan.DeviceSize(batch.idx_k_b.base + u64(t) * ik_bytes),
 			size      = vulkan.DeviceSize(ik_bytes),
 		}
 	}
 	vulkan.CmdCopyBuffer(command.buffer, fb.idx_qk.handle, batch.idx_q_b.handle, u32(tokens), raw_data(iq_copies))
 	vulkan.CmdCopyBuffer(command.buffer, fb.idx_qk.handle, batch.idx_k_b.handle, u32(tokens), raw_data(ik_copies))
-	vk.cmd_barrier_compute_buffers(command, {&batch.q_packed_b, &batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b})
+	qwen4_vk_fitq_barrier_bufs(command, {&batch.q_packed_b, &batch.k_buf_b, &batch.v_buf_b, &batch.idx_q_b, &batch.idx_k_b})
 
 	append_groups := cfg.head_count + cfg.head_count_kv
 	if qwen4_vk_hybrid_qsa_index_bytes(idx_dim) == size_of(u16) {
