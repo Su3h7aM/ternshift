@@ -50,6 +50,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- `mise run build --release` does not print thousands of "is not a recognized feature for this target" lines when the system linker has a newer LLVM than Odin. The executable has the same instructions.
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan: the shared expert runs beside the routed experts again, in decode and in MTP verify windows. It ran alone before them.
 - Qwen4 decode on Vulkan with sampling (a temperature above 0) and no `--mtp` reads the logits from cached host memory. Before, the CPU read about 1 MB of uncached memory for each token, which took 5 to 7 ms on an RX 580 system. Greedy decode and `bench` do not read it. The selected tokens do not change.
 - Qwen4-35B-A3B FITQ 2.0 decode on Vulkan waits for the projections of the sparse attention index before it copies them. The copy could read old values.

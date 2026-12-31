@@ -319,7 +319,7 @@ ab_resolve_arm() {
 	rm -rf "$dest"; mkdir -p "$dest"
 	git -C "$AB_ROOT" archive "$commit" | tar -x -C "$dest" || ab_die "cannot unpack $commit"
 	(cd "$dest" && timeout "$AB_BUILD_TIMEOUT_S" mise run shaders) || ab_die "shader build failed for $commit"
-	(cd "$dest" && mkdir -p build && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift -o:speed -lto:thin -microarch:native -no-bounds-check \
+	(cd "$dest" && mkdir -p build && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift -o:speed -lto:thin -microarch:"$(. "$AB_ROOT/scripts/lib/microarch.sh"; native_microarch)" -no-bounds-check \
 		"-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=false" \
 		"-define:TERNSHIFT_BUILD_FLAGS=$AB_BUILD_FLAGS") || ab_die "release build failed for $commit"
 	printf '%s\n' "$commit" >"$dest/.ab-built"
@@ -336,7 +336,7 @@ ab_resolve_tracy() {
 	"$AB_ROOT/scripts/tracy-lib" >&2 || ab_die "cannot build the Tracy tools"
 	ln -sfn "$AB_ROOT/build/tracy" "$dest/build/tracy"
 	local commit; commit=$(cat "$dest/.ab-built")
-	(cd "$dest" && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift-tracy -o:speed -lto:thin -microarch:native -no-bounds-check \
+	(cd "$dest" && timeout "$AB_BUILD_TIMEOUT_S" odin build src -out:build/ternshift-tracy -o:speed -lto:thin -microarch:"$(. "$AB_ROOT/scripts/lib/microarch.sh"; native_microarch)" -no-bounds-check \
 		-define:TERNSHIFT_TRACY=true "-define:TERNSHIFT_BUILD_COMMIT=$commit" "-define:TERNSHIFT_BUILD_GIT_DIRTY=false" \
 		"-define:TERNSHIFT_BUILD_FLAGS=$AB_BUILD_FLAGS") || ab_die "Tracy build failed for $commit"
 }
