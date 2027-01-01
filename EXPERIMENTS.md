@@ -66,6 +66,14 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: not traced. Workgroup memory doubles to 16 KiB, and the two hyper-connection shapes cancel out.
 - Retry if: most of the work moves to matrices with k = 256.
 
+### `plain8` GEMM: `f32x4` LDS tile and `4x4` per-group tile (`fitq_gemm_plain8.bento`)
+- 2027-01, microbenchmark, RX 580, `fitq_bench --gemm`: storing `tile_x` as `f32x4` kept identical RADV/ACO stats (84 VGPRs, 3 subgroups/SIMD, 351 VALU, 488 instructions) and no clear gain (2048x4096 rows=128: 947.6 us; 8192x256 rows=128: 318.2 us). A `4x4` per-group tile dropped VGPRs to 64 (4 subgroups/SIMD, 4 KiB LDS) and sped up rows=1..4 (`2048x4096` rows=1 80.1 -> 38.1 us, rows=4 91.7 -> 43.4 us), but regressed prefill (`2048x4096` rows=128 980.7 -> 1846.3 us; `8192x256` rows=128 253.4 -> 295.3 us).
+- Why: the `4x4` tile halves tokens per workgroup, doubling VRAM weight reads on `2048x4096` (8.39 MiB overflows the 2 MiB L2). Retry `4x4` only as a small-M (`tokens <= 4`) variant.
+
+### FITQ 2.0 prefill: XOR-swizzled row-major 16 KiB LDS layout (`fitq_gemm.bento`)
+- 2027-01, microbenchmark, RX 580, `fitq_gemm_fq2p5` `main`: replacing `ROW_SLOTS = 17` with `ROW_SLOTS = 16` plus `kstep ^ group` XOR swizzle reached 16384 bytes LDS and 4 subgroups/SIMD, and cut `fq3` `rows=128` (`1024x2048` 353.4 -> 282.3 us, `2048x512` 140.9 -> 110.7 us), but raised VALU from 1665 to 2084 (+419) and code size from 2682 to 3093 instructions.
+- Why: dynamic `kstep ^ group` offsets prevented RADV from folding `ds_read_b64` offsets into immediates. Replaced by the k-major `[16][64]f32x2` layout (16384 bytes, 4 subgroups/SIMD, 1629 VALU, 2629 instructions).
+
 ### 8-bit row GEMV: A8 integer and FP32-unpacked forms (`fitq_gemv_row_i8.bento`)
 - 2026-12, microbenchmark, RX 580: A16 5.51/8.38/2.29/37.03 us at 256x8192 / 8192x256 / 2048x512 / 2048x4096; A8 integer 7.39/11.01/4.05/38.21 us; A8 FP32-unpacked 7.72/11.15/4.26/38.56 us. A16 also removes the quantizer pass.
 - Why: gfx803 has no `dp4a_s8`; integer `dot4_add_i8` uses quarter-rate multiply, and A8 FP32-unpacked adds the quantizer pass. Retry if: the target has accelerated `dp4a_s8` or activation traffic dominates weight traffic.
