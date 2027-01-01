@@ -8,6 +8,15 @@ FITQ_MULTI_TOKENS_PER_WORKGROUP :: 64
 FITQ_MULTI_SMALL_MAX_TOKENS :: 4
 FITQ_MULTI_SMALL8_MAX_TOKENS :: 8
 FITQ_MULTI_SMALL16_MAX_TOKENS :: 16
+FITQ_MULTI_SMALL_ROW_ROWS :: 16
+
+// Bounds at which the 16-row small kernels beat the 64-row kernels on the
+// RX 580. The 16-row grid has four times more workgroups, which helps small
+// row counts, while its repeated activation staging loses on large ones.
+FITQ_MULTI_ROW4_MAX_N :: 8192
+FITQ_MULTI_ROW8_MAX_N :: 2048
+FITQ_MULTI_ROW16_MAX_N :: 1024
+FITQ_MULTI_ROW16_SINGLE_MAX_N :: 4096
 
 // Fitq_Multi_Params matches `Params` in `shaders/kernels/fitq_gemm.bento`.
 // `out_offset` is in output f32 elements; `weight_offset` is in u32 stream
@@ -107,6 +116,63 @@ fitq_multi_small16_shaders := [quant.Fitq_Code]string{
 	.FQ6    = "fitq_gemm_m16_fq6.spv",
 }
 
+@(rodata)
+fitq_multi_small_row_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_r4_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_r4_fq0p75.spv",
+	.FQ1    = "fitq_gemm_r4_fq1.spv",
+	.FQ1P25 = "fitq_gemm_r4_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_r4_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_r4_fq1p75.spv",
+	.FQ2    = "fitq_gemm_r4_fq2.spv",
+	.FQ2P5  = "fitq_gemm_r4_fq2p5.spv",
+	.FQ3    = "fitq_gemm_r4_fq3.spv",
+	.FQ3P5  = "fitq_gemm_r4_fq3p5.spv",
+	.FQ4    = "fitq_gemm_r4_fq4.spv",
+	.FQ4P5  = "fitq_gemm_r4_fq4p5.spv",
+	.FQ5    = "fitq_gemm_r4_fq5.spv",
+	.FQ5P5  = "fitq_gemm_r4_fq5p5.spv",
+	.FQ6    = "fitq_gemm_r4_fq6.spv",
+}
+
+@(rodata)
+fitq_multi_small8_row_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_r8_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_r8_fq0p75.spv",
+	.FQ1    = "fitq_gemm_r8_fq1.spv",
+	.FQ1P25 = "fitq_gemm_r8_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_r8_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_r8_fq1p75.spv",
+	.FQ2    = "fitq_gemm_r8_fq2.spv",
+	.FQ2P5  = "fitq_gemm_r8_fq2p5.spv",
+	.FQ3    = "fitq_gemm_r8_fq3.spv",
+	.FQ3P5  = "fitq_gemm_r8_fq3p5.spv",
+	.FQ4    = "fitq_gemm_r8_fq4.spv",
+	.FQ4P5  = "fitq_gemm_r8_fq4p5.spv",
+	.FQ5    = "fitq_gemm_r8_fq5.spv",
+	.FQ5P5  = "fitq_gemm_r8_fq5p5.spv",
+	.FQ6    = "fitq_gemm_r8_fq6.spv",
+}
+
+@(rodata)
+fitq_multi_small16_row_shaders := [quant.Fitq_Code]string{
+	.FQ0P5  = "fitq_gemm_r16_fq0p5.spv",
+	.FQ0P75 = "fitq_gemm_r16_fq0p75.spv",
+	.FQ1    = "fitq_gemm_r16_fq1.spv",
+	.FQ1P25 = "fitq_gemm_r16_fq1p25.spv",
+	.FQ1P5  = "fitq_gemm_r16_fq1p5.spv",
+	.FQ1P75 = "fitq_gemm_r16_fq1p75.spv",
+	.FQ2    = "fitq_gemm_r16_fq2.spv",
+	.FQ2P5  = "fitq_gemm_r16_fq2p5.spv",
+	.FQ3    = "fitq_gemm_r16_fq3.spv",
+	.FQ3P5  = "fitq_gemm_r16_fq3p5.spv",
+	.FQ4    = "fitq_gemm_r16_fq4.spv",
+	.FQ4P5  = "fitq_gemm_r16_fq4p5.spv",
+	.FQ5    = "fitq_gemm_r16_fq5.spv",
+	.FQ5P5  = "fitq_gemm_r16_fq5p5.spv",
+	.FQ6    = "fitq_gemm_r16_fq6.spv",
+}
+
 fitq_multi_gemm_shader_name :: proc(code: quant.Fitq_Code) -> string {
 	return fitq_multi_gemm_shaders[code]
 }
@@ -121,6 +187,18 @@ fitq_multi_small16_shader_name :: proc(code: quant.Fitq_Code) -> string {
 
 fitq_multi_small8_shader_name :: proc(code: quant.Fitq_Code) -> string {
 	return fitq_multi_small8_shaders[code]
+}
+
+fitq_multi_small_row_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small_row_shaders[code]
+}
+
+fitq_multi_small8_row_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small8_row_shaders[code]
+}
+
+fitq_multi_small16_row_shader_name :: proc(code: quant.Fitq_Code) -> string {
+	return fitq_multi_small16_row_shaders[code]
 }
 
 @(private)
@@ -166,6 +244,38 @@ fitq_multi_small8_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Mul
 	return
 }
 
+// fitq_multi_small_row_plan sizes a small-row dispatch with 16 rows in each
+// workgroup for 1 to 4 token columns.
+fitq_multi_small_row_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL_MAX_TOKENS, "FITQ small-row supports at most 4 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_SMALL_ROW_ROWS - 1) / FITQ_MULTI_SMALL_ROW_ROWS),
+		y = 1,
+	}
+	return
+}
+
+fitq_multi_small8_row_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL8_MAX_TOKENS, "FITQ small8-row supports at most 8 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_SMALL_ROW_ROWS - 1) / FITQ_MULTI_SMALL_ROW_ROWS),
+		y = 1,
+	}
+	return
+}
+
+fitq_multi_small16_row_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
+	fitq_multi_check_shape(n, k, block_size, tokens)
+	ensure(tokens <= FITQ_MULTI_SMALL16_MAX_TOKENS, "FITQ small16-row supports at most 16 tokens")
+	plan = Fitq_Multi_Plan {
+		x = u32((n + FITQ_MULTI_SMALL_ROW_ROWS - 1) / FITQ_MULTI_SMALL_ROW_ROWS),
+		y = 1,
+	}
+	return
+}
+
 // fitq_multi_small16_plan sizes one small-row prefill dispatch of 1 to 16 token
 // columns. Use it for expert buckets that have few token rows.
 fitq_multi_small16_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Multi_Plan) {
@@ -177,6 +287,36 @@ fitq_multi_small16_plan :: proc(n, k, block_size, tokens: int) -> (plan: Fitq_Mu
 		y = 1,
 	}
 	return
+}
+
+// fitq_multi_pair_code reports whether the small kernels decode two rows at a
+// time for this code when the token tile is larger than 4.
+fitq_multi_pair_code :: proc(code: quant.Fitq_Code) -> bool {
+	switch code {
+	case .FQ2P5, .FQ3P5, .FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6:
+		return true
+	case .FQ0P5, .FQ0P75, .FQ1, .FQ1P25, .FQ1P5, .FQ1P75, .FQ2, .FQ3:
+		return false
+	}
+	return false
+}
+
+// fitq_multi_small_row_recommended reports whether the 16-row small kernel is
+// faster than the 64-row one for this code, row count and token count.
+fitq_multi_small_row_recommended :: proc(code: quant.Fitq_Code, n, tokens: int) -> bool {
+	if tokens <= FITQ_MULTI_SMALL_MAX_TOKENS {
+		return n <= FITQ_MULTI_ROW4_MAX_N
+	}
+	if tokens <= FITQ_MULTI_SMALL8_MAX_TOKENS {
+		return n <= FITQ_MULTI_ROW8_MAX_N
+	}
+	if tokens <= FITQ_MULTI_SMALL16_MAX_TOKENS {
+		if n <= FITQ_MULTI_ROW16_MAX_N {
+			return true
+		}
+		return n <= FITQ_MULTI_ROW16_SINGLE_MAX_N && !fitq_multi_pair_code(code)
+	}
+	return false
 }
 
 fitq_multi_params :: proc(
@@ -267,6 +407,72 @@ fitq_multi_small8_params :: proc(
 	return
 }
 
+fitq_multi_small_row_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small_row_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
+fitq_multi_small8_row_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small8_row_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
+fitq_multi_small16_row_params :: proc(
+	n, k, block_size, tokens, out_offset, weight_offset: int,
+	unit, centre: f32,
+) -> (
+	params: Fitq_Multi_Params,
+	plan: Fitq_Multi_Plan,
+) {
+	ensure(out_offset >= 0 && weight_offset >= 0, "FITQ multi offsets must be non-negative")
+	plan = fitq_multi_small16_row_plan(n, k, block_size, tokens)
+	params = Fitq_Multi_Params {
+		n             = u32(n),
+		k             = u32(k),
+		a8_block_size = u32(block_size),
+		tokens        = u32(tokens),
+		unit          = unit,
+		centre        = centre,
+		out_offset    = u32(out_offset),
+		weight_offset = u32(weight_offset),
+	}
+	return
+}
+
 create_fitq_multi_pipeline :: proc(
 	ctx: ^Compute_Context,
 	code: quant.Fitq_Code,
@@ -314,6 +520,45 @@ create_fitq_multi_small8_pipeline :: proc(
 	err: Vk_Error,
 ) {
 	shader := load_shader(fitq_multi_small8_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small_row_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small_row_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small8_row_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small8_row_shader_name(code), ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(
+		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)
+}
+
+create_fitq_multi_small16_row_pipeline :: proc(
+	ctx: ^Compute_Context,
+	code: quant.Fitq_Code,
+) -> (
+	pipeline: Compute_Pipeline,
+	err: Vk_Error,
+) {
+	shader := load_shader(fitq_multi_small16_row_shader_name(code), ctx = ctx) or_return
 	defer destroy_shader(&shader)
 	return create_loaded_compute_pipeline(
 		ctx, shader, FITQ_MULTI_BINDING_COUNT, size_of(Fitq_Multi_Params), true)

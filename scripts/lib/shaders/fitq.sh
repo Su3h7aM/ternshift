@@ -140,4 +140,10 @@ for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 f
   enum_code=${code^^}
   link_spv "fitq_gemm_m8_${code}.spv" --entry=small8 \
     --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+  link_spv "fitq_gemm_r4_${code}.spv" --entry=small_row \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+  link_spv "fitq_gemm_r8_${code}.spv" --entry=small8_row \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+  link_spv "fitq_gemm_r16_${code}.spv" --entry=small16_row \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
 done

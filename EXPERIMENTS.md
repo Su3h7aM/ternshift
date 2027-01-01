@@ -18,6 +18,14 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### FITQ small-M: LDS tree reduction for the 16-row output (`fitq_gemm.bento`)
+- 2027-01, RX 580, `fitq_bench`, 512x2048 `fq5` M=5/8: a tree reduction in LDS kept 152 VGPRs and 1 subgroup/SIMD and gave no clear gain against the serial sum; reverted.
+- Why: all splits write the same scratch size, and the reduction is not the critical path. Retry if a trace shows that the serial sum dominates a small-row kernel.
+
+### FITQ small-M: runtime-bounded activation staging (`fitq_gemm.bento`)
+- 2027-01, RX 580, `fitq_bench`: restricting the staged activation loop to the runtime tile count lowered VGPRs from 152/112 to 108/92, but increased the staging loop cost and regressed wall time for M=5..16; reverted.
+- Why: the extra branch and loop in the staging pass cost more than the occupancy gain. Retry if the compiler removes the loop overhead or a kernel is occupancy-limited at the same count.
+
 ### LDS-staged activations in FITQ small-M pair path (`fitq_gemm.bento`)
 - 2027-01, RX 580, `fitq_bench`, 4096x4096: staging token activations in workgroup memory as the `MAX_TOKENS > 4` path does regressed `fq5` M=2/3/4 by +13.5/+6.4/+0.6%, `fq5p5` by +12.3/+6.1/+1.6% and `fq6` by +15.9/+9.7/+4.1%.
 - Why: barriers and LDS latency exceeded the repeat activation reads at M<=4. Retry if the latency is hidden behind weight decode.

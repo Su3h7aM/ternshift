@@ -110,6 +110,18 @@ run_fitq_multi_code_case :: proc(t: ^testing.T, ctx: ^Compute_Context, code: qua
 	small16_count :: 16
 	small16_offset := next_offset
 	next_offset += small16_count * n
+	row_small_offsets: [4]int
+	for count in 1 ..= 4 {
+		row_small_offsets[count - 1] = next_offset
+		next_offset += count * n
+	}
+	row_small8_offsets: [2]int
+	for count, index in small8_counts {
+		row_small8_offsets[index] = next_offset
+		next_offset += count * n
+	}
+	row_small16_offset := next_offset
+	next_offset += small16_count * n
 	prefill_out_offset := next_offset
 	next_offset += max_tokens * n
 	out_values := next_offset + 3
@@ -159,6 +171,27 @@ run_fitq_multi_code_case :: proc(t: ^testing.T, ctx: ^Compute_Context, code: qua
 		return
 	}
 	defer destroy_compute_pipeline(ctx, &small16_pipeline)
+	small_row_pipeline, small_row_err := create_fitq_multi_small_row_pipeline(ctx, code)
+	testing.expectf(t, small_row_err == .None, "%s small-row pipeline: %s",
+		spec.name, vk_error_string(small_row_err))
+	if small_row_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &small_row_pipeline)
+	small8_row_pipeline, small8_row_err := create_fitq_multi_small8_row_pipeline(ctx, code)
+	testing.expectf(t, small8_row_err == .None, "%s small8-row pipeline: %s",
+		spec.name, vk_error_string(small8_row_err))
+	if small8_row_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &small8_row_pipeline)
+	small16_row_pipeline, small16_row_err := create_fitq_multi_small16_row_pipeline(ctx, code)
+	testing.expectf(t, small16_row_err == .None, "%s small16-row pipeline: %s",
+		spec.name, vk_error_string(small16_row_err))
+	if small16_row_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(ctx, &small16_row_pipeline)
 	prefill_pipeline, prefill_err := create_fitq_multi_pipeline(ctx, code)
 	testing.expectf(t, prefill_err == .None, "%s prefill pipeline: %s", spec.name, vk_error_string(prefill_err))
 	if prefill_err != .None {
@@ -193,6 +226,22 @@ run_fitq_multi_code_case :: proc(t: ^testing.T, ctx: ^Compute_Context, code: qua
 		n, k, block_size, small16_count, small16_offset, 0, unit, centre)
 	err := cmd_fitq_multi_small16(&cmd, &small16_pipeline, code, ranges[:], small16_params, small16_plan)
 	testing.expectf(t, err == .None, "%s small16: %s", spec.name, vk_error_string(err))
+	for count in 1 ..= 4 {
+		params, plan := fitq_multi_small_row_params(
+			n, k, block_size, count, row_small_offsets[count - 1], 0, unit, centre)
+		err = cmd_fitq_multi_small(&cmd, &small_row_pipeline, code, ranges[:], params, plan)
+		testing.expectf(t, err == .None, "%s small-row M=%d: %s", spec.name, count, vk_error_string(err))
+	}
+	for count, index in small8_counts {
+		params, plan := fitq_multi_small8_row_params(
+			n, k, block_size, count, row_small8_offsets[index], 0, unit, centre)
+		err = cmd_fitq_multi_small8(&cmd, &small8_row_pipeline, code, ranges[:], params, plan)
+		testing.expectf(t, err == .None, "%s small8-row M=%d: %s", spec.name, count, vk_error_string(err))
+	}
+	row_small16_params, row_small16_plan := fitq_multi_small16_row_params(
+		n, k, block_size, small16_count, row_small16_offset, 0, unit, centre)
+	err = cmd_fitq_multi_small16(&cmd, &small16_row_pipeline, code, ranges[:], row_small16_params, row_small16_plan)
+	testing.expectf(t, err == .None, "%s small16-row: %s", spec.name, vk_error_string(err))
 	prefill_params, prefill_plan := fitq_multi_params(
 		n, k, block_size, max_tokens, prefill_out_offset, 0, unit, centre)
 	err = cmd_fitq_multi(&cmd, &prefill_pipeline, code, ranges[:], prefill_params, prefill_plan)
@@ -254,6 +303,32 @@ run_fitq_multi_code_case :: proc(t: ^testing.T, ctx: ^Compute_Context, code: qua
 		tol := f32(1e-4) * (1.0 + math.abs(value))
 		testing.expectf(t, math.abs(got_small16[index] - value) <= tol,
 			"%s small16 index %d: gpu=%f cpu=%f", spec.name, index, got_small16[index], value)
+	}
+
+	for count in 1 ..= 4 {
+		got_slice := got[row_small_offsets[count - 1]:row_small_offsets[count - 1] + count * n]
+		for value, index in ref[:count * n] {
+			tol := f32(1e-4) * (1.0 + math.abs(value))
+			testing.expectf(t, math.abs(got_slice[index] - value) <= tol,
+				"%s small-row M=%d index %d: gpu=%f cpu=%f",
+				spec.name, count, index, got_slice[index], value)
+		}
+	}
+	for count, index in small8_counts {
+		got_slice := got[row_small8_offsets[index]:row_small8_offsets[index] + count * n]
+		for value, ref_index in ref[:count * n] {
+			tol := f32(1e-4) * (1.0 + math.abs(value))
+			testing.expectf(t, math.abs(got_slice[ref_index] - value) <= tol,
+				"%s small8-row M=%d index %d: gpu=%f cpu=%f",
+				spec.name, count, ref_index, got_slice[ref_index], value)
+		}
+	}
+	got_row_small16 := got[row_small16_offset:row_small16_offset + small16_count * n]
+	for value, index in ref[:small16_count * n] {
+		tol := f32(1e-4) * (1.0 + math.abs(value))
+		testing.expectf(t, math.abs(got_row_small16[index] - value) <= tol,
+			"%s small16-row index %d: gpu=%f cpu=%f",
+			spec.name, index, got_row_small16[index], value)
 	}
 
 	got_prefill := got[prefill_out_offset:prefill_out_offset + max_tokens * n]

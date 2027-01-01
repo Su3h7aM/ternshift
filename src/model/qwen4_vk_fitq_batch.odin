@@ -22,6 +22,12 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	gemm8_ok:      [quant.Fitq_Code]bool,
 	gemm4:         [quant.Fitq_Code]vk.Compute_Pipeline,
 	gemm4_ok:      [quant.Fitq_Code]bool,
+	gemm16_row:    [quant.Fitq_Code]vk.Compute_Pipeline,
+	gemm16_row_ok: [quant.Fitq_Code]bool,
+	gemm8_row:     [quant.Fitq_Code]vk.Compute_Pipeline,
+	gemm8_row_ok:  [quant.Fitq_Code]bool,
+	gemm4_row:     [quant.Fitq_Code]vk.Compute_Pipeline,
+	gemm4_row_ok:  [quant.Fitq_Code]bool,
 	plain8:          vk.Compute_Pipeline,
 	plain8_ok:       bool,
 	plain8_small:    vk.Compute_Pipeline,
@@ -71,6 +77,15 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 		}
 		if fb.gemm4_ok[code] {
 			vk.destroy_compute_pipeline(ctx, &fb.gemm4[code])
+		}
+		if fb.gemm16_row_ok[code] {
+			vk.destroy_compute_pipeline(ctx, &fb.gemm16_row[code])
+		}
+		if fb.gemm8_row_ok[code] {
+			vk.destroy_compute_pipeline(ctx, &fb.gemm8_row[code])
+		}
+		if fb.gemm4_row_ok[code] {
+			vk.destroy_compute_pipeline(ctx, &fb.gemm4_row[code])
 		}
 	}
 	if fb.plain8_ok {
@@ -184,42 +199,68 @@ qwen4_vk_fitq_batch_ensure_gemm :: proc(
 	ctx: ^vk.Compute_Context,
 	fb: ^Qwen4_Vk_Fitq_Batch,
 	code: quant.Fitq_Code,
-	tokens: int,
+	n, tokens: int,
 ) -> (
 	pipeline: ^vk.Compute_Pipeline,
 	tier: int,
+	row: bool,
 	err: vk.Vk_Error,
 ) {
+	row = vk.fitq_multi_small_row_recommended(code, n, tokens)
 	if tokens <= vk.FITQ_MULTI_SMALL_MAX_TOKENS {
+		if row {
+			if !fb.gemm4_row_ok[code] {
+				p := vk.create_fitq_multi_small_row_pipeline(ctx, code) or_return
+				fb.gemm4_row[code] = p
+				fb.gemm4_row_ok[code] = true
+			}
+			return &fb.gemm4_row[code], 4, true, .None
+		}
 		if !fb.gemm4_ok[code] {
 			p := vk.create_fitq_multi_small_pipeline(ctx, code) or_return
 			fb.gemm4[code] = p
 			fb.gemm4_ok[code] = true
 		}
-		return &fb.gemm4[code], 4, .None
+		return &fb.gemm4[code], 4, false, .None
 	}
 	if tokens <= vk.FITQ_MULTI_SMALL8_MAX_TOKENS {
+		if row {
+			if !fb.gemm8_row_ok[code] {
+				p := vk.create_fitq_multi_small8_row_pipeline(ctx, code) or_return
+				fb.gemm8_row[code] = p
+				fb.gemm8_row_ok[code] = true
+			}
+			return &fb.gemm8_row[code], 8, true, .None
+		}
 		if !fb.gemm8_ok[code] {
 			p := vk.create_fitq_multi_small8_pipeline(ctx, code) or_return
 			fb.gemm8[code] = p
 			fb.gemm8_ok[code] = true
 		}
-		return &fb.gemm8[code], 8, .None
+		return &fb.gemm8[code], 8, false, .None
 	}
 	if tokens <= vk.FITQ_MULTI_SMALL16_MAX_TOKENS {
+		if row {
+			if !fb.gemm16_row_ok[code] {
+				p := vk.create_fitq_multi_small16_row_pipeline(ctx, code) or_return
+				fb.gemm16_row[code] = p
+				fb.gemm16_row_ok[code] = true
+			}
+			return &fb.gemm16_row[code], 16, true, .None
+		}
 		if !fb.gemm16_ok[code] {
 			p := vk.create_fitq_multi_small16_pipeline(ctx, code) or_return
 			fb.gemm16[code] = p
 			fb.gemm16_ok[code] = true
 		}
-		return &fb.gemm16[code], 16, .None
+		return &fb.gemm16[code], 16, false, .None
 	}
 	if !fb.gemm_ok[code] {
 		p := vk.create_fitq_multi_pipeline(ctx, code) or_return
 		fb.gemm[code] = p
 		fb.gemm_ok[code] = true
 	}
-	return &fb.gemm[code], 64, .None
+	return &fb.gemm[code], 64, false, .None
 }
 
 @(private)
@@ -383,7 +424,7 @@ qwen4_vk_fitq_batch_record_gemm :: proc(
 		return .Invalid_Argument
 	}
 	qwen4_vk_fitq_batch_check_scratch(fb, first_row + rows, ref.k, 0) or_return
-	pipe, tier, p_err := qwen4_vk_fitq_batch_ensure_gemm(ctx, fb, ref.code, rows)
+	pipe, tier, row, p_err := qwen4_vk_fitq_batch_ensure_gemm(ctx, fb, ref.code, ref.n, rows)
 	if p_err != .None {
 		return .Vulkan
 	}
@@ -398,13 +439,31 @@ qwen4_vk_fitq_batch_record_gemm :: proc(
 	vk_err: vk.Vk_Error
 	switch tier {
 	case 4:
-		params, plan = vk.fitq_multi_small_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		if row {
+			params, plan = vk.fitq_multi_small_row_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		} else {
+			params, plan = vk.fitq_multi_small_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		}
 		vk_err = vk.cmd_fitq_multi_small(command, pipe, ref.code, ranges[:], params, plan)
 	case 8:
-		params, plan = vk.fitq_multi_small8_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		if row {
+			params, plan = vk.fitq_multi_small8_row_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		} else {
+			params, plan = vk.fitq_multi_small8_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		}
 		vk_err = vk.cmd_fitq_multi_small8(command, pipe, ref.code, ranges[:], params, plan)
 	case 16:
-		params, plan = vk.fitq_multi_small16_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		if row {
+			params, plan = vk.fitq_multi_small16_row_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		} else {
+			params, plan = vk.fitq_multi_small16_params(
+				ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)
+		}
 		vk_err = vk.cmd_fitq_multi_small16(command, pipe, ref.code, ranges[:], params, plan)
 	case:
 		params, plan = vk.fitq_multi_params(ref.n, ref.k, block_size, rows, out_offset, 0, ref.unit, spec.centre)

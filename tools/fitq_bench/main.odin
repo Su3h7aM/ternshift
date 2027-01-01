@@ -25,10 +25,13 @@ BENCH_SHAPES := [?]Bench_Shape{
 	{label = "expert_down", n = 2048, k = 512, iters = 80},
 	{label = "expert_down_wide", n = 512, k = 2048, iters = 80},
 	{label = "expert_gate", n = 640, k = 2048, iters = 80},
+	{label = "expert_gate_mid", n = 1024, k = 2048, iters = 48},
+	{label = "expert_gate_up", n = 2048, k = 4096, iters = 24},
 	{label = "attn_proj", n = 4096, k = 2048, iters = 24},
 	{label = "attn_proj_wide", n = 8192, k = 2048, iters = 16},
 	{label = "large_proj", n = 4096, k = 4096, iters = 24},
 	{label = "dense_proj", n = 12288, k = 2048, iters = 16},
+	{label = "head", n = 248320, k = 2048, iters = 4},
 }
 
 ROW8_SHAPES := [?]Bench_Shape{
@@ -368,7 +371,11 @@ bench_fitq_code :: proc(
 	y_cpu := make([]f32, n)
 	defer delete(y_cpu)
 
-	cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
+	if n > 12288 {
+		quant.fitq_quantize_a8(x, a_q, a_blocks, block_size)
+	} else {
+		cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
+	}
 
 	if !has_vk {
 		return
@@ -452,17 +459,19 @@ bench_fitq_code :: proc(
 		}
 	}
 
-	y_all := make([]f32, y_count)
-	defer delete(y_all)
-	vk.download_bytes(ctx, &out_buf, mem.slice_to_bytes(y_all))
-	max_err: f32
-	for r in 0 ..< n {
-		diff := math.abs(y_all[r] - y_cpu[r])
-		if diff > max_err {
-			max_err = diff
+	if n <= 12288 {
+		y_all := make([]f32, y_count)
+		defer delete(y_all)
+		vk.download_bytes(ctx, &out_buf, mem.slice_to_bytes(y_all))
+		max_err: f32
+		for r in 0 ..< n {
+			diff := math.abs(y_all[r] - y_cpu[r])
+			if diff > max_err {
+				max_err = diff
+			}
 		}
+		fmt.printf("  %-8s %dx%d max_err=%.2e\n", spec.name, n, k, max_err)
 	}
-	fmt.printf("  %-8s %dx%d max_err=%.2e\n", spec.name, n, k, max_err)
 
 	max_tokens := bench_multi_m[len(bench_multi_m) - 1]
 	multi_a_q := make([]i8, max_tokens * k)
@@ -499,7 +508,11 @@ bench_fitq_code :: proc(
 	small8_pipe, small8_err := vk.create_fitq_multi_small8_pipeline(ctx, code)
 	small16_pipe, small16_err := vk.create_fitq_multi_small16_pipeline(ctx, code)
 	gemm_pipe, gemm_err := vk.create_fitq_multi_pipeline(ctx, code)
-	if small_err != .None || small8_err != .None || small16_err != .None || gemm_err != .None {
+	row4_pipe, row4_err := vk.create_fitq_multi_small_row_pipeline(ctx, code)
+	row8_pipe, row8_err := vk.create_fitq_multi_small8_row_pipeline(ctx, code)
+	row16_pipe, row16_err := vk.create_fitq_multi_small16_row_pipeline(ctx, code)
+	if small_err != .None || small8_err != .None || small16_err != .None || gemm_err != .None ||
+	   row4_err != .None || row8_err != .None || row16_err != .None {
 		fmt.printf("  %-8s multi pipeline failed: small=%s small8=%s small16=%s gemm=%s\n",
 			spec.name, vk.vk_error_string(small_err),
 			vk.vk_error_string(small8_err), vk.vk_error_string(small16_err),
@@ -510,6 +523,9 @@ bench_fitq_code :: proc(
 	defer vk.destroy_compute_pipeline(ctx, &small8_pipe)
 	defer vk.destroy_compute_pipeline(ctx, &small16_pipe)
 	defer vk.destroy_compute_pipeline(ctx, &gemm_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &row4_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &row8_pipe)
+	defer vk.destroy_compute_pipeline(ctx, &row16_pipe)
 	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{
 		{buffer = &streams_buf},
 		{buffer = &s_row_buf},
@@ -585,6 +601,65 @@ bench_fitq_code :: proc(
 				}
 			}
 			if vk.cmd_end_and_submit(&cmd) != .None {
+				continue
+			}
+		}
+		if m > 16 {
+			continue
+		}
+		if m <= 4 {
+			multi_params, plan = vk.fitq_multi_small_row_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		} else if m <= 8 {
+			multi_params, plan = vk.fitq_multi_small8_row_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		} else {
+			multi_params, plan = vk.fitq_multi_small16_row_params(
+				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
+		}
+		row_index := 0
+		row_warmup, row_warmup_err := vk.cmd_begin(ctx)
+		if row_warmup_err != .None {
+			continue
+		}
+		for _ in 0 ..< 4 {
+			multi_params.out_offset = u32((row_index & 1) * m * n)
+			if m <= 4 {
+				_ = vk.cmd_fitq_multi_small(&row_warmup, &row4_pipe, code, ranges[:], multi_params, plan)
+			} else if m <= 8 {
+				_ = vk.cmd_fitq_multi_small8(&row_warmup, &row8_pipe, code, ranges[:], multi_params, plan)
+			} else {
+				_ = vk.cmd_fitq_multi_small16(&row_warmup, &row16_pipe, code, ranges[:], multi_params, plan)
+			}
+			row_index += 1
+		}
+		if vk.cmd_end_and_submit(&row_warmup) != .None {
+			continue
+		}
+		row_cmd, row_cmd_err := vk.cmd_begin(ctx)
+		if row_cmd_err != .None {
+			continue
+		}
+		{
+			zone_name: string
+			when tracy.ENABLED {
+				zone_name = fmt.tprintf("fitq.bench.multirow.%s.%dx%d.m%d", spec.name, n, k, m)
+			}
+			tracy.zone_dynamic(zone_name)
+			for pass in 0 ..< BENCH_PASSES {
+				for _ in 0 ..< iters {
+					multi_params.out_offset = u32((row_index & 1) * m * n)
+					if m <= 4 {
+						_ = vk.cmd_fitq_multi_small(&row_cmd, &row4_pipe, code, ranges[:], multi_params, plan)
+					} else if m <= 8 {
+						_ = vk.cmd_fitq_multi_small8(&row_cmd, &row8_pipe, code, ranges[:], multi_params, plan)
+					} else {
+						_ = vk.cmd_fitq_multi_small16(&row_cmd, &row16_pipe, code, ranges[:], multi_params, plan)
+					}
+					row_index += 1
+				}
+			}
+			if vk.cmd_end_and_submit(&row_cmd) != .None {
 				continue
 			}
 		}
