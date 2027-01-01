@@ -57,6 +57,7 @@ Qwen4_Vk_Verify_Graph :: struct {
 	snap_rec:        vulkan.Buffer,
 	snap_conv:       vulkan.Buffer,
 	account_epoch:   u64,
+	fitq_accounted:  bool,
 	stats_pending:   bool,
 	stats_cpu_experts: u64,
 	stats_gpu_experts: u64,
@@ -556,10 +557,13 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 	executor.decode_tokens += u64(accepted)
 	if fitq := executor.fitq_vk; fitq != nil {
 		// The verify has retired: no submission reads the pool.
-		_ = qwen4_vk_fitq_account_routes(
-			executor, ([^]i32)(graph.residency.mapped), slice.from_ptr((^u32)(graph.readback.mapped), len(graph.layers)*graph.readback_stride),
-			graph.readback_stride, 2 + 3*graph.tokens*executor.weights.cfg.expert_used_count, accepted, executor.trunk_bind.state.pos - accepted,
-		)
+		if !graph.fitq_accounted {
+			_ = qwen4_vk_fitq_account_routes(
+				executor, ([^]i32)(graph.residency.mapped), slice.from_ptr((^u32)(graph.readback.mapped), len(graph.layers)*graph.readback_stride),
+				graph.readback_stride, 2 + 3*graph.tokens*executor.weights.cfg.expert_used_count, accepted, executor.trunk_bind.state.pos - accepted,
+			)
+		}
+		graph.fitq_accounted = false
 		qwen4_vk_fitq_pool_flush(&fitq.pool)
 		return .None
 	}
@@ -684,6 +688,7 @@ qwen4_vk_verify_graph_run :: proc(
 		graph.stats_cpu_ns = 0
 		graph.stats_layers = 0
 	}
+	graph.fitq_accounted = false
 	if fitq := executor.fitq_vk; fitq != nil {
 		qwen4_vk_fitq_pool_next_epoch(&fitq.pool)
 		qwen4_vk_fitq_pool_snapshot(&fitq.pool, graph.residency.mapped)
@@ -738,6 +743,15 @@ qwen4_vk_verify_graph_run :: proc(
 	}
 	graph.pending = &graph.tail
 	qwen4_vk_verify_graph_account(executor, tokens)
+	if fitq := executor.fitq_vk; fitq != nil && snap != nil {
+		// Overlap FITQ route accounting and miss placement with the tail head/argmax.
+		// `qwen4_vk_fitq_pool_flush` stays in commit_residency after the tail retires.
+		_ = qwen4_vk_fitq_account_routes(
+			executor, ([^]i32)(graph.residency.mapped), slice.from_ptr((^u32)(graph.readback.mapped), len(graph.layers)*graph.readback_stride),
+			graph.readback_stride, 2 + 3*tokens*top_k, tokens, pos,
+		)
+		graph.fitq_accounted = true
+	}
 	qwen4_vk_verify_graph_wait(executor) or_return
 	graph.account_epoch = snap != nil ? executor.verify_epoch : 0
 	return .None

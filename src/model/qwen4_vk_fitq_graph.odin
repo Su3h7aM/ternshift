@@ -1,5 +1,6 @@
 package model
 
+import "core:sync"
 import "vendor:vulkan"
 import cpu "../cpu"
 import quant "../quant"
@@ -861,26 +862,38 @@ qwen4_vk_fitq_account_routes :: proc(
 	fp := &executor.fitq_vk.pool
 	top_k := executor.weights.cfg.expert_used_count
 	// First all hits: they must not lose their place to a miss.
-	for place_misses in ([2]bool{false, true}) {
-		if place_misses && executor.freeze_promotions {
-			break
-		}
-		for layer in 0 ..< fp.layer_count {
-			for id, index in readback[layer*stride + ids_first:][:tokens*top_k] {
-				expert := int(id)
-				resident := places[layer*fp.expert_count + expert] >= 0
-				if place_misses {
-					if !resident {
-						qwen4_vk_fitq_pool_place(fp, layer, expert)
-					}
-					continue
+	// Hold promo_mu once for the hits pass instead of locking per slot.
+	lock_hits := fp.promo_thread != nil
+	if lock_hits {
+		sync.mutex_lock(&fp.promo_mu)
+	}
+	for layer in 0 ..< fp.layer_count {
+		for id, index in readback[layer*stride + ids_first:][:tokens*top_k] {
+			expert := int(id)
+			flat := layer*fp.expert_count + expert
+			resident := places[flat] >= 0
+			residency_record_stat(&fp.residency, layer, expert, u64(pos + index/top_k))
+			if resident {
+				fp.hits += 1
+				if lock_hits && fp.uploaded[flat] && !fp.expert_in_flight[flat] &&
+				   fp.expert_chunk[flat] >= 0 && int(fp.expert_chunk[flat]) < len(fp.arena_chunks) {
+					fp.expert_in_use_pos[flat] = fp.promo_cur_epoch
+					qwen4_vk_fitq_pool_touch(fp, flat)
 				}
-				residency_record_stat(&fp.residency, layer, expert, u64(pos + index/top_k))
-				if resident {
-					fp.hits += 1
-					qwen4_vk_fitq_pool_slot(fp, layer, expert)
-				} else {
-					missed += 1
+			} else {
+				missed += 1
+			}
+		}
+	}
+	if lock_hits {
+		sync.mutex_unlock(&fp.promo_mu)
+	}
+	if !executor.freeze_promotions {
+		for layer in 0 ..< fp.layer_count {
+			for id in readback[layer*stride + ids_first:][:tokens*top_k] {
+				expert := int(id)
+				if places[layer*fp.expert_count + expert] < 0 {
+					qwen4_vk_fitq_pool_place(fp, layer, expert)
 				}
 			}
 		}
