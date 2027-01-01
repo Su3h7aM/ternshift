@@ -4528,6 +4528,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	gpu_count := 0
 	cpu_count := 0
 	candidate_count := 0
+	resident_rows := 0
 	for bucket_index in 0 ..< active {
 		bucket := routes.gpu_storage[bucket_index]
 		// The occupant is re-read here, after every access of this layer: a
@@ -4551,6 +4552,7 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 			routes.gpu_storage[gpu_count] = bucket
 			gpu_count += 1
 			gpu_entries += int(bucket.count)
+			resident_rows += int(bucket.count)
 			continue
 		}
 		if !upload_failed && offload_limit > 0 {
@@ -4612,6 +4614,14 @@ qwen4_vk_hybrid_batch_moe_split :: proc(
 	routes.gpu_buckets = routes.gpu_storage[:gpu_count]
 	routes.offload_buckets = routes.offload_storage[:offload_count]
 	routes.cpu_buckets = routes.cpu_storage[:cpu_count]
+	if fitq != nil {
+		// Prefill uploads non-resident buckets into the offload scratch instead of
+		// placing them in the pool. Count pool hits and non-resident route slots so
+		// `moe.hits` and `moe.misses` match the decode convention.
+		offload_rows := gpu_entries - resident_rows
+		fitq.pool.hits += u64(resident_rows)
+		fitq.pool.misses += u64(offload_rows + cpu_entries)
+	}
 	return gpu_entries, cpu_entries, .None
 }
 

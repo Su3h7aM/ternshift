@@ -27,10 +27,10 @@ when tracy.ENABLED {
 	// Drift between the clocks that the estimate without calibration permits.
 	TRACE_DRIFT :: 200e-6
 	// Tracy accepts 32767 source locations in a trace. New shapes stop here.
-	TRACE_LOCATIONS :: 20_000
+	TRACE_LOCATIONS :: 30_000
 	// The expert dispatches of a prefill have shapes that depend on the data. They
 	// stop earlier, so that the decode after a long prompt keeps its shapes.
-	TRACE_EXPERT_LOCATIONS :: 12_000
+	TRACE_EXPERT_LOCATIONS :: 22_000
 
 	Gpu_Trace :: struct {
 		slots:   map[vulkan.CommandBuffer]^Trace_Slot,

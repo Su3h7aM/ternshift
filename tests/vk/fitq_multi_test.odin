@@ -620,3 +620,11 @@ test_fitq_plain8_multi_and_rotate_parity :: proc(t: ^testing.T) {
 			"rot/unrot idx %d: gpu=%f want=%f", i, got[i], want)
 	}
 }
+
+@(test)
+fitq_multi_trace_batch_bounds :: proc(t: ^testing.T) {
+	testing.expect_value(t, fitq_multi_trace_batch(3, 1), 3)
+	testing.expect_value(t, fitq_multi_trace_batch(16, 1), 16)
+	testing.expect_value(t, fitq_multi_trace_batch(17, 1), 64)
+	testing.expect_value(t, fitq_multi_trace_batch(300, 5), 320)
+}

@@ -399,8 +399,25 @@ cmd_fitq_multi_record :: proc(
 	}
 	local := params
 	cmd_push_constants(command, pipeline, &local, size_of(local))
+	spec := quant.FITQ_SPECS[code]
+	weight_bytes := u64(params.n/16) * u64(params.k/16) * u64(spec.words_per_tile) * size_of(u32) +
+		u64(params.n) * size_of(f32)
+	cmd_describe_dispatch(
+		command, rows = params.n, cols = params.k,
+		batch = fitq_multi_trace_batch(params.tokens, plan.y), bytes = weight_bytes,
+	)
 	cmd_dispatch(command, plan.x, plan.y, 1)
 	return .None
+}
+
+// fitq_multi_trace_batch bounds the distinct `batch` values of expert GEMMs so a
+// prefill does not use up the Tracy source locations. Large dispatches report
+// the padded token tile count that the grid computes. Small tiers report `tokens`.
+fitq_multi_trace_batch :: proc(tokens, plan_y: u32) -> u32 {
+	if tokens <= FITQ_MULTI_SMALL16_MAX_TOKENS && plan_y == 1 {
+		return tokens
+	}
+	return plan_y * FITQ_MULTI_TOKENS_PER_WORKGROUP
 }
 
 // cmd_fitq_multi records one prefill dispatch of up to 64 token columns.
@@ -563,6 +580,11 @@ cmd_fitq_plain8_multi :: proc(
 		out_offset = u32(out_offset),
 	}
 	cmd_push_constants(command, pipeline, &params, size_of(params))
+	cmd_describe_dispatch(
+		command, rows = u32(n), cols = u32(k),
+		batch = fitq_multi_trace_batch(u32(tokens), u32((tokens+63)/64)),
+		bytes = u64(n)*u64(k) + u64(n)*size_of(f32),
+	)
 	cmd_dispatch(command, u32((n + 31) / 32), u32((tokens + 7) / 8), 1)
 	return .None
 }
