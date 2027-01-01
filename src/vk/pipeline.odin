@@ -53,6 +53,8 @@ Shader_Bytecode :: struct {
 	required_subgroup: u32,
 	specialized_x: u32,
 	specialized_m: u32,
+	// True when the selected shader is the portable subgroup fallback.
+	portable: bool,
 }
 
 @(private)
@@ -187,6 +189,7 @@ load_shader :: proc(
 	shader.full_subgroups = variant.full_subgroups
 	shader.required_subgroup = variant.required_subgroup
 	shader.specialized_x = variant.specialized_x
+	shader.portable = variant.portable
 	shader.name = intern_name(name)
 	return shader, .None
 }

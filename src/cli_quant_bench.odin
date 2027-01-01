@@ -1,19 +1,19 @@
-// ternshift quant-bench: measures how fast each standard GGUF quantization
-// format runs on this machine's Vulkan GPU and CPU, without a model file.
+// `ternshift bench --quants`: measures how fast every weight format the engine
+// supports runs on this machine's Vulkan GPU and CPU, without a model file.
 //
 // Every weight matrix is synthesized deterministically in memory,
 // benchmarked as an M=1 GEMV and a batched GEMM,
 // and freed again; nothing touches disk. The command prints a hardware summary
 // (CPU cores and ISA, Linux RAM, GPU name, subgroup size and VRAM), a
-// side-by-side bandwidth/throughput table per device, and a recommendation for
-// which format to keep in the dense trunk, the MoE routed experts, the
-// hyper-connection/norm weights, and the LM head - plus any format that is
-// materially slower per weight than a smaller one on the detected GPU.
+// side-by-side bandwidth/throughput table per device with the path that ran
+// and the reason for any format that a device cannot run, and a recommendation
+// for this machine. The recommendation says that it measures speed and size,
+// not quality.
 //
 // The measurements reuse the package backends directly: `cpu.mat_vec` /
 // `cpu.mat_mul` on the host and the Wave64 GEMV/GEMM compute shaders through
 // `vk` on the GPU, with the exact push-constant and binding ABIs the model
-// executors use. Run it with `ternshift quant-bench`.
+// executors use. Run it with `ternshift bench --quants`.
 package main
 
 import "core:fmt"
@@ -29,9 +29,9 @@ import quant "./quant"
 import tensor "./tensor"
 import vk "./vk"
 
-// Options cmd_quant_bench accepts. `--json` is a bare flag handled separately,
-// so it is not a `--key value` option here.
-QUANT_BENCH_OPTIONS := []string{"all", "device", "threads", "iters", "shape-rows", "shape-cols", "expert-rows", "prio"}
+// Options the quant comparison accepts on top of the model bench options.
+// `--quants` and `--json` are bare flags handled separately.
+QUANT_BENCH_OPTIONS := []string{"quants", "formats", "iters", "shape-rows", "shape-cols", "expert-rows"}
 
 // GPU dispatch geometry, mirroring the GEMV/GEMM shaders and the planners in
 // src/model/lfm3_vk.odin and src/vk.
@@ -48,28 +48,32 @@ QUANT_BENCH_SHAPE_COUNT :: 2
 // the last bytes of a row, which can read a few bytes past the tensor end.
 QUANT_BENCH_WEIGHT_TAIL :: 16
 
-QUANT_BENCH_MAX_FLAGS :: len(quant_bench_all_formats)
+QUANT_BENCH_MAX_FLAGS :: 64
 QUANT_BENCH_MAX_NOTES :: 4
 
 // ---------------------------------------------------------------------------
 // Formats, configuration and result rows
 // ---------------------------------------------------------------------------
 
-// Quant_Bench_Format is one standard GGUF weight format the benchmark measures.
+// Quant_Bench_Format is one weight format the benchmark measures.
 Quant_Bench_Format :: tensor.DType
 
 @(rodata)
-quant_bench_formats := [7]Quant_Bench_Format{.Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .BF16, .F32}
-
-@(rodata)
-quant_bench_all_formats := [?]Quant_Bench_Format{
+quant_bench_formats := [?]Quant_Bench_Format{
 	.Q4_K, .Q5_K, .Q6_K, .Q2_K, .Q3_K, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1, .Q8_K,
 	.IQ4_XS, .IQ4_NL, .IQ3_XXS, .IQ3_S, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ1_S, .IQ1_M,
 	.TQ1_0, .TQ2_0, .Q1_0, .Q2_0, .PTQ1_0, .PTQ1_S, .NVFP4, .MXFP4, .F8_E4M3, .F16, .BF16, .F32,
+	.FQ0P5, .FQ0P75, .FQ1, .FQ1P25, .FQ1P5, .FQ1P75, .FQ2, .FQ2P5, .FQ3, .FQ3P5,
+	.FQ4, .FQ4P5, .FQ5, .FQ5P5, .FQ6,
 }
 
+// quant_bench_selected_formats returns the formats named by `--formats`, or
+// every supported weight format when the option is absent.
 quant_bench_selected_formats :: proc(cfg: Quant_Bench_Config) -> []Quant_Bench_Format {
-	return cfg.all ? quant_bench_all_formats[:] : quant_bench_formats[:]
+	if len(cfg.formats) > 0 {
+		return cfg.formats
+	}
+	return quant_bench_formats[:]
 }
 
 quant_bench_format_name :: tensor.dtype_name
@@ -79,32 +83,24 @@ quant_bench_format_dtype :: proc(format: Quant_Bench_Format) -> tensor.DType {
 
 // quant_bench_format_bpw reports the stored bits per weight of a format.
 quant_bench_format_bpw :: proc(format: Quant_Bench_Format) -> f64 {
-	return f64(8*tensor.dtype_byte_size(quant_bench_format_dtype(format), 256))/256
+	dtype := quant_bench_format_dtype(format)
+	block := tensor.dtype_block(dtype)
+	return f64(8*block.bytes)/f64(block.elements)
 }
 
-// quant_bench_format_gemv_unit is how many elements one GEMV lane covers per
-// pass, matching the unit arithmetic of the GEMV shaders.
-quant_bench_format_gemv_unit :: proc(format: Quant_Bench_Format) -> int {
-	#partial switch format {
-	case .BF16:
-		return 8
-	case .F32:
-		return 4
+// quant_bench_formats_complete reports the engine weight formats that the
+// comparison does not cover. The test fails when this list is not empty.
+quant_bench_formats_missing :: proc() -> []Quant_Bench_Format {
+	missing := make([dynamic]Quant_Bench_Format, context.temp_allocator)
+	for dtype in tensor.DType {
+		if dtype == .I32 || dtype == .U32 {
+			continue
+		}
+		if !slice.contains(quant_bench_formats[:], dtype) {
+			append(&missing, dtype)
+		}
 	}
-	return 32
-}
-
-// quant_bench_format_gemv_shader names the compiled Wave64 GEMV shader.
-quant_bench_format_gemv_shader :: proc(format: Quant_Bench_Format) -> string {
-	return fmt.tprintf("gemv_%s.spv", strings.to_lower(tensor.dtype_name(format), context.temp_allocator))
-}
-
-// quant_bench_format_gemm_shader names the batched GEMM shader.
-quant_bench_format_gemm_shader :: proc(format: Quant_Bench_Format, all := false) -> (name: string, ok: bool) {
-	if format == .F32 && !all {
-		return "", false
-	}
-	return fmt.tprintf("gemm_%s.spv", strings.to_lower(tensor.dtype_name(format), context.temp_allocator)), true
+	return missing[:]
 }
 
 // Quant_Bench_Device is the backend a measured row belongs to.
@@ -133,7 +129,7 @@ quant_bench_shape_name :: proc(shape: Quant_Bench_Shape_Kind) -> string {
 
 // Quant_Bench_Config is everything the benchmark runners need to know.
 Quant_Bench_Config :: struct {
-	all:         bool,
+	formats:     []Quant_Bench_Format,
 	threads:     int,
 	iters:       int,
 	dense_rows:  int,
@@ -147,6 +143,13 @@ Quant_Bench_Row :: struct {
 	device:       Quant_Bench_Device,
 	shape:        Quant_Bench_Shape_Kind,
 	format:       Quant_Bench_Format,
+	// False when the device cannot run this format; `unavailable` then gives
+	// the user-facing reason.
+	available:    bool,
+	// Accelerated path of this machine, or the generic/portable path.
+	accelerated:  bool,
+	path:         string,
+	unavailable:  string,
 	rows:         int,
 	cols:         int,
 	bpw:          f64,
@@ -168,6 +171,9 @@ Quant_Bench_Row :: struct {
 // exercise the decode paths of the kernels, so the scale fields stay small and
 // every byte pattern is a pure function of the block index.
 quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator := context.allocator) -> []u8 {
+	if tensor.dtype_is_fitq(dtype) {
+		return quant_bench_fill_fitq_weights(dtype, rows, cols, allocator)
+	}
 	row_bytes := tensor.dtype_byte_size(dtype, cols)
 	data := make([]u8, rows*row_bytes, allocator)
 	#partial switch dtype {
@@ -254,7 +260,7 @@ quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator
 			value = u8(24 + i%40)
 		}
 	case .I32, .U32:
-		panic("quant-bench: no weight builder for this dtype")
+		panic("bench --quants: no weight builder for this dtype")
 	case:
 		stride := tensor.dtype_block_bytes(dtype)
 		state := u32(0x713ba049)
@@ -313,6 +319,35 @@ quant_bench_fill_weights :: proc(dtype: tensor.DType, rows, cols: int, allocator
 	return data
 }
 
+// quant_bench_fill_fitq_weights builds a valid packed FITQ 2.0 tile stream with
+// fixed pseudo-random words and row scales. The values only exercise decode.
+quant_bench_fill_fitq_weights :: proc(
+	dtype: tensor.DType,
+	rows, cols: int,
+	allocator := context.allocator,
+) -> []u8 {
+	code, is_fitq := tensor.dtype_fitq_code(dtype)
+	ensure(is_fitq, "FITQ weight builder needs a FITQ dtype")
+	spec := quant.FITQ_SPECS[code]
+	n_tiles := rows/quant.FITQ_TILE_SIDE
+	k_tiles := cols/quant.FITQ_TILE_SIDE
+	words := k_tiles*n_tiles*spec.words_per_tile
+	s_row := rows
+	total := words*size_of(u32) + s_row*size_of(f32)
+	data := make([]u8, total, allocator)
+	streams := slice.reinterpret([]u32, data[:words*size_of(u32)])
+	state := u32(0x9E3779B9)
+	for &word in streams {
+		state = state*1664525 + 1013904223
+		word = state
+	}
+	scales := slice.reinterpret([]f32, data[words*size_of(u32):])
+	for &scale, row in scales {
+		scale = 0.05 + f32(row%17)*0.01
+	}
+	return data
+}
+
 // quant_bench_fill_activations fills an activation buffer deterministically.
 quant_bench_fill_activations :: proc(x: []f32) {
 	for &value, i in x {
@@ -330,35 +365,11 @@ quant_bench_fill_activations :: proc(x: []f32) {
 // `n` rows. The F32 GEMV shader assigns one or four rows per workgroup and
 // ignores the lane plan.
 quant_bench_gemv_dispatch_plan :: proc(n, k: int, format: Quant_Bench_Format) -> (groups: u32, lanes_log2: u32) {
-	if format == .F32 {
-		rows_per_group := vk.gemv_f32_rows_per_workgroup(n, k)
-		return u32((n + rows_per_group - 1)/rows_per_group), 0
+	params, plan, ok := vk.gemv_plan_for_dtype(format, n, k, 0)
+	if !ok {
+		return 0, 0
 	}
-	unit := quant_bench_format_gemv_unit(format)
-	units_per_row := k/unit
-	log2_lanes := 6
-	for ; log2_lanes >= 0; log2_lanes -= 1 {
-		lanes_per_row := 1 << uint(log2_lanes)
-		units_per_lane := (units_per_row + lanes_per_row - 1)/lanes_per_row
-		used := units_per_lane*lanes_per_row
-		if (used - units_per_row)*8 <= used {
-			break
-		}
-	}
-	lanes_per_row := 1 << uint(log2_lanes)
-	rows_per_group := QUANT_BENCH_GEMV_WORKGROUP/lanes_per_row*QUANT_BENCH_GEMV_ROWS_PER_LANE
-	return u32((n + rows_per_group - 1)/rows_per_group), u32(log2_lanes)
-}
-
-// Push-constant mirrors of the shader interfaces. The GEMV params are shared by
-// every GEMV shader.
-QB_Gemv_Params :: struct #packed {
-	n:                  u32,
-	k:                  u32,
-	output_offset:      u32,
-	lanes_per_row_log2: u32,
-	single_row:         u32,
-	reserved:           u32,
+	return plan.groups[0], params.lanes_per_row_log2
 }
 
 // ---------------------------------------------------------------------------
@@ -581,7 +592,7 @@ quant_bench_find_row :: proc(
 	shape: Quant_Bench_Shape_Kind,
 ) -> (row: Quant_Bench_Row, ok: bool) {
 	for r in rows {
-		if r.format == format && r.shape == shape && r.gemv_us > 0 {
+		if r.format == format && r.shape == shape && r.available && r.gemv_us > 0 {
 			return r, true
 		}
 	}
@@ -807,14 +818,15 @@ quant_bench_vram_sysfs :: proc() -> (total, used: u64, ok: bool) {
 quant_bench_cpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row) -> bool {
 	pool: tensor.Thread_Pool
 	if pool_err := tensor.thread_pool_init(&pool, cfg.threads); pool_err != .None {
-		fmt.eprintfln("quant-bench: cannot start %d CPU threads: %v", cfg.threads, pool_err)
+		fmt.eprintfln("bench --quants: cannot start %d CPU threads: %v", cfg.threads, pool_err)
 		return false
 	}
 	defer tensor.thread_pool_destroy(&pool)
 
 	scratch: cpu.Scratch
-	if scratch_err := cpu.scratch_init(&scratch, cfg.cols, QUANT_BENCH_GEMM_TOKENS_CPU); scratch_err != .None {
-		fmt.eprintfln("quant-bench: cannot allocate the CPU kernel workspace: %v", scratch_err)
+	scratch_cols := max(cfg.cols, max(cfg.dense_rows, cfg.expert_rows))
+	if scratch_err := cpu.scratch_init(&scratch, scratch_cols, QUANT_BENCH_GEMM_TOKENS_CPU); scratch_err != .None {
+		fmt.eprintfln("bench --quants: cannot allocate the CPU kernel workspace: %v", scratch_err)
 		return false
 	}
 	defer cpu.scratch_destroy(&scratch)
@@ -825,18 +837,15 @@ quant_bench_cpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row) ->
 	xm := make([]f32, QUANT_BENCH_GEMM_TOKENS_CPU*cfg.cols)
 	defer delete(xm)
 	quant_bench_fill_activations(xm)
+	fitq_signs := make([]u32, (cfg.cols + 31)/32)
+	defer delete(fitq_signs)
 
 	shape_rows := [QUANT_BENCH_SHAPE_COUNT]int{cfg.dense_rows, cfg.expert_rows}
 	shape_kinds := [QUANT_BENCH_SHAPE_COUNT]Quant_Bench_Shape_Kind{.Dense, .Expert}
 
 	for format, format_index in quant_bench_selected_formats(cfg) {
-		dtype := format
 		for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
 			n := shape_rows[shape_index]
-			weights := quant_bench_fill_weights(dtype, n, cfg.cols)
-			defer delete(weights)
-
-			weight := cpu.Mat_Weight{data = weights, dtype = dtype, rows = n, cols = cfg.cols}
 			row := &rows[format_index*QUANT_BENCH_SHAPE_COUNT + shape_index]
 			row.device = .Cpu
 			row.shape = shape_kinds[shape_index]
@@ -844,6 +853,27 @@ quant_bench_cpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row) ->
 			row.rows = n
 			row.cols = cfg.cols
 			row.bpw = quant_bench_format_bpw(format)
+			if !quant_bench_cpu_supports(format, cfg.cols) {
+				row.unavailable = "the CPU kernels do not support this format"
+				continue
+			}
+			weights := quant_bench_fill_weights(format, n, cfg.cols)
+			defer delete(weights)
+
+			fitq_mat: quant.Fitq_Matrix
+			fitq_ptr: ^quant.Fitq_Matrix
+			if tensor.dtype_is_fitq(format) {
+				if !quant_bench_cpu_fitq_matrix(format, weights, n, cfg.cols, fitq_signs, &fitq_mat) {
+					row.unavailable = "the CPU FITQ weight layout is invalid"
+					continue
+				}
+				fitq_ptr = &fitq_mat
+			}
+			weight := quant_bench_cpu_weight(format, weights, n, cfg.cols, fitq_ptr)
+			accelerated, _ := cpu.weight_dtype_path(format)
+			row.available = true
+			row.accelerated = accelerated
+			row.path = "AVX2" if accelerated else "generic"
 			row.weight_bytes = u64(len(weights))
 
 			us := quant_bench_cpu_gemv_us(weight, x1, &scratch, &pool, cfg.iters)
@@ -858,6 +888,61 @@ quant_bench_cpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row) ->
 		}
 	}
 	return true
+}
+
+// quant_bench_cpu_supports reports whether the shared CPU dispatch accepts
+// `format` at `cols` columns.
+quant_bench_cpu_supports :: proc(format: Quant_Bench_Format, cols: int) -> bool {
+	if !cpu.weight_dtype_supported(format) {
+		return false
+	}
+	return cols % tensor.dtype_block_elements(format) == 0
+}
+
+// quant_bench_cpu_weight builds the shared CPU weight view. A FITQ matrix
+// carries its packed tile stream and row scales through the `fitq` pointer.
+quant_bench_cpu_weight :: proc(
+	format: Quant_Bench_Format,
+	data: []u8,
+	rows, cols: int,
+	fitq: ^quant.Fitq_Matrix = nil,
+) -> cpu.Mat_Weight {
+	return cpu.Mat_Weight{data = data, dtype = format, rows = rows, cols = cols, fitq = fitq}
+}
+
+// quant_bench_cpu_fitq_matrix views `quant_bench_fill_fitq_weights` output as a
+// shared FITQ matrix with the default A8 block size and no rotations.
+quant_bench_cpu_fitq_matrix :: proc(
+	format: Quant_Bench_Format,
+	data: []u8,
+	rows, cols: int,
+	signs: []u32,
+	fitq_mat: ^quant.Fitq_Matrix,
+) -> bool {
+	code, is_fitq := tensor.dtype_fitq_code(format)
+	if !is_fitq {
+		return false
+	}
+	spec := quant.FITQ_SPECS[code]
+	n_tiles := rows/quant.FITQ_TILE_SIDE
+	k_tiles := cols/quant.FITQ_TILE_SIDE
+	words := k_tiles*n_tiles*spec.words_per_tile
+	if len(data) != words*size_of(u32) + rows*size_of(f32) {
+		return false
+	}
+	fitq_mat^ = quant.Fitq_Matrix {
+		code          = code,
+		n             = rows,
+		k             = cols,
+		unit          = spec.default_unit,
+		rot_in        = 128,
+		rot_out       = 1,
+		a8_block_size = quant.FITQ_A8_DEFAULT_BLOCK_SIZE,
+		streams       = slice.reinterpret([]u32, data[:words*size_of(u32)]),
+		s_row         = slice.reinterpret([]f32, data[words*size_of(u32):]),
+		sign_in       = signs[:cols/32],
+	}
+	return quant.fitq_valid_matrix(fitq_mat)
 }
 
 // quant_bench_cpu_gemv_us times `iters` M=1 `cpu.mat_vec` calls and returns the
@@ -917,17 +1002,17 @@ quant_bench_cpu_gemm_ms :: proc(
 quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, info: ^Quant_Bench_Gpu_Info) -> bool {
 	ctx: vk.Compute_Context
 	if init_err := vk.vk_init(&ctx); init_err != .None {
-		fmt.eprintfln("quant-bench: Vulkan unavailable: %s", vk.vk_error_string(init_err))
+		fmt.eprintfln("bench --quants: Vulkan unavailable: %s", vk.vk_error_string(init_err))
 		return false
 	}
 	defer vk.vk_destroy(&ctx)
 
 	if issue := vk.inference_device_issue(&ctx.caps); issue != "" {
-		fmt.eprintfln("quant-bench: %s: %s", vk.device_name(&ctx), issue)
+		fmt.eprintfln("bench --quants: %s: %s", vk.device_name(&ctx), issue)
 		return false
 	}
 	if !ctx.caps.timestamp_supported {
-		fmt.eprintfln("quant-bench: the compute queue does not support timestamps")
+		fmt.eprintfln("bench --quants: the compute queue does not support timestamps")
 		return false
 	}
 
@@ -958,23 +1043,23 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 
 	x1_buffer, x1_err := vk.create_buffer(&ctx, u64(len(x1)*size_of(f32)), .Host_Visible)
 	if x1_err != .None {
-		fmt.eprintfln("quant-bench: cannot allocate the GEMV activation buffer: %s", vk.vk_error_string(x1_err))
+		fmt.eprintfln("bench --quants: cannot allocate the GEMV activation buffer: %s", vk.vk_error_string(x1_err))
 		return false
 	}
 	defer vk.destroy_buffer(&ctx, &x1_buffer)
 	if x1_upload := vk.upload_bytes(&ctx, &x1_buffer, slice.to_bytes(x1)); x1_upload != .None {
-		fmt.eprintfln("quant-bench: cannot upload the GEMV activations: %s", vk.vk_error_string(x1_upload))
+		fmt.eprintfln("bench --quants: cannot upload the GEMV activations: %s", vk.vk_error_string(x1_upload))
 		return false
 	}
 
 	xm_buffer, xm_err := vk.create_buffer(&ctx, u64(len(xm)*size_of(f32)), .Host_Visible)
 	if xm_err != .None {
-		fmt.eprintfln("quant-bench: cannot allocate the GEMM activation buffer: %s", vk.vk_error_string(xm_err))
+		fmt.eprintfln("bench --quants: cannot allocate the GEMM activation buffer: %s", vk.vk_error_string(xm_err))
 		return false
 	}
 	defer vk.destroy_buffer(&ctx, &xm_buffer)
 	if xm_upload := vk.upload_bytes(&ctx, &xm_buffer, slice.to_bytes(xm)); xm_upload != .None {
-		fmt.eprintfln("quant-bench: cannot upload the GEMM activations: %s", vk.vk_error_string(xm_upload))
+		fmt.eprintfln("bench --quants: cannot upload the GEMM activations: %s", vk.vk_error_string(xm_upload))
 		return false
 	}
 
@@ -982,88 +1067,113 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 	shape_kinds := [QUANT_BENCH_SHAPE_COUNT]Quant_Bench_Shape_Kind{.Dense, .Expert}
 
 	for format, format_index in quant_bench_selected_formats(cfg) {
-		dtype := format
+		for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
+			row := &rows[format_index*QUANT_BENCH_SHAPE_COUNT + shape_index]
+			row.device = .Gpu
+			row.shape = shape_kinds[shape_index]
+			row.format = format
+			row.rows = shape_rows[shape_index]
+			row.cols = cfg.cols
+			row.bpw = quant_bench_format_bpw(format)
+		}
+		if tensor.dtype_is_fitq(format) {
+			quant_bench_gpu_run_fitq(&ctx, cfg, rows, format, format_index)
+			continue
+		}
+		if !quant_bench_gpu_format_usable(&ctx, format, cfg.cols, rows, format_index) {
+			continue
+		}
 
-		gemv_name := quant_bench_format_gemv_shader(format)
+		gemv_name := vk.gemv_shader_name(format)
 		gemv_shader, gemv_load_err := vk.load_shader(gemv_name, ctx = &ctx)
 		if gemv_load_err != .None {
-			fmt.eprintfln("quant-bench: cannot load %s: %s", gemv_name, vk.vk_error_string(gemv_load_err))
-			return false
+			quant_bench_gpu_mark_unavailable(
+				rows,
+				format_index,
+				fmt.tprintf("cannot load %s: %s", gemv_name, vk.vk_error_string(gemv_load_err)),
+			)
+			continue
 		}
 		defer vk.destroy_shader(&gemv_shader)
-		gemv_pipeline, gemv_pipeline_err := vk.create_compute_pipeline(&ctx, gemv_shader, 3, size_of(QB_Gemv_Params))
+		gemv_pipeline, gemv_pipeline_err := vk.create_compute_pipeline(&ctx, gemv_shader, 3, size_of(vk.Gemv_Dispatch_Params))
 		if gemv_pipeline_err != .None {
-			fmt.eprintfln(
-				"quant-bench: cannot build the %s GEMV pipeline: %s",
-				quant_bench_format_name(format),
-				vk.vk_error_string(gemv_pipeline_err),
+			quant_bench_gpu_mark_unavailable(
+				rows,
+				format_index,
+				fmt.tprintf(
+					"cannot build the %s GEMV pipeline: %s",
+					quant_bench_format_name(format),
+					vk.vk_error_string(gemv_pipeline_err),
+				),
 			)
-			return false
+			continue
 		}
 		defer vk.destroy_compute_pipeline(&ctx, &gemv_pipeline)
 		gemv_set, gemv_set_err := vk.allocate_descriptor_set(&ctx, &gemv_pipeline)
 		if gemv_set_err != .None {
-			fmt.eprintfln(
-				"quant-bench: cannot allocate the %s GEMV descriptor set: %s",
-				quant_bench_format_name(format),
-				vk.vk_error_string(gemv_set_err),
+			quant_bench_gpu_mark_unavailable(
+				rows,
+				format_index,
+				fmt.tprintf(
+					"cannot allocate the %s GEMV descriptor set: %s",
+					quant_bench_format_name(format),
+					vk.vk_error_string(gemv_set_err),
+				),
 			)
-			return false
+			continue
 		}
 
-		gemm_name, gemm_supported := quant_bench_format_gemm_shader(format, cfg.all)
+		gemm_name := vk.gemm_shader_name(format)
 		gemm_shader: vk.Shader_Bytecode
 		gemm_pipeline: vk.Compute_Pipeline
 		gemm_set: vulkan.DescriptorSet
 		gemm_ready := false
-		gemm_setup: if gemm_supported {
-			load_err: vk.Vk_Error
-			gemm_shader, load_err = vk.load_shader(gemm_name, ctx = &ctx)
-			if load_err != .None {
-				fmt.eprintfln("quant-bench: skipping %s: %s", gemm_name, vk.vk_error_string(load_err))
-				break gemm_setup
-			}
-			pipeline_err: vk.Vk_Error
-			gemm_pipeline, pipeline_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, size_of(vk.Gemm_Params))
-			if pipeline_err != .None {
-				fmt.eprintfln(
-					"quant-bench: cannot build the %s GEMM pipeline: %s",
-					quant_bench_format_name(format),
-					vk.vk_error_string(pipeline_err),
-				)
+		gemm_err: vk.Vk_Error
+		gemm_shader, gemm_err = vk.load_shader(gemm_name, ctx = &ctx)
+		if gemm_err == .None {
+			gemm_pipeline, gemm_err = vk.create_compute_pipeline(&ctx, gemm_shader, 3, size_of(vk.Gemm_Params))
+			if gemm_err != .None {
 				vk.destroy_shader(&gemm_shader)
-				break gemm_setup
 			}
-			set_err: vk.Vk_Error
-			gemm_set, set_err = vk.allocate_descriptor_set(&ctx, &gemm_pipeline)
-			if set_err != .None {
-				fmt.eprintfln(
-					"quant-bench: cannot allocate the %s GEMM descriptor set: %s",
-					quant_bench_format_name(format),
-					vk.vk_error_string(set_err),
-				)
-				vk.destroy_compute_pipeline(&ctx, &gemm_pipeline)
-				vk.destroy_shader(&gemm_shader)
-				return false
-			}
+		}
+		if gemm_err == .None {
+			gemm_set, gemm_err = vk.allocate_descriptor_set(&ctx, &gemm_pipeline)
+		}
+		if gemm_err == .None {
 			gemm_ready = true
+		} else if gemm_pipeline.pipeline != 0 {
+			vk.destroy_compute_pipeline(&ctx, &gemm_pipeline)
+			vk.destroy_shader(&gemm_shader)
 		}
 		defer if gemm_ready {
 			vk.destroy_shader(&gemm_shader)
 			vk.destroy_compute_pipeline(&ctx, &gemm_pipeline)
 		}
 
+		accelerated := !gemv_shader.portable
+		gemv_path := "generic (portable subgroup)" if gemv_shader.portable else "Vulkan GEMV"
+		gemm_path := gemv_path
+		if gemm_ready {
+			if gemm_shader.portable {
+				accelerated = false
+				gemm_path = "generic (portable subgroup)"
+			} else {
+				gemm_path = "Vulkan GEMM"
+			}
+		}
+
 		for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
 			n := shape_rows[shape_index]
 
-			weights := quant_bench_fill_weights(dtype, n, cfg.cols)
+			weights := quant_bench_fill_weights(format, n, cfg.cols)
 			weight_bytes := len(weights)
-			if dtype == .Q8_0 {
+			if format == .Q8_0 {
 				repacked, ok := quant.repack_q8_0_for_gpu(weights)
 				delete(weights)
 				if !ok {
-					fmt.eprintln("quant-bench: cannot repack Q8_0 weights for Vulkan")
-					return false
+					quant_bench_gpu_mark_unavailable(rows, format_index, "cannot repack Q8_0 weights for Vulkan")
+					weights = nil
+					break
 				}
 				weights = repacked
 			}
@@ -1075,34 +1185,39 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 
 			weight_buffer, weight_err := vk.create_buffer(&ctx, u64(len(padded)), .Device_Local)
 			if weight_err != .None {
-				fmt.eprintfln(
-					"quant-bench: cannot allocate the %s weight buffer: %s",
-					quant_bench_format_name(format),
-					vk.vk_error_string(weight_err),
+				quant_bench_gpu_mark_unavailable(
+					rows,
+					format_index,
+					fmt.tprintf(
+						"cannot allocate the %s weight buffer: %s",
+						quant_bench_format_name(format),
+						vk.vk_error_string(weight_err),
+					),
 				)
 				delete(padded)
-				return false
+				break
 			}
 			if upload_err := vk.upload_bytes(&ctx, &weight_buffer, padded); upload_err != .None {
-				fmt.eprintfln(
-					"quant-bench: cannot upload the %s weights: %s",
-					quant_bench_format_name(format),
-					vk.vk_error_string(upload_err),
+				quant_bench_gpu_mark_unavailable(
+					rows,
+					format_index,
+					fmt.tprintf(
+						"cannot upload the %s weights: %s",
+						quant_bench_format_name(format),
+						vk.vk_error_string(upload_err),
+					),
 				)
 				vk.destroy_buffer(&ctx, &weight_buffer)
 				delete(padded)
-				return false
+				break
 			}
 			delete(padded)
 			defer vk.destroy_buffer(&ctx, &weight_buffer)
 
 			row := &rows[format_index*QUANT_BENCH_SHAPE_COUNT + shape_index]
-			row.device = .Gpu
-			row.shape = shape_kinds[shape_index]
-			row.format = format
-			row.rows = n
-			row.cols = cfg.cols
-			row.bpw = quant_bench_format_bpw(format)
+			row.available = true
+			row.accelerated = accelerated
+			row.path = gemv_path
 			row.weight_bytes = u64(weight_bytes)
 
 			if us, ok := quant_bench_gpu_bench_gemv(
@@ -1119,6 +1234,8 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 				row.gemv_us = us
 				row.gemv_gb_s = f64(weight_bytes)/us/1000
 				row.gemv_mwps = f64(n*cfg.cols)/us
+			} else {
+				row.unavailable = "the GEMV dispatch did not complete"
 			}
 
 			if gemm_ready {
@@ -1137,10 +1254,439 @@ quant_bench_gpu_run :: proc(cfg: Quant_Bench_Config, rows: []Quant_Bench_Row, in
 					row.gemm_ms = ms
 					row.gemm_flops = 2*f64(n*cfg.cols*QUANT_BENCH_GEMM_TOKENS_GPU)*1000/ms
 				}
+				if gemm_shader.portable {
+					row.path = fmt.tprintf("%s + %s", gemv_path, gemm_path)
+				}
 			}
 		}
 	}
 	return true
+}
+
+// quant_bench_gpu_mark_unavailable records why the device cannot run `format`.
+quant_bench_gpu_mark_unavailable :: proc(
+	rows: []Quant_Bench_Row,
+	format_index: int,
+	reason: string,
+) {
+	for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
+		row := &rows[format_index*QUANT_BENCH_SHAPE_COUNT + shape_index]
+		row.available = false
+		row.unavailable = reason
+		row.gemv_us = 0
+		row.gemv_gb_s = 0
+		row.gemv_mwps = 0
+		row.gemm_m = 0
+		row.gemm_ms = 0
+		row.gemm_flops = 0
+	}
+}
+
+// quant_bench_gpu_format_usable checks the dense shader geometry for `format`
+// before it builds pipelines.
+quant_bench_gpu_format_usable :: proc(
+	ctx: ^vk.Compute_Context,
+	format: Quant_Bench_Format,
+	cols: int,
+	rows: []Quant_Bench_Row,
+	format_index: int,
+) -> bool {
+	params, plan, ok := vk.gemv_plan_for_dtype(
+		format,
+		1,
+		cols,
+		0,
+		ctx.caps.max_compute_workgroup_count,
+		subgroup_size = ctx.caps.subgroup_size,
+	)
+	_ = params
+	if !ok || plan.groups[0] == 0 {
+		quant_bench_gpu_mark_unavailable(
+			rows,
+			format_index,
+			"the format has no dense GEMV dispatch for this shape",
+		)
+		return false
+	}
+	return true
+}
+
+// quant_bench_gpu_run_fitq measures one FITQ 2.0 code on Vulkan through the
+// shared FITQ GEMV and multi-column pipelines.
+quant_bench_gpu_run_fitq :: proc(
+	ctx: ^vk.Compute_Context,
+	cfg: Quant_Bench_Config,
+	rows: []Quant_Bench_Row,
+	format: Quant_Bench_Format,
+	format_index: int,
+) {
+	code, is_fitq := tensor.dtype_fitq_code(format)
+	if !is_fitq {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "unknown FITQ 2.0 code")
+		return
+	}
+	spec := quant.FITQ_SPECS[code]
+	shape_rows := [QUANT_BENCH_SHAPE_COUNT]int{cfg.dense_rows, cfg.expert_rows}
+
+	rt: vk.Fitq_Runtime
+	vk.fitq_runtime_init(&rt, ctx)
+	defer vk.fitq_runtime_destroy(&rt, ctx)
+
+	gemm_pipeline, gemm_err := vk.create_fitq_multi_pipeline(ctx, code)
+	if gemm_err != .None {
+		quant_bench_gpu_mark_unavailable(
+			rows,
+			format_index,
+			fmt.tprintf("cannot build the %s GEMM pipeline: %s", spec.name, vk.vk_error_string(gemm_err)),
+		)
+		return
+	}
+	defer vk.destroy_compute_pipeline(ctx, &gemm_pipeline)
+
+	block_size := quant.fitq_a8_effective_block_size(cfg.cols, quant.FITQ_A8_DEFAULT_BLOCK_SIZE)
+	n_blocks := cfg.cols/block_size
+	a_q := make([]i8, cfg.cols)
+	defer delete(a_q)
+	a_scales := make([]f32, n_blocks)
+	defer delete(a_scales)
+	a_sums := make([]i32, n_blocks)
+	defer delete(a_sums)
+	quant_bench_fill_activations_quantized(a_q, a_scales, a_sums, block_size)
+
+	a_q_buffer, a_q_err := vk.create_buffer(ctx, u64(len(a_q)), .Host_Visible)
+	if a_q_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ activation buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_q_buffer)
+	if err := vk.upload_bytes(ctx, &a_q_buffer, slice.to_bytes(a_q)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ activations")
+		return
+	}
+	a_scales_buffer, a_scales_err := vk.create_buffer(ctx, u64(len(a_scales)*size_of(f32)), .Host_Visible)
+	if a_scales_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ scale buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_scales_buffer)
+	if err := vk.upload_bytes(ctx, &a_scales_buffer, slice.to_bytes(a_scales)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ scales")
+		return
+	}
+	a_sums_buffer, a_sums_err := vk.create_buffer(ctx, u64(len(a_sums)*size_of(i32)), .Host_Visible)
+	if a_sums_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ sum buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_sums_buffer)
+	if err := vk.upload_bytes(ctx, &a_sums_buffer, slice.to_bytes(a_sums)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ sums")
+		return
+	}
+
+	a_q_multi := make([]i8, QUANT_BENCH_GEMM_TOKENS_GPU*cfg.cols)
+	defer delete(a_q_multi)
+	a_scales_multi := make([]f32, QUANT_BENCH_GEMM_TOKENS_GPU*n_blocks)
+	defer delete(a_scales_multi)
+	a_sums_multi := make([]i32, QUANT_BENCH_GEMM_TOKENS_GPU*n_blocks)
+	defer delete(a_sums_multi)
+	for token in 0 ..< QUANT_BENCH_GEMM_TOKENS_GPU {
+		quant_bench_fill_activations_quantized(
+			a_q_multi[token*cfg.cols:(token+1)*cfg.cols],
+			a_scales_multi[token*n_blocks:(token+1)*n_blocks],
+			a_sums_multi[token*n_blocks:(token+1)*n_blocks],
+			block_size,
+			salt = token,
+		)
+	}
+	a_q_multi_buffer, a_q_multi_err := vk.create_buffer(ctx, u64(len(a_q_multi)), .Host_Visible)
+	if a_q_multi_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ multi-activation buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_q_multi_buffer)
+	if err := vk.upload_bytes(ctx, &a_q_multi_buffer, slice.to_bytes(a_q_multi)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ multi-activations")
+		return
+	}
+	a_scales_multi_buffer, a_scales_multi_err := vk.create_buffer(
+		ctx,
+		u64(len(a_scales_multi)*size_of(f32)),
+		.Host_Visible,
+	)
+	if a_scales_multi_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ multi-scale buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_scales_multi_buffer)
+	if err := vk.upload_bytes(ctx, &a_scales_multi_buffer, slice.to_bytes(a_scales_multi)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ multi-scales")
+		return
+	}
+	a_sums_multi_buffer, a_sums_multi_err := vk.create_buffer(
+		ctx,
+		u64(len(a_sums_multi)*size_of(i32)),
+		.Host_Visible,
+	)
+	if a_sums_multi_err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ multi-sum buffer")
+		return
+	}
+	defer vk.destroy_buffer(ctx, &a_sums_multi_buffer)
+	if err := vk.upload_bytes(ctx, &a_sums_multi_buffer, slice.to_bytes(a_sums_multi)); err != .None {
+		quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ multi-sums")
+		return
+	}
+
+	for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
+		n := shape_rows[shape_index]
+		row := &rows[format_index*QUANT_BENCH_SHAPE_COUNT + shape_index]
+		weights := quant_bench_fill_weights(format, n, cfg.cols)
+		weight_bytes := len(weights)
+		padded := make([]u8, len(weights) + QUANT_BENCH_WEIGHT_TAIL)
+		copy(padded, weights)
+		delete(weights)
+		weight_buffer, weight_err := vk.create_buffer(ctx, u64(len(padded)), .Device_Local)
+		if weight_err != .None {
+			delete(padded)
+			quant_bench_gpu_mark_unavailable(rows, format_index, "cannot allocate the FITQ weight buffer")
+			return
+		}
+		if err := vk.upload_bytes(ctx, &weight_buffer, padded); err != .None {
+			delete(padded)
+			vk.destroy_buffer(ctx, &weight_buffer)
+			quant_bench_gpu_mark_unavailable(rows, format_index, "cannot upload the FITQ weights")
+			return
+		}
+		delete(padded)
+		defer vk.destroy_buffer(ctx, &weight_buffer)
+
+		stream_words := (cfg.cols/quant.FITQ_TILE_SIDE)*(n/quant.FITQ_TILE_SIDE)*spec.words_per_tile
+		s_row_offset := u64(stream_words*size_of(u32))
+		streams_range := vk.Buffer_Range{buffer = &weight_buffer, size = s_row_offset}
+		s_row_range := vk.Buffer_Range{
+			buffer = &weight_buffer,
+			offset = s_row_offset,
+			size   = u64(n*size_of(f32)),
+		}
+		if us, ok := quant_bench_gpu_bench_fitq_gemv(
+			ctx,
+			&rt,
+			streams_range,
+			s_row_range,
+			&a_q_buffer,
+			&a_scales_buffer,
+			&a_sums_buffer,
+			n,
+			cfg.cols,
+			block_size,
+			code,
+			cfg.iters,
+		); ok {
+			row.available = true
+			row.accelerated = true
+			row.path = "Vulkan FITQ"
+			row.weight_bytes = u64(weight_bytes)
+			row.gemv_us = us
+			row.gemv_gb_s = f64(weight_bytes)/us/1000
+			row.gemv_mwps = f64(n*cfg.cols)/us
+		} else {
+			row.unavailable = "the FITQ GEMV dispatch did not complete"
+		}
+
+		if ms, ok := quant_bench_gpu_bench_fitq_gemm(
+			ctx,
+			&gemm_pipeline,
+			streams_range,
+			s_row_range,
+			&a_q_multi_buffer,
+			&a_scales_multi_buffer,
+			&a_sums_multi_buffer,
+			n,
+			cfg.cols,
+			block_size,
+			code,
+			QUANT_BENCH_GEMM_TOKENS_GPU,
+			cfg.iters,
+		); ok {
+			row.gemm_m = QUANT_BENCH_GEMM_TOKENS_GPU
+			row.gemm_ms = ms
+			row.gemm_flops = 2*f64(n*cfg.cols*QUANT_BENCH_GEMM_TOKENS_GPU)*1000/ms
+		}
+	}
+}
+
+// quant_bench_fill_activations_quantized fills an A8 activation buffer with a
+// deterministic pattern and its block scales and sums.
+quant_bench_fill_activations_quantized :: proc(
+	a_q: []i8,
+	a_scales: []f32,
+	a_sums: []i32,
+	block_size: int,
+	tokens := 1,
+	salt := 0,
+) {
+	for token in 0 ..< tokens {
+		row := a_q[token*(len(a_q)/tokens):]
+		for &value, index in row {
+			value = i8((int(index)*37 + token*11 + salt*3)%255 - 127)
+		}
+		for block in 0 ..< len(a_scales)/tokens {
+			scale := 0.01 + f32((block + token + salt)%7)*0.003
+			a_scales[token*(len(a_scales)/tokens) + block] = scale
+			sum := 0
+			base := block*block_size
+			for index in base ..< min(base + block_size, len(row)) {
+				sum += int(row[index])
+			}
+			a_sums[token*(len(a_sums)/tokens) + block] = i32(sum)
+		}
+	}
+}
+
+// quant_bench_gpu_bench_fitq_gemv times one FITQ 2.0 GEMV pipeline with GPU
+// timestamps and its shared dispatch helper.
+quant_bench_gpu_bench_fitq_gemv :: proc(
+	ctx: ^vk.Compute_Context,
+	rt: ^vk.Fitq_Runtime,
+	streams, s_row: vk.Buffer_Range,
+	a_q, a_scales, a_sums: ^vk.Buffer,
+	n, k, block_size: int,
+	code: quant.Fitq_Code,
+	iters: int,
+) -> (us: f64, ok: bool) {
+	spec := quant.FITQ_SPECS[code]
+	y_count := n*(QUANT_BENCH_GEMV_WARMUP + QUANT_BENCH_PASSES*iters)
+	y, y_err := vk.create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
+	if y_err != .None {
+		return 0, false
+	}
+	defer vk.destroy_buffer(ctx, &y)
+	queries, query_err := vk.create_timestamp_queries(ctx, u32(2*QUANT_BENCH_PASSES))
+	if query_err != .None || !queries.valid {
+		return 0, false
+	}
+	defer vk.destroy_timestamp_queries(ctx, &queries)
+	command, command_err := vk.cmd_begin(ctx)
+	if command_err != .None {
+		return 0, false
+	}
+	vk.cmd_reset_timestamps(&command, &queries)
+	out_range := vk.Buffer_Range{buffer = &y}
+	for index in 0 ..< QUANT_BENCH_GEMV_WARMUP {
+		if err := vk.cmd_fitq_gemv_a8(
+			&command, rt, code, streams, s_row,
+			{buffer = a_q}, {buffer = a_scales}, {buffer = a_sums}, out_range,
+			n, k, block_size, index*n, spec.default_unit, spec.centre,
+		); err != .None {
+			vk.cmd_cancel(&command)
+			return 0, false
+		}
+	}
+	for pass in 0 ..< QUANT_BENCH_PASSES {
+		vk.cmd_write_timestamp(&command, &queries, u32(2*pass))
+		for index in 0 ..< iters {
+			if err := vk.cmd_fitq_gemv_a8(
+				&command, rt, code, streams, s_row,
+				{buffer = a_q}, {buffer = a_scales}, {buffer = a_sums}, out_range,
+				n, k, block_size, (QUANT_BENCH_GEMV_WARMUP + pass*iters + index)*n,
+				spec.default_unit, spec.centre,
+			); err != .None {
+				vk.cmd_cancel(&command)
+				return 0, false
+			}
+		}
+		vk.cmd_write_timestamp(&command, &queries, u32(2*pass + 1))
+	}
+	if err := vk.cmd_end_and_submit(&command); err != .None {
+		return 0, false
+	}
+	best := u64(0)
+	for pass in 0 ..< QUANT_BENCH_PASSES {
+		elapsed, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass + 1))
+		if elapsed_err != .None {
+			return 0, false
+		}
+		if elapsed > 0 && (best == 0 || elapsed < best) {
+			best = elapsed
+		}
+	}
+	if best == 0 {
+		return 0, false
+	}
+	return f64(best)/f64(iters)/1000.0, true
+}
+
+// quant_bench_gpu_bench_fitq_gemm times one FITQ 2.0 multi-column GEMM
+// pipeline with GPU timestamps.
+quant_bench_gpu_bench_fitq_gemm :: proc(
+	ctx: ^vk.Compute_Context,
+	pipeline: ^vk.Compute_Pipeline,
+	streams, s_row: vk.Buffer_Range,
+	a_q, a_scales, a_sums: ^vk.Buffer,
+	n, k, block_size: int,
+	code: quant.Fitq_Code,
+	tokens, iters: int,
+) -> (ms: f64, ok: bool) {
+	spec := quant.FITQ_SPECS[code]
+	params, plan := vk.fitq_multi_params(n, k, block_size, tokens, 0, 0, spec.default_unit, spec.centre)
+	y_count := tokens*n
+	y, y_err := vk.create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
+	if y_err != .None {
+		return 0, false
+	}
+	defer vk.destroy_buffer(ctx, &y)
+	queries, query_err := vk.create_timestamp_queries(ctx, u32(2*QUANT_BENCH_PASSES))
+	if query_err != .None || !queries.valid {
+		return 0, false
+	}
+	defer vk.destroy_timestamp_queries(ctx, &queries)
+	command, command_err := vk.cmd_begin(ctx)
+	if command_err != .None {
+		return 0, false
+	}
+	vk.cmd_reset_timestamps(&command, &queries)
+	ranges := [vk.FITQ_MULTI_BINDING_COUNT]vk.Buffer_Range{
+		streams,
+		s_row,
+		{buffer = a_q},
+		{buffer = a_scales},
+		{buffer = a_sums},
+		{buffer = &y},
+	}
+	for _ in 0 ..< QUANT_BENCH_GEMM_WARMUP {
+		if err := vk.cmd_fitq_multi(&command, pipeline, code, ranges[:], params, plan); err != .None {
+			vk.cmd_cancel(&command)
+			return 0, false
+		}
+	}
+	for pass in 0 ..< QUANT_BENCH_PASSES {
+		vk.cmd_write_timestamp(&command, &queries, u32(2*pass))
+		for _ in 0 ..< iters {
+			if err := vk.cmd_fitq_multi(&command, pipeline, code, ranges[:], params, plan); err != .None {
+				vk.cmd_cancel(&command)
+				return 0, false
+			}
+		}
+		vk.cmd_write_timestamp(&command, &queries, u32(2*pass + 1))
+	}
+	if err := vk.cmd_end_and_submit(&command); err != .None {
+		return 0, false
+	}
+	best := u64(0)
+	for pass in 0 ..< QUANT_BENCH_PASSES {
+		elapsed, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2*pass), u32(2*pass + 1))
+		if elapsed_err != .None {
+			return 0, false
+		}
+		if elapsed > 0 && (best == 0 || elapsed < best) {
+			best = elapsed
+		}
+	}
+	if best == 0 {
+		return 0, false
+	}
+	return f64(best)/f64(iters)/1e6, true
 }
 
 // quant_bench_gpu_bench_gemv times GEMV dispatches of one pipeline with GPU
@@ -1159,7 +1705,18 @@ quant_bench_gpu_bench_gemv :: proc(
 	format: Quant_Bench_Format,
 	iters: int,
 ) -> (us: f64, ok: bool) {
-	groups, lanes_log2 := quant_bench_gemv_dispatch_plan(n, k, format)
+	params, plan, plan_ok := vk.gemv_plan_for_dtype(
+		format,
+		n,
+		k,
+		0,
+		ctx.caps.max_compute_workgroup_count,
+		subgroup_size = ctx.caps.subgroup_size,
+	)
+	if !plan_ok {
+		return 0, false
+	}
+	groups := plan.groups[0]
 
 	y_count := n*(QUANT_BENCH_GEMV_WARMUP + QUANT_BENCH_PASSES*iters)
 	y, y_err := vk.create_buffer(ctx, u64(y_count*size_of(f32)), .Device_Local)
@@ -1189,22 +1746,16 @@ quant_bench_gpu_bench_gemv :: proc(
 		return 0, false
 	}
 
-	params := QB_Gemv_Params{
-		n                  = u32(n),
-		k                  = u32(k),
-		lanes_per_row_log2 = lanes_log2,
-		single_row         = u32(format == .F32 && vk.gemv_f32_rows_per_workgroup(n, k) == 1),
-	}
 	for index := 0; index < QUANT_BENCH_GEMV_WARMUP; index += 1 {
 		params.output_offset = u32(index*n)
-		vk.cmd_push_constants(&command, pipeline, &params, size_of(QB_Gemv_Params))
+		vk.cmd_push_constants(&command, pipeline, &params, size_of(vk.Gemv_Dispatch_Params))
 		vk.cmd_dispatch(&command, groups)
 	}
 	for pass := 0; pass < QUANT_BENCH_PASSES; pass += 1 {
 		vk.cmd_write_timestamp(&command, &queries, u32(2*pass))
 		for index := 0; index < iters; index += 1 {
 			params.output_offset = u32((QUANT_BENCH_GEMV_WARMUP + pass*iters + index)*n)
-			vk.cmd_push_constants(&command, pipeline, &params, size_of(QB_Gemv_Params))
+			vk.cmd_push_constants(&command, pipeline, &params, size_of(vk.Gemv_Dispatch_Params))
 			vk.cmd_dispatch(&command, groups)
 		}
 		vk.cmd_write_timestamp(&command, &queries, u32(2*pass + 1))
@@ -1243,8 +1794,7 @@ quant_bench_gpu_bench_gemm :: proc(
 	rows, cols, tokens: int,
 	iters: int,
 ) -> (ms: f64, ok: bool) {
-	groups_x := u32((rows + 127)/128)
-	groups_y := u32((tokens + 63)/64)
+	groups_x, groups_y := vk.gemm_dense_plan(rows, tokens)
 
 	y, y_err := vk.create_buffer(ctx, u64(tokens*rows*size_of(f32)), .Device_Local)
 	if y_err != .None {
@@ -1324,7 +1874,7 @@ quant_bench_print_report :: proc(
 	rec: Quant_Bench_Recommendation,
 	rec_rows: []Quant_Bench_Row,
 ) {
-	fmt.printfln("ternshift quant-bench (hardware)")
+	fmt.printfln("ternshift bench --quants (hardware)")
 	model := string(hw.cpu_model[:hw.cpu_model_len])
 	if model == "" {
 		model = "unknown model"
@@ -1364,6 +1914,16 @@ quant_bench_print_report :: proc(
 			)
 			quant_bench_print_section(title, gpu_rows, shape_kinds[shape_index], 1e12, "TFLOP/s")
 		}
+	} else {
+		fmt.printfln("")
+		fmt.printfln("Vulkan: not measured")
+		for &r in gpu_rows {
+			if r.shape != .Dense {
+				continue
+			}
+			reason := r.unavailable if r.unavailable != "" else "no working Vulkan compute device"
+			fmt.printfln("  %-7s %6.2f bpw  unavailable: %s", quant_bench_format_name(r.format), r.bpw, reason)
+		}
 	}
 	if cpu_ok {
 		for shape_index in 0 ..< QUANT_BENCH_SHAPE_COUNT {
@@ -1395,7 +1955,7 @@ quant_bench_print_section :: proc(
 	fmt.printfln("%s", title)
 	fmt.fprintf(
 		os.stdout,
-		"  %-7s %6s %10s %9s %8s %10s %10s %10s\n",
+		"  %-7s %6s %9s %8s %8s %10s %10s %10s  %s\n",
 		"format",
 		"bpw",
 		"bytes",
@@ -1404,6 +1964,7 @@ quant_bench_print_section :: proc(
 		"Mw/s",
 		"gemm ms",
 		gemm_header,
+		"path",
 	)
 	printed := false
 	for &r in rows {
@@ -1412,10 +1973,23 @@ quant_bench_print_section :: proc(
 		}
 		printed = true
 		size_label := fmt.tprintf("%.1f MiB", f64(r.weight_bytes)/(1 << 20))
+		if !r.available || r.gemv_us <= 0 {
+			reason := r.unavailable if r.unavailable != "" else "no measurement"
+			fmt.fprintf(
+				os.stdout,
+				"  %-7s %6.2f %9s  unavailable: %s\n",
+				quant_bench_format_name(r.format),
+				r.bpw,
+				size_label,
+				reason,
+			)
+			continue
+		}
+		path := r.path if r.path != "" else ("accelerated" if r.accelerated else "generic")
 		if r.gemm_m > 0 {
 			fmt.fprintf(
 				os.stdout,
-				"  %-7s %6.2f %10s %9.1f %8.1f %10.0f %10.3f %10.2f\n",
+				"  %-7s %6.2f %9s %8.1f %8.1f %10.0f %10.3f %10.2f  %s\n",
 				quant_bench_format_name(r.format),
 				r.bpw,
 				size_label,
@@ -1424,11 +1998,12 @@ quant_bench_print_section :: proc(
 				r.gemv_mwps,
 				r.gemm_ms,
 				r.gemm_flops/gemm_divisor,
+				path,
 			)
 		} else {
 			fmt.fprintf(
 				os.stdout,
-				"  %-7s %6.2f %10s %9.1f %8.1f %10.0f %10s %10s\n",
+				"  %-7s %6.2f %9s %8.1f %8.1f %10.0f %10s %10s  %s\n",
 				quant_bench_format_name(r.format),
 				r.bpw,
 				size_label,
@@ -1437,6 +2012,7 @@ quant_bench_print_section :: proc(
 				r.gemv_mwps,
 				"n/a",
 				"n/a",
+				path,
 			)
 		}
 	}
@@ -1521,6 +2097,8 @@ quant_bench_print_recommendation :: proc(rec: Quant_Bench_Recommendation, rows: 
 	for i in 0 ..< rec.note_count {
 		fmt.printfln("  ! %s", rec.notes[i])
 	}
+	fmt.printfln("")
+	fmt.printfln("  This comparison measures speed and size only. It does not measure quality.")
 }
 
 // quant_bench_json_string writes `value` as a JSON string literal.
@@ -1619,10 +2197,20 @@ quant_bench_json_row :: proc(r: ^Quant_Bench_Row, first: ^bool) {
 	}
 	first^ = false
 	fmt.printf(
-		"\n\t\t{{\"device\": \"%s\", \"shape\": \"%s\", \"format\": \"%s\", \"rows\": %d, \"cols\": %d, \"bpw\": %v, \"weight_bytes\": %d, \"gemv_us\": %v, \"gemv_gb_s\": %v, \"gemv_mwps\": %v",
+		"\n\t\t{{\"device\": \"%s\", \"shape\": \"%s\", \"format\": \"%s\", \"available\": %s, \"accelerated\": %s, \"path\": ",
 		r.device == .Gpu ? "gpu" : "cpu",
 		r.shape == .Dense ? "dense" : "expert",
 		quant_bench_format_name(r.format),
+		r.available ? "true" : "false",
+		r.accelerated ? "true" : "false",
+	)
+	quant_bench_json_string(r.path)
+	if r.unavailable != "" {
+		fmt.printf(", \"reason\": ")
+		quant_bench_json_string(r.unavailable)
+	}
+	fmt.printf(
+		", \"rows\": %d, \"cols\": %d, \"bpw\": %v, \"weight_bytes\": %d, \"gemv_us\": %v, \"gemv_gb_s\": %v, \"gemv_mwps\": %v",
 		r.rows,
 		r.cols,
 		r.bpw,
@@ -1646,40 +2234,17 @@ quant_bench_json_row :: proc(r: ^Quant_Bench_Row, first: ^bool) {
 // Command
 // ---------------------------------------------------------------------------
 
-// cmd_quant_bench runs the hardware quantization benchmark. Returns 0 on
-// success and 1 when the requested device is unusable or nothing was measured.
-cmd_quant_bench :: proc(args: []string) -> int {
-	// --json is a bare flag, so it is stripped before the keyword parser sees it.
-	json := false
-	count := 0
-	for argument in args {
-		if argument == "--json" {
-			json = true
-			continue
-		}
-		count += 1
-	}
-	stripped := make([]string, count)
-	defer delete(stripped)
-	index := 0
-	for argument in args {
-		if argument == "--json" {
-			continue
-		}
-		stripped[index] = argument
-		index += 1
-	}
-
-	options := options_parse(stripped, QUANT_BENCH_OPTIONS)
-	defer options_destroy(&options)
-
-	device := option_device(&options)
-	prio := option_prio(&options)
-	threads := option_int(&options, "threads", 0)
-	iters := option_int(&options, "iters", 20)
-	dense_rows := option_int(&options, "shape-rows", 4096)
-	cols := option_int(&options, "shape-cols", 2048)
-	expert_rows := option_int(&options, "expert-rows", 512)
+// quant_bench_command runs the format comparison from parsed `bench --quants`
+// options. Returns 0 on success and 1 when the requested device is unusable
+// or nothing was measured.
+quant_bench_command :: proc(options: ^Options) -> int {
+	device := option_device(options)
+	prio := option_prio(options)
+	threads := option_int(options, "threads", 0)
+	iters := option_int(options, "iters", 20)
+	dense_rows := option_int(options, "shape-rows", 4096)
+	cols := option_int(options, "shape-cols", 2048)
+	expert_rows := option_int(options, "expert-rows", 512)
 
 	if threads < 0 {
 		fail("--threads must not be negative")
@@ -1699,8 +2264,13 @@ cmd_quant_bench :: proc(args: []string) -> int {
 		fail("--shape-cols must be a positive multiple of 256 (one Q4_K superblock)")
 	}
 
+	selected, formats_ok := quant_bench_parse_formats(option_string(options, "formats", ""))
+	defer delete(selected)
+	if !formats_ok {
+		return 1
+	}
 	cfg := Quant_Bench_Config{
-		all         = option_flag(&options, "all"),
+		formats     = selected,
 		threads     = threads,
 		iters       = iters,
 		dense_rows  = dense_rows,
@@ -1720,7 +2290,7 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	if device != .Cpu {
 		gpu_ok = quant_bench_gpu_run(cfg, gpu_rows, &gpu_info)
 		if !gpu_ok && device == .Vk {
-			fmt.eprintfln("quant-bench: --device vk needs a working Vulkan compute device")
+			fmt.eprintfln("bench --quants: --device vk needs a working Vulkan compute device")
 			return 1
 		}
 	}
@@ -1739,20 +2309,68 @@ cmd_quant_bench :: proc(args: []string) -> int {
 	} else if cpu_ok && quant_bench_rows_measured(cpu_rows) {
 		rec_rows = cpu_rows
 	} else {
-		fmt.eprintfln("quant-bench: no measurements completed")
+		fmt.eprintfln("bench --quants: no measurements completed")
 		return 1
 	}
 	rec := quant_bench_recommend(rec_rows)
 
-	if json {
+	if option_flag(options, "json") {
 		quant_bench_print_json(
 			cfg, &hw, gpu_ok, &gpu_info,
-			!cfg.all || gpu_ok ? gpu_rows : nil,
-			!cfg.all || cpu_ok ? cpu_rows : nil,
+			gpu_rows,
+			cpu_rows,
 			rec,
 		)
 	} else {
 		quant_bench_print_report(cfg, &hw, gpu_ok, &gpu_info, gpu_rows, cpu_ok, cpu_rows, rec, rec_rows)
 	}
 	return 0
+}
+
+// quant_bench_parse_formats parses a comma-separated list of format names.
+// Returns a nil slice and true when the list is empty (all formats).
+quant_bench_parse_formats :: proc(text: string) -> (formats: []Quant_Bench_Format, ok: bool) {
+	if strings.trim_space(text) == "" {
+		return nil, true
+	}
+	parts := strings.split(text, ",", context.temp_allocator)
+	selected := make([dynamic]Quant_Bench_Format, context.allocator)
+	for part in parts {
+		name := strings.trim_space(part)
+		if name == "" {
+			continue
+		}
+		found := false
+		for format in quant_bench_formats {
+			if strings.equal_fold(name, quant_bench_format_name(format)) {
+				if !slice.contains(selected[:], format) {
+					append(&selected, format)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			fmt.eprintfln(
+				"bench --quants: unknown format %q; formats: %s",
+				name,
+				quant_bench_format_list(),
+			)
+			delete(selected)
+			return nil, false
+		}
+	}
+	return selected[:], true
+}
+
+// quant_bench_format_list builds the comma-separated list of format names.
+quant_bench_format_list :: proc() -> string {
+	builder := strings.builder_make(context.temp_allocator)
+	for format, index in quant_bench_formats {
+		if index > 0 {
+			strings.write_string(&builder, ", ")
+		}
+		strings.write_string(&builder, quant_bench_format_name(format))
+	}
+	return strings.to_string(builder)
 }

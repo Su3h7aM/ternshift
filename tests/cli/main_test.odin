@@ -24,7 +24,7 @@ options_vk_queue_defaults_to_compute_and_accepts_graphics :: proc(t: ^testing.T)
 	testing.expect_value(t, option_string(&compute, VK_QUEUE_OPTION, ""), "compute")
 
 	testing.expect(t, command_accepts_vk_queue("serve"))
-	testing.expect(t, command_accepts_vk_queue("quant-bench"))
+	testing.expect(t, command_accepts_vk_queue("bench"))
 	testing.expect(t, !command_accepts_vk_queue("devices"))
 	testing.expect(t, !command_accepts_vk_queue("inspect"))
 	testing.expect(t, vk_queue_argument_given([]string{"model.gguf", "--vk-queue", "graphics"}))

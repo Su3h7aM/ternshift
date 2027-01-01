@@ -941,17 +941,8 @@ lfm3_vk_align_up :: proc(value, alignment: u64) -> u64 {
 // or below one eighth. It depends on the reduction dimension and subgroup size.
 @(private)
 lfm3_vk_gemv_lanes_log2 :: proc(k: int, subgroup_size: u32 = 64) -> uint {
-	units_per_row := k / LFM3_VK_GEMV_UNIT
-	ensure(units_per_row > 0, "GEMV unit must divide k")
-	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
-	for ; log2_lanes >= 0; log2_lanes -= 1 {
-		lanes_per_row := 1 << uint(log2_lanes)
-		units_per_lane := (units_per_row + lanes_per_row - 1) / lanes_per_row
-		used := units_per_lane * lanes_per_row
-		if (used - units_per_row) * 8 <= used {
-			break
-		}
-	}
+	log2_lanes, ok := vk.gemv_lanes_log2(k / LFM3_VK_GEMV_UNIT, subgroup_size)
+	ensure(ok, "GEMV unit must divide k")
 	return uint(log2_lanes)
 }
 
@@ -961,16 +952,13 @@ lfm3_vk_gemv_lanes_log2 :: proc(k: int, subgroup_size: u32 = 64) -> uint {
 // `rows_per_lane` must equal ROWS_PER_LANE of the kernel the plan is built for.
 @(private)
 lfm3_vk_gemv_plan :: proc(n, k, rows_per_lane: int, subgroup_size: u32 = 64) -> (params: Lfm3_Vk_Gemv_Params, groups: u32) {
-	log2_lanes := lfm3_vk_gemv_lanes_log2(k, subgroup_size)
-	lanes_per_row := 1 << log2_lanes
-	rows_per_group := 64 / lanes_per_row * rows_per_lane
+	lanes_log2, planned_groups := vk.gemv_plan_standard(n, k, rows_per_lane, subgroup_size)
 	params = Lfm3_Vk_Gemv_Params {
 		n                  = u32(n),
 		k                  = u32(k),
-		output_offset      = 0,
-		lanes_per_row_log2 = u32(log2_lanes),
+		lanes_per_row_log2 = lanes_log2,
 	}
-	return params, u32((n + rows_per_group - 1) / rows_per_group)
+	return params, planned_groups
 }
 
 @(private)
@@ -1531,8 +1519,7 @@ lfm3_vk_formats :: proc(weights: ^LFM3_Weights) -> (formats: Lfm3_Vk_Formats) {
 
 @(private)
 lfm3_vk_shader_name :: proc(storage: []u8, op: string, dtype: tensor.DType, suffix := "") -> string {
-	format := strings.to_lower(tensor.dtype_name(dtype), context.temp_allocator)
-	return fmt.bprintf(storage, "%s_%s%s.spv", op, format, suffix)
+	return vk.quant_shader_name_into(storage, op, dtype, suffix)
 }
 
 @(private)

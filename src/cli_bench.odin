@@ -181,6 +181,7 @@ bench_options :: proc(args: []string) -> Options {
 			FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
+			"quants", "formats", "iters", "shape-rows", "shape-cols", "expert-rows", "json",
 		},
 	)
 }
@@ -212,9 +213,23 @@ bench_sampler_params :: proc(options: ^Options) -> model.Sampler_Params {
 // decode step through the argmax fast path. One untimed pass runs first so the
 // timed reps see the GPU's warm clocks. `VRAM Δ` is the device memory the model
 // load adds, read from the amdgpu counter in sysfs when it exists.
-command_bench :: proc(args: []string) {
+command_bench :: proc(args: []string) -> int {
 	options := bench_options(args)
 	defer options_destroy(&options)
+	if option_flag(&options, "quants") {
+		if len(options.positional) != 0 {
+			fail("bench --quants takes no model file")
+		}
+		return quant_bench_command(&options)
+	}
+	for option in ([5]string{"formats", "iters", "shape-rows", "shape-cols", "expert-rows"}) {
+		if option in options.named {
+			fail(fmt.tprintf("--%s is only valid with --quants", option))
+		}
+	}
+	if option_flag(&options, "json") {
+		fail("--json is only valid with --quants")
+	}
 	path := model_path(&options)
 
 	prompt_tokens := option_int(&options, "pp", 512)
@@ -537,6 +552,7 @@ command_bench :: proc(args: []string) {
 		bench_format_rate(bench_expert_rate(hits, misses)),
 		bench_format_rate(bench_expert_rate(gpu, host)),
 	)
+	return 0
 }
 
 // bench_report_submissions prints the longest GPU submission since the model load,

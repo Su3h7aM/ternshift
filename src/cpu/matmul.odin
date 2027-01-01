@@ -79,6 +79,27 @@ weight_dtype_supported :: proc(dtype: tensor.DType) -> bool {
 	return err == .None
 }
 
+// weight_dtype_path reports whether the CPU kernels use the portable or the
+// AVX2 accelerated path for a non-FITQ weight dtype.
+weight_dtype_path :: proc(dtype: tensor.DType) -> (accelerated: bool, ok: bool) {
+	if !weight_dtype_supported(dtype) {
+		return false, false
+	}
+	if tensor.dtype_is_fitq(dtype) {
+		return fitq_avx2_available(), true
+	}
+	if !AVX2_KERNELS {
+		return false, true
+	}
+	#partial switch dtype {
+	case .F32, .F16, .BF16, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_0,
+	     .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .IQ4_NL,
+	     .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ1_S, .IQ1_M:
+		return true, true
+	}
+	return false, true
+}
+
 @(private)
 weight_row_bytes :: proc(weight: Mat_Weight) -> int {
 	return tensor.dtype_byte_size(weight.dtype, weight.cols)

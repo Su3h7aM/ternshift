@@ -82,9 +82,7 @@ main :: proc() {
 	case "perplexity":
 		command_perplexity(rest)
 	case "bench":
-		command_bench(rest)
-	case "quant-bench":
-		tracy.exit(cmd_quant_bench(rest))
+		tracy.exit(command_bench(rest))
 	case "help", "--help", "-h":
 		usage(os.stdout)
 	case "version", "--version":
@@ -167,9 +165,9 @@ usage:
       [--mtp N] [--draft N | --draft-model <path> [--draft-steps N | --draft-tree N]]
       [--spec-gate=off] [--adaptive-depth] [--reserve-mtp]
       [--freeze-residency] [--mtp-resident N] [--mtp-active N]
-  ternshift quant-bench [--all] [--device auto|vk|cpu] [--threads N] [--iters 20]
-      [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
-      [--prio low] [--json]
+  ternshift bench --quants [--formats LIST] [--device auto|vk|cpu] [--threads N]
+      [--iters 20] [--shape-rows 4096] [--shape-cols 2048] [--expert-rows 512]
+      [--prio high] [--json]
 
 models:
   The GGUF general.architecture picks the engine. LFM3 runs on the CPU or the
@@ -283,10 +281,13 @@ options:
       drafter's GPU bank (default 64) and active count (default model top-k,
       normally 8). Lower active counts approximate routing using only the bank.
       Pass the same --mtp-resident to plain/ngram runs when comparing.
-  quant-bench synthesizes weights in memory without a model file and prints
-      a per-device table plus a quant recipe. It benchmarks Q4_K, Q5_K,
-      Q6_K, IQ4_XS, Q8_0, BF16 and F32 by default. Use --all for all 33
-      weight formats. --json emits the same measurements as JSON.
+  bench --quants compares every weight format the engine supports on the CPU
+      and on Vulkan, with no model file. It synthesizes weights in memory,
+      prints speed, bits per weight, the path that ran, and the reason when a
+      device cannot run a format, then recommends formats for this machine.
+      It measures speed and size, not quality. --formats takes a comma-separated
+      list of format names to measure fewer formats. --json emits the same
+      measurements as JSON.
   --chat wraps --prompt as one ChatML user turn and opens the assistant turn;
       --system <text> adds a system turn before it. Generation stops at
       <|im_end|> or EOS. The template is hardcoded: one turn, no history, no
@@ -331,7 +332,7 @@ MAX_THREADS :: 1024
 
 // OPTION_FLAGS names the options that take no value: their presence alone
 // means true, and an explicit `=0`/`=false` turns them off.
-OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", "skip-vision", "skip-tables", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, KV_RAM_OPTION}
+OPTION_FLAGS :: []string{"all", "chat", "mixed", "no-models-autoload", "skip-vision", "skip-tables", FREEZE_RESIDENCY_OPTION, SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION, KV_RAM_OPTION, "quants", "json"}
 
 NGRAM_OPTION :: "ngram"
 SPEC_GATE_OPTION :: "spec-gate"
@@ -357,7 +358,7 @@ GLOBAL_OPTIONS :: []string{ACCURACY_OPTION, VK_QUEUE_OPTION}
 @(private)
 command_accepts_vk_queue :: proc(command: string) -> bool {
 	switch command {
-	case "run", "speak", "serve", "infer-batch", "dump-logits", "perplexity", "bench", "quant-bench":
+	case "run", "speak", "serve", "infer-batch", "dump-logits", "perplexity", "bench":
 		return true
 	}
 	return false

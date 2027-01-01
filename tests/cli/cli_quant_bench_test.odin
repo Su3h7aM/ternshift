@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:testing"
+import tensor "./tensor"
 
 // Tests for the hardware quantization benchmark module: the recommendation
 // ranking on synthetic result sets, the deterministic weight builders, the
@@ -175,15 +176,39 @@ quant_bench_smoke_cpu_and_vk :: proc(t: ^testing.T) {
 			label := fmt.tprintf("%s %v GEMV", quant_bench_format_name(row.format), row.shape)
 			testing.expectf(t, row.gemv_us > 0, "%s did not run on the GPU", label)
 			testing.expectf(t, row.gemv_gb_s > 0, "%s has no GPU bandwidth", label)
-			if row.format != .F32 {
-				testing.expectf(t, row.gemm_ms > 0, "%s GEMM did not run on the GPU", label)
-			} else {
-				testing.expect_value(t, row.gemm_m, 0)
-			}
+			testing.expectf(t, row.gemm_ms > 0, "%s GEMM did not run on the GPU", label)
 		}
 		gpu_rec := quant_bench_recommend(gpu_rows)
 		testing.expect_value(t, gpu_rec.note_count, 0)
 	} else {
-		fmt.printfln("skipping quant-bench Vulkan smoke: no Wave64 device or shaders")
+		fmt.printfln("skipping bench --quants Vulkan smoke: no Wave64 device or shaders")
 	}
+}
+
+@(test)
+quant_bench_covers_every_engine_weight_format :: proc(t: ^testing.T) {
+	missing := quant_bench_formats_missing()
+	for dtype in missing {
+		testing.expectf(t, false, "weight format %s is not in the bench --quants comparison", tensor.dtype_name(dtype))
+	}
+	testing.expect_value(t, len(quant_bench_formats), len(tensor.DType) - 2)
+}
+
+@(test)
+quant_bench_parses_format_selection :: proc(t: ^testing.T) {
+	selected, ok := quant_bench_parse_formats("q4_k, Q8_0,fq3")
+	defer delete(selected)
+	testing.expect(t, ok, "a list of known format names must parse")
+	testing.expect_value(t, len(selected), 3)
+	testing.expect_value(t, selected[0], .Q4_K)
+	testing.expect_value(t, selected[1], .Q8_0)
+	testing.expect_value(t, selected[2], .FQ3)
+
+	empty, empty_ok := quant_bench_parse_formats("")
+	defer delete(empty)
+	testing.expect(t, empty_ok)
+	testing.expect_value(t, len(empty), 0)
+
+	_, bad_ok := quant_bench_parse_formats("Q4_K,NOPE")
+	testing.expect(t, !bad_ok, "an unknown format must fail")
 }

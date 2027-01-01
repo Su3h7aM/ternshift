@@ -9463,76 +9463,36 @@ qwen4_vk_hybrid_gemv_plan :: proc(
 	lanes_override := -1,
 	subgroup_size: u32 = 64,
 ) -> (params: Qwen4_Vk_Hybrid_Gemv_Params, plan: vk.Gemv_Dispatch_Plan, ok: bool) {
-	if n <= 0 || k <= 0 || output_offset < 0 || output_offset+n > int(max(u32)) {
-		return {}, {}, false
-	}
-	unit_width := max(32, tensor.dtype_block_elements(kernel))
-	rows_per_lane := 4
-	many_units := true
 	#partial switch kernel {
-	case .F32:
-		unit_width = 4
-		rows_per_lane = vk.gemv_f32_rows_per_workgroup(n, k)
-		many_units = false
-	case .BF16:
-		unit_width = 8
 	case .I32, .U32:
 		return {}, {}, false
 	}
-	if k%unit_width != 0 {
+	shared, shared_plan, shared_ok := vk.gemv_plan_for_dtype(
+		kernel,
+		n,
+		k,
+		output_offset,
+		max_group_count,
+		lanes_override,
+		subgroup_size,
+	)
+	if !shared_ok {
 		return {}, {}, false
 	}
-	params = {
-		n             = u32(n),
-		k             = u32(k),
-		output_offset = u32(output_offset),
+	params = Qwen4_Vk_Hybrid_Gemv_Params {
+		n                  = shared.n,
+		k                  = shared.k,
+		output_offset      = shared.output_offset,
+		lanes_per_row_log2 = shared.lanes_per_row_log2,
+		single_row         = shared.single_row,
+		reserved           = shared.reserved,
 	}
-	if !many_units {
-		params.single_row = u32(rows_per_lane == 1)
-		return qwen4_vk_hybrid_gemv_finish_plan(params, n, rows_per_lane, max_group_count)
-	}
-	units_per_row := k/32
-	log2_lanes := vk.gemv_max_lanes_log2(subgroup_size)
-	for log2_lanes >= 0 {
-		lanes_per_row := 1 << u32(log2_lanes)
-		units_per_lane := (units_per_row+lanes_per_row-1)/lanes_per_row
-		used := units_per_lane*lanes_per_row
-		if (used-units_per_row)*8 <= used {
-			break
-		}
-		log2_lanes -= 1
-	}
-	if log2_lanes < 0 {
-		return {}, {}, false
-	}
-	// A measured override (`TERNSHIFT_QWEN4_GEMV_LANES`) replaces the
-	// waste-based choice; every lane count from 1 to 64 is valid because the
-	// kernels stride a row's units by the lane count.
-	if lanes_override >= 0 && lanes_override <= 6 {
-		log2_lanes = lanes_override
-	}
-	params.lanes_per_row_log2 = u32(log2_lanes)
-	lanes_per_row := 1 << u32(log2_lanes)
-	rows_per_group := 64/lanes_per_row*rows_per_lane
-	return qwen4_vk_hybrid_gemv_finish_plan(params, n, rows_per_group, max_group_count)
+	return params, shared_plan, true
 }
 
 // QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID plans a GEMV for shape checks only,
 // before any device limit is known.
 QWEN4_VK_HYBRID_GEMV_UNBOUNDED_GRID :: [3]u32{max(u32), max(u32), max(u32)}
-
-@(private)
-qwen4_vk_hybrid_gemv_finish_plan :: proc(
-	params: Qwen4_Vk_Hybrid_Gemv_Params,
-	n, rows_per_workgroup: int,
-	max_group_count: [3]u32,
-) -> (Qwen4_Vk_Hybrid_Gemv_Params, vk.Gemv_Dispatch_Plan, bool) {
-	plan, plan_err := vk.gemv_plan_make(u32(n), u32(rows_per_workgroup), 1, max_group_count)
-	if plan_err != .None {
-		return {}, {}, false
-	}
-	return params, plan, true
-}
 
 @(private)
 qwen4_vk_hybrid_dispatch_route :: proc(
@@ -9708,8 +9668,7 @@ qwen4_vk_hybrid_dtype_kernel :: proc(dtype: tensor.DType) -> (kernel: Qwen4_Vk_H
 
 @(private)
 qwen4_matrix_shader :: proc(family: string, dtype: tensor.DType, suffix := "") -> string {
-	format := strings.to_lower(tensor.dtype_name(dtype), context.temp_allocator)
-	return fmt.tprintf("%s_%s%s.spv", family, format, suffix)
+	return vk.quant_shader_name(family, dtype, suffix)
 }
 
 @(private)

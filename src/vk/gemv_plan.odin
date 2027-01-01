@@ -1,5 +1,17 @@
 package vk
 
+// Gemv_Dispatch_Params mirrors `Params` in `shaders/kernels/gemv.bento`.
+Gemv_Dispatch_Params :: struct #packed {
+	n:                  u32,
+	k:                  u32,
+	output_offset:      u32,
+	lanes_per_row_log2: u32,
+	single_row:         u32,
+	reserved:           u32,
+}
+
+#assert(size_of(Gemv_Dispatch_Params) == 24)
+
 Gemv_Plan_Error :: enum u8 {
 	None,
 	Invalid_Shape,
