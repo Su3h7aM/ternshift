@@ -238,3 +238,198 @@ test_sampler_reports_nonfinite_logits_in_tracy :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, strings.contains(summary, `"nonfinite":{"count":12,"first_ms":`), "summary:\n%s", summary)
 }
+
+// oracle_token_repeated reports whether `id` is in `window`.
+@(private)
+oracle_token_repeated :: proc(id: i32, window: []i32) -> bool {
+	for token in window {
+		if token == id {
+			return true
+		}
+	}
+	return false
+}
+
+// oracle_build_dist is the scalar full-scan reference for one distribution.
+@(private)
+oracle_build_dist :: proc(
+	params: Sampler_Params,
+	logits: []f32,
+	history, extra_prefix: []i32,
+	vocab_ids: []i32,
+) -> [dynamic]Candidate {
+	window: [256]i32
+	window_len := 0
+	penalty := params.repeat_penalty
+	repeat_active := penalty > 0 && penalty != 1 && !math.is_nan(penalty) && !math.is_inf(penalty) &&
+		params.repeat_last_n != 0
+	total_window := len(history) + len(extra_prefix)
+	if repeat_active && total_window > 0 {
+		start := 0
+		if params.repeat_last_n > 0 && total_window > int(params.repeat_last_n) {
+			start = total_window - int(params.repeat_last_n)
+		}
+		for i in start ..< total_window {
+			token := history[i] if i < len(history) else extra_prefix[i-len(history)]
+			if window_len < len(window) {
+				window[window_len] = token
+				window_len += 1
+			}
+		}
+	}
+	pool := make([dynamic]Candidate, 0, len(logits))
+	for raw, index in logits {
+		id := i32(index) if vocab_ids == nil else vocab_ids[index]
+		logit := raw
+		if repeat_active && oracle_token_repeated(id, window[:window_len]) {
+			logit = logit/penalty if logit > 0 else logit*penalty
+		}
+		if math.is_nan(logit) || math.is_inf(logit) {
+			continue
+		}
+		append(&pool, Candidate{logit = logit, index = id})
+	}
+	if len(pool) == 0 {
+		return pool
+	}
+	slice.sort_by(pool[:], oracle_descending)
+	if params.temp <= 0 || math.is_nan(params.temp) || math.is_inf(params.temp) {
+		head := pool[0]
+		clear(&pool)
+		append(&pool, Candidate{logit = head.logit, index = head.index, weight = 1.0})
+		return pool
+	}
+	limit := len(pool)
+	if params.top_k > 0 {
+		limit = min(limit, int(params.top_k))
+	}
+	scaled := 1.0 / f64(params.temp)
+	peak := f64(pool[0].logit)
+	total: f64 = 0
+	for &candidate in pool[:limit] {
+		candidate.weight = math.exp((f64(candidate.logit) - peak) * scaled)
+		total += candidate.weight
+	}
+	cut := limit
+	kept_total := total
+	if params.top_p > 0 && params.top_p < 1 {
+		threshold := f64(params.top_p) * total
+		mass: f64 = 0
+		for candidate, index in pool[:limit] {
+			mass += candidate.weight
+			if mass >= threshold {
+				cut = index + 1
+				kept_total = mass
+				break
+			}
+		}
+	}
+	inv_total := 1.0 / kept_total
+	for &candidate in pool[:cut] {
+		candidate.weight *= inv_total
+	}
+	resize(&pool, cut)
+	return pool
+}
+
+@(test)
+test_sampler_distribution_matches_scalar_oracle :: proc(t: ^testing.T) {
+	vocab := 160
+	logits := make([]f32, vocab)
+	defer delete(logits)
+	state: u32 = 0x51A7_3301
+	for &value, index in logits {
+		state = state * 1664525 + 1013904223
+		value = (f32(state >> 8) / f32(1 << 24) - 0.5) * 7.0
+		if index == 3 {
+			value = math.nan_f32()
+		} else if index == 47 {
+			value = math.inf_f32(1)
+		} else if index == 96 {
+			value = math.inf_f32(-1)
+		} else if index == 129 || index == 130 || index == 131 {
+			value = 2.5
+		}
+	}
+	// Put the top values on both sides of SIMD block boundaries.
+	logits[31] = 4.2
+	logits[32] = 4.6
+	logits[63] = 4.6
+	logits[95] = 4.1
+	logits[127] = 4.4
+	logits[159] = 3.9
+	history := []i32{32, 63, 63, 95, 7, 7, 127, -1, i32(vocab+9), 159, 32, 4}
+	extra := []i32{63, 2, 4}
+	ids := make([]i32, vocab)
+	defer delete(ids)
+	for &id, index in ids {
+		id = i32((index*5 + 3) % (vocab+40))
+	}
+	params_list := []Sampler_Params{
+		{temp = 0.9, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 1},
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 2},
+		{temp = 0.9, top_k = 40, top_p = 0.95, repeat_penalty = 0.5, repeat_last_n = -1, seed = 3},
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 0.5, repeat_last_n = 8, seed = 4},
+		{temp = 0.9, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 5},
+		{temp = 0.9, top_k = 97, top_p = 0.8, repeat_penalty = 1.0, repeat_last_n = 64, seed = 6},
+	}
+	for params, case_index in params_list {
+		for use_ids in ([]bool{false, true}) {
+			sampler, ready := filled_sampler(t, params, vocab)
+			if !ready {
+				return
+			}
+			mapped := ids[:] if use_ids else nil
+			got := sampler_build_dist(&sampler, logits, history, extra, mapped)
+			want := oracle_build_dist(params, logits, history, extra, mapped)
+			label := fmt.tprintf("case %d ids=%v", case_index, use_ids)
+			testing.expectf(t, len(got) == len(want), "%s: len %d != %d", label, len(got), len(want))
+			if len(got) == len(want) {
+				for candidate, index in want {
+					match := got[index].index == candidate.index &&
+						transmute(u32)got[index].logit == transmute(u32)candidate.logit &&
+						transmute(u64)got[index].weight == transmute(u64)candidate.weight
+					testing.expectf(t, match, "%s: candidate %d differs", label, index)
+				}
+			}
+			delete(want)
+			sampler_destroy(&sampler)
+		}
+	}
+}
+
+@(test)
+test_sampler_repeat_penalty_greedy_sample_matches_build_dist :: proc(t: ^testing.T) {
+	vocab := 64
+	base := make([]f32, vocab)
+	defer delete(base)
+	for &value, index in base {
+		value = -2.0 + f32(index) * 0.04
+	}
+	base[20] = 3.0
+	base[41] = 2.8
+	history := []i32{20, 20, 41, 20}
+	for params in ([]Sampler_Params{
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 11},
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 2.0, repeat_last_n = 64, seed = 12},
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 0.5, repeat_last_n = -1, seed = 13},
+	}) {
+		sampler, ready := filled_sampler(t, params, vocab)
+		if !ready {
+			return
+		}
+		want := oracle_build_dist(params, base, history, nil, nil)
+		got := sampler_build_dist(&sampler, base, history, nil, nil)
+		testing.expect(t, len(got) == 1 && len(want) == 1)
+		if len(got) == 1 && len(want) == 1 {
+			testing.expect_value(t, got[0].index, want[0].index)
+			testing.expect_value(t, got[0].weight, 1.0)
+		}
+		logits := make([]f32, vocab)
+		defer delete(logits)
+		copy(logits, base)
+		testing.expect_value(t, sample(&sampler, logits, history), want[0].index)
+		delete(want)
+		sampler_destroy(&sampler)
+	}
+}

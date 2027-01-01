@@ -289,26 +289,21 @@ build_dist_with_params :: proc(
 	}
 
 	if params.temp <= 0 || math.is_nan(params.temp) || math.is_inf(params.temp) {
-		best_logit: f32 = 0
-		best_id: i32 = -1
-		for raw_logit, index in logits {
-			id := i32(index) if vocab_ids == nil else vocab_ids[index]
-			logit := raw_logit
-			if repeat_active && is_repeated_token(id, sampler.repeat_bits, hist_win, extra_win) {
-				logit = penalize_logit(logit, params.repeat_penalty)
-			}
-			if math.is_nan(logit) || math.is_inf(logit) {
-				continue
-			}
-			if best_id < 0 || logit > best_logit || (logit == best_logit && id < best_id) {
-				best_logit = logit
-				best_id = id
-			}
-		}
-		if best_id < 0 {
+		kept := collect_top_k_scan(
+			logits,
+			workspace[:1],
+			vocab_ids,
+			repeat_active,
+			params.repeat_penalty,
+			sampler.repeat_bits,
+			hist_win,
+			extra_win,
+			false,
+		)
+		if kept == 0 {
 			return nil
 		}
-		workspace[0] = {logit = best_logit, index = best_id, weight = 1.0}
+		workspace[0].weight = 1.0
 		return workspace[:1]
 	}
 
@@ -570,19 +565,63 @@ is_repeated_token :: proc(id: i32, bits: []u64, hist_win, extra_win: []i32) -> b
 // argmax returns the first index holding the largest finite logit, or -1.
 @(private)
 argmax :: proc(logits: []f32) -> i32 {
-	best := -1
-	for logit, index in logits {
+	LANES :: 32
+	neg_inf := #simd[LANES]f32{} + math.inf_f32(-1)
+	best_val := neg_inf
+	best_idx := #simd[LANES]i32{} + -1
+	indices := #simd[LANES]i32{
+		0, 1, 2, 3, 4, 5, 6, 7,
+		8, 9, 10, 11, 12, 13, 14, 15,
+		16, 17, 18, 19, 20, 21, 22, 23,
+		24, 25, 26, 27, 28, 29, 30, 31,
+	}
+	at := 0
+	for ; at + LANES <= len(logits); at += LANES {
+		block := intrinsics.unaligned_load((^#simd[LANES]f32)(raw_data(logits[at:])))
+		valid := simd.bit_and(
+			simd.lanes_gt(block, neg_inf),
+			simd.lanes_lt(block, #simd[LANES]f32{} + math.inf_f32(1)),
+		)
+		when tracy.ENABLED {
+			if simd.reduce_or(simd.bit_not(valid)) != 0 {
+				for lane in 0 ..< LANES {
+					logit := logits[at + lane]
+					if math.is_nan(logit) || math.is_inf(logit) {
+						sample_nonfinite += 1
+					}
+				}
+			}
+		}
+		clean := simd.select(valid, block, neg_inf)
+		better := simd.lanes_gt(clean, best_val)
+		best_val = simd.select(better, clean, best_val)
+		best_idx = simd.select(better, indices, best_idx)
+		indices += #simd[LANES]i32{} + LANES
+	}
+	best_value: f32 = math.inf_f32(-1)
+	best: i32 = -1
+	for lane in 0 ..< LANES {
+		value := simd.extract(best_val, lane)
+		index := simd.extract(best_idx, lane)
+		if index >= 0 && (best < 0 || value > best_value || (value == best_value && index < best)) {
+			best_value = value
+			best = index
+		}
+	}
+	for ; at < len(logits); at += 1 {
+		logit := logits[at]
 		if math.is_nan(logit) || math.is_inf(logit) {
 			when tracy.ENABLED {
 				sample_nonfinite += 1
 			}
 			continue
 		}
-		if best < 0 || logit > logits[best] {
-			best = index
+		if best < 0 || logit > best_value || (logit == best_value && i32(at) < best) {
+			best_value = logit
+			best = i32(at)
 		}
 	}
-	return i32(best)
+	return best
 }
 
 // candidate_descending orders candidates best first: a higher logit wins and,
@@ -606,33 +645,180 @@ candidate_worse :: proc(a, b: Candidate) -> bool {
 
 TOP_K_LANES :: 32
 
-// top_k_skip returns the first index at or after `index` that is not in a run of
-// whole TOP_K_LANES blocks holding no logit >= `floor`. A full heap rejects
-// anything below its root, so almost all of a vocabulary is skipped here.
-// NaN compares false and is skipped too.
+// top_k_scan_bound is the smallest raw logit in a block that can reach `floor`
+// after the repeat penalty. `penalize_logit` is monotone, so one lower bound
+// is safe for both repeated and other tokens. The relative margin covers the
+// rounding of the inverse in f32.
 @(private)
-top_k_skip :: #force_inline proc "contextless" (logits: []f32, index: int, floor: f32) -> int {
-	at := index
-	bound := #simd[TOP_K_LANES]f32{} + floor
-	when tracy.ENABLED {
-		inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(1)
-		neg_inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(-1)
+top_k_scan_bound :: #force_inline proc "contextless" (
+	floor: f32,
+	repeat_active: bool,
+	repeat_penalty: f32,
+) -> f32 {
+	if !repeat_active || repeat_penalty >= 1 {
+		return floor
 	}
-	for at + TOP_K_LANES <= len(logits) {
-		block := intrinsics.unaligned_load((^#simd[TOP_K_LANES]f32)(raw_data(logits[at:])))
+	exact: f64
+	if floor > 0 {
+		exact = f64(floor) * f64(repeat_penalty)
+	} else if floor < 0 {
+		exact = f64(floor) / f64(repeat_penalty)
+	} else {
+		return math.inf_f32(-1)
+	}
+	if exact > 0 {
+		exact *= 1.0 - 1.0e-4
+	} else {
+		exact *= 1.0 + 1.0e-4
+	}
+	bound := f32(exact)
+	if floor < 0 && bound >= 0 {
+		return math.inf_f32(-1)
+	}
+	return bound
+}
+
+// top_k_insert offers one finite candidate to the min-heap.
+@(private)
+top_k_insert :: #force_inline proc (
+	heap: []Candidate,
+	kept: ^int,
+	logit: f32,
+	index: i32,
+) -> bool {
+	candidate := Candidate{logit = logit, index = index}
+	if kept^ < len(heap) {
+		heap[kept^] = candidate
+		candidate_sift_up(heap, kept^)
+		kept^ += 1
+		return true
+	}
+	if !candidate_worse(heap[0], candidate) {
+		return false
+	}
+	heap[0] = candidate
+	candidate_sift_down(heap, 0, kept^)
+	return true
+}
+
+// top_k_offer_lane filters one logit and offers it to the heap.
+@(private)
+top_k_offer_lane :: #force_inline proc (
+	logits: []f32,
+	index: int,
+	heap: []Candidate,
+	kept: ^int,
+	vocab_ids: []i32,
+	repeat_active: bool,
+	repeat_penalty: f32,
+	repeat_bits: []u64,
+	hist_win, extra_win: []i32,
+) -> bool {
+	id := i32(index) if vocab_ids == nil else vocab_ids[index]
+	logit := logits[index]
+	if repeat_active && is_repeated_token(id, repeat_bits, hist_win, extra_win) {
+		logit = penalize_logit(logit, repeat_penalty)
+	}
+	if math.is_nan(logit) || math.is_inf(logit) {
+		return false
+	}
+	return top_k_insert(heap, kept, logit, id)
+}
+
+// collect_top_k_scan fills `heap` with the highest finite logits and keeps a
+// min-heap whose root is the weakest. A full heap rejects most blocks after
+// one 32-lane compare, and only the lanes in the result mask run scalar code.
+@(private)
+collect_top_k_scan :: proc(
+	logits: []f32,
+	heap: []Candidate,
+	vocab_ids: []i32,
+	repeat_active: bool,
+	repeat_penalty: f32,
+	repeat_bits: []u64,
+	hist_win, extra_win: []i32,
+	count_nonfinite: bool,
+) -> int {
+	if len(heap) == 0 || len(logits) == 0 {
+		return 0
+	}
+	kept := 0
+	index := 0
+	for ; index < len(logits) && kept < len(heap); index += 1 {
 		when tracy.ENABLED {
-			if simd.reduce_or(simd.lanes_ne(block, block)) != 0 ||
-			   simd.reduce_or(simd.lanes_ge(block, inf)) != 0 ||
-			   simd.reduce_or(simd.lanes_le(block, neg_inf)) != 0 {
-				break
+			if count_nonfinite {
+				raw := logits[index]
+				if math.is_nan(raw) || math.is_inf(raw) {
+					sample_nonfinite += 1
+				}
 			}
 		}
-		if simd.reduce_or(simd.lanes_ge(block, bound)) != 0 {
-			break
-		}
-		at += TOP_K_LANES
+		top_k_offer_lane(
+			logits, index, heap, &kept, vocab_ids, repeat_active, repeat_penalty,
+			repeat_bits, hist_win, extra_win,
+		)
 	}
-	return at
+	if kept < len(heap) {
+		return kept
+	}
+
+	bound_vec: #simd[TOP_K_LANES]f32
+	bound_valid := false
+	// With identity ids, every candidate after the fill loop has a higher id
+	// than every heap entry, so an equal logit cannot win the tie.
+	strict := vocab_ids == nil
+	at := index
+	for ; at + TOP_K_LANES <= len(logits); at += TOP_K_LANES {
+		block := intrinsics.unaligned_load((^#simd[TOP_K_LANES]f32)(raw_data(logits[at:])))
+		if !bound_valid {
+			bound_vec = #simd[TOP_K_LANES]f32{} +
+				top_k_scan_bound(heap[0].logit, repeat_active, repeat_penalty)
+			bound_valid = true
+		}
+		pass := simd.lanes_gt(block, bound_vec) if strict else simd.lanes_ge(block, bound_vec)
+		when tracy.ENABLED {
+			if count_nonfinite {
+				pos_inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(1)
+				neg_inf := #simd[TOP_K_LANES]f32{} + math.inf_f32(-1)
+				if simd.reduce_or(simd.lanes_ne(block, block)) != 0 ||
+				   simd.reduce_or(simd.lanes_ge(block, pos_inf)) != 0 ||
+				   simd.reduce_or(simd.lanes_le(block, neg_inf)) != 0 {
+					for lane in 0 ..< TOP_K_LANES {
+						logit := logits[at + lane]
+						if math.is_nan(logit) || math.is_inf(logit) {
+							sample_nonfinite += 1
+						}
+					}
+				}
+			}
+		}
+		if simd.reduce_or(pass) == 0 {
+			continue
+		}
+		for lane in simd.extract_msbs(pass) {
+			if top_k_offer_lane(
+				logits, at+int(lane), heap, &kept, vocab_ids, repeat_active, repeat_penalty,
+				repeat_bits, hist_win, extra_win,
+			) {
+				bound_valid = false
+			}
+		}
+	}
+	for ; at < len(logits); at += 1 {
+		when tracy.ENABLED {
+			if count_nonfinite {
+				raw := logits[at]
+				if math.is_nan(raw) || math.is_inf(raw) {
+					sample_nonfinite += 1
+				}
+			}
+		}
+		top_k_offer_lane(
+			logits, at, heap, &kept, vocab_ids, repeat_active, repeat_penalty,
+			repeat_bits, hist_win, extra_win,
+		)
+	}
+	return kept
 }
 
 // collect_top_k fills `heap` with the finite logits that rank highest, keeping a
@@ -644,38 +830,7 @@ top_k_skip :: #force_inline proc "contextless" (logits: []f32, index: int, floor
 // stable sort of the full scan would have placed first.
 @(private)
 collect_top_k :: proc(logits: []f32, heap: []Candidate) -> int {
-	if len(heap) == 0 {
-		return 0
-	}
-	kept := 0
-	for index := 0; index < len(logits); index += 1 {
-		if kept == len(heap) && index % TOP_K_LANES == 0 {
-			index = top_k_skip(logits, index, heap[0].logit)
-			if index >= len(logits) {
-				break
-			}
-		}
-		logit := logits[index]
-		if math.is_nan(logit) || math.is_inf(logit) {
-			when tracy.ENABLED {
-				sample_nonfinite += 1
-			}
-			continue
-		}
-		candidate := Candidate{logit = logit, index = i32(index)}
-		if kept < len(heap) {
-			heap[kept] = candidate
-			candidate_sift_up(heap, kept)
-			kept += 1
-			continue
-		}
-		if !candidate_worse(heap[0], candidate) {
-			continue
-		}
-		heap[0] = candidate
-		candidate_sift_down(heap, 0, kept)
-	}
-	return kept
+	return collect_top_k_scan(logits, heap, nil, false, 1, nil, nil, nil, true)
 }
 
 // collect_top_k_filtered is the non-mutating counterpart to `collect_top_k` used
@@ -691,42 +846,17 @@ collect_top_k_filtered :: proc(
 	repeat_bits: []u64,
 	hist_win, extra_win: []i32,
 ) -> int {
-	if len(heap) == 0 {
-		return 0
-	}
-	// A penalty above 1 only lowers logits, so a raw logit below the floor stays
-	// below it. One under 1 raises them and needs the full scan.
-	can_skip := !repeat_active || repeat_penalty >= 1
-	kept := 0
-	for index := 0; index < len(logits); index += 1 {
-		if can_skip && kept == len(heap) && index % TOP_K_LANES == 0 {
-			index = top_k_skip(logits, index, heap[0].logit)
-			if index >= len(logits) {
-				break
-			}
-		}
-		id := i32(index) if vocab_ids == nil else vocab_ids[index]
-		logit := logits[index]
-		if repeat_active && is_repeated_token(id, repeat_bits, hist_win, extra_win) {
-			logit = penalize_logit(logit, repeat_penalty)
-		}
-		if math.is_nan(logit) || math.is_inf(logit) {
-			continue
-		}
-		candidate := Candidate{logit = logit, index = id}
-		if kept < len(heap) {
-			heap[kept] = candidate
-			candidate_sift_up(heap, kept)
-			kept += 1
-			continue
-		}
-		if !candidate_worse(heap[0], candidate) {
-			continue
-		}
-		heap[0] = candidate
-		candidate_sift_down(heap, 0, kept)
-	}
-	return kept
+	return collect_top_k_scan(
+		logits,
+		heap,
+		vocab_ids,
+		repeat_active,
+		repeat_penalty,
+		repeat_bits,
+		hist_win,
+		extra_win,
+		false,
+	)
 }
 
 // candidate_sift_up restores the min-heap invariant after `heap[slot]` grew stronger.
