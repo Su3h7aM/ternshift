@@ -26,10 +26,11 @@ struct Bindings {
 const KEYS: u32 = qsa_core::QSA_SPLIT;
 const DIM: u32 = 256;
 const GROUPS: u32 = 2;
-// The loads that wait together: 4-value chunks of K, and keys of V. 8 of
-// each needs too many registers; 8 chunks are faster only for 3 rows or more in F16.
-const KCHUNKS: u32 = 4;
-const VKEYS: u32 = 4;
+// The loads that wait together: 4-value chunks of K, and keys of V. Two of
+// each keeps 0 spilled SGPRs and 64 VGPRs for Q8_0 and F16. Four of each
+// reaches 128 VGPRs for Q8_0, which halves the wave occupancy.
+const KCHUNKS: u32 = 2;
+const VKEYS: u32 = 2;
 
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
