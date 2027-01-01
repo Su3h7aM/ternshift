@@ -8,6 +8,16 @@ import rope;
 // attention consumes the compact token list. Dense positions read KV in order.
 // With QSA_KV_F16_BIT set the K and V caches hold the attn_core::KvSpec formats
 // (binary16 by default); without it they hold plain F32.
+//
+// The push constant `operation` selects one stage of the QSA chain. Each
+// dispatch writes only the buffers of its stage. The Vulkan sync validation
+// shader-access heuristic does not evaluate `operation`. It treats each
+// dispatch as a write to all storage bindings that the entry point stores to
+// directly (bindings 0, 7, 8, 11, 12, 14). It also misses stores through
+// helper parameters (bindings 5, 6, 13). Thus it can report false
+// SYNC-HAZARD-WRITE-AFTER-WRITE hazards between two dispatches of this shader
+// on bindings 7, 11, 12, 14. The recorders put a buffer barrier after each
+// stage for the buffers of that stage, so all real dependencies are ordered.
 
 fn rotate_qsa(
 	row: &workgroup [array; 256]f32, lane: u32, coords: &storage [array; _]f32, pos: u32, pc: qsa_core::Params,
