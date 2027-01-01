@@ -410,3 +410,39 @@ test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_fitq_batch_same_input_checks :: proc(t: ^testing.T) {
+	b1: vk.Buffer
+	b2: vk.Buffer
+	base := Qwen4_Vk_Fitq_Ref{
+		kind            = .Packed,
+		k               = 256,
+		rot_in          = 128,
+		in_signs        = {buffer = &b1, size = 1024},
+		in_signs_packed = {buffer = &b1, size = 32},
+	}
+	same_packed := base
+	testing.expect(t, qwen4_vk_fitq_batch_same_input(&base, &same_packed))
+
+	diff_kind := base
+	diff_kind.kind = .Plain8
+	testing.expect(t, !qwen4_vk_fitq_batch_same_input(&base, &diff_kind))
+
+	p8_a := diff_kind
+	p8_b := diff_kind
+	testing.expect(t, qwen4_vk_fitq_batch_same_input(&p8_a, &p8_b))
+
+	diff_packed_signs := base
+	diff_packed_signs.in_signs_packed = {buffer = &b2, size = 32}
+	testing.expect(t, !qwen4_vk_fitq_batch_same_input(&base, &diff_packed_signs))
+
+	r64_a := base
+	r64_a.rot_in = 64
+	r64_b := r64_a
+	testing.expect(t, qwen4_vk_fitq_batch_same_input(&r64_a, &r64_b))
+
+	r64_diff := r64_a
+	r64_diff.in_signs = {buffer = &b2, size = 1024}
+	testing.expect(t, !qwen4_vk_fitq_batch_same_input(&r64_a, &r64_diff))
+}
