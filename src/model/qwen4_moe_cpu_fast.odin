@@ -1,5 +1,6 @@
 package model
 
+@(require) import "core:fmt"
 import "core:mem"
 import "core:sync"
 import cpu "../cpu"
@@ -1289,9 +1290,24 @@ qwen4_moe_cpu_touch :: proc(ws: ^Qwen4_Moe_Cpu_Scratch, block: ^Qwen4_Block_Weig
 	if qwen4_moe_cpu_is_warm(ws, layer, expert) {
 		return
 	}
-	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_gate_exps, expert))
-	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_up_exps, expert))
-	qwen4_vk_hybrid_prefetch(expert_slice(block.ffn_down_exps, expert))
+	gate := expert_slice(block.ffn_gate_exps, expert)
+	up := expert_slice(block.ffn_up_exps, expert)
+	down := expert_slice(block.ffn_down_exps, expert)
+	when tracy.ENABLED {
+		move := tracy.zone("tier.move")
+		text: [160]u8
+		tracy.zone_text(
+			move,
+			fmt.bprintf(
+				text[:],
+				"move=SSD->RAM purpose=expert mechanism=madvise label= bytes=%d qd=1 hit=0",
+				len(gate) + len(up) + len(down),
+			),
+		)
+	}
+	qwen4_vk_hybrid_prefetch(gate)
+	qwen4_vk_hybrid_prefetch(up)
+	qwen4_vk_hybrid_prefetch(down)
 	qwen4_moe_cpu_mark_warm(ws, layer, expert)
 }
 

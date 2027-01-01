@@ -1,5 +1,6 @@
 package model
 
+@(require) import "core:fmt"
 import "core:mem"
 import "core:slice"
 import gguf "../gguf"
@@ -204,6 +205,18 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 		if slot.row == i64(row) {
 			cache.hits += 1
 			ple_cold_cache_touch(cache, index)
+			when tracy.ENABLED {
+				move := tracy.zone("tier.move")
+				text: [160]u8
+				tracy.zone_text(
+					move,
+					fmt.bprintf(
+						text[:],
+						"move=RAM->CPU purpose=ple_row mechanism=lru label= bytes=%d qd=1 hit=1",
+						cache.row_bytes,
+					),
+				)
+			}
 			return slot.data, true
 		}
 		index = slot.hash_next
@@ -225,6 +238,19 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 	}
 
 	slot := &cache.slots[index]
+	miss_zone := tracy.zone_begin_manual("tier.move")
+	defer tracy.zone_end_manual(miss_zone)
+	when tracy.ENABLED {
+		text: [160]u8
+		tracy.zone_text(
+			miss_zone,
+			fmt.bprintf(
+				text[:],
+				"move=SSD->RAM purpose=ple_row mechanism=pread label= bytes=%d qd=1 hit=0",
+				cache.row_bytes,
+			),
+		)
+	}
 	offset := u64(row) * u64(cache.row_bytes)
 	read, read_err := gguf.read_tensor_range(cache.table.file, cache.table.info, offset, slot.data)
 	if read_err != .None || read != cache.row_bytes {

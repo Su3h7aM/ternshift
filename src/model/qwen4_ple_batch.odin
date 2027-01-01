@@ -1,9 +1,11 @@
 package model
 
+@(require) import "core:fmt"
 import "core:mem"
 import "core:slice"
 import cpu "../cpu"
 import tensor "../tensor"
+import tracy "../tracy"
 
 // Qwen4_Ple_Batch_Pair binds one batch element to the PLE table row it needs.
 //
@@ -246,9 +248,24 @@ qwen4_ple_batch_fetch :: proc(
 		raw := job.data
 		if prefetched {
 			raw = raw[disk_reads*cache.row_bytes:]
-		} else if !ple_io_read(scratch, cache.table, rows, pool) {
-			return unique_rows, cache_hits, disk_reads, false
 		} else {
+			wait_zone := tracy.zone("tier.wait")
+			ok_read := ple_io_read(scratch, cache.table, rows, pool)
+			when tracy.ENABLED {
+				text: [192]u8
+				tracy.zone_text(
+					wait_zone,
+					fmt.bprintf(
+						text[:],
+						"move=SSD->RAM purpose=ple_row mechanism=%s label=",
+						scratch.io.last_mechanism,
+					),
+				)
+			}
+			_ = wait_zone
+			if !ok_read {
+				return unique_rows, cache_hits, disk_reads, false
+			}
 			raw = scratch.io.raw
 		}
 		for row, slot in rows {

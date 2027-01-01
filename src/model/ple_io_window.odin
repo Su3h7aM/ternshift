@@ -1,6 +1,7 @@
 package model
 
 import "core:mem"
+@(require) import "core:fmt"
 import gguf "../gguf"
 import tensor "../tensor"
 import tracy "../tracy"
@@ -18,6 +19,7 @@ Ple_IO :: struct {
 	async: Ple_IO_Ring,
 	calls, bytes: u64,
 	elapsed: time.Duration,
+	last_mechanism: string,
 }
 
 @(private)
@@ -81,6 +83,22 @@ ple_io_read :: proc(
 	}
 	window := Ple_IO_Window{table = table, rows = rows, raw = dst != nil ? dst : state.raw}
 	ple_io_runs(&window)
+	state.last_mechanism = "pread"
+	tier_zone := tracy.zone_begin_manual("tier.move")
+	defer {
+		when tracy.ENABLED {
+			text: [224]u8
+			tracy.zone_text(
+				tier_zone,
+				fmt.bprintf(
+					text[:],
+					"move=SSD->RAM purpose=ple_row mechanism=%s label= bytes=%d qd=%d hit=0",
+					state.last_mechanism, width * len(rows), window.run_count,
+				),
+			)
+		}
+		tracy.zone_end_manual(tier_zone)
+	}
 	when tracy.ENABLED {
 		started := time.tick_now()
 		state.calls += u64(window.run_count)
@@ -99,10 +117,12 @@ ple_io_read :: proc(
 		if window.run_count >= 4 {
 			ok, handled := ple_io_ring_read(&state.async, &window)
 			if handled {
+				state.last_mechanism = "io_uring"
 				return ok
 			}
 		}
 	}
+	state.last_mechanism = "pread"
 	tensor.parallel_for(pool, window.run_count, rawptr(&window), ple_io_pread)
 	for count, slot in window.read[:window.run_count] {
 		if count != width * window.run_len[slot] {

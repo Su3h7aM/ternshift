@@ -1,5 +1,6 @@
 package model
 
+@(require) import "core:fmt"
 import "core:slice"
 import "core:sync"
 import "core:thread"
@@ -18,6 +19,7 @@ Ple_Prefetch :: struct {
 	data: []u8,
 	count: int,
 	wait: time.Duration,
+	mechanism: string,
 }
 
 @(private)
@@ -44,6 +46,7 @@ ple_prefetch_worker :: proc(scratch: ^Qwen4_Ple_Batch_Scratch) {
 		}
 		sync.mutex_lock(&job.lock)
 		job.ok = ok
+		job.mechanism = scratch.io.last_mechanism
 		job.pending = false
 		sync.cond_signal(&job.done)
 	}
@@ -55,6 +58,7 @@ ple_prefetch_wait :: proc(job: ^Ple_Prefetch) {
 		return
 	}
 	tracy.zone("qwen4.ple_wait")
+	wait_zone := tracy.zone("tier.wait")
 	when tracy.ENABLED {
 		started := time.tick_now()
 	}
@@ -62,7 +66,15 @@ ple_prefetch_wait :: proc(job: ^Ple_Prefetch) {
 	for job.pending {
 		sync.cond_wait(&job.done, &job.lock)
 	}
+	when tracy.ENABLED {
+		text: [160]u8
+		tracy.zone_text(
+			wait_zone,
+			fmt.bprintf(text[:], "move=SSD->RAM purpose=ple_row mechanism=%s label=", job.mechanism),
+		)
+	}
 	sync.mutex_unlock(&job.lock)
+	_ = wait_zone
 	when tracy.ENABLED {
 		job.wait += time.tick_since(started)
 	}
