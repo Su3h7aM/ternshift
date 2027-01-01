@@ -1,6 +1,7 @@
 package model
 
 import "../tracy"
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 import "core:time"
@@ -42,6 +43,7 @@ Qwen4_Vk_Verify_Graph :: struct {
 	submitted:       int,
 	ready:           vulkan.Semaphore,
 	ready_value:     u64,
+	route_event:     vulkan.Event,
 	residency:       vk.Buffer,
 	indirect:        vk.Buffer,
 	readback:        vk.Buffer,
@@ -155,6 +157,10 @@ qwen4_vk_verify_graph_init :: proc(
 		return qwen4_vk_hybrid_vk_failure(executor, semaphore_err)
 	}
 	graph.ready = semaphore
+	event_info := vulkan.EventCreateInfo{sType = .EVENT_CREATE_INFO}
+	if result := vulkan.CreateEvent(executor.ctx.device, &event_info, nil, &graph.route_event); result != .SUCCESS {
+		return qwen4_vk_hybrid_vk_failure(executor, result == .ERROR_DEVICE_LOST ? .Device_Lost : .Submit_Failed)
+	}
 	graph.plan_set = qwen4_vk_hybrid_bind_ranges(executor, &batch.descriptors, &graph.plan, ranges[:graph.plan.bindings]) or_return
 	when tracy.ENABLED {
 		seen, seen_err := make([]u8, executor.weights.cfg.expert_count, batch.allocator, loc)
@@ -175,6 +181,9 @@ qwen4_vk_verify_graph_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		vk.destroy_command_resources(ctx, &slots.experts)
 	}
 	vk.destroy_command_resources(ctx, &graph.tail)
+	if graph.route_event != 0 {
+		vulkan.DestroyEvent(ctx.device, graph.route_event, nil)
+	}
 	if graph.ready != 0 {
 		vulkan.DestroySemaphore(ctx.device, graph.ready, nil)
 	}
@@ -303,6 +312,9 @@ qwen4_vk_verify_graph_record_route :: proc(
 	qwen4_vk_verify_graph_record_plan(executor, &command, layer, tokens) or_return
 	qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens, int(combine.width))
 	vk.cmd_barrier_host_read(&command)
+	if batch.verify_graph.route_event != 0 {
+		vulkan.CmdSetEvent(command.buffer, batch.verify_graph.route_event, {.BOTTOM_OF_PIPE})
+	}
 	qwen4_vk_decode_graph_end(executor, &command, &slots.route) or_return
 	slots.route_cached = cacheable
 	slots.route_combine = combine^
@@ -644,6 +656,39 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 }
 
 @(private)
+qwen4_vk_verify_graph_wait_route :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> Qwen4_Vk_Hybrid_Error {
+	tracy.zone("gpu.wait", u64(layer))
+	ctx := &executor.ctx
+	graph := &executor.batch.verify_graph
+	readback := qwen4_vk_verify_graph_readback(graph, layer)
+	timeout_ns := vk.submit_policy(ctx.low_priority).watchdog_ns
+	start := time.tick_now()
+	event_set := false
+	for {
+		if !event_set {
+			result := vulkan.GetEventStatus(ctx.device, graph.route_event)
+			if result == .EVENT_SET {
+				event_set = true
+			} else if result != .EVENT_RESET {
+				return qwen4_vk_hybrid_vk_failure(executor, result == .ERROR_DEVICE_LOST ? .Device_Lost : .Submit_Failed)
+			}
+		}
+		if event_set && intrinsics.atomic_load_explicit(&readback[1], .Acquire) != 0 {
+			return .None
+		}
+		elapsed := u64(time.tick_since(start))
+		if elapsed >= timeout_ns {
+			return qwen4_vk_hybrid_vk_failure(executor, .Submit_Failed)
+		}
+		if elapsed < 200_000 {
+			intrinsics.cpu_relax()
+		} else {
+			time.sleep(10 * time.Microsecond)
+		}
+	}
+}
+
+@(private)
 qwen4_vk_verify_graph_run :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor, pool: ^tensor.Thread_Pool, pos, tokens: int, snap: ^Qwen4_Vk_Hybrid_Snapshot,
 	skip_argmax := false,
@@ -713,8 +758,20 @@ qwen4_vk_verify_graph_run :: proc(
 			qwen4_lookahead_publish(executor, &graph.moves, placement, layer) or_return
 		}
 		graph.ready_value += 1
-		if submit_err := vk.cmd_submit_reuse(ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+		if graph.route_event != 0 {
+			readback := qwen4_vk_verify_graph_readback(graph, layer)
+			intrinsics.atomic_store_explicit(&readback[1], 0, .Release)
+			if reset_res := vulkan.ResetEvent(ctx.device, graph.route_event); reset_res != .SUCCESS {
+				return qwen4_vk_hybrid_vk_failure(executor, reset_res == .ERROR_DEVICE_LOST ? .Device_Lost : .Submit_Failed)
+			}
+			pair := [2]vulkan.CommandBuffer{slots.route.buffer, slots.experts.buffer}
+			if submit_err := vk.cmd_submit_reuse_chain(ctx, pair[:], &slots.experts); submit_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+			}
+		} else {
+			if submit_err := vk.cmd_submit_reuse(ctx, &slots.experts, &slots.route, graph.ready, graph.ready_value); submit_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, submit_err)
+			}
 		}
 		graph.pending = &slots.experts
 		graph.submitted += 1
@@ -733,8 +790,12 @@ qwen4_vk_verify_graph_run :: proc(
 		} else {
 			qwen4_vk_verify_graph_record_tail(executor, &combine, snap, skip_argmax) or_return
 		}
-		if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value, "Qwen4 verify routes", layer, qwen4_vk_decode_spin_ns(executor)); wait_err != .None {
-			return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+		if graph.route_event != 0 {
+			qwen4_vk_verify_graph_wait_route(executor, layer) or_return
+		} else {
+			if wait_err := vk.wait_timeline_semaphore(ctx, graph.ready, graph.ready_value, "Qwen4 verify routes", layer, qwen4_vk_decode_spin_ns(executor)); wait_err != .None {
+				return qwen4_vk_hybrid_vk_failure(executor, wait_err)
+			}
 		}
 		qwen4_vk_verify_graph_cpu(executor, layer, tokens, pool, pos) or_return
 	}
