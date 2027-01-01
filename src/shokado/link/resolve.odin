@@ -497,6 +497,44 @@ evaluate_feature :: proc(remap: ^Remap, id: ir.Expr_Id, result_type: ir.Type_Id 
 			}
 		}
 		if expr.op == .Not_Equal { value = !value }
+	case .Less, .Less_Equal, .Greater, .Greater_Equal:
+		right := remap_constant(remap, expr.operands[1])
+		left_const := ir.const_get(&remap.target.constants, left)
+		right_const := ir.const_get(&remap.target.constants, right)
+		a, a_ok := literal_lane(remap.target, left)
+		b, b_ok := literal_lane(remap.target, right)
+		scalar, scalar_ok := ir.type_get(&remap.target.types, left_const.type).(ir.Scalar)
+		boolean = a_ok && b_ok && scalar_ok && left_const.type == right_const.type
+		if boolean {
+			info := ir.scalar_info(scalar)
+			#partial switch info.class {
+			case .Sint:
+				sa, sb := signed_lane(a, info.bits), signed_lane(b, info.bits)
+				#partial switch expr.op {
+				case .Less:          value = sa < sb
+				case .Less_Equal:    value = sa <= sb
+				case .Greater:       value = sa > sb
+				case .Greater_Equal: value = sa >= sb
+				}
+			case .Uint:
+				#partial switch expr.op {
+				case .Less:          value = a < b
+				case .Less_Equal:    value = a <= b
+				case .Greater:       value = a > b
+				case .Greater_Equal: value = a >= b
+				}
+			case .Float:
+				order, ordered := ir.float_compare(scalar, a, b)
+				#partial switch expr.op {
+				case .Less:          value = ordered && order == .Less
+				case .Less_Equal:    value = ordered && (order == .Less || order == .Equal)
+				case .Greater:       value = ordered && order == .Greater
+				case .Greater_Equal: value = ordered && (order == .Greater || order == .Equal)
+				}
+			case:
+				boolean = false
+			}
+		}
 	}
 	if !boolean {
 		remap_error(remap, 0, "invalid operands in feature expression")

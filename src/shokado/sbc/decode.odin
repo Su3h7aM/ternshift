@@ -385,7 +385,7 @@ dec_exprs_raw :: proc(mod: ^ir.Module, r: ^Reader) -> Error {
 	_ = reserve(&mod.constants.expressions, int(count))
 	_ = reserve(&mod.constants.expr_ids, int(count))
 	for _ in 0 ..< int(count) {
-		op_raw := rd_enum_u8(r, u32(max(ir.Feature_Op))); feature := rd_u32(r)
+		op_raw := rd_enum_u8(r, u32(max(ir.Feature_Op)) + 1); feature := rd_u32(r)
 		operands: [3]ir.Const_Id
 		for j in 0 ..< 3 { operands[j] = ir.Const_Id(rd_u32(r)) }
 		if r.err != .None { return r.err }

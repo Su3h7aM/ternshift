@@ -595,3 +595,40 @@ fn main(cs: Bindings) {
 	defer delete(bad_diag)
 	testing.expectf(t, bad_err == .Compile_Failed, "expected Compile_Failed on malformed param, got %v: %s", bad_err, bad_diag)
 }
+
+@(test)
+test_local_const_generic_ternary :: proc(t: ^testing.T) {
+	source := `
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+fn pick_rows(cs: Bindings, const ROWS: u32) {
+	const RGROUP: u32 = ROWS < 2 ? ROWS : 2;
+	const LEQ_VAL: u32 = ROWS <= 2 ? 10 : 20;
+	const GT_VAL: u32 = ROWS > 2 ? 30 : 40;
+	const GEQ_VAL: u32 = ROWS >= 2 ? 50 : 60;
+	const EQ_VAL: u32 = ROWS == 1 ? 100 : 200;
+	const NE_VAL: u32 = ROWS != 1 ? 300 : 400;
+	const CHAIN: u32 = RGROUP + 1;
+	let arr: [array; RGROUP]u32;
+	const for let i: u32 = 0; i < RGROUP; i += 1 {
+		arr[i] = i + CHAIN;
+	}
+	cs.out[0] = RGROUP + LEQ_VAL + GT_VAL + GEQ_VAL + EQ_VAL + NE_VAL + arr[0];
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	pick_rows(cs, 1);
+	pick_rows(cs, 4);
+}
+`
+	sbc_bytes, compiled := features_compile(t, "local_const_generic_ternary.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+	bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", flags = {.Opt}}, "local_const_generic_ternary")
+	defer delete(bytes)
+	defer delete(dis)
+	if ok {
+		// ROWS=1: 1 + 10 + 40 + 60 + 100 + 400 + 2 = 613
+		// ROWS=4: 2 + 20 + 30 + 50 + 200 + 300 + 3 = 605
+		testing.expectf(t, strings.contains(dis, "OpConstant %uint 613") || strings.contains(dis, "OpConstant %uint 605"), "expected folded constant from generic ternary:\n%s", dis)
+	}
+}

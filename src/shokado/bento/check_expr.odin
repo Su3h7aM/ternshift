@@ -476,6 +476,10 @@ check_binary :: proc(c: ^Checker, id: Node_Id, data: Binary) -> Ty {
 		case .BAnd: sym_op = .Bit_And
 		case .BOr: sym_op = .Bit_Or
 		case .BXor: sym_op = .Bit_Xor
+		case .Lt: sym_op = .Less
+		case .Leq: sym_op = .Less_Equal
+		case .Gt: sym_op = .Greater
+		case .Geq: sym_op = .Greater_Equal
 		case: has_sym_op = false
 		}
 		if has_sym_op && left.val.kind != .None && right.val.kind != .None {

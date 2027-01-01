@@ -10,6 +10,7 @@ Constant :: struct {type: Type_Id, value: Const_Value}
 Feature_Op :: enum u8 {
 	Feature, Not, And, Or, Equal, Not_Equal, Select,
 	Const_Param, Add, Sub, Mul, Div, Mod, Shift_Left, Shift_Right, Bit_And, Bit_Or, Bit_Xor,
+	Less, Less_Equal, Greater, Greater_Equal,
 }
 Feature_Expr :: struct {
 	op: Feature_Op,
@@ -59,7 +60,8 @@ feature_expr_intern :: proc(table: ^Const_Table, expr: Feature_Expr) -> Expr_Id 
 	case .Const_Param:
 	case .Not: count = 1
 	case .And, .Or, .Equal, .Not_Equal,
-	     .Add, .Sub, .Mul, .Div, .Mod, .Shift_Left, .Shift_Right, .Bit_And, .Bit_Or, .Bit_Xor:
+	     .Add, .Sub, .Mul, .Div, .Mod, .Shift_Left, .Shift_Right, .Bit_And, .Bit_Or, .Bit_Xor,
+	     .Less, .Less_Equal, .Greater, .Greater_Equal:
 		count = 2
 	case .Select: count = 3
 	}
