@@ -266,11 +266,13 @@ qwen4_vk_verify_graph_plan_params :: proc(
 
 @(private)
 qwen4_vk_verify_graph_record_plan :: proc(
-	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer, tokens: int,
+	executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, layer, tokens: int, barrier := true,
 ) -> Qwen4_Vk_Hybrid_Error {
 	graph := &executor.batch.verify_graph
 	params := qwen4_vk_verify_graph_plan_params(executor, layer, tokens) or_return
-	vk.cmd_barrier_compute(command)
+	if barrier {
+		vk.cmd_barrier_compute(command)
+	}
 	vk.cmd_bind_pipeline(command, &graph.plan)
 	qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
 	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
@@ -309,8 +311,22 @@ qwen4_vk_verify_graph_record_route :: proc(
 	}
 	trunk_submitted := false
 	qwen4_vk_hybrid_batch_record_dense(executor, batch, &command, layer, pos, tokens, snap, false, &trunk_submitted) or_return
-	qwen4_vk_verify_graph_record_plan(executor, &command, layer, tokens) or_return
-	qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens, int(combine.width))
+	// `moe_plan_batch_coded` and the FFN readback copy are independent; both wait only
+	// for `record_dense`. Use one barrier so the copy does not wait for the plan.
+	barrier := vulkan.MemoryBarrier{
+		sType         = .MEMORY_BARRIER,
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ, .TRANSFER_WRITE},
+	}
+	vulkan.CmdPipelineBarrier(
+		command.buffer,
+		{.COMPUTE_SHADER, .TRANSFER},
+		{.COMPUTE_SHADER, .TRANSFER},
+		{}, 1, &barrier, 0, nil, 0, nil,
+	)
+	qwen4_vk_verify_graph_record_plan(executor, &command, layer, tokens, barrier = false) or_return
+	vk.copy_scope("copy.activation")
+	qwen4_vk_hybrid_cmd_copy_raw(&command, &batch.ffn_mixed_b, 0, &batch.ffn_read_b, 0, u64(tokens*int(combine.width))*size_of(f32))
 	vk.cmd_barrier_host_read(&command)
 	if batch.verify_graph.route_event != 0 {
 		vulkan.CmdSetEvent(command.buffer, batch.verify_graph.route_event, {.BOTTOM_OF_PIPE})
