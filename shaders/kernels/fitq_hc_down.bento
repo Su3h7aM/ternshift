@@ -53,6 +53,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let stream = wg.id.x;
 	let first_row = wg.id.y * ROWS;
 	let active = tid < words;
+	let col = active ? tid : 0;
 	let w = stream * words + (active ? tid : 0);
 	let logits = first_row >= low_rank;
 	let sums: workgroup [array; 16 * ROWS * TOKENS]f32;
@@ -73,17 +74,18 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 			q[r] = b.weights[(first_row + r) * width + w];
 		}
 	}
-	let norm = fitq_dense_common::bf16x4_at(&b.norm_weight, w << 2);
+	let norm_raw = fitq_dense_common::bf16x4_at(&b.norm_weight, w << 2);
+	let norm = active ? norm_raw : f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let signs = fitq_dense_common::signs4(&b.in_signs, w << 2);
 
 	const for let t: u32 = 0; t < TOKENS; t += 1 {
 		let x = b.residual[t * width + w];
 		if b.pc.inject != 0 {
 			let gate = 2.0 * fitq_dense_common::sigmoid(b.inject_logits[t * 4 + stream]);
-			let y = b.block_output[t * words + (active ? tid : 0)];
+			let y = b.block_output[t * words + col];
 			if b.pc.rotated != 0 {
 				y = fitq_dense_common::hadamard128_4(y, lane) *
-					fitq_dense_common::signs4(&b.block_signs, (active ? tid : 0) << 2);
+					fitq_dense_common::signs4(&b.block_signs, col << 2);
 				gate *= fitq_dense_common::HADAMARD_SCALE;
 			}
 			x = x + y * gate;
@@ -97,8 +99,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		workgroup if logits {
 			const for let r: u32 = 0; r < ROWS; r += 1 {
 				const if r < 4 {
-					let v = fitq_dense_common::dot4(fitq_dense_common::bf16x4(q[r * 2], q[r * 2 + 1]), n);
-					acc[r] = active ? v : 0.0;
+					acc[r] = fitq_dense_common::dot4(fitq_dense_common::bf16x4(q[r * 2], q[r * 2 + 1]), n);
 				} else {
 					acc[r] = 0.0;
 				}
@@ -107,8 +108,7 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 			let h = fitq_dense_common::hadamard128_4(n * signs, lane);
 			let offset = 128.0 * fitq_plain8::sum4(h);
 			const for let r: u32 = 0; r < ROWS; r += 1 {
-				let v = fitq_plain8::dot_word(q[r], h) - offset;
-				acc[r] = active ? v : 0.0;
+				acc[r] = fitq_dense_common::fma4(fitq_plain8::unpack_u8_f32(q[r]), h, -offset);
 			}
 		}
 		let half = fitq_dense_common::reduce_scatter_16(acc, lane);

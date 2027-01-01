@@ -18,6 +18,31 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### LDS-staged activations in FITQ small-M pair path (`fitq_gemm.bento`)
+- 2027-01, RX 580, `fitq_bench`, 4096x4096: staging token activations in workgroup memory as the `MAX_TOKENS > 4` path does regressed `fq5` M=2/3/4 by +13.5/+6.4/+0.6%, `fq5p5` by +12.3/+6.1/+1.6% and `fq6` by +15.9/+9.7/+4.1%.
+- Why: barriers and LDS latency exceeded the repeat activation reads at M<=4. Retry if the latency is hidden behind weight decode.
+
+### FP32 dots for `fq3p5` and `fq4` in the FITQ small-M pair path (`fitq_gemm.bento`)
+- 2027-01, RX 580, `fitq_bench`, 4096x4096: adding `fq3p5` and `fq4` to the hoisted FP32-dot path regressed `fq3p5` M=2/3/4 by +10.2/+3.8/+0.4% and `fq4` by +11.4/+7.0/+3.0%.
+- Why: not traced. The register pressure and extra work rose. Keep these codes on the integer pair dot. Retry if a layout lowers VGPRs or cuts unpack work.
+
+### Pre-unrotate the HC mixer block output as a separate dispatch (`fitq_dense_unrotate_rows`)
+- 2027-01, RX 580, `fitq_bench --hc`: unrotating `block_output` once before the down pass added down M=1/2/3/4/5 time by +11.3/+5.4/+3.5/+0.1/-1.0% and total M=1/2/3 time by +4.9/+3.3/+1.4%.
+- Why: the extra dispatch and barrier cost more than the per-stream unrotation saved at small M. Retry if the unrotation fuses into an existing dispatch.
+
+### 32 rows per workgroup for the HC down pass (`fitq_hc_down.bento`)
+- 2027-01, RX 580, `fitq_bench --hc`: `ROWS=32` (`reduce_scatter_32`, grid `low_rank/32+1`) changed down time by +10.7/+1.5/-2.0/-4.0/-6.5% and total by +4.5/+1.5% for M=1,2 and was faster for M=3..5; the half variant with two `reduce_scatter_16` gave the same split.
+- Why: 128 VGPRs and 2 subgroups/SIMD hurt M=1 and M=2. Retry only as an M>=4 kernel.
+
+### Unroll token accumulators in the HC up pass (`fitq_hc_up.bento`)
+- 2027-01, RX 580, `fitq_bench --hc`: one accumulator for all tokens (`TOKENS`-wide arrays disabled) used 256 VGPRs and 1 subgroup/SIMD and regressed M=3/4/5 by +27/+46/+124%; unrolling the `k`/`c` loops (`u4`, `u5`) used 212/244 VGPRs and also regressed.
+- Why: all token accumulators live together overflow the VGPR budget on Polaris 10. Retry if VGPRs stay at or below 85.
+
+### Other HC registers and unpack forms (`fitq_hc_up.bento`, `fitq_hc_down.bento`)
+- 2027-01, RX 580, `fitq_bench --hc`: a single float convert in the HC up pass (`u3_nomem`) gave no gain; unpacking the weight word before the token loop (`u6`) gave ±0.7% (the compiler already hoisted it).
+- A full micro variant of the down pass (hoisted column, norm, block signs and gate scale, and combined norm*signs) was slower than the active-mask and centre forms, by +4.1/+2.2/+1.7% at M=2/3/4.
+- Why: not traced for `u3_nomem`; the down micro variant adds register pressure. Retry if a trace shows those instructions on the critical path.
+
 ### Unroll eight centre terms in FITQ small-M (`fitq_gemm.bento`)
 - 2027-01, RX 580, `fitq_bench`, 4096x4096: `fq5` M=3 went from 26.29 to 25.89 us/token, but `fq6` M=4 went from 23.65 to 24.45. At 2048x512, `fq5` M=3 stayed at 1.79.
 - Why: the loop still has one sum, and `fq5` went from 546 to 564 VALU instructions. Retry if the trace shows a wait for the centre terms.

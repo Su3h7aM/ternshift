@@ -13,10 +13,9 @@ import fitq_plain8;
 // method comes from the AMD FidelityFX Single Pass Downsampler.
 // `quantize`: the last workgroup also rotates and quantizes the mixed row for the
 // projections that read it.
-// `tokens` is the same window length as TOKENS at run time, so the token loop stays
-// rolled and holds one accumulator in VGPRs. An unrolled loop over TOKENS held all
-// token accumulators live at once (200 or 256 VGPRs), which limited occupancy to one
-// subgroup per SIMD.
+// The weight load and the inner loop roll over `c` and `k` with 64 VGPRs for a window
+// of up to 5 tokens. An unrolled loop over TOKENS held all token accumulators live at
+// once (200 or 256 VGPRs), which limited occupancy to one subgroup per SIMD.
 // Dispatch grid: (streams * width / 128, 1, 1).
 
 [[layout(.Std430)]]
@@ -123,21 +122,37 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		let offset = 128.0 * sum;
 		parts[tid] = acc - f32x4 { offset, offset, offset, offset };
 	} else {
-		for let t: u32 = 0; t < b.pc.tokens; t += 1 {
-			let acc = f32x4 { 0.0, 0.0, 0.0, 0.0 };
-			let sum: f32 = 0.0;
-			const for let c: u32 = 0; c < 2; c += 1 {
-				let base = t * 64 + (warp + c * 8) * 4;
-				const for let k: u32 = 0; k < 4; k += 1 {
-					let x = x_up[base + k];
-					sum += fitq_plain8::sum4(x);
-					const for let i: u32 = 0; i < 4; i += 1 {
-						acc[i] += fitq_plain8::dot_word(q[c * 4 + i][k], x);
+		let acc: [array; TOKENS]f32x4;
+		let sum: [array; TOKENS]f32;
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			acc[t] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+			sum[t] = 0.0;
+		}
+		[[dont_unroll]]
+		for let c: u32 = 0; c < 2; c += 1 {
+			let chunk = std::min(warp + c * 8, chunks - 1);
+			let qc: [array; 4]u32x4;
+			const for let i: u32 = 0; i < 4; i += 1 {
+				qc[i] = b.weights[(first_row + i * 32 + lane) * chunks + chunk];
+			}
+			[[dont_unroll]]
+			for let k: u32 = 0; k < 4; k += 1 {
+				let xv: [array; TOKENS]f32x4;
+				const for let t: u32 = 0; t < TOKENS; t += 1 {
+					xv[t] = x_up[t * 64 + (warp + c * 8) * 4 + k];
+					sum[t] += fitq_plain8::sum4(xv[t]);
+				}
+				const for let i: u32 = 0; i < 4; i += 1 {
+					let w = qc[i][k];
+					const for let t: u32 = 0; t < TOKENS; t += 1 {
+						acc[t][i] += fitq_plain8::dot_word(w, xv[t]);
 					}
 				}
 			}
-			let offset = 128.0 * sum;
-			parts[t * 256 + tid] = acc - f32x4 { offset, offset, offset, offset };
+		}
+		const for let t: u32 = 0; t < TOKENS; t += 1 {
+			let offset = 128.0 * sum[t];
+			parts[t * 256 + tid] = acc[t] - f32x4 { offset, offset, offset, offset };
 		}
 	}
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);

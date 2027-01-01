@@ -662,6 +662,139 @@ dense_bench_fitq_hc :: proc(
 	return dense_bench_fitq_hc_impl(ctx, rt, 0)
 }
 
+// dense_bench_fitq_hc_window measures one HC mixer over `tokens` rows with the
+// inject and quantize stages that the decode graph uses.
+dense_bench_fitq_hc_window :: proc(
+	ctx: ^vk.Compute_Context,
+	rt: ^vk.Fitq_Dense_Runtime,
+	tokens: int,
+	inject: bool,
+	quantize: bool,
+) -> (
+	down_us: f64,
+	total_us: f64,
+	ok: bool,
+) {
+	hidden := DENSE_HC_STREAMS * DENSE_WIDTH
+	blocks := DENSE_WIDTH / vk.FITQ_DENSE_BLOCK
+	residual_values := make([]f32, tokens * hidden)
+	defer delete(residual_values)
+	down_scales_values := make([]f32, DENSE_HC_LOW_RANK)
+	defer delete(down_scales_values)
+	up_scales_values := make([]f32, hidden)
+	defer delete(up_scales_values)
+	block_values := make([]f32, tokens * DENSE_WIDTH)
+	defer delete(block_values)
+	residual := dense_f32_buffer(ctx, residual_values, 0.1)
+	down_scales := dense_f32_buffer(ctx, down_scales_values, 0.02)
+	up_scales := dense_f32_buffer(ctx, up_scales_values, 0.02)
+	block_output := dense_f32_buffer(ctx, block_values, 0.1)
+	norm_weight := dense_device_buffer(ctx, hidden * 2, 0x38)
+	block_inject := dense_device_buffer(ctx, DENSE_HC_STREAMS * hidden * 2, 0x38)
+	down_weights := dense_weight_buffer(ctx, DENSE_HC_LOW_RANK * hidden, 0x80)
+	up_weights := dense_weight_buffer(ctx, hidden * DENSE_HC_LOW_RANK, 0x80)
+	down_in_signs := dense_device_buffer(ctx, (hidden / 32) * 4, 0xA5)
+	down_out_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0x5A)
+	up_in_signs := dense_device_buffer(ctx, (DENSE_HC_LOW_RANK / 32) * 4, 0xA5)
+	up_out_signs := dense_device_buffer(ctx, (hidden / 32) * 4, 0x5A)
+	block_signs := dense_device_buffer(ctx, (DENSE_WIDTH / 32) * 4, 0x3C)
+	next_signs := dense_device_buffer(ctx, (DENSE_WIDTH / 32) * 4, 0xC3)
+	injected := dense_scratch(ctx, tokens * hidden * 4)
+	down_partials := dense_scratch(
+		ctx, tokens * vk.fitq_dense_hc_partial_words(DENSE_HC_LOW_RANK) * 4)
+	mixed_out := dense_scratch(ctx, tokens * DENSE_WIDTH * 4)
+	inject_logits := dense_scratch(ctx, tokens * DENSE_HC_STREAMS * 4)
+	a_q := dense_scratch(ctx, tokens * DENSE_WIDTH)
+	a_scales := dense_scratch(ctx, tokens * blocks * 4)
+	a_sums := dense_scratch(ctx, tokens * blocks * 4)
+	defer vk.destroy_buffer(ctx, &residual)
+	defer vk.destroy_buffer(ctx, &down_scales)
+	defer vk.destroy_buffer(ctx, &up_scales)
+	defer vk.destroy_buffer(ctx, &block_output)
+	defer vk.destroy_buffer(ctx, &norm_weight)
+	defer vk.destroy_buffer(ctx, &block_inject)
+	defer vk.destroy_buffer(ctx, &down_weights)
+	defer vk.destroy_buffer(ctx, &up_weights)
+	defer vk.destroy_buffer(ctx, &down_in_signs)
+	defer vk.destroy_buffer(ctx, &down_out_signs)
+	defer vk.destroy_buffer(ctx, &up_in_signs)
+	defer vk.destroy_buffer(ctx, &up_out_signs)
+	defer vk.destroy_buffer(ctx, &block_signs)
+	defer vk.destroy_buffer(ctx, &next_signs)
+	defer vk.destroy_buffer(ctx, &injected)
+	defer vk.destroy_buffer(ctx, &down_partials)
+	defer vk.destroy_buffer(ctx, &mixed_out)
+	defer vk.destroy_buffer(ctx, &inject_logits)
+	defer vk.destroy_buffer(ctx, &a_q)
+	defer vk.destroy_buffer(ctx, &a_scales)
+	defer vk.destroy_buffer(ctx, &a_sums)
+	base_params := vk.Fitq_Dense_HC_Params {
+		tokens = tokens,
+		streams = DENSE_HC_STREAMS,
+		width = DENSE_WIDTH,
+		low_rank = DENSE_HC_LOW_RANK,
+		eps = 1e-5,
+		residual = dense_range(&residual),
+		norm_weight = dense_range(&norm_weight),
+		down_weights = dense_range(&down_weights),
+		down_scales = dense_range(&down_scales),
+		down_in_signs = dense_range(&down_in_signs),
+		down_out_signs = dense_range(&down_out_signs),
+		block_inject = dense_range(&block_inject),
+		up_weights = dense_range(&up_weights),
+		up_scales = dense_range(&up_scales),
+		up_in_signs = dense_range(&up_in_signs),
+		up_out_signs = dense_range(&up_out_signs),
+		injected = dense_range(&injected),
+		down_partials = dense_range(&down_partials),
+		mixed_out = dense_range(&mixed_out),
+		inject_logits = dense_range(&inject_logits),
+		a_q = dense_range(&a_q),
+		a_scales = dense_range(&a_scales),
+		a_sums = dense_range(&a_sums),
+	}
+	if inject {
+		base_params.block_output = dense_range(&block_output)
+		base_params.block_signs = dense_range(&block_signs)
+	}
+	if quantize {
+		base_params.next_signs = dense_range(&next_signs)
+	}
+	state := Dense_Fitq_HC_State {
+		rt = rt,
+		down_weights = &down_weights,
+		up_weights = &up_weights,
+		down_bytes = DENSE_HC_LOW_RANK * hidden,
+		up_bytes = hidden * DENSE_HC_LOW_RANK,
+		params = base_params,
+	}
+	state.params.stage = 1
+	down_t, down_ok := dense_bench_record(ctx, 16, dense_record_fitq_hc, &state)
+	if !down_ok {
+		return 0, 0, false
+	}
+	state.step = 0
+	state.params.stage = 0
+	total_t, total_ok := dense_bench_record(ctx, 16, dense_record_fitq_hc, &state)
+	return down_t, total_t, total_ok
+}
+
+bench_hc_section :: proc(ctx: ^vk.Compute_Context) {
+	rt: vk.Fitq_Dense_Runtime
+	vk.fitq_dense_runtime_init(&rt, ctx)
+	defer vk.fitq_dense_runtime_destroy(&rt, ctx)
+	fmt.printf("\nFITQ HC mixer windows: inject=true quantize=true, us\n")
+	for tokens in 1 ..= vk.FITQ_DENSE_MAX_WINDOW {
+		down, total, ok := dense_bench_fitq_hc_window(ctx, &rt, tokens, true, true)
+		if !ok {
+			fmt.printf("  HC M=%d failed\n", tokens)
+			continue
+		}
+		fmt.printf("  HC M=%d down=%7.2f up=%7.2f total=%7.2f\n",
+			tokens, down, total - down, total)
+	}
+}
+
 dense_bench_fitq_hc_impl :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,

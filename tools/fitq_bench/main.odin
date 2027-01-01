@@ -647,15 +647,22 @@ bench_fitq_code :: proc(
 	}
 }
 
-bench_shape :: proc(ctx: ^vk.Compute_Context, has_vk: bool, shape: Bench_Shape) {
+bench_shape :: proc(
+	ctx: ^vk.Compute_Context,
+	has_vk: bool,
+	shape: Bench_Shape,
+	code_filter: string,
+) {
 	fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
 	q3_ref: Q3K_Multi_Times
-	if has_vk {
+	if has_vk && code_filter == "" {
 		_, _ = bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 256, 32, shape.n, shape.k, shape.iters)
 		q3_ref = bench_q3k_multi_ref(ctx, shape)
 	}
 	for code in quant.Fitq_Code {
-		bench_fitq_code(ctx, has_vk, code, shape, q3_ref)
+		if code_filter == "" || quant.FITQ_SPECS[code].name == code_filter {
+			bench_fitq_code(ctx, has_vk, code, shape, q3_ref)
+		}
 	}
 	if !has_vk {
 		return
@@ -1011,8 +1018,12 @@ main :: proc() {
 	only_row8 := false
 	only_moe := false
 	only_dense := false
+	only_hc := false
+	code_filter := ""
 	only_gemm, gemm_packed := false, false
-	for arg in os.args[1:] {
+	args := os.args[1:]
+	for index := 0; index < len(args); index += 1 {
+		arg := args[index]
 		if arg == "--row8" {
 			only_row8 = true
 		} else if arg == "--moe" {
@@ -1021,7 +1032,18 @@ main :: proc() {
 			only_dense = true
 		} else if arg == "--gemm" || arg == "--gemm-packed" {
 			only_gemm, gemm_packed = true, arg == "--gemm-packed"
+		} else if arg == "--hc" {
+			only_hc = true
+		} else if arg == "--code" && index + 1 < len(args) {
+			index += 1
+			code_filter = args[index]
 		}
+	}
+	if only_hc {
+		if has_vk {
+			bench_hc_section(&ctx)
+		}
+		return
 	}
 	if only_moe {
 		if has_vk {
@@ -1047,7 +1069,7 @@ main :: proc() {
 	}
 	if !only_row8 {
 		for shape in BENCH_SHAPES {
-			bench_shape(&ctx, has_vk, shape)
+			bench_shape(&ctx, has_vk, shape, code_filter)
 		}
 	}
 	if has_vk {
