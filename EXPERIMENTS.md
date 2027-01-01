@@ -18,6 +18,10 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### 1024-lane small dispatches for FITQ GEMV, PLE and norm (`shaders/kernels`)
+- 2027-01, RX 580: synthetic traces 2 to 2.7 times faster (512x2048 `fq6` 34.8 to 17.5 us), but no gain on Qwen4 FITQ2 2.75bpw; 2048x2048 `fq6` got slower. Not merged.
+- Why: not traced on the model; many small dispatches already overlap other work. Retry if a model trace shows that these dispatches limit the step.
+
 ### FITQ small-M: LDS tree reduction for the 16-row output (`fitq_gemm.bento`)
 - 2027-01, RX 580, `fitq_bench`, 512x2048 `fq5` M=5/8: a tree reduction in LDS kept 152 VGPRs and 1 subgroup/SIMD and gave no clear gain against the serial sum; reverted.
 - Why: all splits write the same scratch size, and the reduction is not the critical path. Retry if a trace shows that the serial sum dominates a small-row kernel.

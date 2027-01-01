@@ -20,8 +20,8 @@ Open work that is not in `su3h7am/fitq2-gguf-kernels`. Numbers are for Qwen4-35B
 
 | Branch | Content | Why not merged |
 |---|---|---|
-| `su3h7am/vk-dispatch-occupancy` | 1024-lane small dispatches | 2 to 2.7 times faster in microbenchmarks, no gain on the model |
 | `su3h7am/sampled-gpu-readback` | GPU selection of the sampled logits | Gain inside the noise; check if step times get steadier |
+| `su3h7am/dflash2-targets` | DFlash2 on Qwen4 and Inkling2 | Paused: no speed gain yet |
 
 ## Next steps
 
