@@ -132,6 +132,7 @@ usage:
       --mmproj enables Qwen4, Inkling-2 or LFM3-VL chat images from inline data:image/ URLs.
       [--temp 0.8] [--top-k 40] [--top-p 0.95] [--repeat-penalty 1.0] [--seed N]
       [--threads N] [--device auto] [--prio low] [--accuracy exact|fast]
+      [--kv-cache-ram-mib N] [--kv-cache-disk-mib N]
       [--slab-limit N] [--mtp N] [--draft N | --draft-model <path> [--draft-tree N]] [--spec-gate / --no-spec-gate]
       [--adaptive-depth] [--reserve-mtp] [--mtp-active N] [--mtp-resident N]
       --mtp/--draft/--draft-model arm verified speculation (Qwen4 MTP / n-gram,
@@ -258,6 +259,13 @@ options:
       to the experts, for long contexts. The commands with --cache-type-k take
       it. The GPU then reads the cache through the PCIe bus, which makes the
       attention slower. The answers do not change. Off by default.
+  --kv-cache-ram-mib N and --kv-cache-disk-mib N (serve, Qwen4 on Vulkan) set
+      how much RAM (default 2048) and disk (default 16384) keep the state of
+      past prompts. A prompt that starts like a saved one loads that part, also
+      after a restart of the server, and reads only the rest. 0 turns a tier
+      off. The files are in ~/.cache/ternshift/kv. They contain the tokens of
+      the prompts, and only your user can read them.
+      TERNSHIFT_NO_DISK_CACHE=1 also turns the disk tier off.
   --slab-limit N caps the Qwen4 Vulkan expert cache at N slabs.
       The default (0) lets the engine choose the size automatically.
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated

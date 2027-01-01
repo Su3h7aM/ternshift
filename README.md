@@ -97,6 +97,7 @@ These are the options you will use most:
 | `--mtp N` | Speculative decoding for Qwen4, from 1 to 4 tokens |
 | `--draft N` | Speculative decoding for LFM3, from 1 to 4 tokens |
 | `--kv-ram` | Keeps the KV cache of Qwen4 in system memory, to leave more VRAM for the experts on long contexts |
+| `--kv-cache-ram-mib N`, `--kv-cache-disk-mib N` | How much RAM and disk `serve` uses to keep past prompts of Qwen4 on the GPU, so that a long chat continues fast, also after a restart. `0` turns one off. |
 | `--lora adapter.gguf` | Applies a [LoRA adapter](#lora-adapters) |
 
 `ternshift --help` explains every command and option.

@@ -178,6 +178,7 @@ Serve_State :: struct {
 	cached_ahead: bool,
 	checkpoint: Serve_Checkpoint,
 	marks:      Serve_Marks,
+	tiers:      Serve_Tiers,
 	stop_ids:   [dynamic]i32,
 	// tag_text maps the control tokens that carry chat syntax to their
 	// spelling. Qwen4 marks `</think>` and `<tool_call>` as control tokens,
@@ -287,6 +288,7 @@ serve_options :: proc(args: []string) -> Options {
 			"lora",
 			"mmproj",
 			"cache-type-k", "cache-type-v", KV_RAM_OPTION,
+			KV_CACHE_RAM_OPTION, KV_CACHE_DISK_OPTION,
 			"host",
 			"port",
 			"ctx",
@@ -409,6 +411,7 @@ command_serve :: proc(args: []string) {
 		fail("serve does not know the chat template of this model")
 	}
 	defer serve_state_teardown(state)
+	serve_tiers_open(state, &options)
 	run_info(session, &options, &state.config.defaults, state.config.seed_set)
 
 	worker := thread.create_and_start_with_poly_data(state, serve_worker)
@@ -586,6 +589,7 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 
 @(private)
 serve_state_teardown :: proc(state: ^Serve_State) {
+	serve_tiers_close(state)
 	serve_checkpoint_destroy(&state.checkpoint)
 	serve_marks_destroy(&state.marks)
 	delete(state.tag_text)
@@ -1317,6 +1321,7 @@ serve_worker :: proc(state: ^Serve_State) {
 					// Idle, but still holding VRAM another program may want.
 					sync.mutex_unlock(&state.mutex)
 					session_follow_vram(state.session)
+					serve_tiers_flush_due(state)
 					free_all(context.temp_allocator)
 					sync.mutex_lock(&state.mutex)
 				}
@@ -1343,6 +1348,7 @@ serve_worker :: proc(state: ^Serve_State) {
 			serve_run(state, job)
 			serve_release_decision(state, job)
 			serve_dispatch(job)
+			serve_tiers_flush_due(state)
 		}
 		free_all(context.temp_allocator)
 	}
@@ -1553,6 +1559,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 	}
 
 	if job.kind == .Lora_Control {
+		serve_tiers_flush(state)
 		serve_run_lora(state, job)
 		return
 	}
@@ -1562,6 +1569,10 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		return
 	}
 	state.session_serial += 1
+	if len(job.images) > 0 || len(job.audios) > 0 || job.kind == .Decision || job.kind == .Speech {
+		// These use the engine for something else.
+		serve_tiers_flush(state)
+	}
 	run_prompt(job.prompt)
 	if job.kind == .Decision {
 		serve_run_decision(state, job)
@@ -1696,6 +1707,7 @@ serve_run :: proc(state: ^Serve_State, job: ^Serve_Job) {
 		}
 		if !multimodal && spec_queue_head >= spec_queue_len {
 			serve_marks_note(&state.marks, session, position)
+			serve_tiers_note(state, position)
 		}
 		if spec_armed {
 			if spec_queue_head < spec_queue_len {
@@ -2175,7 +2187,7 @@ serve_discard_prefix :: proc(state: ^Serve_State) {
 @(private)
 serve_qwen4_prefill :: proc(
 	session: ^Session, tokens: []i32, start: int, compute_logits: bool,
-	marks: ^Serve_Marks = nil,
+	state: ^Serve_State = nil,
 ) -> (logits: []f32, err: model.Qwen4_Vk_Hybrid_Error) {
 	chunk := session_prefill_chunk(session)
 	engine, gpu := session.engine.(^Qwen4_Vk_Engine)
@@ -2210,8 +2222,8 @@ serve_qwen4_prefill :: proc(
 			return nil, err
 		}
 		session_trace_kv(start + offset + len(part))
-		if marks != nil {
-			serve_prefix_note(marks, session, start+offset+len(part), false)
+		if state != nil {
+			serve_prefill_note(state, start+offset+len(part))
 		}
 	}
 	return
@@ -2286,11 +2298,11 @@ serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy:
 @(private)
 serve_prefill_tokens :: proc(
 	session: ^Session, tokens: []i32, start: int, compute_logits: bool,
-	marks: ^Serve_Marks = nil,
+	state: ^Serve_State = nil,
 ) -> (logits: []f32, failure: string) {
 	#partial switch _ in session.engine {
 	case ^Qwen4_Vk_Engine, ^Qwen4_Cpu_Engine:
-		result, err := serve_qwen4_prefill(session, tokens, start, compute_logits, marks)
+		result, err := serve_qwen4_prefill(session, tokens, start, compute_logits, state)
 		if err != .None {
 			return nil, fmt.tprintf("%v", err)
 		}
@@ -2318,8 +2330,8 @@ serve_prefill_tokens :: proc(
 		case:
 			logits = session_forward_tokens(session, part, start+offset, last)
 		}
-		if marks != nil {
-			serve_prefix_note(marks, session, start+offset+len(part), false)
+		if state != nil {
+			serve_prefill_note(state, start+offset+len(part))
 		}
 	}
 	return
@@ -2339,11 +2351,10 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 		job.prompt = aligned
 		job.max_tokens = min(job.max_tokens, session.ctx-len(aligned))
 	}
+	serve_tiers_align(state, job)
 	prompt := job.prompt
-	common := 0
-	for common < min(len(prompt), len(state.cached)) && prompt[common] == state.cached[common] {
-		common += 1
-	}
+	common := serve_common_prefix(prompt, state.cached[:])
+	serve_tiers_switch(state, common)
 	source := "nothing"
 	started := time.tick_now()
 	defer if err == "" {
@@ -2371,7 +2382,31 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 	}
 	start := 0
 	mark, mark_is_prefix := serve_marks_find_any(&state.marks, min(common, len(prompt)-1))
-	if common > 0 && common == len(state.cached) && common < len(prompt) && !state.cached_ahead {
+	held := 0
+	if common == len(state.cached) && common < len(prompt) && !state.cached_ahead {
+		held = common
+	} else {
+		if mark != nil {
+			held = mark.snap.pos
+		}
+		if serve_checkpoint_usable(&state.checkpoint, prompt) {
+			held = max(held, len(state.checkpoint.tokens))
+		}
+	}
+	if restored, saved_logits := serve_tiers_restore(state, prompt, common, held); restored > 0 {
+		start = restored
+		source = "the saved sessions"
+		if start == len(prompt) {
+			clear(&state.cached)
+			append(&state.cached, ..prompt)
+			state.cached_ahead = false
+			serve_tiers_keep(state, common)
+			serve_marks_reset_answer(&state.marks)
+			serve_prefix_resume(&state.marks, common, start, len(prompt))
+			serve_checkpoint_save(&state.checkpoint, session, prompt, saved_logits)
+			return saved_logits, start, ""
+		}
+	} else if common > 0 && common == len(state.cached) && common < len(prompt) && !state.cached_ahead {
 		start = len(state.cached)
 		source = "the last answer"
 	} else if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
@@ -2397,6 +2432,7 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 					clear(&state.cached)
 					append(&state.cached, ..prompt)
 					state.cached_ahead = false
+					serve_tiers_keep(state, common)
 					serve_marks_reset_answer(&state.marks)
 					serve_prefix_resume(&state.marks, len(prompt), len(prompt), len(prompt))
 					return state.checkpoint.logits[:], start, ""
@@ -2424,8 +2460,11 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 		serve_prefix_resume(&state.marks, common, start, len(prompt))
 		serve_marks_reset_answer(&state.marks)
 	}
+	// The notes during the prefill need the tokens. A failure clears them.
 	clear(&state.cached)
+	append(&state.cached, ..prompt)
 	state.cached_ahead = false
+	serve_tiers_keep(state, min(common, start))
 	log_line("[%s] %s %s: prompt %d tok, %d reused from %s, %d to read",
 		state.config.model_name, job.id, serve_kind_name(job.kind), len(prompt), start, source, len(prompt)-start)
 	watch := Serve_Prefill_Watch{
@@ -2433,8 +2472,7 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 		model_name = state.config.model_name,
 		start      = start,
 		total      = len(prompt),
-		marks      = &state.marks,
-		session    = session,
+		state      = state,
 	}
 	watch.progress = log_progress_begin(SERVE_PROGRESS_INTERVAL)
 	if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
@@ -2443,16 +2481,24 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 	defer if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
 		engine.exec.prefill_progress = {}
 	}
-	logits, err = serve_prefill_tokens(session, prompt[start:], start, true, &state.marks)
+	logits, err = serve_prefill_tokens(session, prompt[start:], start, true, state)
 	if err != "" {
+		clear(&state.cached)
 		return nil, start, err
 	}
 	if state.marks.prefix_last < len(prompt) {
 		state.marks.prefix_last = len(prompt)
 	}
-	append(&state.cached, ..prompt)
 	serve_checkpoint_save(&state.checkpoint, session, prompt, logits)
 	return logits, start, ""
+}
+
+@(private)
+serve_common_prefix :: proc(a, b: []i32) -> (common: int) {
+	for common < min(len(a), len(b)) && a[common] == b[common] {
+		common += 1
+	}
+	return
 }
 
 @(private)
@@ -2854,16 +2900,21 @@ Serve_Prefill_Watch :: struct {
 	model_name:   string,
 	start, total: int,
 	progress:     Log_Progress,
-	marks:        ^Serve_Marks,
-	session:      ^Session,
+	state:        ^Serve_State,
+}
+
+// serve_prefill_note keeps what a later request can reuse of a prompt that the engine
+// has read to `position`.
+@(private)
+serve_prefill_note :: proc(state: ^Serve_State, position: int) {
+	serve_prefix_note(&state.marks, state.session, position, false)
+	serve_tiers_note(state, position)
 }
 
 @(private)
 serve_prefill_watch :: proc(data: rawptr, position: int) {
 	watch := (^Serve_Prefill_Watch)(data)
-	if watch.marks != nil {
-		serve_prefix_note(watch.marks, watch.session, position, false)
-	}
+	serve_prefill_note(watch.state, position)
 	if mean, recent, due := log_progress_due(&watch.progress, position-watch.start, time.tick_now()); due {
 		log_line("[%s] %s %s: read %d/%d tok (%d%%), %.1f tok/s now, %.1f mean",
 			watch.model_name, watch.job.id, serve_kind_name(watch.job.kind),

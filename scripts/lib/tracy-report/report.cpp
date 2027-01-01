@@ -2342,7 +2342,8 @@ void Transfers( Reader& r, const Options& o )
             }
             const auto bytes = Field( " " + z.text, "bytes" );
             if( bytes.empty() ) return;
-            const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" ? "file->host"
+            const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" || z.name == "io.kv_read" ? "file->host"
+                : z.name == "io.kv_write" ? "host->file"
                 : z.name == "io.cold_expert" ? "file or RAM->host" : "host->host";
             flows[{ direction, z.name }].push_back( { false, z.pieces, atoll( bytes.c_str() ), z.duration } );
             return;
@@ -2988,7 +2989,8 @@ int ReadSnapshot( const std::string& path, const std::string& within, Snapshot& 
                 const auto bytes = Field( " " + z.text, "bytes" );
                 if( !bytes.empty() )
                 {
-                    const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" ? "file->host"
+                    const char* direction = z.name.compare( 0, 5, "load." ) == 0 || z.name == "io.expert_read" || z.name == "io.ple_read" || z.name == "io.kv_read" ? "file->host"
+                        : z.name == "io.kv_write" ? "host->file"
                         : z.name == "io.cold_expert" ? "file or RAM->host" : "host->host";
                     addTransfer( direction, z.name, atoll( bytes.c_str() ) );
                 }

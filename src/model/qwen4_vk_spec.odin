@@ -1368,6 +1368,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	if spec.mtp_ready {
 		qwen4_mtp_vk_reset(&spec.mtp)
 	}
+	spec.mtp_origin = 0
 	spec.snap.valid = false
 	spec.seed_valid = false
 	spec.recent_count = 0

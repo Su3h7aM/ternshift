@@ -288,6 +288,13 @@ copy_buffer :: proc(
 }
 
 @(private)
+Buffer_Copy :: struct {
+	dst, src:               ^Buffer,
+	dst_offset, src_offset: u64,
+	size:                   u64,
+}
+
+@(private)
 copy_buffer_range :: proc(
 	ctx: ^Compute_Context,
 	dst: ^Buffer,
@@ -299,9 +306,20 @@ copy_buffer_range :: proc(
 	if size == 0 {
 		return .None
 	}
-	if src_offset > src.size || size > src.size - src_offset ||
-	   dst_offset > dst.size || size > dst.size - dst_offset {
-		return .Buffer_Too_Small
+	return copy_buffer_regions(ctx, {{dst, src, dst_offset, src_offset, size}})
+}
+
+// copy_buffer_regions records all `copies` in one submission and waits for it. The
+// caller keeps their total at or below TRANSFER_CHUNK_BYTES.
+@(private)
+copy_buffer_regions :: proc(ctx: ^Compute_Context, copies: []Buffer_Copy) -> Vk_Error {
+	to_host := false
+	for copy in copies {
+		if copy.src_offset > copy.src.size || copy.size > copy.src.size - copy.src_offset ||
+		   copy.dst_offset > copy.dst.size || copy.size > copy.dst.size - copy.dst_offset {
+			return .Buffer_Too_Small
+		}
+		to_host ||= copy.dst.mapped != nil
 	}
 	if err := submission_status(ctx); err != .None {
 		return err
@@ -350,14 +368,14 @@ copy_buffer_range :: proc(
 	}
 	vulkan.CmdPipelineBarrier(command, {.ALL_COMMANDS}, {.TRANSFER}, {}, 1, &before, 0, nil, 0, nil)
 
-	region := vulkan.BufferCopy {
-		srcOffset = vulkan.DeviceSize(src.base+src_offset),
-		dstOffset = vulkan.DeviceSize(dst.base+dst_offset),
-		size      = vulkan.DeviceSize(size),
-	}
-	{
-		gpu_zone(ctx, command, transfer_name(dst, src), size)
-		vulkan.CmdCopyBuffer(command, src.handle, dst.handle, 1, &region)
+	for copy in copies {
+		region := vulkan.BufferCopy {
+			srcOffset = vulkan.DeviceSize(copy.src.base+copy.src_offset),
+			dstOffset = vulkan.DeviceSize(copy.dst.base+copy.dst_offset),
+			size      = vulkan.DeviceSize(copy.size),
+		}
+		gpu_zone(ctx, command, transfer_name(copy.dst, copy.src), copy.size)
+		vulkan.CmdCopyBuffer(command, copy.src.handle, copy.dst.handle, 1, &region)
 	}
 
 	if !ctx.has_dedicated_transfer {
@@ -368,7 +386,7 @@ copy_buffer_range :: proc(
 		}
 		vulkan.CmdPipelineBarrier(command, {.TRANSFER}, {.ALL_COMMANDS}, {}, 1, &after, 0, nil, 0, nil)
 	}
-	if dst.mapped != nil {
+	if to_host {
 		record_host_read_barrier(command, {.TRANSFER}, {.TRANSFER_WRITE})
 	}
 
@@ -380,6 +398,74 @@ copy_buffer_range :: proc(
 		return .Command_Record_Failed
 	}
 	return submit_and_wait(ctx, command, queue)
+}
+
+// read_ranges copies `ranges` of device buffers, one after the other, into `dst`.
+// `staging` is a mapped buffer of the caller. Each submission moves at most
+// TRANSFER_CHUNK_BYTES, whatever the number of ranges.
+read_ranges :: proc(ctx: ^Compute_Context, staging: ^Buffer, ranges: []Buffer_Range, dst: []u8) -> Vk_Error {
+	return transfer_ranges(ctx, staging, ranges, dst, .Download)
+}
+
+// write_ranges is the inverse of read_ranges.
+write_ranges :: proc(ctx: ^Compute_Context, staging: ^Buffer, ranges: []Buffer_Range, src: []u8) -> Vk_Error {
+	return transfer_ranges(ctx, staging, ranges, src, .Upload)
+}
+
+@(private)
+TRANSFER_RANGES_PER_SUBMIT :: 128
+
+@(private)
+transfer_ranges :: proc(
+	ctx: ^Compute_Context, staging: ^Buffer, ranges: []Buffer_Range, bytes: []u8, direction: Transfer_Direction,
+) -> Vk_Error {
+	if staging == nil || staging.mapped == nil {
+		return .Invalid_Buffer_Size
+	}
+	total: u64
+	for range in ranges {
+		total += range.size
+	}
+	if total != u64(len(bytes)) {
+		return .Buffer_Too_Small
+	}
+	capacity := transfer_chunk_bytes(staging.size)
+	copies: [TRANSFER_RANGES_PER_SUBMIT]Buffer_Copy
+	index, done, moved := 0, u64(0), u64(0)
+	for index < len(ranges) {
+		count, filled := 0, u64(0)
+		for index < len(ranges) && count < len(copies) && filled < capacity {
+			range := ranges[index]
+			size := min(range.size-done, capacity-filled)
+			if size > 0 {
+				copies[count] = {staging, range.buffer, filled, range.offset+done, size}
+				if direction == .Upload {
+					copies[count] = {range.buffer, staging, range.offset+done, filled, size}
+				}
+				count += 1
+			}
+			filled += size
+			done += size
+			if done == range.size {
+				index += 1
+				done = 0
+			}
+		}
+		if filled == 0 {
+			break
+		}
+		part := bytes[moved:][:filled]
+		if direction == .Upload {
+			mem.copy_non_overlapping(staging.mapped, raw_data(part), len(part))
+		}
+		copy_buffer_regions(ctx, copies[:count]) or_return
+		if direction == .Download {
+			mem.copy_non_overlapping(raw_data(part), staging.mapped, len(part))
+		}
+		trace_host_copy_bytes(filled)
+		moved += filled
+	}
+	return .None
 }
 
 // Makes compute and transfer writes visible to host reads after submission completes.

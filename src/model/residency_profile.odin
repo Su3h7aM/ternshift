@@ -162,14 +162,10 @@ residency_profile_fingerprint :: proc(paths: []string) -> (fingerprint: u64, err
 }
 
 // residency_profile_cache_dir picks the profile directory from the two
-// environment values it depends on. A relative XDG_CACHE_HOME is ignored, as the
-// XDG spec requires.
+// environment values it depends on.
 residency_profile_cache_dir :: proc(xdg_cache_home, home: string, allocator := context.allocator) -> string {
-	if strings.has_prefix(xdg_cache_home, "/") {
-		return fmt.aprintf("%s/ternshift/profiles", xdg_cache_home, allocator = allocator)
-	}
-	if strings.has_prefix(home, "/") {
-		return fmt.aprintf("%s/.cache/ternshift/profiles", home, allocator = allocator)
+	if dir := tier_cache_dir("profiles", xdg_cache_home, home, allocator); dir != "" {
+		return dir
 	}
 	return strings.clone(RESIDENCY_PROFILE_FALLBACK_DIR, allocator)
 }
@@ -399,20 +395,11 @@ residency_profile_save_atomic :: proc(path: string, profile: ^Residency_Profile)
 		profile_put_u32(buf[offset + 8:offset + 12], transmute(u32)entry.score)
 	}
 
-	temp_path := fmt.aprintf("%s.tmp.%d", path, os.get_pid(), allocator = context.temp_allocator)
-	file, open_err := os.open(temp_path, {.Write, .Create, .Trunc})
-	if open_err != nil {
+	switch tier_file_save_atomic(path, {buf}) {
+	case .None:
+	case .Write_Failed:
 		return false, .Write_Failed
-	}
-	written, write_err := os.write(file, buf)
-	sync_err := os.sync(file)
-	close_err := os.close(file)
-	if write_err != nil || written != len(buf) || sync_err != nil || close_err != nil {
-		os.remove(temp_path)
-		return false, .Write_Failed
-	}
-	if rename_err := os.rename(temp_path, path); rename_err != nil {
-		os.remove(temp_path)
+	case .Rename_Failed:
 		return false, .Rename_Failed
 	}
 	profile.dirty_tokens = 0

@@ -7,7 +7,7 @@ import "core:testing"
 import "../vk"
 
 // profile_test_dir returns a fresh scratch directory under $TMPDIR (or /tmp).
-@(private = "file")
+@(private)
 profile_test_dir :: proc(t: ^testing.T, name: string) -> string {
 	base := os.get_env("TMPDIR", context.temp_allocator)
 	if base == "" {
@@ -20,7 +20,7 @@ profile_test_dir :: proc(t: ^testing.T, name: string) -> string {
 }
 
 // profile_test_write_bytes writes `bytes` to `path` and reports a failed write.
-@(private = "file")
+@(private)
 profile_test_write_bytes :: proc(t: ^testing.T, path: string, bytes: []u8) {
 	err := os.write_entire_file(path, bytes)
 	testing.expect(t, err == nil, "test fixture write must succeed")

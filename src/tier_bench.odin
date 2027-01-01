@@ -16,6 +16,7 @@ import "core:strings"
 import "core:sys/linux"
 import "core:sys/linux/uring"
 import "core:sys/posix"
+import model "./model"
 import tensor "./tensor"
 import tracy "./tracy"
 import vk "./vk"
@@ -56,18 +57,6 @@ tier_bench_faults :: proc() -> (major, minor: u64) {
 		return u64(usage.majflt_word), u64(usage.minflt_word)
 	}
 	return 0, 0
-}
-
-tier_bench_drop_cache :: proc(fd: linux.Fd) {
-	when ODIN_ARCH == .amd64 {
-		SYS_FADVISE64 :: uintptr(221)
-	} else when ODIN_ARCH == .arm64 {
-		SYS_FADVISE64 :: uintptr(223)
-	} else {
-		return
-	}
-	POSIX_FADV_DONTNEED :: uintptr(4)
-	_ = intrinsics.syscall(SYS_FADVISE64, uintptr(fd), uintptr(0), uintptr(0), POSIX_FADV_DONTNEED)
 }
 
 tier_bench_file_size :: proc(fd: linux.Fd) -> (size, allocated: u64) {
@@ -351,7 +340,7 @@ tier_bench_disk_one :: proc(
 		rep := -1,
 	) {
 		if cold {
-			tier_bench_drop_cache(drop_fd)
+			model.tier_file_drop_cache(uintptr(drop_fd))
 		}
 		use_direct := mechanism == "io_uring_direct"
 		use_fd := use_direct ? direct_fd : fd
@@ -419,7 +408,7 @@ tier_bench_disk_one :: proc(
 		for cold in ([]bool{true, false}) {
 			for rep in 0 ..< reps {
 				if cold {
-					tier_bench_drop_cache(fd)
+					model.tier_file_drop_cache(uintptr(fd))
 				}
 				mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
 				if mapped_ok {
@@ -437,7 +426,7 @@ tier_bench_disk_one :: proc(
 	// arrive. The request zone is not a transfer speed; the faulting scan
 	// after it is the move.
 	for rep in 0 ..< reps {
-		tier_bench_drop_cache(fd)
+		model.tier_file_drop_cache(uintptr(fd))
 		mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
 		if mapped_ok {
 			op := tier_bench_op_begin("SSD->RAM", "expert", "madvise_request", label, u64(slice_count)*slice_bytes, 1, 0, rep)
@@ -489,7 +478,7 @@ tier_bench_disk_one :: proc(
 		for cold in ([]bool{true, false}) {
 			for rep in 0 ..< reps {
 				if cold {
-					tier_bench_drop_cache(fd)
+					model.tier_file_drop_cache(uintptr(fd))
 				}
 				bulk_mapped, bulk_raw, bulk_ok := tier_bench_map(fd, file_size)
 				if bulk_ok {

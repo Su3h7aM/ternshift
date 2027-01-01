@@ -103,6 +103,11 @@
 //   - `qwen4_kv_pages.odin`: the Qwen4 Vulkan KV and indexer caches, which grow
 //     in place in buffers with the address range of the whole context. The raw
 //     indexer keys are in system memory, and with `kv_ram` also K and V.
+//   - `kv_tiers.odin`: the RAM and SSD tiers of past prompts, for any engine: blocks
+//     of cache rows with a hash chain as key, engine states, budgets and the
+//     `.tskv` files. `qwen4_kv_tiers.odin` copies the state of the Qwen4 Vulkan
+//     engine and its MTP drafter to and from it. `tier_file.odin` has the cache
+//     directory and the atomic file write of all the tiers.
 //   - `qwen4_vk_decode_graph.odin`: Qwen4 single-token scheduling with
 //     residency shared with the verify graph. The unpredicated schedule streams
 //     missing routed experts to the GPU; with promotions enabled the transfer
