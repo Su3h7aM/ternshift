@@ -481,3 +481,28 @@ fn main(cs: Bindings) {
 	defer delete(bad_diag)
 	testing.expectf(t, bad_err == .Compile_Failed && strings.contains(bad_diag, "loop counter"), "expected loop counter error, got %v: %s", bad_err, bad_diag)
 }
+
+@(test)
+test_opt_unroll_continue_in_selection :: proc(t: ^testing.T) {
+	source := `
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	let acc: u32 = 0;
+	for let i: u32 = 0; i < 4; i += 1 {
+		if i == 2 { continue; }
+		acc += i;
+	}
+	cs.out[0] = acc;
+}
+`
+	sbc_bytes, compiled := features_compile(t, "unroll_continue_sel.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+	bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", flags = {.Opt}}, "unroll_continue_sel")
+	defer delete(bytes)
+	defer delete(dis)
+	if ok {
+		testing.expectf(t, strings.contains(dis, "OpLoopMerge"), "loop with continue inside selection must remain a structured loop:\n%s", dis)
+	}
+}

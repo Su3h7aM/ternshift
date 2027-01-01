@@ -242,6 +242,18 @@ opt_analyze_unroll :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG
 		case:
 			return {}, false
 		}
+		if term.op == .CONTINUE {
+			// Rewriting CONTINUE to BR after unrolling would jump out of an
+			// enclosing selection past its merge block (invalid SPIR-V CFG).
+			for sel in all_loop {
+				if sel == header || sel == head { continue }
+				region := ir.block_get(function, sel).region
+				if region.kind != .Selection { continue }
+				if opt_dominates(cfg, sel, b) && !opt_dominates(cfg, region.merge, b) {
+					return {}, false
+				}
+			}
+		}
 		for inst_id in blk.instructions {
 			if inst_id == blk.terminator { continue }
 			inst := ir.inst_get(function, inst_id)
