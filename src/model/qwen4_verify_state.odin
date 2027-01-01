@@ -167,9 +167,11 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 	if accepted > 1 && len(history.gdn_sets) > 0 {
 		rec_elems := cfg.ssm_time_step_rank*cfg.ssm_state_size*cfg.ssm_state_size
 		if qwen4_vk_hybrid_batch_gdn_prefill_capable(cfg) && batch.gdn_prefill_pipe.pipeline != 0 {
-			pipeline := &batch.gdn_prefill_pipe
+			wide := batch.gdn_prefill_wg256_pipe.pipeline != 0
+			pipeline := wide ? &batch.gdn_prefill_wg256_pipe : &batch.gdn_prefill_pipe
 			n_qk := u32(cfg.head_count)
 			n_v := u32(cfg.ssm_time_step_rank)
+			conv_groups := wide ? (n_qk+1)/2 + (n_v+1)/2 : n_qk+n_v
 			vk.cmd_bind_pipeline(&command, pipeline)
 			for set, layer in history.gdn_sets {
 				if set == 0 {
@@ -187,7 +189,7 @@ qwen4_vk_hybrid_verify_commit_prefix :: proc(
 				}
 				qwen4_vk_hybrid_bind_set(&command, pipeline, set)
 				vk.cmd_push_constants(&command, pipeline, &params, u32(size_of(params)))
-				vk.cmd_dispatch(&command, n_qk+n_v, 1)
+				vk.cmd_dispatch(&command, conv_groups, 1)
 			}
 			vk.cmd_barrier_compute(&command)
 			for set, layer in history.gdn_sets {

@@ -186,18 +186,25 @@ qwen4_gdn_odd_verify_norm_gate :: proc(t: ^testing.T) {
 		kernel_size = QWEN4_GDN_TRUNK_KERNEL, n_tokens = TOKENS, eps = QWEN4_GDN_TRUNK_EPS,
 		operation = 2,
 	}
-	for name in ([]string{"gdn_prefill_portable.spv", "gdn_prefill.spv"}) {
+	for name in ([]string{"gdn_prefill_portable.spv", "gdn_prefill.spv", "gdn_prefill_wg256.spv"}) {
+		if name == "gdn_prefill_wg256.spv" && ctx.caps.subgroup_size != 64 {
+			continue
+		}
 		test_case, ok := qwen4_gdn_trunk_case_create(t, &ctx, TOKENS+1, 1, name)
 		if !ok {
 			return
 		}
 		defer qwen4_gdn_trunk_case_destroy(&ctx, &test_case)
 		buffers := qwen4_gdn_trunk_buffers(&test_case)
+		groups_y := u32((TOKENS+1)/2)
+		if name == "gdn_prefill_wg256.spv" {
+			groups_y = u32((TOKENS+1+3)/4)
+		}
 		if !qwen4_gdn_trunk_upload(t, &ctx, &test_case.conv_input, input) ||
 		   !qwen4_gdn_trunk_upload(t, &ctx, &test_case.norm_weight, weight[:]) ||
 		   !qwen4_gdn_trunk_upload(t, &ctx, &test_case.output, output) ||
 		   !qwen4_dispatch_single(
-			t, &ctx, &test_case.pipeline, buffers[:], &params, u32(size_of(params)), HEADS, (TOKENS+1)/2,
+			t, &ctx, &test_case.pipeline, buffers[:], &params, u32(size_of(params)), HEADS, groups_y,
 		) {
 			return
 		}

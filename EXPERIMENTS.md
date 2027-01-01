@@ -271,6 +271,13 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the sums and deltas of a block need 207 to 364 registers for each lane, thus one wave runs on each SIMD, or the kernel spills. With the decays kept out of the state, the walk of one token does the same number of multiplications.
 - Retry if: the compiler keeps the block below 128 registers, or the device has more registers.
 
+### Wider GDN prefill workgroup (`gdn_prefill.bento`, 256 threads)
+- 2026-12, microbenchmark, RX 580, op 1 (state walk) with 32 value heads: 256 threads is faster on MTP windows of 1 to 3 tokens (21.9 to 22.6 us against 28.6 to 32.3 us) and slower on `pp2048` (5340 against 4585 us), and op 0 is equal or slower. Op 2 (norm and Z gate) improves on `pp512` (131 against 156 us) and `pp2048` (550 against 611 us).
+- The wide path reduces the state rows of each thread from 32 to 16 and uses 64 VGPRs, 4 subgroups/SIMD, no spills; the narrow path uses 128 VGPRs, 2 subgroups/SIMD, no spills. Kept as a second entry point for MTP state and the norm pass only.
+- A 128-thread 8 by 16 state tile (72 VGPRs, 3 subgroups/SIMD) was slower on `pp2048` op 1 (5409 against 4606 us) and on MTP, from duplicated Q and K loads.
+- LDS staging of `v` in op 1 was slower on `pp2048` (5748 against 4606 us). Scalar LDS dot helpers reduced VGPRs to 84 and 3 subgroups/SIMD, but were slower (5005 against 4606 us).
+- Retry if: a kernel keeps the Q and K history in LDS and the state tile in registers without the duplicated loads, or if a device has more VGPRs per SIMD.
+
 ## Prefill, `gemm`
 
 ### Other tiles for the routed experts (`gemm.bento`, `Grouped` and `main_grouped16`)

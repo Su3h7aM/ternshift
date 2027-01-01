@@ -6,6 +6,7 @@ GDN_LIBS=("$SBC_DIR/gdn_core.sbc" "${NORM_LIBS[@]}")
 compile_kernel gdn
 link_spv_variants gdn_decode --feature=GdnSpec.Phase=Decode "$SBC_DIR/gdn.sbc" "${GDN_LIBS[@]}"
 link_spv_variants gdn_prefill --feature=GdnSpec.Phase=Prefill "$SBC_DIR/gdn.sbc" "${GDN_LIBS[@]}"
+link_spv_variants gdn_prefill_wg256 --entry=main_256 --feature=GdnSpec.Phase=Prefill "$SBC_DIR/gdn.sbc" "${GDN_LIBS[@]}"
 
 # Subgroups of 64 only: other devices walk the state with gdn_prefill operation 1.
 compile_kernel gdn_walk
