@@ -680,13 +680,18 @@ qwen4_vk_fitq_pool_destroy :: proc(
 
 @(private)
 qwen4_vk_fitq_pool_decay_heat :: proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool) {
-	for &h in p.heat {
+	qwen4_vk_fitq_decay_heat(p.heat)
+	p.heat_window = 0
+}
+
+@(private)
+qwen4_vk_fitq_decay_heat :: proc "contextless" (heat: []f32) {
+	for &h in heat {
 		h *= 0.5
 		if h < FITQ_HEAT_FLOOR {
 			h = 0
 		}
 	}
-	p.heat_window = 0
 }
 
 @(private)

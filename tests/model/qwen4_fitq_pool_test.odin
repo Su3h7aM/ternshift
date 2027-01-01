@@ -3,6 +3,60 @@ package model
 import "core:fmt"
 import "core:testing"
 import "core:time"
+import vk "../vk"
+
+@(test)
+test_fitq_mtp_promote_only_hot_misses_that_fit :: proc(t: ^testing.T) {
+	bank: Qwen4_Mtp_Vk_Fitq
+	bank.expert_sizes = []u64{64, 128, 128, 256}
+	bank.slot_bytes[0] = 64
+	bank.slot_bytes[1] = 128
+	bank.route_heat[1] = 2
+	bank.route_heat[2] = 2
+	bank.route_heat[3] = 20
+	misses := []Qwen4_Moe_Cpu_Expert_Ref{{expert_id = 3}, {expert_id = 2}}
+	incoming, victim := qwen4_mtp_vk_fitq_replacement(&bank, misses)
+	testing.expect(t, incoming == -1 && victim == -1)
+	bank.route_heat[2] += 1
+	incoming, victim = qwen4_mtp_vk_fitq_replacement(&bank, misses)
+	testing.expect(t, incoming == 2 && victim == 1)
+
+	ctx: vk.Compute_Context
+	if vk.vk_init(&ctx) != .None {
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	stage, stage_err := vk.create_buffer(&ctx, 128, .Staging)
+	if !testing.expect(t, stage_err == .None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &stage)
+	device, device_err := vk.create_buffer(&ctx, 192, .Device_Local)
+	if !testing.expect(t, device_err == .None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &device)
+	readback, read_err := vk.create_buffer(&ctx, 4, .Readback)
+	if !testing.expect(t, read_err == .None) {
+		return
+	}
+	defer vk.destroy_buffer(&ctx, &readback)
+	bank.experts_buf, bank.promo_stage = device, stage
+	bank.expert_offs = []u64{0, 64, max(u64), max(u64)}
+	bank.expert_meta = []Qwen4_Vk_Fitq_Expert_Meta{{}, {}, {gu_streams_size = 4}, {}}
+	entry := Fitq_Entry{streams = []u8{13, 17, 19, 23}}
+	pairs := []Fitq_Expert_Pair{{}, {}, {&entry, &entry}, {}}
+	qwen4_mtp_vk_fitq_stage_miss(&bank, pairs, misses)
+	command, cmd_err := vk.cmd_begin(&ctx)
+	if !testing.expect(t, cmd_err == .None) {
+		return
+	}
+	qwen4_mtp_vk_fitq_record_promotion(&bank, &command)
+	testing.expect(t, vk.cmd_end_and_submit(&command) == .None)
+	testing.expect(t, bank.expert_offs[1] == max(u64) && bank.expert_offs[2] == 64)
+	testing.expect(t, vk.copy_buffer(&ctx, &readback, &device, 4, 0, 64) == .None)
+	testing.expect(t, (^u32)(readback.mapped)^ == 0x1713110d)
+}
 
 @(test)
 test_fitq_residency_record_stat_preserves_slots :: proc(t: ^testing.T) {

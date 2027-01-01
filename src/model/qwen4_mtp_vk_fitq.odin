@@ -58,6 +58,12 @@ Qwen4_Mtp_Vk_Fitq :: struct {
 	expert_meta:       []Qwen4_Vk_Fitq_Expert_Meta,
 	expert_offs:       []u64,
 	expert_sizes:      []u64,
+	slot_bytes:        [QWEN4_MTP_VK_MAX_EXPERTS]u64,
+	route_heat:        [QWEN4_MTP_VK_MAX_EXPERTS]f32,
+	heat_ticks:        int,
+	promo_stage:       vk.Buffer,
+	promo_size:        u64,
+	promo_offset:      u64,
 	gu_in_signs_buf:   vk.Buffer,
 	moe_aq_in:         vk.Buffer,
 	moe_as_in:         vk.Buffer,
@@ -470,6 +476,7 @@ qwen4_mtp_vk_fitq_upload :: proc(
 
 	quota := min(max(state.gpu.bank.count, 0), dims.experts)
 	if quota > 0 {
+		qwen4_mtp_gpu_begin_heat(state, weights)
 		scores: [QWEN4_MTP_VK_MAX_EXPERTS]f32
 		row := mtp_host_f32(b.staging, dims.width)
 		qwen4_mtp_gpu_rank(block.ffn_gate_inp, row, scores[:dims.experts], state.gpu.heat.scores)
@@ -481,6 +488,7 @@ qwen4_mtp_vk_fitq_upload :: proc(
 		bank_bytes := u64(0)
 		for sel in top {
 			f.expert_offs[sel.expert] = bank_bytes
+			f.slot_bytes[sel.expert] = f.expert_sizes[sel.expert]
 			bank_bytes = qwen4_vk_fitq_align_up(bank_bytes + f.expert_sizes[sel.expert], f.align)
 		}
 		mtp_alloc(state, &f.experts_buf, max(f.align, bank_bytes), .Device_Local)
@@ -537,7 +545,36 @@ qwen4_mtp_vk_fitq_upload :: proc(
 
 	// Release upload staging buffer.
 	mtp_release_staging(state)
-	return .None
+	if quota > 0 && quota < dims.experts {
+		largest: u64
+		for capacity in f.slot_bytes {
+			largest = max(largest, capacity)
+		}
+		mtp_alloc(state, &f.promo_stage, largest, .Staging)
+	}
+	return state.err
+}
+
+@(private)
+qwen4_mtp_vk_fitq_replacement :: proc(f: ^Qwen4_Mtp_Vk_Fitq, misses: []Qwen4_Moe_Cpu_Expert_Ref) -> (incoming, victim: int) {
+	incoming, victim = -1, -1
+	best_gain: f32
+	for miss in misses {
+		expert := miss.expert_id
+		size := f.expert_sizes[expert]
+		density := f.route_heat[expert] / f32(size)
+		for capacity, resident in f.slot_bytes[:len(f.expert_sizes)] {
+			if capacity < size {
+				continue
+			}
+			gain := density - f.route_heat[resident] / f32(f.expert_sizes[resident])
+			if gain > best_gain {
+				best_gain = gain
+				incoming, victim = expert, resident
+			}
+		}
+	}
+	return
 }
 
 // qwen4_mtp_vk_fitq_split_routes separates top-k routed experts into GPU bank
@@ -557,8 +594,17 @@ qwen4_mtp_vk_fitq_split_routes :: proc(state: ^Qwen4_Mtp_Vk_State) -> int {
 
 	gpu.hits = 0
 	misses := 0
+	f.heat_ticks += dims.top_k_experts
+	if f.heat_ticks >= dims.experts {
+		qwen4_vk_fitq_decay_heat(f.route_heat[:dims.experts])
+		f.heat_ticks = 0
+	}
 	for expert, rank in state.route_ids[:dims.top_k_experts] {
 		eid := int(expert)
+		f.route_heat[eid] += 1
+		if rank < gpu.heat_count {
+			mtp_host_u32(gpu.heat_buffer, dims.experts)[eid] += 1
+		}
 		weight := state.route_weights[rank]
 		if f.expert_offs[eid] == max(u64) {
 			state.route_refs[misses] = {expert_id = eid, weight = weight}
@@ -592,7 +638,26 @@ qwen4_mtp_vk_fitq_host_routed :: proc(state: ^Qwen4_Mtp_Vk_State, pool: ^tensor.
 		partial, &state.fitq.cpu_weights, &state.fitq.cpu_state, &state.block,
 		mixed, state.route_refs[:count], pool,
 	)
+	qwen4_mtp_vk_fitq_stage_miss(&state.fitq, state.block.fitq_experts, state.route_refs[:count])
 	return .None
+}
+
+@(private)
+qwen4_mtp_vk_fitq_stage_miss :: proc(f: ^Qwen4_Mtp_Vk_Fitq, pairs: []Fitq_Expert_Pair, misses: []Qwen4_Moe_Cpu_Expert_Ref) {
+	if f.promo_stage.mapped == nil {
+		return
+	}
+	incoming, victim := qwen4_mtp_vk_fitq_replacement(f, misses)
+	if incoming < 0 {
+		return
+	}
+	pair := pairs[incoming]
+	f.promo_size = f.expert_sizes[incoming]
+	f.promo_offset = f.expert_offs[victim]
+	dst := ([^]u8)(f.promo_stage.mapped)[:f.promo_size]
+	qwen4_vk_fitq_pack_expert(dst, pair.gate_up, pair.down, &f.expert_meta[incoming])
+	f.expert_offs[incoming], f.expert_offs[victim] = f.promo_offset, max(u64)
+	f.slot_bytes[incoming], f.slot_bytes[victim] = f.slot_bytes[victim], 0
 }
 
 @(private)
@@ -619,8 +684,18 @@ qwen4_mtp_vk_fitq_record_dense :: proc(
 }
 
 @(private)
+qwen4_mtp_vk_fitq_record_promotion :: proc(f: ^Qwen4_Mtp_Vk_Fitq, cmd: ^vk.Command) {
+	if f.promo_size > 0 {
+		qwen4_vk_hybrid_cmd_copy_raw(cmd, &f.promo_stage, 0, &f.experts_buf, f.promo_offset, f.promo_size)
+		qwen4_vk_hybrid_cmd_copy_end(cmd, false)
+		f.promo_size = 0
+	}
+}
+
+@(private)
 qwen4_mtp_vk_fitq_record_eh :: proc(state: ^Qwen4_Mtp_Vk_State, cmd: ^vk.Command) {
 	f := &state.fitq
+	qwen4_mtp_vk_fitq_record_promotion(f, cmd)
 	b := &state.bufs
 	dims := state.dims
 	width := dims.width
