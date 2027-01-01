@@ -1549,36 +1549,7 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	     .UHADD,
 	     .IRHADD,
 	     .URHADD:
-		require_extension(ctx.writer, "SPV_INTEL_shader_integer_functions2")
-		require_capability(ctx.writer, 5584)
-		opcode: u32
-		#partial switch inst.op {
-		case .IABSDIFF:
-			opcode = 5587
-		case .UABSDIFF:
-			opcode = 5588
-		case .IADDSAT:
-			opcode = 5589
-		case .UADDSAT:
-			opcode = 5590
-		case .IHADD:
-			opcode = 5591
-		case .UHADD:
-			opcode = 5592
-		case .IRHADD:
-			opcode = 5593
-		case .URHADD:
-			opcode = 5594
-		case .ISUBSAT:
-			opcode = 5595
-		case .USUBSAT:
-			opcode = 5596
-		case:
-			return false
-		}
-		ids: [8]u32
-		if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
-		return emit_result_op(ctx, inst, opcode, ids[:len(operands)])
+		return emit_integer_pair(ctx, inst, operands)
 	case .ICLZ, .ICTZ:
 		return emit_count_zeros(ctx, inst, operands, inst.op == .ICLZ)
 	}
@@ -2101,6 +2072,50 @@ emit_mulhi_madhi :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		return true
 	}
 	return emit_result_op(ctx, inst, 128, []u32{hi, ids[2]})
+}
+
+@(private)
+emit_integer_pair :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) -> bool {
+	ids: [2]u32
+	if len(operands) != 2 || !resolve_operands(ctx, operands, ids[:]) {return false}
+	left, right := ids[0], ids[1]
+	type := operand_ir_type(ctx, operands[0])
+	scalar, ok := scalar_of_type(&ctx.module.types, type)
+	if !ok {return false}
+	info := ir.scalar_info(scalar)
+	signed := info.class == .Sint
+	#partial switch inst.op {
+	case .IHADD, .UHADD, .IRHADD, .URHADD:
+		round_up := inst.op == .IRHADD || inst.op == .URHADD
+		base := emit_temp_op(ctx, type, 197 if round_up else 199, ids[:])
+		different := emit_temp_op(ctx, type, 198, ids[:])
+		one := emit_int_splat(ctx, type, 1)
+		half := emit_temp_op(ctx, type, 195 if signed else 194, []u32{different, one})
+		return emit_result_op(ctx, inst, 130 if round_up else 128, []u32{base, half})
+	case .IABSDIFF, .UABSDIFF:
+		less := emit_temp_op(ctx, int_bool_type(ctx, type), 177 if signed else 176, ids[:])
+		forward := emit_temp_op(ctx, inst.type, 130, ids[:])
+		reverse := emit_temp_op(ctx, inst.type, 130, []u32{right, left})
+		return emit_result_op(ctx, inst, 169, []u32{less, reverse, forward})
+	}
+	subtract := inst.op == .ISUBSAT || inst.op == .USUBSAT
+	result := emit_temp_op(ctx, type, 130 if subtract else 128, ids[:])
+	bool_type := int_bool_type(ctx, type)
+	zero := emit_int_splat(ctx, type, 0)
+	if !signed {
+		wrapped := emit_temp_op(ctx, bool_type, 172 if subtract else 176, []u32{result, left})
+		limit := zero
+		if !subtract {limit = emit_int_splat(ctx, type, ~u64(0) >> (64 - info.bits))}
+		return emit_result_op(ctx, inst, 169, []u32{wrapped, limit, result})
+	}
+	reversed := emit_temp_op(ctx, bool_type, 173 if subtract else 177, []u32{result, left})
+	negative := emit_temp_op(ctx, bool_type, 177, []u32{right, zero})
+	overflow := emit_temp_op(ctx, bool_type, 165, []u32{reversed, negative})
+	top := emit_int_splat(ctx, type, u64(info.bits - 1))
+	sign := emit_temp_op(ctx, type, 195, []u32{left, top})
+	maximum := emit_int_splat(ctx, type, (u64(1) << (info.bits - 1)) - 1)
+	limit := emit_temp_op(ctx, type, 198, []u32{sign, maximum})
+	return emit_result_op(ctx, inst, 169, []u32{overflow, limit, result})
 }
 
 @(private)

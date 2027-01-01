@@ -56,6 +56,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- Shokado no longer needs an Intel extension for `add_sat`, `sub_sat`, `abs_diff`, `hadd` or `rhadd` on Vulkan.
 - The Shokado compiler accepts a `workgroup if` on a workgroup memory load after a barrier in an imported helper such as `subgroups::wg_barrier()`. It rejects the program after linking if the helper has no barrier or the load can race with a write (`src/shokado/ir/uniformity.odin`).
 - `mise run trace --report FILE` gives the rate, the limit and the headroom of the multi-column FITQ 2.0 kernels, and `experts` counts the hits and misses of a FITQ 2.0 prefill. Both were empty. A long prefill keeps the shapes of more dispatches.
 - FITQ 2.0 format and execution conformance (`src/model/fitq_index.odin`, `src/gguf/fitq_convert.odin`, `src/quant/fitq.odin`, `src/cpu/fitq.odin`, `src/cpu/hadamard.odin`, `src/vk/fitq_runtime.odin`):

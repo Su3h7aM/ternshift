@@ -1,5 +1,6 @@
 package shokado
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -68,6 +69,53 @@ features_link :: proc(
 		return nil, "", false
 	}
 	return bytes, string(dis_stdout), true
+}
+
+@(test)
+test_portable_integer_pairs :: proc(t: ^testing.T) {
+	std, compiled := compile_repo_file(t, "src/shokado/std.bento", nil)
+	if !compiled {return}
+	defer delete(std)
+	for bits in ([?]int{8, 16, 32, 64}) {
+		source: strings.Builder
+		strings.builder_init(&source, context.temp_allocator)
+		fmt.sbprint(&source, `
+import std;
+struct Bindings { [[storage(0)]] data: [array; _]u32 }
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+`)
+		output := 2
+		for prefix in ([?]string{"i", "u"}) {
+			scalar := fmt.tprintf("%s%d", prefix, bits)
+			for lanes in 1 ..= 4 {
+				name := fmt.tprintf("%s_%d", scalar, lanes)
+				lane := ""
+				for index in 0 ..< 2 {
+					value := fmt.tprintf("cs.data[%d] as %s", index, scalar)
+					if lanes > 1 {
+						lane = ".x"
+						elements := [4]string{value, value, value, value}
+						value = fmt.tprintf("[vector; %d]%s %s %s %s", lanes, scalar, "{", strings.join(elements[:lanes], ", ", context.temp_allocator), "}")
+					}
+					fmt.sbprintf(&source, "let v%s_%d = %s;\n", name, index, value)
+				}
+				for op in ([?]string{"add_sat", "sub_sat", "abs_diff", "hadd", "rhadd"}) {
+					fmt.sbprintf(&source, "cs.data[%d] = std::%s(v%s_0, v%s_1)%s as u32;\n", output, op, name, name, lane)
+					output += 1
+				}
+			}
+		}
+		fmt.sbprint(&source, "}")
+		entry, ok := features_compile(t, "pairs.bento", strings.to_string(source), {std})
+		if !ok {return}
+		defer delete(entry)
+		bytes, dis, linked := features_link(t, {std, entry}, {entry = "main", flags = {.Opt}}, "pairs")
+		if !linked {return}
+		defer delete(bytes)
+		defer delete(dis)
+		testing.expect(t, !strings.contains(dis, "INTEL"))
+	}
 }
 
 @(test)
