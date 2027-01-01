@@ -18,6 +18,10 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 kernels
 
+### Unroll eight centre terms in FITQ small-M (`fitq_gemm.bento`)
+- 2027-01, RX 580, `fitq_bench`, 4096x4096: `fq5` M=3 went from 26.29 to 25.89 us/token, but `fq6` M=4 went from 23.65 to 24.45. At 2048x512, `fq5` M=3 stayed at 1.79.
+- Why: the loop still has one sum, and `fq5` went from 546 to 564 VALU instructions. Retry if the trace shows a wait for the centre terms.
+
 ### Unroll the FITQ GEMV reductions or add a block-128 loop
 - 2026-12, RX 580, Qwen4 2.75 bpw shapes, one token: unroll the LDS sum and eight centre terms at a time, 8.00–8.03 to 7.93–7.94 ms. Sum the centre in the `fq4p5` dot loop, 2.04 to 2.04 ms.
 - With `fq5` FP32 dots, a separate block-128 loop cuts the head from 1.66 to 1.51 ms but all `fq5` calls only from 2.89 to 2.79–2.87 ms. The shader grows from 409 to 662 instructions.
