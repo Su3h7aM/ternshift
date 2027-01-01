@@ -38,6 +38,7 @@ Tier_Op :: struct {
 	bytes:                  u64,
 	qd:                     int,
 	hit:                    int,
+	rep:                    int,
 	cpu0, major0, minor0:   u64,
 }
 
@@ -94,6 +95,7 @@ tier_bench_op_begin :: proc(
 	move, purpose, mechanism, label: string,
 	bytes: u64,
 	qd, hit: int,
+	rep := -1,
 ) -> (op: Tier_Op) {
 	op.zone = tracy.zone_begin_manual("tier.move")
 	op.move = move
@@ -103,6 +105,7 @@ tier_bench_op_begin :: proc(
 	op.bytes = bytes
 	op.qd = qd
 	op.hit = hit
+	op.rep = rep
 	op.cpu0 = tier_bench_cpu_ns()
 	op.major0, op.minor0 = tier_bench_faults()
 	return
@@ -117,8 +120,8 @@ tier_bench_op_end :: proc(op: Tier_Op) {
 			op.zone,
 			fmt.bprintf(
 				text[:],
-				"move=%s purpose=%s mechanism=%s label=%s bytes=%d qd=%d hit=%d cpu_ns=%d faults=%d",
-				op.move, op.purpose, op.mechanism, op.label, op.bytes, op.qd, op.hit, cpu, major - op.major0,
+				"move=%s purpose=%s mechanism=%s label=%s bytes=%d qd=%d hit=%d rep=%d cpu_ns=%d faults=%d",
+				op.move, op.purpose, op.mechanism, op.label, op.bytes, op.qd, op.hit, op.rep, cpu, major - op.major0,
 			),
 		)
 	}
@@ -268,6 +271,7 @@ tier_bench_disk_one :: proc(
 	ring: ^uring.Ring,
 	pool8: ^tensor.Thread_Pool,
 	mib: int,
+	reps: int,
 ) {
 	c_path := strings.clone_to_cstring(path, context.temp_allocator)
 	fd, ok := tier_bench_open(c_path, direct = false)
@@ -344,6 +348,7 @@ tier_bench_disk_one :: proc(
 		stride: int,
 		cold: bool,
 		drop_fd: linux.Fd,
+		rep := -1,
 	) {
 		if cold {
 			tier_bench_drop_cache(drop_fd)
@@ -364,7 +369,7 @@ tier_bench_disk_one :: proc(
 			qd = 8
 		}
 		hit := cold ? 0 : 1
-		op := tier_bench_op_begin("SSD->RAM", purpose, mechanism, label, total, qd, hit)
+		op := tier_bench_op_begin("SSD->RAM", purpose, mechanism, label, total, qd, hit, rep)
 		success := true
 		switch mechanism {
 		case "pread1":
@@ -380,63 +385,74 @@ tier_bench_disk_one :: proc(
 		}
 	}
 
-	// PLE rows: 72 bytes from random offsets.
+	// PLE rows: 72 bytes from random offsets, `reps` samples of each.
 	for mechanism in ([]string{"pread1", "pread8", "io_uring", "io_uring_direct"}) {
 		for cold in ([]bool{true, false}) {
-			if mechanism == "io_uring_direct" {
-				run_disk_case(
-					fd, direct_fd, direct_ok, ring, pool8, "ple_row", label, mechanism,
-					aligned_offsets[:], aligned_sizes[:], direct_dst, TIER_BENCH_ALIGN, cold, fd,
-				)
-			} else {
-				run_disk_case(
-					fd, direct_fd, direct_ok, ring, pool8, "ple_row", label, mechanism,
-					row_offsets[:], row_sizes[:], row_dst_aligned, row_bytes, cold, fd,
-				)
+			for rep in 0 ..< reps {
+				if mechanism == "io_uring_direct" {
+					run_disk_case(
+						fd, direct_fd, direct_ok, ring, pool8, "ple_row", label, mechanism,
+						aligned_offsets[:], aligned_sizes[:], direct_dst, TIER_BENCH_ALIGN, cold, fd, rep,
+					)
+				} else {
+					run_disk_case(
+						fd, direct_fd, direct_ok, ring, pool8, "ple_row", label, mechanism,
+						row_offsets[:], row_sizes[:], row_dst_aligned, row_bytes, cold, fd, rep,
+					)
+				}
 			}
 		}
 	}
 
-	// Expert slices: eight 1 MiB slices.
+	// Expert slices: eight 1 MiB slices, `reps` samples of each.
 	for mechanism in ([]string{"pread1", "pread8", "io_uring", "io_uring_direct"}) {
 		for cold in ([]bool{true, false}) {
-			run_disk_case(
-				fd, direct_fd, direct_ok, ring, pool8, "expert", label, mechanism,
-				slice_offsets[:], slice_sizes[:], slice_dst, int(slice_bytes), cold, fd,
-			)
+			for rep in 0 ..< reps {
+				run_disk_case(
+					fd, direct_fd, direct_ok, ring, pool8, "expert", label, mechanism,
+					slice_offsets[:], slice_sizes[:], slice_dst, int(slice_bytes), cold, fd, rep,
+				)
+			}
 		}
 	}
 	{
 		for cold in ([]bool{true, false}) {
-			if cold {
-				tier_bench_drop_cache(fd)
-			}
-			mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
-			if mapped_ok {
-				op := tier_bench_op_begin("SSD->RAM", "expert", "mmap", label, u64(slice_count)*slice_bytes, 1, cold ? 0 : 1)
-				for index in 0 ..< slice_count {
-					tier_bench_touch_mmap(mapped, int(slice_offsets[index]), int(slice_bytes))
+			for rep in 0 ..< reps {
+				if cold {
+					tier_bench_drop_cache(fd)
 				}
-				tier_bench_op_end(op)
-				posix.munmap(mapped_raw, c.size_t(file_size))
+				mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
+				if mapped_ok {
+					op := tier_bench_op_begin("SSD->RAM", "expert", "mmap", label, u64(slice_count)*slice_bytes, 1, cold ? 0 : 1, rep)
+					for index in 0 ..< slice_count {
+						tier_bench_touch_mmap(mapped, int(slice_offsets[index]), int(slice_bytes))
+					}
+					tier_bench_op_end(op)
+					posix.munmap(mapped_raw, c.size_t(file_size))
+				}
 			}
 		}
 	}
-	tier_bench_drop_cache(fd)
-	mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
-	if mapped_ok {
-		op := tier_bench_op_begin("SSD->RAM", "expert", "madvise", label, u64(slice_count)*slice_bytes, 1, 0)
-		for index in 0 ..< slice_count {
-			addr := rawptr(uintptr(raw_data(mapped)) + uintptr(slice_offsets[index]))
-			_ = linux.madvise(addr, uint(slice_bytes), .WILLNEED)
+	// MADV_WILLNEED returns when the request is queued, not when the pages
+	// arrive. The request zone is not a transfer speed; the faulting scan
+	// after it is the move.
+	for rep in 0 ..< reps {
+		tier_bench_drop_cache(fd)
+		mapped, mapped_raw, mapped_ok := tier_bench_map(fd, file_size)
+		if mapped_ok {
+			op := tier_bench_op_begin("SSD->RAM", "expert", "madvise_request", label, u64(slice_count)*slice_bytes, 1, 0, rep)
+			for index in 0 ..< slice_count {
+				addr := rawptr(uintptr(raw_data(mapped)) + uintptr(slice_offsets[index]))
+				_ = linux.madvise(addr, uint(slice_bytes), .WILLNEED)
+			}
+			tier_bench_op_end(op)
+			op2 := tier_bench_op_begin("SSD->RAM", "expert", "mmap_after_madvise", label, u64(slice_count)*slice_bytes, 1, 0, rep)
+			for index in 0 ..< slice_count {
+				tier_bench_touch_mmap(mapped, int(slice_offsets[index]), int(slice_bytes))
+			}
+			tier_bench_op_end(op2)
+			posix.munmap(mapped_raw, c.size_t(file_size))
 		}
-		tier_bench_op_end(op)
-		op2 := tier_bench_op_begin("SSD->RAM", "expert", "mmap_after_madvise", label, u64(slice_count)*slice_bytes, 1, 0)
-		for index in 0 ..< slice_count {
-			tier_bench_touch_mmap(mapped, int(slice_offsets[index]), int(slice_bytes))
-		}
-		tier_bench_op_end(op2)
-		posix.munmap(mapped_raw, c.size_t(file_size))
 	}
 
 	// Bulk sequential read.
@@ -451,31 +467,37 @@ tier_bench_disk_one :: proc(
 	if bulk_count > 0 {
 		for mechanism in ([]string{"pread1", "pread8", "io_uring"}) {
 			for cold in ([]bool{true, false}) {
-				run_disk_case(
-					fd, direct_fd, direct_ok, ring, pool8, "bulk", label, mechanism,
-					bulk_offsets[:bulk_count], bulk_sizes[:bulk_count], bulk_dst, int(chunk), cold, fd,
-				)
+				for rep in 0 ..< reps {
+					run_disk_case(
+						fd, direct_fd, direct_ok, ring, pool8, "bulk", label, mechanism,
+						bulk_offsets[:bulk_count], bulk_sizes[:bulk_count], bulk_dst, int(chunk), cold, fd, rep,
+					)
+				}
 			}
 		}
 		if bulk_direct_count > 0 {
 			for cold in ([]bool{true, false}) {
-				run_disk_case(
-					fd, direct_fd, direct_ok, ring, pool8, "bulk", label, "io_uring_direct",
-					bulk_direct_offsets[:bulk_direct_count], bulk_direct_sizes[:bulk_direct_count],
-					bulk_dst, int(direct_chunk), cold, fd,
-				)
+				for rep in 0 ..< reps {
+					run_disk_case(
+						fd, direct_fd, direct_ok, ring, pool8, "bulk", label, "io_uring_direct",
+						bulk_direct_offsets[:bulk_direct_count], bulk_direct_sizes[:bulk_direct_count],
+						bulk_dst, int(direct_chunk), cold, fd, rep,
+					)
+				}
 			}
 		}
 		for cold in ([]bool{true, false}) {
-			if cold {
-				tier_bench_drop_cache(fd)
-			}
-			bulk_mapped, bulk_raw, bulk_ok := tier_bench_map(fd, file_size)
-			if bulk_ok {
-				op := tier_bench_op_begin("SSD->RAM", "bulk", "mmap", label, bulk_bytes, 1, cold ? 0 : 1)
-				tier_bench_touch_mmap(bulk_mapped, 0, int(bulk_bytes))
-				tier_bench_op_end(op)
-				posix.munmap(bulk_raw, c.size_t(file_size))
+			for rep in 0 ..< reps {
+				if cold {
+					tier_bench_drop_cache(fd)
+				}
+				bulk_mapped, bulk_raw, bulk_ok := tier_bench_map(fd, file_size)
+				if bulk_ok {
+					op := tier_bench_op_begin("SSD->RAM", "bulk", "mmap", label, bulk_bytes, 1, cold ? 0 : 1, rep)
+					tier_bench_touch_mmap(bulk_mapped, 0, int(bulk_bytes))
+					tier_bench_op_end(op)
+					posix.munmap(bulk_raw, c.size_t(file_size))
+				}
 			}
 		}
 	}
@@ -483,10 +505,12 @@ tier_bench_disk_one :: proc(
 	// Btrfs comparison: sequential reads on this sample.
 	if bulk_count > 0 {
 		for mechanism in ([]string{"pread1", "pread8", "io_uring"}) {
-			run_disk_case(
-				fd, direct_fd, direct_ok, ring, pool8, "btrfs", label, mechanism,
-				bulk_offsets[:bulk_count], bulk_sizes[:bulk_count], bulk_dst, int(chunk), true, fd,
-			)
+			for rep in 0 ..< reps {
+				run_disk_case(
+					fd, direct_fd, direct_ok, ring, pool8, "btrfs", label, mechanism,
+					bulk_offsets[:bulk_count], bulk_sizes[:bulk_count], bulk_dst, int(chunk), true, fd, rep,
+				)
+			}
 		}
 	}
 }
@@ -530,9 +554,9 @@ tier_bench_vk_size :: proc(
 	}
 	defer vk.destroy_buffer(ctx, &readback)
 
-	for _ in 0 ..< reps {
+	for rep in 0 ..< reps {
 		// RAM -> VRAM through a staging buffer and the transfer queue.
-		op := tier_bench_op_begin("RAM->VRAM", "expert", "staging_sdma", "", bytes, 1, 1)
+		op := tier_bench_op_begin("RAM->VRAM", "expert", "staging_sdma", "", bytes, 1, 1, rep)
 		mem.copy(staging.mapped, raw_data(src), size)
 		{
 			vk.copy_scope("copy.tier_upload")
@@ -545,12 +569,12 @@ tier_bench_vk_size :: proc(
 		tier_bench_op_end(op)
 
 		// RAM -> VRAM written directly into the BAR mapping.
-		op_bar := tier_bench_op_begin("RAM->VRAM", "expert", "bar_write", "", bytes, 1, 1)
+		op_bar := tier_bench_op_begin("RAM->VRAM", "expert", "bar_write", "", bytes, 1, 1, rep)
 		mem.copy(bar.mapped, raw_data(src), size)
 		tier_bench_op_end(op_bar)
 
 		// VRAM -> RAM through a readback buffer.
-		op_down := tier_bench_op_begin("VRAM->RAM", "expert", "staging_sdma", "", bytes, 1, 1)
+		op_down := tier_bench_op_begin("VRAM->RAM", "expert", "staging_sdma", "", bytes, 1, 1, rep)
 		{
 			vk.copy_scope("copy.tier_readback")
 			wait := tracy.zone("tier.wait")
@@ -563,7 +587,7 @@ tier_bench_vk_size :: proc(
 		tier_bench_op_end(op_down)
 
 		// VRAM -> RAM read directly from the BAR mapping.
-		op_read := tier_bench_op_begin("VRAM->RAM", "expert", "bar_read", "", bytes, 1, 1)
+		op_read := tier_bench_op_begin("VRAM->RAM", "expert", "bar_read", "", bytes, 1, 1, rep)
 		mem.copy(raw_data(dst_host), bar.mapped, size)
 		tier_bench_op_end(op_read)
 	}
@@ -615,8 +639,8 @@ cmd_tier_bench :: proc(args: []string) -> int {
 	defer uring.destroy(&ring)
 
 	vk.mem_sample()
-	tier_bench_disk_one(default_path, "default", &ring, &pool8, mib)
-	tier_bench_disk_one(none_path, "none", &ring, &pool8, mib)
+	tier_bench_disk_one(default_path, "default", &ring, &pool8, mib, reps)
+	tier_bench_disk_one(none_path, "none", &ring, &pool8, mib, reps)
 	vk.mem_sample()
 
 	ctx: vk.Compute_Context

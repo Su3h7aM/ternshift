@@ -559,10 +559,13 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		`"direction":"file->host","purpose":"io.expert_read","count":1,"bytes":4096,`,
 		`"decode_bytes_per_token":2048,`,
 		`"move":"SSD->RAM","purpose":"expert","mechanism":"io_uring","label":"default","count":2,"bytes":12288,`,
+		`"request_only":false,`,
 		`"qd_mean":64.000,"qd_max":64,"wait_ms":`,
 		`"hits":0,"misses":2,`,
+		`"sizes":[{"bytes":4096,"class":"4 KiB","count":1,`,
+		`{"bytes":8192,"class":"8 KiB","count":1,`,
 		`"move":"RAM->VRAM","purpose":"expert","mechanism":"staging_sdma","label":"","count":1,"bytes":4096,`,
-		`"hits":1,"misses":0,"cpu_ms":0.000000,"faults":0,"outcome":"hit"}`,
+		`"hits":1,"misses":0,"cpu_ms":0.000000,"faults":0,"outcome":"hit","sizes":[{"bytes":4096,"class":"4 KiB","count":1,`,
 		`"disk_files":[{"label":"default","path":"/tmp/sample","bytes":4096,"allocated":8192}]`,
 	}) {
 		testing.expectf(t, strings.contains(transfers, want), "no %q in:\n%s", want, transfers)
@@ -572,6 +575,9 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		"move\tpurpose\tmechanism\tlabel\tcount\tMiB\tGB/s\tms\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tqd_mean\tqd_max\twait_ms\thits\tmisses\tcpu_ms\tfaults\toutcome\n",
 		"SSD->RAM\texpert\tio_uring\tdefault\t2\t0.01\t",
 		"RAM->VRAM\texpert\tstaging_sdma\t\t1\t0.00\t",
+		"By size class:",
+		"SSD->RAM\texpert\tio_uring\tdefault\t4096\t4 KiB\t1\t0.00\t",
+		"SSD->RAM\texpert\tio_uring\tdefault\t8192\t8 KiB\t1\t0.01\t",
 		"default\t/tmp/sample\t0.00\t0.01\n",
 	}) {
 		testing.expectf(t, strings.contains(transfers_text, want), "no %q in:\n%s", want, transfers_text)

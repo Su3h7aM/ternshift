@@ -499,7 +499,12 @@ select_memory_type :: proc(
 		case .Readback:
 			score = 2 * int(.HOST_CACHED in flags) + int(.DEVICE_LOCAL not_in flags)
 		case .Device_Mapped:
-			score = int(.DEVICE_LOCAL in flags)
+			// The BAR heap is the small host-visible part of VRAM. A larger
+			// buffer lands in system memory through the BAR aperture and pays
+			// the PCIe round trip on each cache-line write, so prefer a
+			// device-local host-visible type when it can hold the buffer and
+			// a plain host-visible type otherwise.
+			score = int(.DEVICE_LOCAL in flags)*2 + int(.HOST_CACHED not_in flags)
 		}
 		if score > best_score || (score == best_score && heap_size > best_heap_size) {
 			memory_type = index

@@ -2252,13 +2252,40 @@ struct TierMove
 {
     std::string move, purpose, mechanism, label;
     int64_t bytes = 0, qd = 1, hit = -1, cpuNs = 0, faults = 0, duration = 0;
+    int64_t rep = 0; // tier-bench repetition, -1 when the trace has no rep
 };
 
 struct TierStat
 {
     int64_t count = 0, bytes = 0, time = 0, qdSum = 0, qdMax = 0, waits = 0, hits = 0, misses = 0, cpuNs = 0, faults = 0;
     std::vector<int64_t> latency;
+    std::map<int64_t, std::vector<int64_t>> bySize;
 };
+
+// A size class is the byte count rounded to a power-of-two ceiling, for
+// example 72 B, 4 KiB, 1 MiB, 64 MiB. Transfers of different sizes do not
+// share a latency sample.
+std::string SizeClass( int64_t bytes )
+{
+    if( bytes <= 0 ) return "0 B";
+    int64_t unit = 1;
+    const char* suffix = " B";
+    if( bytes >= 1 << 20 ) { unit = 1 << 20; suffix = " MiB"; }
+    else if( bytes >= 1 << 10 ) { unit = 1 << 10; suffix = " KiB"; }
+    int64_t rounded = unit;
+    while( rounded < bytes ) rounded <<= 1;
+    char b[48];
+    snprintf( b, sizeof( b ), "%" PRId64 "%s", rounded / unit, suffix );
+    return b;
+}
+
+// The mechanism is a system call request only when its zone covers the call
+// and not the transfer. MADV_WILLNEED returns when the request is queued, so
+// its duration is the system call and not a speed.
+bool RequestOnly( const std::string& mechanism )
+{
+    return mechanism == "madvise" || mechanism == "madvise_request";
+}
 
 struct DiskFile
 {
@@ -2295,6 +2322,8 @@ void Transfers( Reader& r, const Options& o )
                 m.hit = hit.empty() ? -1 : atoll( hit.c_str() );
                 m.cpuNs = atoll( Field( " " + t, "cpu_ns" ).c_str() );
                 m.faults = atoll( Field( " " + t, "faults" ).c_str() );
+                const auto rep = Field( " " + t, "rep" );
+                m.rep = rep.empty() ? -1 : atoll( rep.c_str() );
                 m.duration = z.duration;
                 tierMoves.push_back( std::move( m ) );
                 return;
@@ -2346,6 +2375,7 @@ void Transfers( Reader& r, const Options& o )
         s.bytes += m.bytes;
         s.time += m.duration;
         s.latency.push_back( m.duration );
+        s.bySize[m.bytes].push_back( m.duration );
         s.qdSum += m.qd;
         s.qdMax = std::max( s.qdMax, m.qd );
         s.cpuNs += m.cpuNs;
@@ -2428,14 +2458,29 @@ void Transfers( Reader& r, const Options& o )
             std::vector<int64_t> latency = s.latency;
             std::sort( latency.begin(), latency.end() );
             printf( "%s{\"move\":%s,\"purpose\":%s,\"mechanism\":%s,\"label\":%s,\"count\":%" PRId64 ",\"bytes\":%" PRId64
-                    ",\"ms\":%.6f,\"gb_s\":%.3f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"p99_ms\":%.6f,\"max_ms\":%.6f"
+                    ",\"ms\":%.6f,\"gb_s\":%.3f,\"request_only\":%s,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"p99_ms\":%.6f,\"max_ms\":%.6f"
                     ",\"qd_mean\":%.3f,\"qd_max\":%" PRId64 ",\"wait_ms\":%.6f,\"hits\":%" PRId64 ",\"misses\":%" PRId64
-                    ",\"cpu_ms\":%.6f,\"faults\":%" PRId64 ",\"outcome\":%s}",
+                    ",\"cpu_ms\":%.6f,\"faults\":%" PRId64 ",\"outcome\":%s,\"sizes\":[",
                 first ? "" : ",", Json( move ).c_str(), Json( purpose ).c_str(), Json( mechanism ).c_str(), Json( label ).c_str(),
-                s.count, s.bytes, Ms( s.time ), s.time ? double( s.bytes ) / s.time : 0.0,
+                s.count, s.bytes, Ms( s.time ), s.time && !RequestOnly( mechanism ) ? double( s.bytes ) / s.time : 0.0,
+                RequestOnly( mechanism ) ? "true" : "false",
                 Ms( Rank( latency, 50 ) ), Ms( Rank( latency, 95 ) ), Ms( Rank( latency, 99 ) ), Ms( latency.empty() ? 0 : latency.back() ),
                 s.count ? double( s.qdSum ) / s.count : 0.0, s.qdMax, Ms( s.waits ), s.hits, s.misses, Ms( s.cpuNs ), s.faults,
                 Json( outcome ).c_str() );
+            bool sizeFirst = true;
+            for( auto& [bytes, samples] : s.bySize )
+            {
+                auto sorted = samples;
+                std::sort( sorted.begin(), sorted.end() );
+                int64_t total = 0;
+                for( auto v : sorted ) total += v;
+                printf( "%s{\"bytes\":%" PRId64 ",\"class\":%s,\"count\":%zu,\"ms\":%.6f,\"gb_s\":%.3f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"max_ms\":%.6f}",
+                    sizeFirst ? "" : ",", bytes, Json( SizeClass( bytes ) ).c_str(), sorted.size(), Ms( total ),
+                    total && !RequestOnly( mechanism ) ? double( bytes ) * sorted.size() / total : 0.0,
+                    Ms( Rank( sorted, 50 ) ), Ms( Rank( sorted, 95 ) ), Ms( sorted.empty() ? 0 : sorted.back() ) );
+                sizeFirst = false;
+            }
+            printf( "]}" );
             first = false;
         }
         printf( "],\"disk_files\":[" );
@@ -2469,11 +2514,37 @@ void Transfers( Reader& r, const Options& o )
             auto [move, purpose, mechanism, label, outcome] = key;
             std::vector<int64_t> latency = s.latency;
             std::sort( latency.begin(), latency.end() );
-            printf( "%s\t%s\t%s\t%s\t%" PRId64 "\t%.2f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%.3f\t%" PRId64 "\t%" PRId64 "\t%.3f\t%" PRId64 "\t%s\n",
+            const bool request = RequestOnly( mechanism );
+            if( request ) printf( "%s\t%s\t%s\t%s\t%" PRId64 "\t%.2f\t-\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%.3f\t%" PRId64 "\t%" PRId64 "\t%.3f\t%" PRId64 "\t%s\n",
+                move.c_str(), purpose.c_str(), mechanism.c_str(), label.c_str(), s.count, MiB( s.bytes ),
+                Ms( s.time ),
+                Ms( Rank( latency, 50 ) ), Ms( Rank( latency, 95 ) ), Ms( Rank( latency, 99 ) ), Ms( latency.empty() ? 0 : latency.back() ),
+                s.count ? double( s.qdSum ) / s.count : 0.0, s.qdMax, Ms( s.waits ), s.hits, s.misses, Ms( s.cpuNs ), s.faults, outcome.c_str() );
+            else printf( "%s\t%s\t%s\t%s\t%" PRId64 "\t%.2f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%.3f\t%" PRId64 "\t%" PRId64 "\t%.3f\t%" PRId64 "\t%s\n",
                 move.c_str(), purpose.c_str(), mechanism.c_str(), label.c_str(), s.count, MiB( s.bytes ),
                 s.time ? double( s.bytes ) / s.time : 0.0, Ms( s.time ),
                 Ms( Rank( latency, 50 ) ), Ms( Rank( latency, 95 ) ), Ms( Rank( latency, 99 ) ), Ms( latency.empty() ? 0 : latency.back() ),
                 s.count ? double( s.qdSum ) / s.count : 0.0, s.qdMax, Ms( s.waits ), s.hits, s.misses, Ms( s.cpuNs ), s.faults, outcome.c_str() );
+        }
+        puts( "\nBy size class: each transfer size has its own latency sample; a request-only mechanism has no GB/s." );
+        puts( "move\tpurpose\tmechanism\tlabel\tsize\tclass\tcount\tMiB\tGB/s\tp50_ms\tp95_ms\tmax_ms\toutcome" );
+        for( auto& [key, s] : tiers )
+        {
+            auto [move, purpose, mechanism, label, outcome] = key;
+            const bool request = RequestOnly( mechanism );
+            for( auto& [bytes, samples] : s.bySize )
+            {
+                auto sorted = samples;
+                std::sort( sorted.begin(), sorted.end() );
+                int64_t total = 0;
+                for( auto v : sorted ) total += v;
+                printf( "%s\t%s\t%s\t%s\t%" PRId64 "\t%s\t%zu\t%.2f\t",
+                    move.c_str(), purpose.c_str(), mechanism.c_str(), label.c_str(), bytes,
+                    SizeClass( bytes ).c_str(), sorted.size(), MiB( double( bytes ) * sorted.size() ) );
+                if( request ) printf( "-\t" ); else printf( "%.3f\t", total ? double( bytes ) * sorted.size() / total : 0.0 );
+                printf( "%.3f\t%.3f\t%.3f\t%s\n",
+                    Ms( Rank( sorted, 50 ) ), Ms( Rank( sorted, 95 ) ), Ms( sorted.empty() ? 0 : sorted.back() ), outcome.c_str() );
+            }
         }
     }
     if( !diskFiles.empty() )

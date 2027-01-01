@@ -32,6 +32,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Qwen4 on Vulkan starts the PLE n-gram table read earlier and overlays it with more work: a prefill chunk starts the read of the next chunk before its own token embedding copy, and MTP draft and verify rounds append their tokens to the same read job instead of waiting for one prefetch per token. The fetch uses the prefetched rows whenever the job holds them, and the background reader uses the thread pool for small windows. The answers do not change.
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan keeps the GPU busier in decode (`src/model/qwen4_mtp_vk_fitq.odin`, `src/model/qwen4_vk_decode_graph.odin`, `src/model/qwen4_vk_fitq.odin`, `src/vk/fitq_runtime.odin`, `src/vk/fitq_dense.odin`): MTP draft and verify reuse their persistent pipelines, each plain-decode layer submits its route and experts in one batch and waits with a Vulkan event, and model load warms the FITQ pipelines.
 - On an RX 580, the FITQ 2.0 multi-column GEMM uses a 16-row workgroup variant for small row counts (`M = 2` to 16, up to 8192 rows). It creates four times more workgroups and cuts a 512x2048 `fq5` verify tile from 0.078 to 0.035 ms at M=5 and from 0.094 to 0.041 ms at M=8 in a microbenchmark. The 64-row kernels stay for larger matrices, where the 16-row variant repeats activation staging. Full-model speed is not yet measured.
 - `ternshift quant-bench` is removed. Its comparison is now `ternshift bench --quants`, which needs no model file, measures every weight format the engine supports (including the 15 FITQ 2.0 codes) on the CPU and on Vulkan, and accepts `--formats LIST` to measure fewer. It prints speed, bits per weight, the path that ran, the reason when a device cannot run a format, and a recommendation that measures speed and size only. A test fails when a weight format is added without entering the comparison. A full run takes about 1m18s in a release build.
@@ -64,6 +65,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- `mise run trace --report FILE transfers` no longer shows a MADV_WILLNEED readahead request as a transfer speed (it is a system call, not a move), and it now reports each transfer size class separately with its own count and latency percentiles, so sizes from 72 B to 64 MiB are not mixed. `tier-bench` repeats each size class. Large `.Device_Mapped` buffers now use host cached memory instead of the small BAR window when the BAR cannot hold them.
 - Shokado no longer needs an Intel extension for `add_sat`, `sub_sat`, `abs_diff`, `hadd` or `rhadd` on Vulkan.
 - The Shokado compiler accepts a `workgroup if` on a workgroup memory load after a barrier in an imported helper such as `subgroups::wg_barrier()`. It rejects the program after linking if the helper has no barrier or the load can race with a write (`src/shokado/ir/uniformity.odin`).
 - `mise run trace --report FILE` gives the rate, the limit and the headroom of the multi-column FITQ 2.0 kernels, and `experts` counts the hits and misses of a FITQ 2.0 prefill. Both were empty. A long prefill keeps the shapes of more dispatches.

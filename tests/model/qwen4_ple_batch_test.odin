@@ -437,3 +437,82 @@ test_qwen4_ple_warm_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, hits, 3)
 	testing.expect_value(t, reads, 0)
 }
+
+// test_qwen4_ple_prefetch_covers_batch proves that a prefetch job that holds
+// more rows than the fetch needs is used as it is, without a second read: the
+// fetch leaves the IO buffer of the scratch untouched, and the embeddings match
+// the table. A job that is missing a row is not used, and the fetch reads the
+// row on the compute thread.
+@(test)
+test_qwen4_ple_prefetch_covers_batch :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux {
+		return
+	}
+	file, table, path, ok := ple_batch_setup(t, "ternshift_ple_prefetch_covers.gguf")
+	if !ok {
+		delete(path)
+		return
+	}
+	defer ple_batch_teardown(file, path)
+	cache: PLE_Cold_Cache
+	scratch: Qwen4_Ple_Batch_Scratch
+	if !testing.expect(t, ple_cold_cache_init(&cache, table, 16*table.row_bytes) == .None) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+	if !testing.expect(t, qwen4_ple_batch_init(&scratch, 16) == .None) {
+		return
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+	// The job has rows 2, 7, 13, 19, 40, 55; the fetch needs 2, 13, 40 only.
+	job_rows := []i32{55, 2, 19, 40, 7, 13}
+	batch_rows := []i32{40, 2, 40, 13, 2}
+	got, want: [5*128]f32
+	for &value in scratch.io.raw {
+		value = 0xa5
+	}
+	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, job_rows))
+	testing.expect(t, qwen4_ple_prefetch_covers(&cache, &scratch, batch_rows))
+	testing.expect(t, !qwen4_ple_prefetch_covers(&cache, &scratch, []i32{2, 13, 41}))
+	testing.expect(t, ple_batch_reference(t, table, batch_rows, want[:]))
+	unique, hits, reads, fetched := qwen4_ple_batch_fetch(&cache, &scratch, batch_rows, got[:])
+	testing.expect(t, fetched && ple_batch_expect_bits(t, got[:], want[:]))
+	testing.expect_value(t, unique, 3)
+	testing.expect_value(t, hits, 0)
+	testing.expect_value(t, reads, 3)
+	// The prefetched rows served the fetch: the compute-thread IO buffer kept
+	// its sentinel value and the cache counts one miss for each loaded row.
+	for value in scratch.io.raw {
+		if !testing.expect_value(t, value, u8(0xa5)) {
+			break
+		}
+	}
+	testing.expect_value(t, cache.misses, u64(3))
+
+	// A job that lacks a row is not used for the whole window: the fetch
+	// reads every missing row of the window itself, not only the missing row,
+	// and still writes the correct embeddings. The job holds row 60 only.
+	other_rows := []i32{41, 7, 55, 41}
+	other_want, other_got: [4*128]f32
+	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, []i32{60}))
+	testing.expect(t, !qwen4_ple_prefetch_covers(&cache, &scratch, other_rows))
+	testing.expect(t, ple_batch_reference(t, table, other_rows, other_want[:]))
+	_, _, other_reads, other_ok := qwen4_ple_batch_fetch(&cache, &scratch, other_rows, other_got[:])
+	testing.expect(t, other_ok && ple_batch_expect_bits(t, other_got[:], other_want[:]))
+	testing.expect_value(t, other_reads, 3)
+
+	// A row appended to a running job is read by the worker, and the fetch
+	// uses it.
+	qwen4_ple_batch_prefetch_drop(&scratch)
+	first := []i32{11, 12}
+	second := []i32{23, 24}
+	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, first))
+	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, second))
+	testing.expect(t, qwen4_ple_prefetch_covers(&cache, &scratch, []i32{11, 12, 23, 24}))
+	combined := []i32{24, 11, 23, 12}
+	combined_want: [4*128]f32
+	combined_got: [4*128]f32
+	testing.expect(t, ple_batch_reference(t, table, combined, combined_want[:]))
+	_, _, _, combined_ok := qwen4_ple_batch_fetch(&cache, &scratch, combined, combined_got[:])
+	testing.expect(t, combined_ok && ple_batch_expect_bits(t, combined_got[:], combined_want[:]))
+}

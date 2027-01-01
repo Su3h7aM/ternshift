@@ -7450,8 +7450,11 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			history = {-1, -1}
 		}
 		batch.ple_hist_roll = qwen4_batch_ple_rows(cfg, state, tokens, batch.ple_rows_flat, history)
-		if ODIN_OS == .Linux && mode == .Prefill && batch.ple_scratch.prefetch.count == 0 {
-			qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, batch.ple_rows_flat[:tokens_count*heads])
+		if ODIN_OS == .Linux {
+			rows := batch.ple_rows_flat[:tokens_count*heads]
+			if !qwen4_ple_prefetch_covers(&state.ple.cache, &batch.ple_scratch, rows) {
+				qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows, pool)
+			}
 		}
 	}
 
@@ -7466,7 +7469,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 		ple_out := slice.from_ptr((^f32)(batch.ple_emb_b.mapped), tokens_count*2*cfg.ple.heads_per_ngram*cfg.ple.embedding_length)
 		_, _, _, fetch_ok := qwen4_ple_batch_fetch(
 			&state.ple.cache, &batch.ple_scratch,
-			batch.ple_rows_flat[:tokens_count*heads], ple_out,
+			batch.ple_rows_flat[:tokens_count*heads], ple_out, pool,
 		)
 		if !fetch_ok {
 			return .Unsupported_Weights
@@ -7482,11 +7485,7 @@ qwen4_vk_hybrid_batch_run_chunk :: proc(
 			io.elapsed, io.calls, io.bytes = 0, 0, 0
 			batch.ple_scratch.prefetch.wait = 0
 		}
-		if len(next_tokens) > 0 {
-			rows := batch.ple_rows_flat[:len(next_tokens)*heads]
-			qwen4_batch_ple_rows(cfg, state, next_tokens, rows, batch.ple_hist_roll)
-			qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows)
-		}
+
 	}
 	if mode == .Verify && qwen4_vk_verify_graph_supported(executor, tokens_count) {
 		qwen4_vk_verify_graph_run(executor, pool, start_pos, tokens_count, snap, skip_argmax) or_return
@@ -7925,6 +7924,20 @@ qwen4_vk_hybrid_forward_batch :: proc(
 					score_rows, &batch.prefill_budgets,
 				)
 				next = next[:size]
+			}
+			// Start the PLE read of the next chunk before this chunk's GPU
+			// work, so the read overlaps the whole chunk and not only its
+			// token embedding copy. The run already holds the rows of a
+			// prefetch that a spec round started, and new rows are appended.
+			if len(next) > 0 {
+				heads := 2*weights.cfg.ple.heads_per_ngram
+				rows := batch.ple_rows_flat[:len(next)*heads]
+				history := state.ple.history
+				if start_pos+offset+count == 0 {
+					history = {-1, -1}
+				}
+				qwen4_batch_ple_rows(&weights.cfg, state, next, rows, history)
+				qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows, pool)
 			}
 		}
 		tracy.window_chunk(start_pos+offset, count, compute_logits && last)

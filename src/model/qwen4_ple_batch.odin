@@ -228,10 +228,15 @@ qwen4_ple_batch_fetch :: proc(
 
 	job := &scratch.prefetch
 	ple_prefetch_wait(job)
-	defer job.count = 0
-	prefetched := job.count > 0 && job.ok && job.table.file == cache.table.file &&
+	defer {
+		job.count = 0
+		job.done_count = 0
+	}
+	prefetched := job.count > 0 && job.ok && job.done_count >= job.count &&
+		job.table.file == cache.table.file &&
 		job.table.info == cache.table.info && job.table.row_bytes == cache.row_bytes
 	indices: [PLE_IO_DEPTH]int
+	slots: [PLE_IO_DEPTH]int
 	cursor := 0
 	for disk_reads < unique_rows - cache_hits {
 		size := min(PLE_IO_DEPTH, unique_rows - cache_hits - disk_reads)
@@ -244,31 +249,47 @@ qwen4_ple_batch_fetch :: proc(
 			row = scratch.unique_rows[cursor]
 			cursor += 1
 		}
-		prefetched = prefetched && disk_reads+size <= job.count &&
-			slice.equal(rows, job.rows[disk_reads:disk_reads+size])
 		raw := job.data
-		if prefetched {
-			raw = raw[disk_reads*cache.row_bytes:]
-		} else {
-			wait_zone := tracy.zone("tier.wait")
-			ok_read := ple_io_read(scratch, cache.table, rows, pool)
-			when tracy.ENABLED {
-				text: [192]u8
-				tracy.zone_text(
-					wait_zone,
-					fmt.bprintf(
-						text[:],
-						"move=SSD->RAM purpose=ple_row mechanism=%s label=",
-						scratch.io.last_mechanism,
-					),
-				)
+		covered := prefetched
+		if covered {
+			for row, slot in rows {
+				picked := ple_prefetch_lookup(job, row)
+				if picked < 0 {
+					covered = false
+					break
+				}
+				slots[slot] = picked
 			}
-			_ = wait_zone
-			if !ok_read {
-				return unique_rows, cache_hits, disk_reads, false
+			if covered {
+				for row, slot in rows {
+					start := slots[slot] * cache.row_bytes
+					data := raw[start:start + cache.row_bytes]
+					ple_batch_insert(cache, row, data)
+					group := ple_batch_group(pairs, groups, indices[slot])
+					qwen4_ple_batch_write_row(group, data, table_dtype, out_embeddings, ple_dim)
+				}
+				disk_reads += size
+				continue
 			}
-			raw = scratch.io.raw
 		}
+		wait_zone := tracy.zone("tier.wait")
+		ok_read := ple_io_read(scratch, cache.table, rows, pool)
+		when tracy.ENABLED {
+			text: [192]u8
+			tracy.zone_text(
+				wait_zone,
+				fmt.bprintf(
+					text[:],
+					"move=SSD->RAM purpose=ple_row mechanism=%s label=",
+					scratch.io.last_mechanism,
+				),
+			)
+		}
+		_ = wait_zone
+		if !ok_read {
+			return unique_rows, cache_hits, disk_reads, false
+		}
+		raw = scratch.io.raw
 		for row, slot in rows {
 			start := slot * cache.row_bytes
 			data := raw[start:start + cache.row_bytes]

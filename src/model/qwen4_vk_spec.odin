@@ -1817,19 +1817,24 @@ qwen4_vk_spec_draft_mtp :: proc(
 			break
 		}
 		if produced < count {
-			qwen4_vk_spec_prefetch_ple_token(spec, draft_token, ple_roll)
+			qwen4_vk_spec_prefetch_ple_token(spec, draft_token, ple_roll, pool)
 			ple_roll = {ple_roll[1], draft_token}
 		}
 	}
 	return produced, step0_pos, .None
 }
 
-// qwen4_vk_spec_prefetch_ple_token starts the PLE read of one known verify
-// token. The next draft step runs on the GPU while the PLE worker reads its
-// rows from the table into the page cache. It leaves a run that is still in
-// flight alone, so a slow read cannot delay the draft.
+// qwen4_vk_spec_prefetch_ple_token adds the PLE rows of one known verify token
+// to the background read job. The next draft step runs on the GPU while the
+// worker reads the rows. The job keeps the rows of earlier tokens and the
+// worker reads the new tail, so a slow read cannot delay the draft.
 @(private)
-qwen4_vk_spec_prefetch_ple_token :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32, history: [2]i32) {
+qwen4_vk_spec_prefetch_ple_token :: proc(
+	spec: ^Qwen4_Vk_Spec_State,
+	token: i32,
+	history: [2]i32,
+	pool: ^tensor.Thread_Pool = nil,
+) {
 	if ODIN_OS != .Linux || spec == nil || spec.executor == nil || spec.state == nil ||
 	   spec.executor.batch == nil {
 		return
@@ -1842,34 +1847,14 @@ qwen4_vk_spec_prefetch_ple_token :: proc(spec: ^Qwen4_Vk_Spec_State, token: i32,
 	cfg := &spec.executor.weights.cfg
 	heads := 2*cfg.ple.heads_per_ngram
 	rows: [32]i32
-	if heads <= 0 || heads > len(rows) || qwen4_ple_batch_prefetch_busy(&batch.ple_scratch) {
+	if heads <= 0 || heads > len(rows) {
 		return
 	}
 	qwen4_batch_ple_rows(cfg, state, []i32{token}, rows[:heads], history)
-	job := &batch.ple_scratch.prefetch
-	if job.count > 0 {
-		covered := true
-		for row in rows[:heads] {
-			if qwen4_ple_batch_cache_resident(&state.ple.cache, int(row)) {
-				continue
-			}
-			found := false
-			for queued in job.rows[:job.count] {
-				if queued == row {
-					found = true
-					break
-				}
-			}
-			if !found {
-				covered = false
-				break
-			}
-		}
-		if covered {
-			return
-		}
+	if qwen4_ple_prefetch_covers(&state.ple.cache, &batch.ple_scratch, rows[:heads]) {
+		return
 	}
-	qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows[:heads])
+	qwen4_ple_batch_prefetch(&state.ple.cache, &batch.ple_scratch, rows[:heads], pool)
 }
 
 // qwen4_vk_spec_begin starts a new stream after the caller prefills the
@@ -2063,7 +2048,7 @@ qwen4_vk_spec_round :: proc(
 			if pos == 0 {
 				ple_history = {-1, -1}
 			}
-			qwen4_vk_spec_prefetch_ple_token(spec, current, ple_history)
+			qwen4_vk_spec_prefetch_ple_token(spec, current, ple_history, pool)
 			when tracy.ENABLED {
 				draft_start := time.tick_now()
 			}
