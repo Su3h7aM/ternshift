@@ -386,6 +386,14 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 
 ## FITQ 2.0 Dense HC mixer variants
 
+### 512-thread HC up pass layouts (512 threads, contiguous rows)
+- 2027-01, RX 580, `fitq_bench --hc`, Tracy: the 512-thread row-pass workgroup gave up M=1 26.4 us against 29.1 us (-9%) and M=2 28.7 us against 29.7 us, but M=3 38.9 against 30.9 us (+26%), M=4 48.8 against 32.2 us (+52%) and M=5 54.8 against 33.9 us (+62%) (112 to 84 VGPRs, spills in the contiguous form). The 256-thread workgroup already has 64 workgroups (every CU), so the wider workgroup only adds a second barrier and shuffle reductions.
+- Why: the 512-thread loop keeps one accumulator per token and loses the rolled `c`/`k` common subexpression; it regressed M>2. Retry if: a 512-thread form keeps the rolled loop and 64 VGPRs, or only the M=1 decode variant is split out.
+
+### 8-row HC down pass rows (`fitq_hc_down.bento`)
+- 2027-01, RX 580, `fitq_bench --hc`, Tracy: with ROWS=8 the grid must become 4 x (low_rank / 8 + 1) = 4x33 workgroups; the current host grid stays at 4x17, so it was not measured. No gain is recorded.
+- Why: not measured (needs the host grid change). Retry if: the host dispatch is changed to `low_rank / 8 + 1` and the reduce_scatter_8 path is measured.
+
 ### One fused dispatch for HC up, mix and inject
 - 2026-12, microbenchmark, RX 580: a 512-lane workgroup for each 128-column block gives 16 workgroups and takes 27 us for up+mix, against 14 us for up and 5 us for mix as two dispatches.
 - Why: 16 workgroups use only 16 of 36 compute units. Retry if: each workgroup covers fewer columns and the unrotation does not need a workgroup-wide block.

@@ -87,6 +87,32 @@ latency :: proc() {
 	}
 }
 
+hc :: proc() {
+	when tracy.ENABLED {
+		@(static) submit := tracy.Source_Location{"submit", "decode", "gpu", 0, 0}
+		@(static) up := tracy.Source_Location{"fitq_hc_up.spv", "decode", "gpu groups=64x1x1 rows=8192 cols=256 batch=1 bytes=2200000", 0, 0}
+		name :: "compute"
+		tracy.___tracy_emit_gpu_new_context_serial({gpu_time = 0, period = 1, ctx = 0, type = 2})
+		tracy.___tracy_emit_gpu_context_name_serial({ctx = 0, name = name, len = len(name)})
+		start := time.tick_now()
+		stamp :: proc(start: time.Tick, query: u16) {
+			tracy.___tracy_emit_gpu_time_serial({gpu_time = i64(time.tick_since(start)), query_id = query, ctx = 0})
+		}
+		tracy.zone("hc.test")
+		tracy.message("gpu.batch lane=compute batch=1 buffers=1 first=0")
+		tracy.message("gpu.buffer lane=compute seq=0 batch=1 parent=1 zones=1 untimed=0 missing=0")
+		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&submit)), query_id = 0, ctx = 0})
+		tracy.___tracy_emit_gpu_zone_begin_serial({srcloc = u64(uintptr(&up)), query_id = 1, ctx = 0})
+		stamp(start, 0)
+		stamp(start, 1)
+		time.sleep(5 * time.Millisecond)
+		tracy.___tracy_emit_gpu_zone_end_serial({query_id = 2, ctx = 0})
+		stamp(start, 2)
+		tracy.___tracy_emit_gpu_zone_end_serial({query_id = 3, ctx = 0})
+		stamp(start, 3)
+	}
+}
+
 Diff_Child :: struct {
 	loc: ^tracy.Source_Location,
 	dur: i64,
@@ -102,6 +128,10 @@ main :: proc() {
 		}
 		if len(os.args) > 1 && os.args[1] == "latency" {
 			latency()
+			tracy.exit(0)
+		}
+		if len(os.args) > 1 && os.args[1] == "hc" {
+			hc()
 			tracy.exit(0)
 		}
 		if len(os.args) > 1 && os.args[1] == "windows" {
@@ -819,6 +849,21 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 	// The tokens of a speculative run come from its records.
 	spec_diff, _ := run(t, {report, "diff", speculative, speculative, "--json"})
 	testing.expectf(t, strings.contains(spec_diff, `"tokens":{"before":14,`), "spec diff:\n%s", spec_diff)
+	hc_trace := fmt.tprintf("%s/hc.tracy", dir)
+	if !record(t, capture, program, hc_trace, "hc") {
+		return
+	}
+	hc_shapes, _ := run(t, {report, "summary", hc_trace, "--by", "shape", "--peak", "100", "--peak-gflops", "1000"})
+	hc_row := ""
+	for line in strings.split_lines_iterator(&hc_shapes) {
+		if strings.contains(line, "fitq_hc_up.spv") {
+			hc_row = line
+			break
+		}
+	}
+	testing.expectf(t, strings.contains(hc_row, "groups=64x1x1 rows=8192 cols=256 batch=1 bytes=2200000"), "hc shape:\n%s", hc_shapes)
+	fields := strings.split(hc_row, "\t", context.temp_allocator)
+	testing.expectf(t, len(fields) >= 17 && fields[13] == "1.907" && fields[16] == "memory", "hc row:\n%s", hc_shapes)
 	messages, _ := run(t, {export, "-m", trace})
 	testing.expectf(t, strings.contains(messages, "hello") && strings.contains(messages, "run.info arch=lfm3") && strings.contains(messages, "run.prompt tokens=3 hash=0123456789abcdef"), "messages:\n%s", messages)
 

@@ -1,6 +1,7 @@
 package vk
 
 import "../quant"
+import "../tracy"
 import "vendor:vulkan"
 
 FITQ_DENSE_INPUT_SHADER :: "fitq_dense_input.spv"
@@ -543,6 +544,44 @@ fitq_dense_hc_partial_words :: proc "contextless" (low_rank: int) -> int {
 	return (low_rank + 9) * 4
 }
 
+// The trace bytes of the two HC passes: each buffer region that the shader reads
+// or writes, once for each token row. The weights are Plain8, with one f32 scale
+// for each row. The down pass reads the block inject rows for the last workgroup
+// row of the projection.
+@(private, disabled = !tracy.ENABLED)
+fitq_dense_hc_trace_down :: proc(command: ^Command, p: Fitq_Dense_HC_Params, tokens: int, inject, rotated: bool) {
+	width, hidden, low_rank, rows := u64(p.width), u64(p.streams) * u64(p.width), u64(p.low_rank), u64(tokens)
+	bytes :=
+		low_rank * hidden + low_rank * 4 + // weights, scales
+		rows * hidden * 4 + // residual
+		hidden * 2 + hidden / 8 + // norm, input signs
+		u64(p.streams) * hidden * 2 + // block inject
+		rows * u64(p.streams) * 4 + // inject logits
+		rows * hidden * 4 + // injected write
+		rows * u64(fitq_dense_hc_partial_words(p.low_rank)) * 4 // partials write
+	if inject { bytes += rows * width * 4 }
+	if rotated { bytes += width / 8 }
+	cmd_describe_dispatch(command, u32(p.low_rank), u32(hidden), u32(tokens), bytes)
+}
+
+@(private, disabled = !tracy.ENABLED)
+fitq_dense_hc_trace_up :: proc(command: ^Command, p: Fitq_Dense_HC_Params, tokens: int, inject, quantize: bool) {
+	width, hidden, low_rank, rows := u64(p.width), u64(p.streams) * u64(p.width), u64(p.low_rank), u64(tokens)
+	blocks := width / FITQ_DENSE_BLOCK
+	bytes :=
+		low_rank * hidden + hidden * 4 + // weights, scales
+		rows * u64(fitq_dense_hc_partial_words(p.low_rank)) * 4 + // partials
+		low_rank / 8 * 2 + hidden / 8 + // down output signs, up input and output signs
+		hidden * 2 + // norm
+		rows * hidden * 4 * 2 + // injected read and write
+		rows * width * 4 + rows * u64(p.streams) * 4 // mixed output, inject logits
+	if inject { bytes += rows * hidden * 4 }
+	if quantize {
+		bytes += width / 8 + rows * width + rows * blocks * 4 * 2 // next signs, a_q, a_scales, a_sums
+	}
+	cmd_describe_dispatch(command, u32(hidden), u32(p.low_rank), u32(tokens), bytes)
+}
+
 // cmd_fitq_dense_hc records one hyper-connection mixer in two dispatches. The down pass
 // injects, normalizes and rotates the residual while it projects it. The up pass gates
 // and mixes the streams, and stores the injected residual and the new inject logits.
@@ -583,6 +622,7 @@ cmd_fitq_dense_hc :: proc(
 	}
 	cmd_push_descriptor_ranges(command, down_pipe, down_ranges[:]) or_return
 	cmd_push_constants(command, down_pipe, &down_params, size_of(down_params))
+	fitq_dense_hc_trace_down(command, p, tokens, inject, rotated)
 	cmd_dispatch(command, u32(p.streams), u32(p.low_rank / 16 + 1))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.injected, p.down_partials})
 	if p.stage == 1 { return .None }
@@ -612,6 +652,7 @@ cmd_fitq_dense_hc :: proc(
 	}
 	cmd_push_descriptor_ranges(command, up_pipe, up_ranges[:]) or_return
 	cmd_push_constants(command, up_pipe, &up_params, size_of(up_params))
+	fitq_dense_hc_trace_up(command, p, tokens, inject, quantize)
 	cmd_dispatch(command, u32(p.streams * blocks))
 	fitq_dense_barrier_ranges(command, []Buffer_Range{p.residual, p.mixed_out, p.inject_logits, p.a_q, p.a_scales, p.a_sums})
 	return .None

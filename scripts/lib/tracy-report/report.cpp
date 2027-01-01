@@ -1437,7 +1437,7 @@ double Rate( const Stat& s ) { return s.part > 0 && s.time > 0 && !Transfer( s.n
 // up kernel does two matrices. -1: not a matrix kernel or not known.
 double Flops( const Stat& s )
 {
-    if( s.name.find( "gemm" ) == std::string::npos && s.name.find( "gemv" ) == std::string::npos ) return -1;
+    if( s.name.find( "gemm" ) == std::string::npos && s.name.find( "gemv" ) == std::string::npos && s.name.find( "fitq_hc_" ) == std::string::npos ) return -1;
     const std::string shape = " " + s.group;
     const double rows = atof( Field( shape, "rows" ).c_str() ), cols = atof( Field( shape, "cols" ).c_str() );
     const double batch = atof( Field( shape, "batch" ).c_str() );
