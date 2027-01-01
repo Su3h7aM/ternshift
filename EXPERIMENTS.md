@@ -351,3 +351,7 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 ### Wide 128-thread plain8 GEMV with a 16 KiB workgroup activation tile
 - 2026-12, microbenchmark, RX 580, cold copies: 2048x4096 takes 60.6 us raw and 167.6 us with barriers, against 40.9 us raw and 75.4 us with barriers for the 64-thread kernel.
 - Why: the 16 KiB workgroup array limits residency, and 128 workgroups are too few for full occupancy. Retry if: the activation tile comes from the L2 cache instead of workgroup memory.
+
+### Load the HC up weights per column half inside the token loop
+- 2026-12, microbenchmark, RX 580: the M=2 and M=4 kernels kept 128 VGPRs and the same time (28.48 and 32.64 us against 28.32 and 32.48 us), and the compiler still allocated 8 VGPRs for the weights before the loop.
+- Why: the 32 weight VGPRs were not the live range that set 128 VGPRs. Retry if: the Hadamard and sigmoid stage gets smaller, so the token loop defines the maximum live range.

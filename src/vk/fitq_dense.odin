@@ -60,9 +60,10 @@ Fitq_Dense_HC_Up_Params :: struct #packed {
 	inv_streams: f32,
 	inject:      u32,
 	quantize:    u32,
+	tokens:      u32,
 }
 
-#assert(size_of(Fitq_Dense_HC_Up_Params) == 20)
+#assert(size_of(Fitq_Dense_HC_Up_Params) == 24)
 
 Fitq_Dense_Matrix :: struct {
 	code:    quant.Fitq_Code,
@@ -568,6 +569,7 @@ cmd_fitq_dense_hc :: proc(
 		inv_streams = 1.0 / f32(p.streams),
 		inject      = u32(inject),
 		quantize    = u32(quantize),
+		tokens      = u32(tokens),
 	}
 	blocks := p.width / FITQ_DENSE_BLOCK
 	up_pipe := fitq_dense_ensure(
