@@ -221,6 +221,12 @@ command_bench :: proc(args: []string) {
 	}
 	spec_gate := option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
 	adaptive_depth := option_flag(&options, ADAPTIVE_DEPTH_OPTION)
+	if mtp_auto && adaptive_depth {
+		fail("--mtp auto cannot be combined with --adaptive-depth")
+	}
+	if mtp_auto && !spec_gate {
+		fail("--mtp auto requires the SpecGate (remove --spec-gate=off)")
+	}
 	reserve_mtp := option_flag(&options, RESERVE_MTP_OPTION)
 	mtp_active := option_int(&options, "mtp-active", 0)
 	mtp_resident := option_int(&options, "mtp-resident", 0)

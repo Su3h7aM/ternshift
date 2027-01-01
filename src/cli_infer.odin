@@ -308,6 +308,14 @@ command_run :: proc(args: []string) {
 		seed           = option_u64(&options, "seed", 1),
 	}
 	mtp_drafts, mtp_auto := option_mtp_drafts_auto(&options)
+	spec_gate := option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
+	adaptive_depth := option_flag(&options, ADAPTIVE_DEPTH_OPTION)
+	if mtp_auto && adaptive_depth {
+		fail("--mtp auto cannot be combined with --adaptive-depth")
+	}
+	if mtp_auto && !spec_gate {
+		fail("--mtp auto requires the SpecGate (remove --spec-gate=off)")
+	}
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
 		fail("--draft-model requires a path and cannot be combined with --draft or --mtp")
@@ -459,8 +467,8 @@ command_run :: proc(args: []string) {
 		}
 		mtp_weights = weights
 		mtp_spec_options := model.qwen4_mtp_options(mtp_drafts, mtp_auto)
-		mtp_spec_options.disable_adaptive_gate = !option_flag_enabled_by_default(&options, SPEC_GATE_OPTION)
-		mtp_spec_options.adaptive_depth = option_flag(&options, ADAPTIVE_DEPTH_OPTION)
+		mtp_spec_options.disable_adaptive_gate = !spec_gate
+		mtp_spec_options.adaptive_depth = adaptive_depth
 		if init_err := model.qwen4_vk_spec_init(
 			&spec, &engine.exec, &engine.state, &mtp_weights,
 			mtp_spec_options, &engine.pool,

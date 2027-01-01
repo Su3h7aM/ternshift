@@ -260,16 +260,18 @@ options:
   --freeze-residency stops Qwen4 expert promotions after prefill so repeated
       runs give the same tokens (with TERNSHIFT_NO_DISK_CACHE=1).
   --mtp N|auto opts into speculative decoding predicting up to N draft tokens
-      per step (1..%d, 0 disables; "auto" starts at 4 and grows on demand when
-      SpecGate expects a gain) for Qwen4 Vulkan run, bench, and serve.
+      per step (1..%d, 0 disables; "auto" starts at 4 and grows only after
+      measured probe rounds confirm a gain) for Qwen4 Vulkan run, bench, and
+      serve. "auto" cannot be combined with --spec-gate=off or --adaptive-depth.
   --draft N verifies up to N prompt-lookup draft tokens per step
       (1..%d, 0 disables) for greedy LFM3 Vulkan run and bench; on Qwen4 bench
       it enables the block's n-gram drafter (1..4, combine with --mtp).
   --spec-gate=off disables the adaptive speculative depth governor in bench
       and run, fixing each round at the requested --mtp/--draft/--draft-tree
-      size.
+      size. It cannot be combined with --mtp auto.
   --adaptive-depth opts into a simpler MTP depth controller driven by the last
-      verification's rejection position (1..max, grows on a full accept).
+      verification's rejection position (1..max, grows on a full accept). It
+      cannot be combined with --mtp auto.
   --reserve-mtp reserves the MTP drafter's VRAM in bench so plain or n-gram
       runs use the same Qwen4 expert slab budget as --mtp.
   --mtp-resident N and --mtp-active N (bench, experimental) size the Qwen4

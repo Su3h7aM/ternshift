@@ -138,7 +138,8 @@ test_qwen4_vk_spec_pair_keeps_exact_draft_cell :: proc(t: ^testing.T) {
 	testing.expect_value(t, spec.gate.sources[.Mtp].proposed[1], 0)
 	testing.expect_value(t, spec.gate.mtp_pair_extras, 0)
 	testing.expect_value(t, spec.gate.mtp_pair_trials, 1)
-	testing.expect_value(t, qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, 1), f32(1.25*30/32))
+	testing.expect_value(t, qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, 1),
+		f32(1.25*30_000_000/qwen4_vk_spec_gate_cost(&spec.gate, &spec.gate.sources[.Mtp], 1)))
 	testing.expect_value(t, qwen4_vk_spec_gate_expected(&spec.gate.sources[.Mtp], 2), 2.3125)
 	testing.expect_value(t, spec.gate.sources[.Mtp].cost_ns[2], 32.0e6)
 	testing.expect_value(t, qwen4_vk_spec_settle_m1(&spec, 23, 29, false, 30_000_000, 30_000_000), Qwen4_Vk_Spec_Error.None)
@@ -272,6 +273,180 @@ test_qwen4_vk_spec_gate_backoff_and_reprobe :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, qwen4_vk_spec_gate_paused(&off), false)
 	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&off, .Mtp, 4), 4)
+}
+
+// The first three samples fold into their median, then the symmetric EMA
+// takes over.
+@(test)
+test_qwen4_vk_spec_gate_median_cost :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&gate, 30_000_000)
+	qwen4_vk_spec_gate_record_round(&gate, .Mtp, 1, 1, 100_000_000)
+	qwen4_vk_spec_gate_record_round(&gate, .Mtp, 1, 1, 35_000_000)
+	qwen4_vk_spec_gate_record_round(&gate, .Mtp, 1, 1, 40_000_000)
+	testing.expect_value(t, gate.sources[.Mtp].cost_ns[2], 40_000_000)
+	testing.expect_value(t, qwen4_vk_spec_gate_cost(&gate, &gate.sources[.Mtp], 1), 40_000_000)
+	qwen4_vk_spec_gate_record_round(&gate, .Mtp, 1, 1, 50_000_000)
+	testing.expect_value(t, gate.sources[.Mtp].cost_ns[2], 41_250_000)
+}
+
+// A failed probe waits 64, 128, 256, then 512 rounds, and is ready when the
+// window age reaches that wait.
+@(test)
+test_qwen4_vk_spec_gate_probe_backoff :: proc(t: ^testing.T) {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	want := []int{64, 128, 256, 512, 512}
+	for expected in want {
+		qwen4_vk_spec_gate_probe_fail(&gate, 5)
+		testing.expect_value(t, gate.probe_backoff[6], expected)
+	}
+	testing.expect(t, !qwen4_vk_spec_gate_probe_ready(&gate, 5))
+	gate.sources[.Mtp].age[6] = 512
+	testing.expect(t, qwen4_vk_spec_gate_probe_ready(&gate, 5))
+}
+
+// Reset drops the approved auto cap and its probe state, but keeps the cap of
+// a fixed --mtp N.
+@(test)
+test_qwen4_vk_spec_reset_auto_cap :: proc(t: ^testing.T) {
+	spec := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = 9,
+		auto_probe_depth = 10,
+		adaptive_mtp_depth = 9,
+		gate             = {enabled = true, backoff = 1},
+	}
+	qwen4_vk_spec_reset(&spec)
+	testing.expect_value(t, spec.mtp_active_cap, QWEN4_VK_SPEC_DEFAULT_MTP_CAP)
+	testing.expect_value(t, spec.adaptive_mtp_depth, spec.mtp_active_cap)
+	testing.expect_value(t, spec.auto_probe_depth, 0)
+
+	fixed := Qwen4_Vk_Spec_State{max_draft_mtp = 6, mtp_active_cap = 6}
+	qwen4_vk_spec_reset(&fixed)
+	testing.expect_value(t, fixed.mtp_active_cap, 6)
+}
+
+// Auto cap promotion needs three fresh full-window samples and a 1.05 gain
+// over the best approved depth. A failed probe backs off; short chains do not
+// count as samples.
+@(test)
+test_qwen4_vk_spec_auto_probe_controller :: proc(t: ^testing.T) {
+	spec := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = QWEN4_VK_SPEC_DEFAULT_MTP_CAP,
+		gate             = {enabled = true, backoff = 1},
+	}
+	qwen4_vk_spec_test_gate_warm(&spec.gate, 30_000_000)
+	for _ in 0 ..< 12 {
+		qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 4, 4, 34_000_000)
+	}
+	chosen := qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, spec.mtp_active_cap)
+	testing.expect_value(t, chosen, 4)
+	mtp_cap := chosen
+	qwen4_vk_spec_auto_plan_probe(&spec, false, 15, chosen, &mtp_cap)
+	testing.expect_value(t, mtp_cap, 5)
+	testing.expect_value(t, spec.auto_probe_depth, 5)
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_PROBE_SAMPLES-1 {
+		qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 5, 5, 35_000_000)
+		qwen4_vk_spec_auto_after_round(&spec, .Mtp, 5, chosen)
+		testing.expect_value(t, spec.mtp_active_cap, 4)
+	}
+	qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 5, 5, 35_000_000)
+	qwen4_vk_spec_auto_after_round(&spec, .Mtp, 5, chosen)
+	testing.expect_value(t, spec.mtp_active_cap, 5)
+	testing.expect_value(t, spec.auto_probe_depth, 0)
+
+	// A slow candidate does not promote and sets the 64-round wait.
+	slow := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = QWEN4_VK_SPEC_DEFAULT_MTP_CAP,
+		gate             = {enabled = true, backoff = 1},
+	}
+	qwen4_vk_spec_test_gate_warm(&slow.gate, 30_000_000)
+	for _ in 0 ..< 12 {
+		qwen4_vk_spec_gate_record_round(&slow.gate, .Mtp, 4, 4, 34_000_000)
+	}
+	chosen = qwen4_vk_spec_gate_draft_len(&slow.gate, .Mtp, slow.mtp_active_cap)
+	mtp_cap = chosen
+	qwen4_vk_spec_auto_plan_probe(&slow, false, 15, chosen, &mtp_cap)
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_PROBE_SAMPLES {
+		qwen4_vk_spec_gate_record_round(&slow.gate, .Mtp, 5, 0, 90_000_000)
+		qwen4_vk_spec_auto_after_round(&slow, .Mtp, 5, chosen)
+	}
+	testing.expect_value(t, slow.mtp_active_cap, 4)
+	testing.expect_value(t, slow.auto_probe_depth, 0)
+	testing.expect_value(t, slow.gate.probe_backoff[6], 64)
+
+	// Rounds whose chain stops before the candidate are not fresh samples.
+	short := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = QWEN4_VK_SPEC_DEFAULT_MTP_CAP,
+		gate             = {enabled = true, backoff = 1},
+	}
+	qwen4_vk_spec_test_gate_warm(&short.gate, 30_000_000)
+	for _ in 0 ..< 12 {
+		qwen4_vk_spec_gate_record_round(&short.gate, .Mtp, 4, 4, 34_000_000)
+	}
+	chosen = qwen4_vk_spec_gate_draft_len(&short.gate, .Mtp, short.mtp_active_cap)
+	mtp_cap = chosen
+	qwen4_vk_spec_auto_plan_probe(&short, false, 15, chosen, &mtp_cap)
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_PROBE_ATTEMPTS {
+		qwen4_vk_spec_gate_record_round(&short.gate, .Mtp, 4, 4, 34_000_000)
+		qwen4_vk_spec_auto_after_round(&short, .Mtp, 4, chosen)
+	}
+	testing.expect_value(t, short.mtp_active_cap, 4)
+	testing.expect_value(t, short.auto_probe_depth, 0)
+	testing.expect_value(t, short.gate.probe_backoff[6], 64)
+}
+
+// Sustained rounds below the approved cap lower it, including the plain M=1
+// fallback after low acceptance.
+@(test)
+test_qwen4_vk_spec_auto_cap_shrink :: proc(t: ^testing.T) {
+	shrink := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = 4,
+		gate             = {enabled = true, backoff = 1},
+	}
+	for round in 0 ..< QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS {
+		qwen4_vk_spec_auto_after_round(&shrink, .Mtp, 2, 2)
+		if round+1 < QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS {
+			testing.expect_value(t, shrink.mtp_active_cap, 4)
+		}
+	}
+	testing.expect_value(t, shrink.mtp_active_cap, 2)
+
+	paused := Qwen4_Vk_Spec_State{
+		auto_draft_limit = true,
+		max_draft_mtp    = QWEN4_VK_SPEC_MAX_DRAFT_MTP,
+		mtp_active_cap   = 4,
+		gate             = {enabled = true, backoff = 1},
+	}
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS {
+		qwen4_vk_spec_auto_after_round(&paused, .None, 0, 0)
+	}
+	testing.expect_value(t, paused.mtp_active_cap, 1)
+}
+
+// Auto needs the SpecGate and does not combine with the simple adaptive depth
+// controller. Fixed --mtp N still accepts --spec-gate=off.
+@(test)
+test_qwen4_vk_spec_auto_options :: proc(t: ^testing.T) {
+	auto := Qwen4_Vk_Spec_Options{enable_mtp = true, auto_draft_limit = true}
+	testing.expect(t, qwen4_vk_spec_options_valid(auto))
+	auto.adaptive_depth = true
+	testing.expect(t, !qwen4_vk_spec_options_valid(auto))
+	auto.adaptive_depth = false
+	auto.disable_adaptive_gate = true
+	testing.expect(t, !qwen4_vk_spec_options_valid(auto))
+	testing.expect(t, qwen4_vk_spec_options_valid(Qwen4_Vk_Spec_Options{
+		enable_mtp = true, max_draft_mtp = 4, disable_adaptive_gate = true,
+	}))
 }
 
 // qwen4_vk_spec_test_prefill resets the fixture state, feeds `prompt`

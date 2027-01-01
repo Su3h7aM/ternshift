@@ -144,7 +144,8 @@ test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, QWEN4_VK_SPEC_MAX_DRAFT_NGRAM, 4)
 	testing.expect(t, QWEN4_VK_SPEC_MAX_DRAFT_MTP > QWEN4_VK_SPEC_DEFAULT_MTP_CAP)
 
-	// High acceptance + cheap columns: gate prefers growing past 4.
+	// High acceptance: the gate selects the approved cap 4. An unmeasured
+	// window 6 does not reuse the M=4 to M=5 slope, so it cannot promote.
 	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
 	for _ in 0 ..< QWEN4_VK_SPEC_GATE_M1_WARMUP {
 		qwen4_vk_spec_gate_record_m1(&gate, 30_000_000)
@@ -156,13 +157,25 @@ test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, chosen, 4)
 	gain4 := qwen4_vk_spec_gate_gain(&gate, .Mtp, 4)
 	gain5 := qwen4_vk_spec_gate_gain(&gate, .Mtp, 5)
-	testing.expect(t, gain5 > gain4*1.01)
+	testing.expect(t, gain5 <= gain4)
+	testing.expect(t, qwen4_vk_spec_gate_cost(&gate, &gate.sources[.Mtp], 5) >=
+		34_000_000 + QWEN4_VK_SPEC_GATE_BOUNDARY_COST*30_000_000)
 
-	// After window 6 (draft_len=5) measures badly, gate returns to 4.
+	// Three measured probe samples at 35 ms make window 6 profitable. The gate
+	// then promotes to 5 with its 1.05 margin.
 	for _ in 0 ..< QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
-		qwen4_vk_spec_gate_record_round(&gate, .Mtp, 5, 4, 90_000_000)
+		qwen4_vk_spec_gate_record_round(&gate, .Mtp, 5, 5, 35_000_000)
 	}
-	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 6), 4)
+	gain5 = qwen4_vk_spec_gate_gain(&gate, .Mtp, 5)
+	testing.expect(t, gain5 > gain4*QWEN4_VK_SPEC_GATE_PROMOTE_GAIN)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 5), 5)
+
+	// A bad measured window 6 demotes after the second confirming decision.
+	for _ in 0 ..< QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
+		qwen4_vk_spec_gate_record_round(&gate, .Mtp, 5, 5, 90_000_000)
+	}
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 5), 5)
+	testing.expect_value(t, qwen4_vk_spec_gate_draft_len(&gate, .Mtp, 5), 4)
 
 	// Low acceptance: gate stays small and does not retry longer windows.
 	low_gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}

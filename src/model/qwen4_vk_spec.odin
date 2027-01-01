@@ -229,6 +229,36 @@ QWEN4_VK_SPEC_GATE_WINDOW_WARMUP :: 3
 // only while the acceptance would make it the best at the expected cost.
 QWEN4_VK_SPEC_GATE_RETRY_ROUNDS :: 64
 
+// A window above the approved auto cap is promoted only after this many fresh
+// samples and only when its gain exceeds the best approved gain by this factor.
+QWEN4_VK_SPEC_GATE_PROBE_SAMPLES :: 3
+QWEN4_VK_SPEC_GATE_PROMOTE_GAIN :: f32(1.05)
+
+// The selector keeps its current depth unless a shorter one is better by this
+// factor, and confirms a demotion for this many decisions.
+QWEN4_VK_SPEC_GATE_DEMOTE_GAIN :: f32(1.02)
+QWEN4_VK_SPEC_GATE_DEMOTE_CONFIRM :: 2
+
+// A failed probe waits 64, 128, 256, then 512 rounds before it runs again.
+QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MIN :: 64
+QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MAX :: 512
+
+// A probe stops after this many rounds that do not draft its full window.
+QWEN4_VK_SPEC_GATE_PROBE_ATTEMPTS :: 6
+
+// Promotion requires this conditional acceptance at the added draft position.
+QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE :: f32(0.5)
+
+// Promotion also requires this expected emitted-token gain at the added draft.
+QWEN4_VK_SPEC_GATE_AUTO_MIN_MARGINAL :: f32(0.05)
+
+// The approved auto cap falls after this many consecutive rounds below it.
+QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS :: 8
+
+// An unmeasured window whose column crosses a kernel boundary uses at least
+// this much M=1 time for each extra verify column.
+QWEN4_VK_SPEC_GATE_BOUNDARY_COST :: 0.5
+
 // Weight of each round-cost sample in the per-window cost EMA.
 QWEN4_VK_SPEC_GATE_COST_ALPHA :: 0.125
 
@@ -243,6 +273,8 @@ QWEN4_VK_SPEC_GATE_COLUMN_PRIOR :: 0.35
 // counts of drafts proposed and accepted at each draft position.
 Qwen4_Vk_Spec_Gate_Source :: struct {
 	cost_ns:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]f64,
+	// The first warm-up samples, folded into their median.
+	warm:     [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1][QWEN4_VK_SPEC_GATE_WINDOW_WARMUP]f64,
 	// Samples folded into cost_ns, and speculative rounds since the last one.
 	samples:  [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
 	age:      [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
@@ -268,6 +300,7 @@ Qwen4_Vk_Spec_Gate_Source :: struct {
 // acceptance estimate stays current.
 Qwen4_Vk_Spec_Gate :: struct {
 	enabled:    bool,
+	fitq:       bool,
 	ema_m1_ns:  f64,
 	mtp_verify_pair_ns: f64,
 	mtp_pair_samples:   int,
@@ -285,6 +318,12 @@ Qwen4_Vk_Spec_Gate :: struct {
 	backoff:    int,
 	pause_left: int,
 	probe:      bool,
+	// Current selected draft length for each source, and pending demotions.
+	chosen:         [Qwen4_Vk_Spec_Source]int,
+	demote_pending: [Qwen4_Vk_Spec_Source]int,
+	demote_count:   [Qwen4_Vk_Spec_Source]int,
+	// Rounds to wait before the next probe of verify window M.
+	probe_backoff: [QWEN4_VK_HYBRID_BATCH_MAX_VERIFY + 1]int,
 }
 
 @(private)
@@ -385,29 +424,79 @@ qwen4_vk_spec_gate_acceptance :: proc(source: ^Qwen4_Vk_Spec_Gate_Source, index:
 	return (source.accepted[index] + prior)/(source.proposed[index] + 1)
 }
 
-// qwen4_vk_spec_gate_cost is C[k]: the measured mean round time for
-// window k+1, or a linear extrapolation from the nearest shorter measured
-// windows when that window has no samples yet. The column step uses the slope
-// of the last two measured windows (clamped >= 0), falling back to
-// QWEN4_VK_SPEC_GATE_COLUMN_PRIOR when fewer than two windows are measured.
-// With few or stale samples it is the smaller of the two.
+// qwen4_vk_spec_gate_median finds the median of at most three samples.
+@(private)
+qwen4_vk_spec_gate_median :: proc(values: []f64) -> f64 {
+	if len(values) == 0 {
+		return 0
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	if len(values) == 2 {
+		return 0.5*(values[0]+values[1])
+	}
+	a, b, c := values[0], values[1], values[2]
+	if a > b {
+		a, b = b, a
+	}
+	if b > c {
+		b, c = c, b
+	}
+	if a > b {
+		a, b = b, a
+	}
+	return b
+}
+
+// qwen4_vk_spec_gate_crosses_boundary reports whether window `window` is
+// above `base_window` and crosses a verify kernel boundary. The fixed GEMV
+// path ends at M=5, FITQ changes at M=4 and M=8, and the dynamic GEMV path
+// ends at M=8. An unmeasured window above a boundary must not reuse the
+// smaller slope from the shorter path.
+@(private)
+qwen4_vk_spec_gate_crosses_boundary :: proc(gate: ^Qwen4_Vk_Spec_Gate, window, base_window: int) -> bool {
+	if window <= base_window {
+		return false
+	}
+	if base_window <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX &&
+	   window > QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX {
+		return true
+	}
+	if base_window <= QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS &&
+	   window > QWEN4_VK_HYBRID_BATCH_GEMV_M_MAX_TOKENS {
+		return true
+	}
+	if gate.fitq && base_window <= vk.FITQ_MULTI_SMALL_MAX_TOKENS &&
+	   window > vk.FITQ_MULTI_SMALL_MAX_TOKENS {
+		return true
+	}
+	return false
+}
+
+// qwen4_vk_spec_gate_cost is C[k]: the measured median (first three samples)
+// or mean round time (later samples) for window k+1. An unmeasured or stale
+// window uses a conservative extrapolation from shorter windows. A slope from
+// the shorter side of a verify kernel boundary is replaced by the boundary
+// prior, so an unmeasured window above M=4, M=5 or M=8 cannot look cheap.
 @(private)
 qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spec_Gate_Source, k: int) -> f64 {
 	if k == 0 {
 		return gate.ema_m1_ns
 	}
-	measured := source.cost_ns[k+1]
-	if source.samples[k+1] >= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP && source.age[k+1] < QWEN4_VK_SPEC_GATE_RETRY_ROUNDS {
-		return measured
+	window := k + 1
+	if source.samples[window] >= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP &&
+	   source.age[window] < QWEN4_VK_SPEC_GATE_RETRY_ROUNDS {
+		return source.cost_ns[window]
 	}
 	base_window, base_cost := 1, gate.ema_m1_ns
 	prev_window, prev_cost := 0, 0.0
-	for window := k; window >= 2; window -= 1 {
-		if source.cost_ns[window] > 0 {
+	for shorter := window - 1; shorter >= 2; shorter -= 1 {
+		if source.cost_ns[shorter] > 0 {
 			if prev_window == 0 && base_window == 1 {
-				base_window, base_cost = window, source.cost_ns[window]
+				base_window, base_cost = shorter, source.cost_ns[shorter]
 			} else {
-				prev_window, prev_cost = window, source.cost_ns[window]
+				prev_window, prev_cost = shorter, source.cost_ns[shorter]
 				break
 			}
 		}
@@ -419,8 +508,10 @@ qwen4_vk_spec_gate_cost :: proc(gate: ^Qwen4_Vk_Spec_Gate, source: ^Qwen4_Vk_Spe
 	if prev_window > 0 && base_window > prev_window {
 		column_cost = max(0, (base_cost - prev_cost) / f64(base_window - prev_window))
 	}
-	expected := base_cost + f64(k+1-base_window)*column_cost
-	return min(measured, expected) if measured > 0 else expected
+	if qwen4_vk_spec_gate_crosses_boundary(gate, window, base_window) {
+		column_cost = max(column_cost, QWEN4_VK_SPEC_GATE_BOUNDARY_COST*gate.ema_m1_ns)
+	}
+	return base_cost + f64(window-base_window)*column_cost
 }
 
 // qwen4_vk_spec_gate_expected is E[k], the expected emitted tokens of a
@@ -450,6 +541,52 @@ qwen4_vk_spec_gate_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_S
 	return expected*f32(gate.ema_m1_ns/qwen4_vk_spec_gate_cost(gate, source, k))
 }
 
+// qwen4_vk_spec_gate_best_gain is the best gain among the approved draft
+// lengths 0..max_draft, including the plain M=1 baseline at k=0.
+@(private)
+qwen4_vk_spec_gate_best_gain :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, max_draft: int) -> f32 {
+	best := f32(1)
+	if gate == nil || gate.ema_m1_ns <= 0 {
+		return best
+	}
+	for k in 1 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT_MTP) {
+		if gain := qwen4_vk_spec_gate_gain(gate, kind, k); gain > best {
+			best = gain
+		}
+	}
+	return best
+}
+
+// qwen4_vk_spec_gate_probe_ready reports whether window candidate+1 can run
+// a new probe now. A failed probe waits for its per-window backoff.
+@(private)
+qwen4_vk_spec_gate_probe_ready :: proc(gate: ^Qwen4_Vk_Spec_Gate, candidate: int) -> bool {
+	if gate == nil || !gate.enabled || candidate <= 0 ||
+	   candidate > QWEN4_VK_SPEC_MAX_DRAFT_MTP ||
+	   candidate+1 > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		return false
+	}
+	window := candidate + 1
+	wait := gate.probe_backoff[window]
+	return wait == 0 || gate.sources[.Mtp].age[window] >= wait
+}
+
+// qwen4_vk_spec_gate_probe_fail sets the next wait for a rejected window:
+// 64, 128, 256, then 512 rounds.
+@(private)
+qwen4_vk_spec_gate_probe_fail :: proc(gate: ^Qwen4_Vk_Spec_Gate, candidate: int) {
+	if gate == nil || candidate <= 0 || candidate+1 > QWEN4_VK_HYBRID_BATCH_MAX_VERIFY {
+		return
+	}
+	window := candidate + 1
+	prev := gate.probe_backoff[window]
+	next := QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MIN
+	if prev >= QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MIN {
+		next = min(prev*2, QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MAX)
+	}
+	gate.probe_backoff[window] = next
+}
+
 // qwen4_vk_spec_gate_trace sends what the gate knew when it chose `chosen`
 // drafts: the cost and the tokens that it expected of each draft length from 0.
 @(private, disabled = !tracy.ENABLED)
@@ -471,7 +608,10 @@ qwen4_vk_spec_gate_trace :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_
 // qwen4_vk_spec_gate_draft_len picks the draft length in [0, max_draft]
 // with the best expected throughput for `kind`. A disabled gate always drafts
 // `max_draft`; an enabled gate drafts nothing until it has its warm-up M=1
-// samples, and at least one token on a probe round.
+// samples, and at least one token on a probe round. A longer draft must beat
+// the current draft by QWEN4_VK_SPEC_GATE_PROMOTE_GAIN. A demotion needs
+// QWEN4_VK_SPEC_GATE_DEMOTE_GAIN and two consecutive decisions, except when
+// the current draft is already a loss (gain <= 1), which pauses at once.
 @(private)
 qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_Spec_Source, max_draft: int) -> int {
 	if max_draft <= 0 {
@@ -483,17 +623,57 @@ qwen4_vk_spec_gate_draft_len :: proc(gate: ^Qwen4_Vk_Spec_Gate, kind: Qwen4_Vk_S
 	if gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP {
 		return 0
 	}
+	limit := min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT_MTP)
+	prev := min(gate.chosen[kind], limit)
+	prev_gain: f32 = 1
+	if prev > 0 {
+		prev_gain = qwen4_vk_spec_gate_gain(gate, kind, prev)
+	}
 	best, best_gain := 0, f32(1)
-	for k in 1 ..= min(max_draft, QWEN4_VK_SPEC_MAX_DRAFT_MTP) {
-		// Prefer the shorter draft unless the longer one is measurably better.
-		if gain := qwen4_vk_spec_gate_gain(gate, kind, k); gain > best_gain*1.01 {
+	for k in 1 ..= limit {
+		if gain := qwen4_vk_spec_gate_gain(gate, kind, k); gain > best_gain {
 			best, best_gain = k, gain
 		}
 	}
-	if best == 0 && gate.probe {
+	target := prev
+	demoting := false
+	if prev > 0 && !(prev_gain > 1) {
+		target = best
+	} else if prev == 0 {
+		if best_gain > QWEN4_VK_SPEC_GATE_PROMOTE_GAIN {
+			target = best
+		}
+	} else if best > prev {
+		if best_gain > prev_gain*QWEN4_VK_SPEC_GATE_PROMOTE_GAIN {
+			target = best
+		}
+	} else if best < prev {
+		if best_gain > prev_gain*QWEN4_VK_SPEC_GATE_DEMOTE_GAIN {
+			demoting = true
+			if gate.demote_pending[kind] == best {
+				gate.demote_count[kind] += 1
+			} else {
+				gate.demote_pending[kind] = best
+				gate.demote_count[kind] = 1
+			}
+			if gate.demote_count[kind] >= QWEN4_VK_SPEC_GATE_DEMOTE_CONFIRM {
+				target = best
+			}
+		}
+	}
+	if target == prev && !demoting {
+		gate.demote_pending[kind] = 0
+		gate.demote_count[kind] = 0
+	} else if target != prev {
+		gate.chosen[kind] = target
+		gate.demote_pending[kind] = 0
+		gate.demote_count[kind] = 0
+	}
+	if target == 0 && gate.probe {
+		gate.chosen[kind] = 1
 		return 1
 	}
-	return best
+	return target
 }
 
 @(private)
@@ -559,11 +739,16 @@ qwen4_vk_spec_gate_record_round :: proc(
 		gate.mtp_pair_extras = gate.mtp_pair_extras*QWEN4_VK_SPEC_GATE_DECAY + (0 if skipped_pair else f32(accepted))
 	}
 	window := draft_len + 1
+	reopen := source.age[window] >= QWEN4_VK_SPEC_GATE_RETRY_ROUNDS &&
+		source.samples[window] >= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP
 	source.samples[window] += 1
-	if source.samples[window] == 1 || source.age[window] >= QWEN4_VK_SPEC_GATE_RETRY_ROUNDS {
+	if reopen {
 		source.cost_ns[window] = nanoseconds
 	} else if source.samples[window] <= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP {
-		source.cost_ns[window] = min(source.cost_ns[window], nanoseconds)
+		source.warm[window][source.samples[window]-1] = nanoseconds
+		source.cost_ns[window] = qwen4_vk_spec_gate_median(
+			source.warm[window][:source.samples[window]],
+		)
 	} else {
 		source.cost_ns[window] += QWEN4_VK_SPEC_GATE_COST_ALPHA*(nanoseconds-source.cost_ns[window])
 	}
@@ -613,6 +798,12 @@ Qwen4_Vk_Spec_State :: struct {
 	max_draft_mtp:   int,
 	auto_draft_limit: bool,
 	mtp_active_cap:  int,
+	// Auto cap probe state: candidate draft length, fresh full-window samples,
+	// attempts, and consecutive rounds below the approved cap.
+	auto_probe_depth:      int,
+	auto_probe_samples:    int,
+	auto_probe_attempts:   int,
+	auto_below_cap_rounds: int,
 	adaptive_depth:  bool,
 	adaptive_mtp_depth: int,
 	mtp_min_p:       f32,
@@ -686,6 +877,170 @@ qwen4_vk_spec_error_string :: proc(err: Qwen4_Vk_Spec_Error) -> string {
 	return "unknown error"
 }
 
+// qwen4_vk_spec_options_valid checks the option ranges and the modes that
+// need each other. `--mtp auto` needs the SpecGate to measure and grow its cap.
+@(private)
+qwen4_vk_spec_options_valid :: proc(options: Qwen4_Vk_Spec_Options) -> bool {
+	if options.auto_draft_limit &&
+	   (!options.enable_mtp || options.disable_adaptive_gate || options.adaptive_depth) {
+		return false
+	}
+	if options.max_draft_ngram < 0 ||
+	   options.max_draft_ngram > QWEN4_VK_SPEC_MAX_DRAFT_NGRAM ||
+	   options.max_draft_mtp < 0 ||
+	   options.max_draft_mtp > QWEN4_VK_SPEC_MAX_DRAFT_MTP ||
+	   options.mtp_shortlist_capacity < 0 ||
+	   options.ngram_window < 0 {
+		return false
+	}
+	return true
+}
+
+@(private)
+qwen4_vk_spec_auto_clear_probe :: proc(spec: ^Qwen4_Vk_Spec_State) {
+	spec.auto_probe_depth = 0
+	spec.auto_probe_samples = 0
+	spec.auto_probe_attempts = 0
+}
+
+// qwen4_vk_spec_auto_plan_probe returns the draft length for this round. An
+// in-flight probe requests its candidate window again until it has three
+// samples. A new probe starts only when the gate wants the approved cap, its
+// M=1 warm-up is complete, and acceptance at the added position is high enough.
+@(private)
+qwen4_vk_spec_auto_plan_probe :: proc(
+	spec: ^Qwen4_Vk_Spec_State,
+	gate_paused: bool,
+	draft_cap: int,
+	chosen_depth: int,
+	mtp_cap: ^int,
+) {
+	if !spec.auto_draft_limit || spec.mtp_active_cap <= 0 {
+		return
+	}
+	gate := &spec.gate
+	source := &gate.sources[.Mtp]
+	if spec.auto_probe_depth > 0 {
+		candidate := spec.auto_probe_depth
+		valid := !gate_paused && gate.enabled &&
+			chosen_depth == spec.mtp_active_cap &&
+			candidate == spec.mtp_active_cap+1 &&
+			candidate <= draft_cap && candidate <= spec.max_draft_mtp &&
+			qwen4_vk_spec_gate_acceptance(source, candidate-1) >=
+				QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE
+		if valid {
+			mtp_cap^ = candidate
+		} else {
+			qwen4_vk_spec_auto_clear_probe(spec)
+		}
+		return
+	}
+	if gate_paused || !gate.enabled || chosen_depth <= 0 ||
+	   chosen_depth != spec.mtp_active_cap ||
+	   spec.mtp_active_cap >= spec.max_draft_mtp ||
+	   gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP ||
+	   gate.pause_left > 0 || gate.probe {
+		return
+	}
+	candidate := min(spec.mtp_active_cap+1, min(draft_cap, spec.max_draft_mtp))
+	if candidate != spec.mtp_active_cap+1 ||
+	   !qwen4_vk_spec_gate_probe_ready(gate, candidate) {
+		return
+	}
+	if qwen4_vk_spec_gate_acceptance(source, candidate-1) <
+	   QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE {
+		return
+	}
+	window := candidate + 1
+	source.samples[window] = 0
+	source.age[window] = 0
+	source.cost_ns[window] = 0
+	spec.auto_probe_depth = candidate
+	spec.auto_probe_samples = 0
+	spec.auto_probe_attempts = 0
+	mtp_cap^ = candidate
+}
+
+// qwen4_vk_spec_auto_after_round updates the approved auto cap after a round.
+// Promotion needs three fresh full-window samples and a 1.05 gain over the best
+// approved depth. A failed probe waits with exponential backoff. Sustained
+// rounds below the approved cap lower it, including the plain M=1 fallback.
+@(private)
+qwen4_vk_spec_auto_after_round :: proc(
+	spec: ^Qwen4_Vk_Spec_State,
+	source_kind: Qwen4_Vk_Spec_Source,
+	draft_len, chosen_depth: int,
+) {
+	if !spec.auto_draft_limit || spec.mtp_active_cap <= 0 || source_kind == .Ngram {
+		return
+	}
+	gate := &spec.gate
+	if source_kind == .Mtp && draft_len > 0 {
+		if spec.auto_probe_depth > 0 {
+			spec.auto_probe_attempts += 1
+			if draft_len == spec.auto_probe_depth {
+				spec.auto_probe_samples += 1
+			}
+			if spec.auto_probe_samples >= QWEN4_VK_SPEC_GATE_PROBE_SAMPLES {
+				candidate := spec.auto_probe_depth
+				model := &gate.sources[.Mtp]
+				window := candidate + 1
+				fresh := model.samples[window] >= QWEN4_VK_SPEC_GATE_WINDOW_WARMUP &&
+					model.age[window] < QWEN4_VK_SPEC_GATE_RETRY_ROUNDS
+				acceptance := qwen4_vk_spec_gate_acceptance(model, candidate-1)
+				marginal := qwen4_vk_spec_gate_expected(model, candidate) -
+					qwen4_vk_spec_gate_expected(model, candidate-1)
+				gain := qwen4_vk_spec_gate_gain(gate, .Mtp, candidate)
+				best_gain := qwen4_vk_spec_gate_best_gain(gate, .Mtp, spec.mtp_active_cap)
+				if fresh && candidate == spec.mtp_active_cap+1 &&
+				   acceptance >= QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE &&
+				   marginal >= QWEN4_VK_SPEC_GATE_AUTO_MIN_MARGINAL &&
+				   gain > best_gain*QWEN4_VK_SPEC_GATE_PROMOTE_GAIN {
+					spec.mtp_active_cap = min(candidate, spec.max_draft_mtp)
+					gate.chosen[.Mtp] = spec.mtp_active_cap
+					gate.probe_backoff[window] = 0
+					spec.auto_below_cap_rounds = 0
+				} else {
+					qwen4_vk_spec_gate_probe_fail(gate, candidate)
+				}
+				qwen4_vk_spec_auto_clear_probe(spec)
+				return
+			}
+			if spec.auto_probe_attempts >= QWEN4_VK_SPEC_GATE_PROBE_ATTEMPTS {
+				qwen4_vk_spec_gate_probe_fail(gate, spec.auto_probe_depth)
+				qwen4_vk_spec_auto_clear_probe(spec)
+				return
+			}
+			return
+		}
+		used_depth := min(chosen_depth, draft_len)
+		if used_depth < spec.mtp_active_cap {
+			spec.auto_below_cap_rounds += 1
+		} else {
+			spec.auto_below_cap_rounds = 0
+		}
+	} else {
+		qwen4_vk_spec_auto_clear_probe(spec)
+		if chosen_depth < spec.mtp_active_cap {
+			spec.auto_below_cap_rounds += 1
+		} else {
+			spec.auto_below_cap_rounds = 0
+		}
+	}
+	if spec.auto_below_cap_rounds >= QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS &&
+	   spec.mtp_active_cap > 1 {
+		target := max(chosen_depth, 1)
+		target = min(target, spec.mtp_active_cap-1)
+		spec.mtp_active_cap = max(target, 1)
+		gate.chosen[.Mtp] = min(gate.chosen[.Mtp], spec.mtp_active_cap)
+		spec.auto_below_cap_rounds = 0
+		next_window := min(spec.mtp_active_cap+2, QWEN4_VK_HYBRID_BATCH_MAX_VERIFY)
+		if next_window > spec.mtp_active_cap+1 && gate.probe_backoff[next_window] == 0 {
+			gate.probe_backoff[next_window] = QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MIN
+		}
+	}
+}
+
 // qwen4_vk_spec_init prepares a spec state bound to `state` on `executor`.
 // `mtp_weights` is required only when `options.enable_mtp` is set; nil is
 // rejected then, and ignored otherwise. `pool` sizes the MTP drafter's host
@@ -709,12 +1064,7 @@ qwen4_vk_spec_init :: proc(
 	if options.enable_mtp && mtp_weights == nil {
 		return .Invalid_Argument
 	}
-	if options.max_draft_ngram < 0 ||
-	   options.max_draft_ngram > QWEN4_VK_SPEC_MAX_DRAFT_NGRAM ||
-	   options.max_draft_mtp < 0 ||
-	   options.max_draft_mtp > QWEN4_VK_SPEC_MAX_DRAFT_MTP ||
-	   options.mtp_shortlist_capacity < 0 ||
-	   options.ngram_window < 0 {
+	if !qwen4_vk_spec_options_valid(options) {
 		return .Invalid_Argument
 	}
 	if executor.weights == nil {
@@ -754,7 +1104,11 @@ qwen4_vk_spec_init :: proc(
 	built.enable_ngram = options.enable_ngram
 	built.enable_mtp = options.enable_mtp
 	built.adaptive_depth = options.adaptive_depth
-	built.gate = Qwen4_Vk_Spec_Gate{enabled = !options.disable_adaptive_gate && !options.adaptive_depth, backoff = 1}
+	built.gate = Qwen4_Vk_Spec_Gate{
+		enabled = !options.disable_adaptive_gate && !options.adaptive_depth,
+		fitq    = executor.weights.is_fitq,
+		backoff = 1,
+	}
 	built.max_draft_ngram = max_ngram
 	built.max_draft_mtp = max_mtp
 	built.auto_draft_limit = options.auto_draft_limit
@@ -988,9 +1342,17 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.shortlist_dirty = true
 	spec.stats = {}
 	spec.draft_sampler_seeded = false
+	// The gate loses its cost evidence, so the approved auto cap returns to
+	// its default. A fixed --mtp N keeps its configured cap.
+	spec.mtp_active_cap = min(spec.max_draft_mtp, QWEN4_VK_SPEC_DEFAULT_MTP_CAP) if spec.auto_draft_limit else spec.max_draft_mtp
 	spec.adaptive_mtp_depth = spec.mtp_active_cap
+	spec.auto_probe_depth = 0
+	spec.auto_probe_samples = 0
+	spec.auto_probe_attempts = 0
+	spec.auto_below_cap_rounds = 0
 	gate_enabled := spec.gate.enabled
-	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, backoff = 1}
+	gate_fitq := spec.gate.fitq
+	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, fitq = gate_fitq, backoff = 1}
 }
 
 // qwen4_vk_spec_shared_output reports whether the MTP drafter borrows the
@@ -1204,6 +1566,8 @@ qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, to
 // When `mtp_min_p > 0`, chaining stops once a draft token's probability falls
 // below `mtp_min_p`; with `mtp_conf_depth` it also stops once the calibrated
 // SpecGate says the next draft would not pay (`qwen4_vk_spec_gate_extend_chain`).
+// An active auto-cap probe drafts its full candidate window so the cost model
+// can measure it.
 // Returns how many drafts were produced and the MTP cell index written by
 // step 0.
 // qwen4_vk_spec_ensure_sampling_scratch lazily allocates the draft sampler and
@@ -1286,6 +1650,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 	token_in := cur_token
 	gpu_chain := spec.mtp.gpu.active > 0
 	sampling := sampler != nil && !sampler_is_greedy(sampler.params)
+	probing := spec.auto_draft_limit && spec.auto_probe_depth == count
 	step0_pos = base + (saved_catchup if gpu_chain else 0)
 	spec.mtp_draft_stride = 0
 	spec.mtp_draft_vocab_ids_len = 0
@@ -1376,7 +1741,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 		if spec.mtp_min_p > 0 && draft_prob < spec.mtp_min_p {
 			break
 		}
-		if produced < count && spec.mtp_conf_depth &&
+		if produced < count && spec.mtp_conf_depth && !probing &&
 		   !qwen4_vk_spec_gate_extend_chain(&spec.gate, spec.mtp_probs[:produced]) {
 			break
 		}
@@ -1543,11 +1908,50 @@ qwen4_vk_spec_round :: proc(
 		return 0, .Invalid_Argument
 	}
 	executor := spec.executor
-	// Grow the drafter's physical caches to fit the configured draft depth
-	// before any draft touches them; the copy needs an idle device. Clamp to
-	// `spec.mtp.max_seq` so the final tokens before the ceiling do not trip
-	// `Position_Overflow` when fewer than `max_draft_mtp` drafts remain.
-	need_mtp_cap := min(pos + max(spec.mtp_active_cap, 1), spec.mtp.max_seq)
+	mtp_step0_pos := spec.mtp.pos
+	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
+	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT_MTP, len(out) - 1, state.max_seq - pos - 1)
+	ngram_cap := 0
+	mtp_limit := 0
+	mtp_cap := 0
+	chosen_mtp_depth := 0
+	when tracy.ENABLED {
+		draft_ns: u64
+		trace_depth := 0
+		trace_reason := "paused"
+	}
+	mtp_live := spec.mtp_ready && qwen4_vk_hybrid_mtp_aligned(&spec.mtp, state)
+	if !gate_paused && draft_cap > 0 {
+		ngram_cap = spec.enable_ngram ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Ngram, min(draft_cap, spec.max_draft_ngram)) : 0
+		mtp_limit = min(draft_cap, spec.mtp_active_cap)
+		if spec.adaptive_depth {
+			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
+		}
+		mtp_cap = spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
+		chosen_mtp_depth = mtp_cap
+		if spec.auto_draft_limit {
+			qwen4_vk_spec_auto_plan_probe(spec, gate_paused, draft_cap, chosen_mtp_depth, &mtp_cap)
+		}
+		when tracy.ENABLED {
+			if spec.enable_ngram {
+				qwen4_vk_spec_gate_trace(&spec.gate, .Ngram, ngram_cap, min(draft_cap, spec.max_draft_ngram))
+			}
+			if spec.enable_mtp && mtp_live && spec.seed_valid {
+				qwen4_vk_spec_gate_trace(&spec.gate, .Mtp, mtp_cap, max(mtp_limit, mtp_cap))
+			}
+			trace_depth = ngram_cap
+			trace_reason = "no_draft"
+			if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || mtp_live && spec.seed_valid) {
+				trace_reason = "first" if spec.gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP else "gate"
+			}
+		}
+	}
+	// Grow the drafter's physical caches to fit the configured draft depth and
+	// any probe window before any draft touches them; the copy needs an idle
+	// device. Clamp to `spec.mtp.max_seq` so the final tokens before the
+	// ceiling do not trip `Position_Overflow`.
+	need_depth := max(max(spec.mtp_active_cap, spec.auto_probe_depth), max(mtp_cap, 1))
+	need_mtp_cap := min(pos + need_depth, spec.mtp.max_seq)
 	if spec.mtp_ready && spec.mtp.capacity < need_mtp_cap {
 		if drain_err := qwen4_vk_hybrid_wait_pending(executor); drain_err != .None {
 			spec.last_hybrid_err = drain_err
@@ -1562,7 +1966,7 @@ qwen4_vk_spec_round :: proc(
 			return 0, .Mtp
 		}
 	}
-	mtp_live := spec.mtp_ready && qwen4_vk_hybrid_mtp_aligned(&spec.mtp, state)
+	mtp_live = spec.mtp_ready && qwen4_vk_hybrid_mtp_aligned(&spec.mtp, state)
 	if mtp_live && spec.mtp.gpu.active > 0 && executor.trunk_enabled && spec.seed_valid &&
 	   spec.mtp_origin+spec.mtp.pos+spec.catchup_count != pos-1 {
 		spec.last_mtp_err = .Invalid_Argument
@@ -1572,44 +1976,7 @@ qwen4_vk_spec_round :: proc(
 	source := Qwen4_Vk_Spec_Source.None
 	draft_len := 0
 	skipped_pair := false
-	when tracy.ENABLED {
-		draft_ns: u64
-		trace_depth := 0
-		trace_reason := "paused"
-	}
-	mtp_step0_pos := spec.mtp.pos
-	gate_paused := qwen4_vk_spec_gate_paused(&spec.gate)
-	draft_cap := min(QWEN4_VK_SPEC_MAX_DRAFT_MTP, len(out) - 1, state.max_seq - pos - 1)
 	if !gate_paused && draft_cap > 0 {
-		ngram_cap := spec.enable_ngram ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Ngram, min(draft_cap, spec.max_draft_ngram)) : 0
-		mtp_limit := min(draft_cap, spec.mtp_active_cap)
-		if spec.adaptive_depth {
-			mtp_limit = min(mtp_limit, spec.adaptive_mtp_depth)
-		}
-		mtp_cap := spec.enable_mtp && mtp_live && spec.seed_valid ? qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit) : 0
-		// Grow auto draft limit only when the gate hits its current ceiling
-		// and predicts a throughput gain from one more draft token.
-		if spec.auto_draft_limit && mtp_cap == spec.mtp_active_cap &&
-		   spec.mtp_active_cap < min(draft_cap, spec.max_draft_mtp) &&
-		   qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, spec.mtp_active_cap+1) >
-		   qwen4_vk_spec_gate_gain(&spec.gate, .Mtp, spec.mtp_active_cap)*1.01 {
-			spec.mtp_active_cap += 1
-			mtp_limit = spec.mtp_active_cap
-			mtp_cap = qwen4_vk_spec_gate_draft_len(&spec.gate, .Mtp, mtp_limit)
-		}
-		when tracy.ENABLED {
-			if spec.enable_ngram {
-				qwen4_vk_spec_gate_trace(&spec.gate, .Ngram, ngram_cap, min(draft_cap, spec.max_draft_ngram))
-			}
-			if spec.enable_mtp && mtp_live && spec.seed_valid {
-				qwen4_vk_spec_gate_trace(&spec.gate, .Mtp, mtp_cap, mtp_limit)
-			}
-			trace_depth = ngram_cap
-			trace_reason = "no_draft"
-			if ngram_cap == 0 && mtp_cap == 0 && (spec.enable_ngram || mtp_live && spec.seed_valid) {
-				trace_reason = "first" if spec.gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP else "gate"
-			}
-		}
 		if ngram_cap > 0 {
 			draft_len = ngram_drafter_draft(&spec.drafter, spec.draft[:ngram_cap])
 			when tracy.ENABLED {
@@ -1698,6 +2065,14 @@ qwen4_vk_spec_round :: proc(
 		spec.seed_valid = true
 		if gate_paused {
 			qwen4_vk_spec_gate_consume_pause(&spec.gate)
+		}
+		if draft_cap > 0 {
+			qwen4_vk_spec_auto_after_round(
+				spec,
+				.Mtp if skipped_pair else .None,
+				1 if skipped_pair else 0,
+				chosen_mtp_depth,
+			)
 		}
 		when tracy.ENABLED {
 			if skipped_pair {
@@ -1886,6 +2261,7 @@ qwen4_vk_spec_round :: proc(
 	round_ns := f64(time.tick_since(round_start))
 	spec.stats.rounds += 1
 	qwen4_vk_spec_gate_record_round(&spec.gate, source, draft_len, result.accepted_count, round_ns)
+	qwen4_vk_spec_auto_after_round(spec, source, draft_len, chosen_mtp_depth)
 	when tracy.ENABLED {
 		spec_trace_round({
 			kind = "mtp" if source == .Mtp else "ngram", depth = trace_depth, drafted = draft_len,
