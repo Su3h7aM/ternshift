@@ -414,3 +414,54 @@ composites_and_issue65 :: proc(t: ^testing.T) {
 	testing.expect(t, instr_has_opcode(rot_ops, 194))
 	testing.expect(t, instr_has_opcode(rot_ops, 197))
 }
+
+@(test)
+count_zeros_use_glsl_find :: proc(t: ^testing.T) {
+	module: ir.Module
+	writer: Writer
+	ctx: Emit_Context
+	types: Instr_Types
+	instr_setup(&module, &writer, &ctx, &types, {})
+	defer ir.module_destroy(&module)
+	defer writer_destroy(&writer)
+	u8_type := ir.type_intern(&module.types, ir.Scalar.U8)
+	u16_type := ir.type_intern(&module.types, ir.Scalar.U16)
+	u64_type := ir.type_intern(&module.types, ir.Scalar.U64)
+	vec2_u64 := ir.type_intern(&module.types, ir.Vector{u64_type, 2})
+
+	// ICLZ and ICTZ must not require the Intel integer-functions extension.
+	// They lower to GLSL.std.450 FindUMsb (75) and FindILsb (73), one time for
+	// 32-bit operands and two times for 64-bit operands.
+	cases := []struct {
+		type_id: ir.Type_Id,
+		op:      ir.Op,
+		find:    u32,
+		count:   int,
+	}{
+		{types.u32, .ICLZ, 75, 1},
+		{types.i32, .ICTZ, 73, 1},
+		{u8_type, .ICLZ, 75, 1},
+		{u16_type, .ICTZ, 73, 1},
+		{types.vec4_u32, .ICLZ, 75, 1},
+		{types.vec4_i32, .ICTZ, 73, 1},
+		{u64_type, .ICLZ, 75, 2},
+		{types.i64, .ICLZ, 75, 2},
+		{types.i64, .ICTZ, 73, 2},
+		{vec2_u64, .ICLZ, 75, 2},
+	}
+	for c, index in cases {
+		start := len(writer.functions)
+		inst := ir.Inst{op = c.op, type = c.type_id, result = ir.Value_Id(20 + index)}
+		testing.expect(t, emit_instruction(&ctx, inst, {ir.Value_Id(900)}))
+		words := writer.functions[start:]
+		found := 0
+		for i := 0; i + 4 < len(words); i += 1 {
+			if (words[i] & 0xffff) == 12 && words[i + 4] == c.find {
+				found += 1
+			}
+		}
+		testing.expectf(t, found == c.count, "case %d: %d Find instructions, want %d", index, found, c.count)
+	}
+	testing.expect(t, !writer.caps[5584])
+	testing.expect(t, !writer.exts["SPV_INTEL_shader_integer_functions2"])
+}

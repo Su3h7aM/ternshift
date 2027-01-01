@@ -1548,9 +1548,7 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 	     .IHADD,
 	     .UHADD,
 	     .IRHADD,
-	     .URHADD,
-	     .ICLZ,
-	     .ICTZ:
+	     .URHADD:
 		require_extension(ctx.writer, "SPV_INTEL_shader_integer_functions2")
 		require_capability(ctx.writer, 5584)
 		opcode: u32
@@ -1575,16 +1573,14 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 			opcode = 5595
 		case .USUBSAT:
 			opcode = 5596
-		case .ICLZ:
-			opcode = 5585
-		case .ICTZ:
-			opcode = 5586
 		case:
 			return false
 		}
 		ids: [8]u32
 		if len(operands) > len(ids) || !resolve_operands(ctx, operands, ids[:]) {return false}
 		return emit_result_op(ctx, inst, opcode, ids[:len(operands)])
+	case .ICLZ, .ICTZ:
+		return emit_count_zeros(ctx, inst, operands, inst.op == .ICLZ)
 	}
 	#partial switch inst.op {
 	case .IADD:
@@ -2258,6 +2254,124 @@ emit_irotate :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Operand) 
 	rhs := emit_temp_op(ctx, inst.type, 194, []u32{x1, inv})
 	if s == 0 || inv == 0 || lhs == 0 || x1 == 0 || rhs == 0 {return false}
 	return emit_result_op(ctx, inst, 197, []u32{lhs, rhs})
+}
+
+// emit_word_zero_count counts the leading or trailing zero bits of one word
+// with GLSL.std.450 FindUMsb (75) or FindILsb (73). top is the index of the
+// word's highest bit (bits - 1) and zero_count is the count for a zero word.
+@(private)
+emit_word_zero_count :: proc(
+	ctx: ^Emit_Context,
+	word: u32,
+	leading: bool,
+	word_type: ir.Type_Id,
+	bool_type: ir.Type_Id,
+	word_bits: u64,
+	all_ones: u32,
+) -> (count: u32, ok: bool) {
+	glsl := import_glsl_std_450(ctx.writer)
+	number: u32 = 75 if leading else 73
+	index := emit_temp_op(ctx, word_type, 12, []u32{glsl, number, word})
+	if index == 0 {return 0, false}
+	if leading {
+		top := emit_int_splat(ctx, word_type, word_bits - 1)
+		if top == 0 {return 0, false}
+		// top - index; index is -1 (all bits set) for a zero word, which
+		// gives word_bits.
+		c := emit_temp_op(ctx, word_type, 130, []u32{top, index})
+		if c == 0 {return 0, false}
+		return c, true
+	}
+	is_zero := emit_temp_op(ctx, bool_type, 170, []u32{index, all_ones})
+	zero_count := emit_int_splat(ctx, word_type, word_bits)
+	if is_zero == 0 || zero_count == 0 {return 0, false}
+	c := emit_temp_op(ctx, word_type, 169, []u32{is_zero, zero_count, index})
+	if c == 0 {return 0, false}
+	return c, true
+}
+
+// emit_count_zeros lowers ICLZ and ICTZ to the 32-bit GLSL.std.450 FindUMsb
+// and FindILsb instructions. The Intel integer-functions instructions need a
+// capability and an extension that the device may not enable, and the GLSL
+// find instructions do not accept 64-bit components. For a 64-bit operand,
+// count its two 32-bit words; for a narrower operand, widen the value to one
+// 32-bit word and count in the width. FindUMsb and FindILsb return the bit
+// index, or -1 (all bits set) for a zero operand.
+@(private)
+emit_count_zeros :: proc(
+	ctx: ^Emit_Context,
+	inst: ir.Inst,
+	operands: []ir.Operand,
+	leading: bool,
+) -> bool {
+	if len(operands) != 1 || inst.result == 0 {return false}
+	x := operand_id(ctx, operands[0])
+	if x == 0 {return false}
+	scalar, ok := scalar_of_type(&ctx.module.types, inst.type)
+	if !ok {return false}
+	info := ir.scalar_info(scalar)
+	if info.class != .Sint && info.class != .Uint {return false}
+	bits := u64(info.bits)
+	if bits != 8 && bits != 16 && bits != 32 && bits != 64 {return false}
+	wide_type := int_with_class_bits(ctx, inst.type, .Uint, 32)
+	utype := int_with_class_bits(ctx, inst.type, .Uint, info.bits)
+	if import_glsl_std_450(ctx.writer) == 0 || wide_type == 0 || utype == 0 {return false}
+	signed := info.class == .Sint
+	ux := x
+	if signed {
+		ux = emit_temp_op(ctx, utype, 124, []u32{x})
+		if ux == 0 {return false}
+	}
+	all_ones := emit_int_splat(ctx, wide_type, 0xffff_ffff)
+	zero_word := emit_int_splat(ctx, wide_type, 0)
+	thirty_two := emit_int_splat(ctx, wide_type, 32)
+	if all_ones == 0 || zero_word == 0 || thirty_two == 0 {return false}
+	bool_type := int_bool_type(ctx, inst.type)
+	count: u32
+	if bits != 64 {
+		// Widen the narrow operand to a 32-bit word. The zero-extended high
+		// bits do not change a leading or trailing zero count within bits.
+		word := ux
+		if bits != 32 {
+			word = emit_temp_op(ctx, wide_type, 113, []u32{ux})
+			if word == 0 {return false}
+		}
+		c, c_ok := emit_word_zero_count(ctx, word, leading, wide_type, bool_type, bits, all_ones)
+		if !c_ok {return false}
+		count = c
+	} else {
+		// Truncate the low word to 32 bits and shift the high word down.
+		low := emit_temp_op(ctx, wide_type, 113, []u32{ux})
+		// The shift needs one count for each component of the base.
+		shift := emit_int_splat(ctx, utype, 32)
+		if low == 0 || shift == 0 {return false}
+		high_bits := emit_temp_op(ctx, utype, 194, []u32{ux, shift})
+		if high_bits == 0 {return false}
+		high := emit_temp_op(ctx, wide_type, 113, []u32{high_bits})
+		if high == 0 {return false}
+		first := high if leading else low
+		second := low if leading else high
+		first_count, first_ok := emit_word_zero_count(ctx, first, leading, wide_type, bool_type, 32, all_ones)
+		if !first_ok {return false}
+		second_count, second_ok := emit_word_zero_count(ctx, second, leading, wide_type, bool_type, 32, all_ones)
+		if !second_ok {return false}
+		is_zero := emit_temp_op(ctx, bool_type, 170, []u32{first, zero_word})
+		if is_zero == 0 {return false}
+		added := emit_temp_op(ctx, wide_type, 128, []u32{second_count, thirty_two})
+		if added == 0 {return false}
+		count = emit_temp_op(ctx, wide_type, 169, []u32{is_zero, added, first_count})
+		if count == 0 {return false}
+	}
+	narrow := count
+	if wide_type != utype {
+		narrow = emit_temp_op(ctx, utype, 113, []u32{count})
+		if narrow == 0 {return false}
+	}
+	if signed {
+		return emit_result_op(ctx, inst, 124, []u32{narrow})
+	}
+	ctx.values[inst.result] = narrow
+	return true
 }
 
 @(private)
