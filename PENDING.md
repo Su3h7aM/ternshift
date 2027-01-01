@@ -4,7 +4,6 @@ Open work that is not in `su3h7am/fitq2-gguf-kernels`. Numbers are for Qwen4-35B
 
 ## Faults
 
-- **MTP prefill fails** ("failed to populate Qwen4 MTP KV during trunk prefill"): 12 of 12 runs at 2048 tokens with `TERNSHIFT_NO_DISK_CACHE=1`. The first batched FITQ projection (`fc_embedding`, 64 rows) returns an error that its caller replaces with `.Vulkan`.
 - **Start can fail** with "allocations exceed the VRAM budget". Seen while other processes held VRAM; not confirmed as the only cause.
 - **The engine does not see a cgroup memory limit**: it reads `/proc/meminfo`.
 - The machine went down at about 13:56 under GPU load. Cause unknown (possibly power). A compute ring timeout occurred at 03:09 the same day.

@@ -643,6 +643,7 @@ qwen4_mtp_vk_error_string :: proc(err: Qwen4_Mtp_Vk_Error) -> string {
 // sizes the host routed-expert workers and may be nil (single-threaded).
 //
 // On failure `state` is zeroed and everything acquired is released.
+// After initialization, do not move `state`: FITQ buffer ranges point into it.
 qwen4_mtp_vk_init :: proc(
 	state: ^Qwen4_Mtp_Vk_State,
 	weights: ^Qwen4_Mtp_Weights,
@@ -661,7 +662,7 @@ qwen4_mtp_vk_init :: proc(
 		return dims_err
 	}
 
-	built: Qwen4_Mtp_Vk_State
+	built := state
 	built.allocator = allocator
 	built.kv_batch_disabled = os.get_env("TERNSHIFT_QWEN4_MTP_KV_PER_TOKEN", context.temp_allocator) != ""
 	built.dims = dims
@@ -684,7 +685,7 @@ qwen4_mtp_vk_init :: proc(
 		built.shortlist_capacity = options.shortlist_capacity
 	}
 	defer if err != .None {
-		qwen4_mtp_vk_destroy(&built, loc)
+		qwen4_mtp_vk_destroy(built, loc)
 	}
 
 	if options.ctx != nil {
@@ -723,7 +724,7 @@ qwen4_mtp_vk_init :: proc(
 		built.gpu.bank.count = min(max(options.gpu.resident_experts, 0), dims.experts)
 		built.gpu.active = dims.top_k_experts
 		built.gpu.persist = options.gpu.persist_heat
-	} else if gpu_err := qwen4_mtp_gpu_configure(&built, options.gpu); gpu_err != .None {
+	} else if gpu_err := qwen4_mtp_gpu_configure(built, options.gpu); gpu_err != .None {
 		return gpu_err
 	}
 	if !weights.is_fitq && usage.vram_hard_limit_bytes > 0 && built.gpu.active > 0 {
@@ -765,13 +766,13 @@ qwen4_mtp_vk_init :: proc(
 	built.owned = make([dynamic]vk.Buffer, 0, 96, allocator, loc)
 	built.sets = make([dynamic]Qwen4_Mtp_Vk_Set, 0, QWEN4_MTP_VK_MAX_SETS, allocator, loc)
 
-	if load_err := qwen4_mtp_vk_load_pipelines(&built); load_err != .None {
+	if load_err := qwen4_mtp_vk_load_pipelines(built); load_err != .None {
 		return load_err
 	}
-	if upload_err := qwen4_mtp_vk_upload(&built, weights, options); upload_err != .None {
+	if upload_err := qwen4_mtp_vk_upload(built, weights, options); upload_err != .None {
 		return upload_err
 	}
-	if alloc_err := qwen4_mtp_vk_allocate(&built, pool, loc); alloc_err != .None {
+	if alloc_err := qwen4_mtp_vk_allocate(built, pool, loc); alloc_err != .None {
 		return alloc_err
 	}
 	built.submit.phase = .MTP
@@ -780,7 +781,6 @@ qwen4_mtp_vk_init :: proc(
 	built.kv_prefill_timing.queries, _ = vk.create_timestamp_queries(&built.ctx, 2)
 	built.ctx.last_result = last_result
 	built.ready = true
-	state^ = built
 	return .None
 }
 

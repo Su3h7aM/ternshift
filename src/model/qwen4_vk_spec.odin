@@ -1080,6 +1080,7 @@ qwen4_vk_spec_auto_after_round :: proc(
 // rejected then, and ignored otherwise. `pool` sizes the MTP drafter's host
 // expert workers and may be nil (single-threaded). On failure the state is
 // zeroed and everything acquired is released.
+// After initialization, do not move `spec`: the executor can hold its MTP address.
 qwen4_vk_spec_init :: proc(
 	spec: ^Qwen4_Vk_Spec_State,
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -1130,7 +1131,8 @@ qwen4_vk_spec_init :: proc(
 		return .Invalid_Argument
 	}
 
-	built: Qwen4_Vk_Spec_State
+	spec^ = {}
+	built := spec
 	built.allocator = allocator
 	built.executor = executor
 	built.state = state
@@ -1155,7 +1157,9 @@ qwen4_vk_spec_init :: proc(
 	built.hidden = cfg.hc_count * cfg.embedding_length
 	built.vocab = cfg.vocab_size
 	defer if err != .None {
-		qwen4_vk_spec_destroy(&built, loc)
+		mtp_err := spec.last_mtp_err
+		qwen4_vk_spec_destroy(spec, loc)
+		spec.last_mtp_err = mtp_err
 	}
 
 	if built.enable_ngram {
@@ -1266,14 +1270,9 @@ qwen4_vk_spec_init :: proc(
 	}
 
 	built.ready = true
-	spec^ = built
-	// The writer thread keeps the address of its state, thus it starts after the
-	// last copy of the drafter.
 	if spec.mtp_ready {
 		gpu := &spec.mtp.gpu
 		_ = residency_sync_init(&gpu.heat_sync, &gpu.heat, gpu.heat_path, spec.mtp.allocator)
-	}
-	if spec.mtp_ready {
 		spec.mtp.owner_executor = executor
 		if spec.mtp.gpu.active > 0 {
 			executor.mtp_prefill = &spec.mtp

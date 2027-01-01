@@ -790,6 +790,14 @@ bench_pass_impl :: proc(
 			}
 		} else if spec != nil && spec.qwen != nil && gen_tokens > 0 {
 			if begin_err := model.qwen4_vk_spec_begin(spec.qwen, prompt, token); begin_err != .None {
+				if spec.qwen.last_mtp_err != .None {
+					if spec.qwen.last_mtp_err == .Vulkan && spec.qwen.mtp.vk_error != .None {
+						fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s (%s: %s)", model.qwen4_vk_spec_error_string(begin_err),
+							model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err), vk.vk_error_string(spec.qwen.mtp.vk_error)))
+					}
+					fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s (%s)", model.qwen4_vk_spec_error_string(begin_err),
+						model.qwen4_mtp_vk_error_string(spec.qwen.last_mtp_err)))
+				}
 				fail(fmt.tprintf("cannot start Qwen4 speculative decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 			}
 			generated := 0

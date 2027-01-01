@@ -1854,6 +1854,15 @@ qwen4_vk_check :: proc(err: model.Qwen4_Vk_Hybrid_Error, stage: string, executor
 	if err == .None {
 		return
 	}
+	if err == .Mtp_Prefill && executor != nil && executor.mtp_prefill != nil {
+		mtp := executor.mtp_prefill
+		if mtp.err == .Vulkan && mtp.vk_error != .None {
+			fail(fmt.tprintf("Qwen4 %s failed: %s (%s: %s)", stage, model.qwen4_vk_hybrid_error_string(err),
+				model.qwen4_mtp_vk_error_string(mtp.err), vk.vk_error_string(mtp.vk_error)))
+		}
+		fail(fmt.tprintf("Qwen4 %s failed: %s (%s)", stage, model.qwen4_vk_hybrid_error_string(err),
+			model.qwen4_mtp_vk_error_string(mtp.err)))
+	}
 	if err == .Vulkan && executor != nil {
 		fail(fmt.tprintf("Qwen4 %s failed: %s (%s)", stage, model.qwen4_vk_hybrid_error_string(err), vk.vk_error_string(executor.last_vk_error)))
 	}

@@ -569,6 +569,10 @@ command_run :: proc(args: []string) {
 				} else if spec.ready {
 					if generated == 1 {
 						if begin_err := model.qwen4_vk_spec_begin(&spec, prompt_ids, next); begin_err != .None {
+							if spec.last_mtp_err != .None {
+								fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s (%s)", model.qwen4_vk_spec_error_string(begin_err),
+									model.qwen4_mtp_vk_error_string(spec.last_mtp_err)))
+							}
 							fail(fmt.tprintf("cannot start Qwen4 MTP decode: %s", model.qwen4_vk_spec_error_string(begin_err)))
 						}
 					}

@@ -1278,6 +1278,49 @@ qwen4_mtp_vk_batched_kv_prefill_matches_per_token :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_mtp_vk_fitq_prefill_full_batch :: proc(t: ^testing.T) {
+	if os.get_env("TERNSHIFT_TEST_QWEN4_MTP_MODEL", context.temp_allocator) == "" {
+		return
+	}
+	if !qwen4_mtp_vk_test_model_present(t) {
+		return
+	}
+	model: Qwen4_Mtp_Vk_Test_Model
+	if !qwen4_mtp_vk_test_open(t, &model) {
+		return
+	}
+	defer qwen4_mtp_vk_test_close(&model)
+	if !model.mtp.is_fitq {
+		return
+	}
+	ROWS :: QWEN4_MTP_KV_PREFILL_ROWS
+	drafter: Qwen4_Mtp_Vk_State
+	if !qwen4_mtp_vk_test_state_init(t, &model, &drafter, nil, ROWS, {vram_budget = 8 << 30, gpu = {resident_experts = 8}}) {
+		return
+	}
+	defer qwen4_mtp_vk_destroy(&drafter)
+	if !testing.expect(t, drafter.kv_batch.ready && !drafter.kv_batch_disabled && drafter.kv_batch.rows == ROWS) {
+		return
+	}
+	hidden := make([]f32, ROWS*drafter.dims.hidden)
+	defer delete(hidden)
+	qwen4_mtp_vk_test_inputs(hidden, 0x6b76)
+	buffer, alloc_err := vk.create_buffer(&drafter.ctx, u64(len(hidden)*size_of(f32)), .Device_Local)
+	if !testing.expect_value(t, alloc_err, vk.Vk_Error.None) {
+		return
+	}
+	defer vk.destroy_buffer(&drafter.ctx, &buffer)
+	if !testing.expect_value(t, vk.upload_bytes(&drafter.ctx, &buffer, slice.to_bytes(hidden)), vk.Vk_Error.None) {
+		return
+	}
+	full_batch_work := u64(drafter.dims.hidden) * u64(drafter.dims.width) * ROWS
+	drafter.kv_prefill_budget = vk.submit_budget_init(vk.submit_policy(drafter.ctx.low_priority), full_batch_work, full_batch_work)
+	tokens: [ROWS]i32
+	testing.expect_value(t, qwen4_mtp_vk_prefill_kv_gpu(&drafter, &buffer, 0, tokens[:], model.trunk.token_embd, 0), Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, drafter.pos, ROWS)
+}
+
+@(test)
 test_qwen4_mtp_vk_ensure_capacity_accounts_peak_and_decrements_vram :: proc(t: ^testing.T) {
 	dims := Qwen4_Mtp_Vk_Dims{kv_dim = 64, idx_dim = 32, kpool = 4}
 	small := qwen4_mtp_vk_cache_bytes_for(dims, 16)

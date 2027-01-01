@@ -66,6 +66,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- Fixed a Vulkan prompt prefill failure with Qwen4 FITQ 2.0 and MTP. Vulkan errors during MTP startup and prefill also give more detail.
 - `mise run trace --report FILE transfers` no longer shows a MADV_WILLNEED readahead request as a transfer speed (it is a system call, not a move), and it now reports each transfer size class separately with its own count and latency percentiles, so sizes from 72 B to 64 MiB are not mixed. `tier-bench` repeats each size class. Large `.Device_Mapped` buffers now use host cached memory instead of the small BAR window when the BAR cannot hold them.
 - Shokado no longer needs an Intel extension for `add_sat`, `sub_sat`, `abs_diff`, `hadd` or `rhadd` on Vulkan.
 - The Shokado compiler accepts a `workgroup if` on a workgroup memory load after a barrier in an imported helper such as `subgroups::wg_barrier()`. It rejects the program after linking if the helper has no barrier or the load can race with a write (`src/shokado/ir/uniformity.odin`).
