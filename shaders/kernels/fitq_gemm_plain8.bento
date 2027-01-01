@@ -106,3 +106,76 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		b.output_data[b.pc.out_offset + tok * b.pc.n + row] = b.row_scales[row] * sum;
 	}
 }
+
+const TOKENS_SMALL: u32 = 4;
+const STAGE_SLOTS_SMALL: u32 = TOKENS_SMALL * 2 * LANES;
+
+// Small-M variant for tokens <= 4: each group of 32 lanes computes 4 rows for 4 tokens.
+// The 8 groups cover 32 rows by 4 tokens per workgroup (4 KiB double-buffered LDS,
+// 16 accumulators per lane).
+// Dispatch grid: (ceil(n / 32), ceil(tokens / 4), 1).
+[[stage(.Compute), workgroup_size(256)]]
+fn small(b: Bindings) with (wg: std::WorkGroup) {
+	let tile_x: workgroup [array; 2 * STAGE_SLOTS_SMALL]f32x2;
+	let tid = wg.thread.id.x;
+	let group = tid >> 5;
+	let lane = tid & 31;
+	let row0 = wg.id.x * 32 + group * 4;
+	let tok0 = wg.id.y * TOKENS_SMALL;
+	let words = b.pc.k >> 2;
+	let n_last = b.pc.n - 1;
+	let t_last = b.pc.tokens - 1;
+	let xbase = std::min(tok0 + (group & 3), t_last) * words + lane;
+
+	let base: [array; 4]u32;
+	const for let r: u32 = 0; r < 4; r += 1 {
+		base[r] = std::min(row0 + r, n_last) * words + lane;
+	}
+	let acc: [array; 16]f32;
+	const for let i: u32 = 0; i < 16; i += 1 {
+		acc[i] = 0.0;
+	}
+
+	let blocks = words / LANES;
+	let w = (wg.id.x + wg.id.y * 3) % blocks * LANES;
+	let half: u32 = 0;
+	for let block: u32 = 0; block < blocks; block += 1 {
+		let packed: [array; 4]u32;
+		const for let r: u32 = 0; r < 4; r += 1 {
+			packed[r] = b.weights[base[r] + w];
+		}
+		thread if group < TOKENS_SMALL {
+			let next = b.x[xbase + w];
+			let stage = half + group * 2 * LANES + lane;
+			tile_x[stage] = f32x2 { next.x, next.y };
+			tile_x[stage + LANES] = f32x2 { next.z, next.w };
+		}
+		w = w + LANES < words ? w + LANES : 0;
+		subgroups::wg_barrier();
+
+		let w0 = fitq_plain8::unpack_i8_f32(packed[0]);
+		let w1 = fitq_plain8::unpack_i8_f32(packed[1]);
+		let w2 = fitq_plain8::unpack_i8_f32(packed[2]);
+		let w3 = fitq_plain8::unpack_i8_f32(packed[3]);
+		let tok_off = half + lane;
+		const for let t: u32 = 0; t < TOKENS_SMALL; t += 1 {
+			let slot = tok_off + t * 2 * LANES;
+			let lo = tile_x[slot];
+			let hi = tile_x[slot + LANES];
+			let xv = f32x4 { lo.x, lo.y, hi.x, hi.y };
+			acc[t] = fitq_dense_common::fma4(w0, xv, acc[t]);
+			acc[4 + t] = fitq_dense_common::fma4(w1, xv, acc[4 + t]);
+			acc[8 + t] = fitq_dense_common::fma4(w2, xv, acc[8 + t]);
+			acc[12 + t] = fitq_dense_common::fma4(w3, xv, acc[12 + t]);
+		}
+		half = STAGE_SLOTS_SMALL - half;
+	}
+
+	let partial = fitq_dense_common::reduce_scatter_16(acc, lane);
+	let sum = partial + std::simdgroup_shuffle_xor(partial, 16);
+	let row = row0 + (lane >> 2);
+	let tok = tok0 + (lane & 3);
+	thread if lane < 16 && row < b.pc.n && tok < b.pc.tokens {
+		b.output_data[b.pc.out_offset + tok * b.pc.n + row] = b.row_scales[row] * sum;
+	}
+}

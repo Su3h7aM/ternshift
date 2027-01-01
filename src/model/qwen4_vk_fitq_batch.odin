@@ -22,8 +22,10 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	gemm8_ok:      [quant.Fitq_Code]bool,
 	gemm4:         [quant.Fitq_Code]vk.Compute_Pipeline,
 	gemm4_ok:      [quant.Fitq_Code]bool,
-	plain8:        vk.Compute_Pipeline,
-	plain8_ok:     bool,
+	plain8:          vk.Compute_Pipeline,
+	plain8_ok:       bool,
+	plain8_small:    vk.Compute_Pipeline,
+	plain8_small_ok: bool,
 	rotate_m:      vk.Compute_Pipeline,
 	rotate_m_ok:   bool,
 	unrotate_m:    vk.Compute_Pipeline,
@@ -70,6 +72,9 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	}
 	if fb.plain8_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.plain8)
+	}
+	if fb.plain8_small_ok {
+		vk.destroy_compute_pipeline(ctx, &fb.plain8_small)
 	}
 	if fb.rotate_m_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.rotate_m)
@@ -218,6 +223,16 @@ qwen4_vk_fitq_batch_ensure_plain8 :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_V
 		fb.plain8_ok = true
 	}
 	return &fb.plain8, .None
+}
+
+@(private)
+qwen4_vk_fitq_batch_ensure_plain8_small :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) -> (pipeline: ^vk.Compute_Pipeline, err: vk.Vk_Error) {
+	if !fb.plain8_small_ok {
+		p := vk.create_fitq_plain8_small_pipeline(ctx) or_return
+		fb.plain8_small = p
+		fb.plain8_small_ok = true
+	}
+	return &fb.plain8_small, .None
 }
 
 @(private)
@@ -521,13 +536,21 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 		need_unrot := ref.rot_out > 1
 		y_r := vk.Buffer_Range{buffer = &fb.y, size = u64(rows) * u64(n) * size_of(f32)} if need_unrot else dst_r
 		y_off := 0 if need_unrot else out_offset
-		p8_pipe, p_err := qwen4_vk_fitq_batch_ensure_plain8(ctx, fb)
+		p8_pipe: ^vk.Compute_Pipeline
+		p8_small: ^vk.Compute_Pipeline
+		p_err: vk.Vk_Error
+		if rows <= vk.FITQ_PLAIN8_SMALL_MAX_TOKENS {
+			p8_small, p_err = qwen4_vk_fitq_batch_ensure_plain8_small(ctx, fb)
+			p8_pipe = p8_small
+		} else {
+			p8_pipe, p_err = qwen4_vk_fitq_batch_ensure_plain8(ctx, fb)
+		}
 		if p_err != .None {
 			return .Vulkan
 		}
 		if err := vk.cmd_fitq_plain8_multi(
 			command, p8_pipe, ref.weights_range, ref.s_row_range, act_r, y_r,
-			n, k, rows, y_off,
+			n, k, rows, y_off, p8_small,
 		); err != .None {
 			return .Vulkan
 		}

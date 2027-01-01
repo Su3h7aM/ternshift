@@ -480,6 +480,8 @@ cmd_fitq_multi_small16 :: proc(
 }
 
 FITQ_PLAIN8_MULTI_SHADER :: "fitq_gemm_plain8.spv"
+FITQ_PLAIN8_SMALL_SHADER :: "fitq_gemm_plain8_small.spv"
+FITQ_PLAIN8_SMALL_MAX_TOKENS :: 4
 FITQ_PLAIN8_MULTI_BINDINGS :: 4
 FITQ_ROTATE_M_SHADER :: "fitq_dense_rotate.spv"
 FITQ_ROTATE_M_BINDINGS :: 3
@@ -608,6 +610,12 @@ create_fitq_plain8_multi_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: C
 	return create_loaded_compute_pipeline(ctx, shader, FITQ_PLAIN8_MULTI_BINDINGS, size_of(Fitq_Plain8_Multi_Params), true)
 }
 
+create_fitq_plain8_small_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_PLAIN8_SMALL_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_PLAIN8_MULTI_BINDINGS, size_of(Fitq_Plain8_Multi_Params), true)
+}
+
 create_fitq_rotate_m_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
 	shader := load_shader(FITQ_ROTATE_M_SHADER, ctx = ctx) or_return
 	defer destroy_shader(&shader)
@@ -621,12 +629,15 @@ create_fitq_unrotate_m_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Com
 }
 
 // cmd_fitq_plain8_multi records one multi-column offset-binary u8 GEMM
-// dispatch for `tokens` FP32 activation rows. It records no barrier.
+// dispatch for `tokens` FP32 activation rows. When `small_pipeline` is given
+// and `tokens <= FITQ_PLAIN8_SMALL_MAX_TOKENS`, it dispatches the 32x4 small-M
+// variant. It records no barrier.
 cmd_fitq_plain8_multi :: proc(
 	command: ^Command,
 	pipeline: ^Compute_Pipeline,
 	weights, row_scales, x, out: Buffer_Range,
 	n, k, tokens, out_offset: int,
+	small_pipeline: ^Compute_Pipeline = nil,
 ) -> Vk_Error {
 	if n <= 0 || k <= 0 || k % 128 != 0 || tokens <= 0 || out_offset < 0 {
 		return .Invalid_Buffer_Size
@@ -647,8 +658,10 @@ cmd_fitq_plain8_multi :: proc(
 			return .Buffer_Too_Small
 		}
 	}
-	cmd_bind_pipeline(command, pipeline)
-	if err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+	use_small := small_pipeline != nil && tokens <= FITQ_PLAIN8_SMALL_MAX_TOKENS
+	active := small_pipeline if use_small else pipeline
+	cmd_bind_pipeline(command, active)
+	if err := cmd_push_descriptor_ranges(command, active, ranges[:]); err != .None {
 		return err
 	}
 	params := Fitq_Plain8_Multi_Params{
@@ -657,13 +670,17 @@ cmd_fitq_plain8_multi :: proc(
 		tokens     = u32(tokens),
 		out_offset = u32(out_offset),
 	}
-	cmd_push_constants(command, pipeline, &params, size_of(params))
+	cmd_push_constants(command, active, &params, size_of(params))
 	cmd_describe_dispatch(
 		command, rows = u32(n), cols = u32(k),
 		batch = fitq_multi_trace_batch(u32(tokens), u32((tokens+63)/64)),
 		bytes = u64(n)*u64(k) + u64(n)*size_of(f32),
 	)
-	cmd_dispatch(command, u32((n + 15) / 16), u32((tokens + 15) / 16), 1)
+	if use_small {
+		cmd_dispatch(command, u32((n + 31) / 32), u32((tokens + 3) / 4), 1)
+	} else {
+		cmd_dispatch(command, u32((n + 15) / 16), u32((tokens + 15) / 16), 1)
+	}
 	return .None
 }
 
