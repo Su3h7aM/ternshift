@@ -5,7 +5,8 @@ import fitq_decode;
 import fitq_dense_common;
 
 // Fused FITQ 2.0 input rotation (Hadamard block 128 with pre-signs) and
-// block-128 A8 quantization. One 64-lane workgroup handles one (row, block)
+// block-128 A8 quantization. Host dispatch requires rot_in == 128 and
+// a8_block_size == 128. One 64-lane workgroup handles one (row, block)
 // with registers and subgroup butterflies.
 // Dispatch grid: (k / 128, rows, 1).
 

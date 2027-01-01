@@ -2,6 +2,7 @@ package model
 
 import "core:mem"
 import "vendor:vulkan"
+import quant "../quant"
 import tensor "../tensor"
 import tracy "../tracy"
 import vk "../vk"
@@ -12,6 +13,7 @@ Qwen4_Mtp_Vk_Fitq :: struct {
 	rt:                vk.Fitq_Runtime,
 	dense_rt:          vk.Fitq_Dense_Runtime,
 	a8_block_size:     int,
+	a8_block_size_req: int,
 	align:             u64,
 	output_shared:     bool,
 	index:             ^Fitq_Index,
@@ -265,7 +267,8 @@ qwen4_mtp_vk_fitq_upload :: proc(
 	f.index = idx
 	f.token_embd = weights.fitq_token_embd
 	f.fc_hidden_view = weights.fitq_fc_hidden
-	f.a8_block_size = idx.a8_block_size
+	f.a8_block_size_req = idx.a8_block_size
+	f.a8_block_size = quant.fitq_a8_effective_block_size(dims.width, idx.a8_block_size)
 	f.align = max(u64(256), state.ctx.caps.min_storage_buffer_offset_alignment)
 	vk.fitq_runtime_init(&f.rt, &state.ctx)
 	vk.fitq_dense_runtime_init(&f.dense_rt, &state.ctx)
@@ -908,7 +911,7 @@ qwen4_mtp_vk_fitq_project_batch :: proc(
 	src_r := vk.Buffer_Range{buffer = src, size = u64(rows * ref.k) * size_of(f32)}
 	dst_r := vk.Buffer_Range{buffer = dst, size = u64(rows * ref.n) * size_of(f32)}
 	if err := qwen4_vk_fitq_batch_project_rows(
-		&state.ctx, cmd, &f.rt, &f.batch, ref, src_r, dst_r, rows, f.a8_block_size, input_ready = input_ready,
+		&state.ctx, cmd, &f.rt, &f.batch, ref, src_r, dst_r, rows, f.a8_block_size_req, input_ready = input_ready,
 	); err != .None {
 		state.err = .Vulkan
 	}

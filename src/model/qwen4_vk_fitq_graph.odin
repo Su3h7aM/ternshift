@@ -39,13 +39,13 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	n := ref.n
 	k := ref.k
-	bs := fv.a8_block_size
+	bs := quant.fitq_a8_effective_block_size(k, fv.a8_block_size)
 	nb := k / bs
 	src_r := qwen4_vk_fitq_range(src, src_off, u64(k) * size_of(f32))
 	dst_r := qwen4_vk_fitq_range(dst, dst_off, u64(n) * size_of(f32))
 
 	// The MTP drafter has no dense runtime here and uses the generic kernels below.
-	if fv.dense_rt.ctx != nil && ref.rot_in == bs && ref.rot_out == bs {
+	if fv.dense_rt.ctx != nil && bs == 128 && ref.rot_in == bs && ref.rot_out == bs {
 		params := vk.Fitq_Dense_Attention_Out_Params{
 			input_dim = k,
 			x         = src_r,
@@ -95,36 +95,31 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 		return .None
 	}
 
+	if ref.rot_in <= 1 {
+		spec := quant.FITQ_SPECS[ref.code]
+		// Unrotated packed matrices execute in A16 (no A8 quantization).
+		y_scratch := qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32))
+		err := vk.cmd_fitq_packed_a16_out(
+			command, &fv.rt, ref.code,
+			ref.weights_range, ref.s_row_range, ref.out_signs,
+			src_r, dst_r, y_scratch, n, k, ref.rot_out, 1, ref.unit, spec.centre,
+		)
+		return .None if err == .None else .Vulkan
+	}
+
 	aq_r := qwen4_vk_fitq_buf_range(&fv.a_q_buf, k, 1)
 	as_r := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
 	am_r := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
-	if ref.rot_in > 1 {
-		if err := vk.cmd_fitq_rotate_quantize_a8(command, &fv.rt, src_r, ref.in_signs, aq_r, as_r, am_r, k, 1); err != .None {
-			return .Vulkan
-		}
-	} else {
-		if err := vk.cmd_fitq_quantize_a8(command, &fv.rt, src_r, aq_r, as_r, am_r, k, bs); err != .None {
-			return .Vulkan
-		}
-	}
-	qwen4_vk_fitq_barrier_bufs(command, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf})
-	y_target := qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)) if ref.rot_out > 1 else dst_r
-	spec := quant.FITQ_SPECS[ref.code]
-	if err := vk.cmd_fitq_gemv_a8(
+	// cmd_fitq_linear selects fused block-128, generic A8-128 or non-128 A8 paths.
+	// Fused rotate-quantize reads packed u32 signs; generic rotate_in reads f32 signs.
+	err := vk.cmd_fitq_linear(
 		command, &fv.rt, ref.code,
-		ref.weights_range, ref.s_row_range,
-		aq_r, as_r, am_r, y_target,
-		n, k, bs, 0, ref.unit, spec.centre,
-	); err != .None {
-		return .Vulkan
-	}
-	if ref.rot_out > 1 {
-		qwen4_vk_fitq_barrier_bufs(command, {&fv.y_buf})
-		if err := vk.cmd_fitq_rotate_out(command, &fv.rt, y_target, dst_r, ref.out_signs, n, ref.rot_out); err != .None {
-			return .Vulkan
-		}
-	}
-	return .None
+		ref.weights_range, ref.s_row_range, ref.in_signs_packed, ref.in_signs, ref.out_signs,
+		src_r, qwen4_vk_fitq_buf_range(&fv.rot_buf, k, size_of(f32)),
+		aq_r, as_r, am_r, dst_r, qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
+		n, k, fv.a8_block_size, ref.rot_in, ref.rot_out, ref.unit, quant.FITQ_SPECS[ref.code].centre,
+	)
+	return .None if err == .None else .Vulkan
 }
 
 @(private)
@@ -147,8 +142,8 @@ qwen4_vk_fitq_dense_matrix :: #force_inline proc "contextless" (ref: Qwen4_Vk_Fi
 qwen4_vk_fitq_block_signs :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: int) -> vk.Buffer_Range {
 	fl := &executor.fitq_vk.layers[layer]
 	ref := fl.ssm_out if executor.weights.blocks[layer].kind == .Recurrent else fl.attn_output
-	bs := executor.fitq_vk.a8_block_size
-	return ref.out_signs_packed if ref.rot_in == bs && ref.rot_out == bs else {}
+	bs := quant.fitq_a8_effective_block_size(ref.k, executor.fitq_vk.a8_block_size)
+	return ref.out_signs_packed if bs == 128 && ref.rot_in == 128 && ref.rot_out == 128 else {}
 }
 
 // qwen4_vk_fitq_mixed_signs gives the input signs of the matrices that read the output
@@ -270,7 +265,7 @@ qwen4_vk_fitq_record_gdn :: proc(
 	v_dim := nv * sd
 	v_per_k := nv / nk
 	width := cfg.embedding_length
-	bs := fv.a8_block_size
+	bs := quant.fitq_a8_effective_block_size(width, fv.a8_block_size)
 	nb := width / bs
 
 	qkv_n := fl.attn_qkv.n
@@ -392,7 +387,7 @@ qwen4_vk_fitq_record_qsa_proj :: proc(
 	idx_heads := cfg.indexer_head_count
 	idx_dim := cfg.indexer_key_length
 	idx_q := idx_heads * idx_dim
-	bs := fv.a8_block_size
+	bs := quant.fitq_a8_effective_block_size(width, fv.a8_block_size)
 	nb := width / bs
 
 	off_q := u64(0)
@@ -497,8 +492,12 @@ qwen4_vk_fitq_record_lm_head :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	fv := executor.fitq_vk
 	tb := &executor.trunk_buffers
+	if fv.a8_block_size != quant.FITQ_A8_DEFAULT_BLOCK_SIZE || fv.output.kind != .Packed || fv.output.rot_in != 128 {
+		// The generic path reads FP32 head rows and quantizes with `a8_block_size`.
+		return qwen4_vk_fitq_record_dense_proj(command, fv, fv.output, &tb.head_buf, 0, &tb.logits_buf, 0)
+	}
 	width := fv.output.k
-	bs := fv.a8_block_size
+	bs := quant.fitq_a8_effective_block_size(width, fv.a8_block_size)
 	nb := width / bs
 	params := vk.Fitq_Dense_Head_Params{
 		width    = width,
@@ -537,7 +536,7 @@ qwen4_vk_fitq_expert_plan :: proc(
 	fp := &fv.pool
 	plan = {
 		pipelines = &fv.plan_pipelines, pools = fp.arena_chunks, table = &fp.moe_plan, indirect = indirect,
-		top_k = cfg.expert_used_count, tokens = tokens, width = cfg.embedding_length, hidden = cfg.expert_ff_len, block_size = fv.a8_block_size,
+		top_k = cfg.expert_used_count, tokens = tokens, width = cfg.embedding_length, hidden = cfg.expert_ff_len, block_size = quant.fitq_a8_effective_block_size(cfg.embedding_length, fv.a8_block_size),
 		gate_codes = fp.layer_codes[layer][0], down_codes = fp.layer_codes[layer][1],
 		gate_up_out_signs = &fp.moe_gu_os, down_in_signs = &fp.moe_dn_is, down_out_signs = &fp.moe_dn_os,
 	}
@@ -583,7 +582,8 @@ qwen4_vk_fitq_shared_staged :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, layer: 
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
 	first := block.fitq_experts[0].gate_up
 	gate_signs, up_range := gate.out_signs_packed, up.out_signs_packed
-	staged = same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first) &&
+	staged = bs == 128 && same_input(block.fitq_ffn_gate_shexp, first) && same_input(block.fitq_ffn_up_shexp, first) &&
+		gate.kind == .Packed && gate.rot_in == bs && up.rot_in == bs &&
 		down.kind == .Packed && gate.rot_out == bs && up.rot_out == bs && down.rot_in == bs && down.rot_out == bs &&
 		gate.n == up.n && gate.n == down.k && gate_signs.buffer == up_range.buffer && up_range.offset > gate_signs.offset
 	if staged {
@@ -605,7 +605,8 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	cfg := &executor.weights.cfg
 	fv := executor.fitq_vk
 	fl := &fv.layers[layer]
-	width, bs := cfg.embedding_length, fv.a8_block_size
+	width := cfg.embedding_length
+	bs := quant.fitq_a8_effective_block_size(width, fv.a8_block_size)
 	input := qwen4_vk_fitq_buf_range(&executor.trunk_buffers.ffn_mixed, width, size_of(f32))
 	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, 1, &executor.decode_graph.indirect, &executor.buffers.expert_outputs)
 
@@ -623,7 +624,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 		fv := executor.fitq_vk
 		err := vk.cmd_fitq_gemv_a8(
 			command, &fv.rt, ref.code, ref.weights_range, ref.s_row_range, a_q, a_scales, a_sums, out,
-			ref.n, ref.k, fv.a8_block_size, 0, ref.unit, quant.FITQ_SPECS[ref.code].centre,
+			ref.n, ref.k, quant.fitq_a8_effective_block_size(ref.k, fv.a8_block_size), 0, ref.unit, quant.FITQ_SPECS[ref.code].centre,
 		)
 		return .None if err == .None else qwen4_vk_hybrid_vk_failure(executor, err)
 	}
@@ -715,12 +716,20 @@ qwen4_vk_fitq_record_window_project :: proc(
 	}
 	cfg := &executor.weights.cfg
 	fv := executor.fitq_vk
+	if fv.a8_block_size != quant.FITQ_A8_DEFAULT_BLOCK_SIZE {
+		// Window shortcut relies on block-128 dense input, unrotation and permutations.
+		return false, .None
+	}
 	fl := &fv.layers[layer]
 	fb := batch.fitq_batch
 	heads, per_head := cfg.head_count, cfg.ssm_time_step_rank/cfg.head_count
 	v_heads := Qwen4_Vk_Fitq_Perm{heads = u32(heads), stride = u32(per_head)}
 	#partial switch target {
 	case .Attn_Qkv_Gate:
+		if fl.attn_qkv.kind != .Packed || fl.attn_z.kind != .Packed ||
+		   fl.attn_qkv.rot_in != 128 || fl.attn_qkv.rot_out != 128 || fl.attn_z.rot_in != 128 || fl.attn_z.rot_out != 128 {
+			return false, .None
+		}
 		row := fl.attn_qkv.n + fl.attn_z.n
 		qkv_heads := v_heads
 		qkv_heads.start = u32(2*heads*cfg.ssm_state_size/fv.a8_block_size)
@@ -730,6 +739,11 @@ qwen4_vk_fitq_record_window_project :: proc(
 		}, tokens) or_return
 		return true, .None
 	case .Attn_Q:
+		if fl.attn_q.kind != .Packed || fl.attn_k.kind != .Packed || fl.attn_v.kind != .Packed || fl.indexer_qk.kind != .Packed ||
+		   fl.attn_q.rot_in != 128 || fl.attn_q.rot_out != 128 || fl.attn_k.rot_in != 128 || fl.attn_k.rot_out != 128 ||
+		   fl.attn_v.rot_in != 128 || fl.attn_v.rot_out != 128 || fl.indexer_qk.rot_in != 128 || fl.indexer_qk.rot_out != 128 {
+			return false, .None
+		}
 		stage(executor, fb, command, {
 			{ref = fl.attn_q, out = out},
 			{ref = fl.attn_k, out = &batch.k_buf_b},
@@ -756,6 +770,9 @@ qwen4_vk_fitq_record_window_project :: proc(
 			qwen4_vk_fitq_batch_project_rows(&executor.ctx, command, &fv.rt, fb, ref, src, dst, tokens, fv.a8_block_size, perm_in = perm) or_return
 			vk.cmd_barrier_compute(command)
 			return true, .None
+		}
+		if ref.kind != .Packed {
+			return false, .None
 		}
 		values, scales, sums := qwen4_vk_fitq_batch_a8_ranges(fb, ref.k, tokens, 0, fv.a8_block_size)
 		if vk_err := vk.cmd_fitq_dense_input(
@@ -784,7 +801,7 @@ qwen4_vk_fitq_record_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 	fl := &fv.layers[layer]
 	batch := executor.batch
 	fb := batch.fitq_batch
-	bs := fv.a8_block_size
+	bs := quant.fitq_a8_effective_block_size(cfg.embedding_length, fv.a8_block_size)
 	vk.cmd_trace_layer(command, layer)
 	plan, scratch := qwen4_vk_fitq_expert_plan(executor, layer, tokens, &batch.verify_graph.indirect, &batch.moe_out_b)
 	// The FFN pre-mix made the quantized input.

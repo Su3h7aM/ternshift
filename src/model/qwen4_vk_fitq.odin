@@ -17,7 +17,7 @@ Qwen4_Vk_Fitq_Ref :: struct {
 	rot_out:          int,
 	weights_range:    vk.Buffer_Range, // streams (Packed) or u8_data (Plain8)
 	s_row_range:      vk.Buffer_Range, // f32 row scales
-	in_signs:         vk.Buffer_Range, // deduplicated packed (Packed) or f32 (Plain8) sign_in
+	in_signs:         vk.Buffer_Range, // f32 sign_in vector (when rot_in > 1)
 	out_signs:        vk.Buffer_Range, // f32 output sign vector (when rot_out > 1)
 	in_signs_packed:  vk.Buffer_Range, // deduplicated packed u32 sign_in bits (fitq_dense)
 	out_signs_packed: vk.Buffer_Range, // packed u32 out_signs bits (fitq_dense)
@@ -109,13 +109,8 @@ qwen4_vk_fitq_measure :: proc(b: ^Qwen4_Vk_Fitq_Builder, idx: ^Fitq_Index, e: ^F
 		if _, seen := b.sign_offs[e.sign_in_id]; !seen {
 			off := qwen4_vk_fitq_align_up(b.sign_in_size, b.align)
 			b.sign_offs[e.sign_in_id] = off
-			if e.kind == .Packed {
-				// `fitq_rotate_quantize_a8` reads packed u32 sign bits.
-				b.sign_in_size = off + u64(len(idx.entries[e.sign_in_id].bits))
-			} else {
-				// `hadamard_block` (used by plain8 rotate_in) reads f32 signs.
-				b.sign_in_size = off + u64(e.k * size_of(f32))
-			}
+			// Generic `hadamard_block` rotation reads f32 signs for every matrix kind.
+			b.sign_in_size = off + u64(e.k * size_of(f32))
 		}
 		if _, seen := b.sign_pack_offs[e.sign_in_id]; !seen {
 			off := qwen4_vk_fitq_align_up(b.sign_in_pack_size, b.align)
@@ -221,15 +216,9 @@ qwen4_vk_fitq_upload_entry :: proc(
 	if e.rot_in > 1 && e.sign_in_id >= 0 {
 		off := sign_offs[e.sign_in_id]
 		bits := idx.entries[e.sign_in_id].bits
-		sz := u64(len(bits)) if e.kind == .Packed else u64(e.k * size_of(f32))
+		sz := u64(e.k * size_of(f32))
 		if !sign_uploaded[e.sign_in_id] {
-			u_err: vk.Vk_Error
-			if e.kind == .Packed {
-				u_err = qwen4_vk_fitq_stage_copy(ctx, &fv.signs_buf, staging, bits, off)
-			} else {
-				u_err = qwen4_vk_fitq_upload_signs_f32(ctx, &fv.signs_buf, staging, bits, e.k, off)
-			}
-			if u_err != .None {
+			if u_err := qwen4_vk_fitq_upload_signs_f32(ctx, &fv.signs_buf, staging, bits, e.k, off); u_err != .None {
 				return {}, .Vulkan
 			}
 			sign_uploaded[e.sign_in_id] = true

@@ -1,8 +1,10 @@
 package model
 
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:testing"
+import "core:time"
 import gguf "../gguf"
 import quant "../quant"
 
@@ -10,7 +12,7 @@ import quant "../quant"
 test_fitq_index_build_and_lookup :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	tmp_dir, _ := os.temp_dir(context.temp_allocator)
-	path, _ := filepath.join({tmp_dir, "ternshift_fitq_index_test.gguf"}, context.temp_allocator)
+	path, _ := filepath.join({tmp_dir, fmt.tprintf("ternshift_fitq_index_test_%d.gguf", time.to_unix_nanoseconds(time.now()))}, context.temp_allocator)
 	defer os.remove(path)
 
 	manifest := `{
@@ -72,6 +74,22 @@ test_fitq_index_build_and_lookup :: proc(t: ^testing.T) {
 		buf := make([]u8, tens.nbytes, context.temp_allocator)
 		for i in 0 ..< len(buf) {
 			buf[i] = u8((i + 1) & 0xFF)
+		}
+		// Sign bit vectors need zero padding beyond `n`, and scales need normal FP16/FP32 values.
+		if tens.name == "blk.0.qkv.in_signs" || tens.name == "blk.0.hc_down.weight.out_signs" {
+			for i in 0 ..< len(buf) {
+				buf[i] = 0
+			}
+			buf[0] = 0xA5
+			buf[1] = 0x5A
+		} else if tens.type == .F32 {
+			for i in 0 ..< tens.nbytes / 4 {
+				copy(buf[i*4:(i+1)*4], ([]u8){0x00, 0x00, 0x80, 0x3F}) // 1.0f32
+			}
+		} else if tens.type == .F16 {
+			for i in 0 ..< tens.nbytes / 2 {
+				copy(buf[i*2:(i+1)*2], ([]u8){0x00, 0x3C}) // 1.0f16
+			}
 		}
 		testing.expect_value(t, gguf.writer_seek_pad(&w, tens.offset), gguf.Error.None)
 		testing.expect_value(t, gguf.writer_write_bytes(&w, buf), gguf.Error.None)

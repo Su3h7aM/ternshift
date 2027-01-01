@@ -1368,7 +1368,7 @@ fitq_avx2_gemv_tiles :: proc(
 		return false
 	}
 	assert(quant.fitq_valid_matrix(mat))
-	assert(block_size >= 16 && (block_size & (block_size - 1)) == 0)
+	assert(block_size >= 16 && block_size % 16 == 0)
 	assert(mat.k % block_size == 0 && mat.n % 16 == 0 && mat.k % 16 == 0)
 	assert(n_tokens >= 0 && row_start >= 0 && row_end >= row_start && row_end <= mat.n)
 	assert(row_start % 16 == 0 && row_end % 16 == 0)
@@ -1419,7 +1419,7 @@ fitq_avx2_plain8_gemv_tiles :: proc(
 	}
 	assert(plain != nil && plain.n > 0 && plain.k > 0 && plain.n % 16 == 0 && plain.k % 16 == 0)
 	assert(len(plain.q) >= plain.n * plain.k && len(plain.s_row) >= plain.n)
-	assert(block_size >= 16 && (block_size & (block_size - 1)) == 0)
+	assert(block_size >= 16 && block_size % 16 == 0)
 	assert(plain.k % block_size == 0)
 	assert(n_tokens >= 0 && row_start >= 0 && row_end >= row_start && row_end <= plain.n)
 	assert(row_start % 16 == 0 && row_end % 16 == 0)
@@ -1582,7 +1582,7 @@ fitq_avx2_quantize_a8 :: proc(
 	if !fitq_avx2_available() {
 		return false
 	}
-	assert(block_size >= 16 && (block_size & (block_size - 1)) == 0)
+	assert(block_size >= 16 && block_size % 16 == 0)
 	assert(len(src) % block_size == 0)
 	n_blocks := len(src) / block_size
 	assert(len(dst_q) >= len(src) && len(dst_blocks) >= n_blocks)

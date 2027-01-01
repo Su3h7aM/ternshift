@@ -430,6 +430,51 @@ fn accumulate_tile(
 	return acc;
 }
 
+struct A16_Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] streams: [array; _]u32,
+	[[storage(1)]] s_row: [array; _]f32,
+	[[storage(2)]] x: [array; _]f32,
+	[[storage(3)]] output_data: [array; _]f32,
+}
+
+// Packed A16 (FP32 activation) entry for unrotated (`rot_in == 1`) matrices.
+// Reuses `decode_row` for every code and multiplies without A8 quantization.
+// Dispatch grid: (ceil(n / 64), tokens, 1).
+[[stage(.Compute), workgroup_size(64)]]
+fn a16(b: A16_Bindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let row = wg.id.x * 64 + tid;
+	let token = wg.id.y;
+	let n = b.pc.n;
+	let k = b.pc.k;
+	let n_tiles = n >> 4;
+	let k_tiles = k >> 4;
+	let r_local = row & 15;
+	let n_tile = row >> 4;
+	let words = code_words(FitqMultiSpec.Code);
+	let centre = b.pc.centre;
+
+	let acc: f32 = 0.0;
+	let sum_x: f32 = 0.0;
+	if row < n && token < b.pc.tokens {
+		for let kt: u32 = 0; kt < k_tiles; kt += 1 {
+			let tile_base = b.pc.weight_offset + (kt * n_tiles + n_tile) * words;
+			let cw = decode_row(&b.streams, tile_base, r_local, b.pc.reserved, FitqMultiSpec.Code);
+			let xb = token * k + (kt << 4);
+			let x0 = f32x4 { b.x[xb + 0], b.x[xb + 1], b.x[xb + 2], b.x[xb + 3] };
+			let x1 = f32x4 { b.x[xb + 4], b.x[xb + 5], b.x[xb + 6], b.x[xb + 7] };
+			let x2 = f32x4 { b.x[xb + 8], b.x[xb + 9], b.x[xb + 10], b.x[xb + 11] };
+			let x3 = f32x4 { b.x[xb + 12], b.x[xb + 13], b.x[xb + 14], b.x[xb + 15] };
+			acc = dot_cw_f32(cw, x0, x1, x2, x3, acc);
+			sum_x += (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w) +
+				(x2.x + x2.y) + (x2.z + x2.w) + (x3.x + x3.y) + (x3.z + x3.w);
+		}
+		let out = b.pc.out_offset + token * n + row;
+		b.output_data[out] = (acc - centre * sum_x) * b.pc.unit * b.s_row[row];
+	}
+}
+
 [[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
 	let tile_w: workgroup [array; ROWS * ROW_SLOTS]f32x2;

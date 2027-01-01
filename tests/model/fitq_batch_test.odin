@@ -3,6 +3,7 @@ package model
 import "core:math"
 import "core:slice"
 import "core:testing"
+import cpu "../cpu"
 import quant "../quant"
 import vk "../vk"
 
@@ -238,6 +239,170 @@ test_fitq_batch_project_rows_matches_single :: proc(t: ^testing.T) {
 		// Sanity: output must be finite.
 		for i in 0 ..< rows * n_big {
 			testing.expect(t, !math.is_nan(got_batch[out_off+i]) && !math.is_inf(got_batch[out_off+i]))
+		}
+	}
+}
+
+@(test)
+test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
+	ctx: vk.Compute_Context
+	if vk.vk_init(&ctx) != .None {
+		return
+	}
+	defer vk.vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor || ctx.cmd_push_descriptor_set == nil {
+		return
+	}
+
+	n :: 128
+	k :: 256
+	rows :: 4
+	code :: quant.Fitq_Code.FQ4
+	spec := quant.FITQ_SPECS[code]
+
+	cases := []struct {
+		name:    string,
+		rot_in:  int,
+		rot_out: int,
+		bs:      int,
+	}{
+		{"rot64_bs64", 64, 64, 64},
+		{"rot128_bs64", 128, 128, 64},
+		{"rot128_bs16", 128, 1, 16},
+		{"rot1_a16", 1, 1, 128},
+		{"whole_token", 128, 32, quant.FITQ_A8_WHOLE_TOKEN},
+		{"whole_token_ro1", 128, 1, quant.FITQ_A8_WHOLE_TOKEN},
+		{"whole_token_pow2", 128, 32, quant.FITQ_A8_WHOLE_TOKEN},
+	}
+	for c in cases {
+		eff_k := k
+		if c.name == "whole_token" || c.name == "whole_token_ro1" {
+			eff_k = 384
+		}
+		n_tiles := n / quant.FITQ_TILE_SIDE
+		k_tiles := eff_k / quant.FITQ_TILE_SIDE
+		streams := make([]u32, k_tiles * n_tiles * spec.words_per_tile)
+		s_row := make([]f32, n)
+		in_bits := make([]u32, (eff_k + 31) / 32)
+		in_f32 := make([]f32, eff_k)
+		out_bits := make([]u32, (n + 31) / 32)
+		out_f32 := make([]f32, n)
+		x := make([]f32, rows * eff_k)
+		got := make([]f32, rows * n)
+		want := make([]f32, rows * n)
+		defer delete(streams)
+		defer delete(s_row)
+		defer delete(in_bits)
+		defer delete(in_f32)
+		defer delete(out_bits)
+		defer delete(out_f32)
+		defer delete(x)
+		defer delete(got)
+		defer delete(want)
+
+		seed := u32(0x22334455 + c.rot_in * 7 + c.bs * 13)
+		for &w in streams {
+			seed = seed * 1664525 + 1013904223
+			w = seed
+		}
+		for i in 0 ..< n {
+			s_row[i] = 0.03 + f32(i % 11) * 0.004
+		}
+		for i in 0 ..< len(in_bits) {
+			in_bits[i] = 0xA5A5_5A5A ~ u32(i * 0x01010101)
+		}
+		for i in 0 ..< eff_k {
+			in_f32[i] = quant.fitq_sign_bit_to_f32(in_bits, i)
+		}
+		out_bits[0] = 0x12345678
+		for i in 0 ..< n {
+			out_f32[i] = quant.fitq_sign_bit_to_f32(out_bits, i)
+		}
+		for i in 0 ..< len(x) {
+			x[i] = math.sin(f32(i) * 0.23) * 1.5
+		}
+
+		mat := quant.Fitq_Matrix{
+			code = code, n = n, k = eff_k, unit = spec.default_unit,
+			rot_in = c.rot_in, rot_out = c.rot_out, a8_block_size = c.bs,
+			streams = streams, s_row = s_row, sign_in = in_bits, out_signs = out_bits,
+		}
+		bs_eff := quant.fitq_a8_effective_block_size(eff_k, c.bs)
+		x_rot := make([]f32, eff_k)
+		aq := make([]i8, eff_k)
+		ab := make([]quant.Fitq_A8_Block, eff_k / bs_eff)
+		y_rot := make([]f32, n)
+		scratch := make([]f32, max(eff_k, n))
+		testing.expect(t, quant.fitq_valid_matrix(&mat))
+		for r in 0 ..< rows {
+			cpu.fitq_gemv(&mat, x[r*eff_k:(r+1)*eff_k], want[r*n:(r+1)*n], x_rot, aq, ab, y_rot, scratch)
+		}
+		delete(x_rot)
+		delete(aq)
+		delete(ab)
+		delete(y_rot)
+		delete(scratch)
+
+		w_buf, _ := vk.create_buffer(&ctx, u64(len(streams) * 4), .Device_Local)
+		s_buf, _ := vk.create_buffer(&ctx, u64(len(s_row) * 4), .Device_Local)
+		ib_buf, _ := vk.create_buffer(&ctx, u64(len(in_bits) * 4), .Device_Local)
+		if_buf, _ := vk.create_buffer(&ctx, u64(len(in_f32) * 4), .Device_Local)
+		ob_buf, _ := vk.create_buffer(&ctx, u64(len(out_bits) * 4), .Device_Local)
+		of_buf, _ := vk.create_buffer(&ctx, u64(len(out_f32) * 4), .Device_Local)
+		x_buf, _ := vk.create_buffer(&ctx, u64(len(x) * 4), .Device_Local)
+		o_buf, _ := vk.create_buffer(&ctx, u64(len(got) * 4), .Device_Local)
+		defer vk.destroy_buffer(&ctx, &w_buf)
+		defer vk.destroy_buffer(&ctx, &s_buf)
+		defer vk.destroy_buffer(&ctx, &ib_buf)
+		defer vk.destroy_buffer(&ctx, &if_buf)
+		defer vk.destroy_buffer(&ctx, &ob_buf)
+		defer vk.destroy_buffer(&ctx, &of_buf)
+		defer vk.destroy_buffer(&ctx, &x_buf)
+		defer vk.destroy_buffer(&ctx, &o_buf)
+
+		vk.upload_bytes(&ctx, &w_buf, slice.reinterpret([]u8, streams))
+		vk.upload_bytes(&ctx, &s_buf, slice.reinterpret([]u8, s_row))
+		vk.upload_bytes(&ctx, &ib_buf, slice.reinterpret([]u8, in_bits))
+		vk.upload_bytes(&ctx, &if_buf, slice.reinterpret([]u8, in_f32))
+		vk.upload_bytes(&ctx, &ob_buf, slice.reinterpret([]u8, out_bits))
+		vk.upload_bytes(&ctx, &of_buf, slice.reinterpret([]u8, out_f32))
+		vk.upload_bytes(&ctx, &x_buf, slice.reinterpret([]u8, x))
+
+		rt: vk.Fitq_Runtime
+		vk.fitq_runtime_init(&rt, &ctx)
+		defer vk.fitq_runtime_destroy(&rt, &ctx)
+		fb := new(Qwen4_Vk_Fitq_Batch, context.allocator)
+		fb.allocator = context.allocator
+		defer qwen4_vk_fitq_batch_destroy(&ctx, fb)
+		testing.expect_value(t, qwen4_vk_fitq_batch_alloc_scratch(&ctx, fb, rows, eff_k, n), Qwen4_Vk_Hybrid_Error.None)
+
+		ref := Qwen4_Vk_Fitq_Ref{
+			kind = .Packed, code = code, n = n, k = eff_k, unit = spec.default_unit,
+			rot_in = c.rot_in, rot_out = c.rot_out,
+			weights_range = {buffer = &w_buf, size = u64(len(streams) * 4)},
+			s_row_range = {buffer = &s_buf, size = u64(len(s_row) * 4)},
+			in_signs = {buffer = &if_buf, size = u64(len(in_f32) * 4)},
+			out_signs = {buffer = &of_buf, size = u64(len(out_f32) * 4)},
+			in_signs_packed = {buffer = &ib_buf, size = u64(len(in_bits) * 4)},
+			out_signs_packed = {buffer = &ob_buf, size = u64(len(out_bits) * 4)},
+		}
+		cmd, cmd_err := vk.cmd_begin(&ctx)
+		testing.expect_value(t, cmd_err, vk.Vk_Error.None)
+		err := qwen4_vk_fitq_batch_project_rows(
+			&ctx, &cmd, &rt, fb, ref,
+			{buffer = &x_buf, size = u64(len(x) * 4)},
+			{buffer = &o_buf, size = u64(len(got) * 4)},
+			rows, c.bs,
+		)
+		testing.expectf(t, err == .None, "%s project_rows err: %v", c.name, err)
+		testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None)
+		testing.expect_value(t, vk.download_bytes(&ctx, &o_buf, slice.reinterpret([]u8, got)), vk.Vk_Error.None)
+		for i in 0 ..< rows * n {
+			tol := f32(3e-3) * (1.0 + math.abs(want[i]))
+			if c.rot_in <= 1 {
+				tol = f32(2e-4) * (1.0 + math.abs(want[i]))
+			}
+			testing.expectf(t, math.abs(got[i] - want[i]) <= tol, "%s elem %d: gpu=%f cpu=%f", c.name, i, got[i], want[i])
 		}
 	}
 }

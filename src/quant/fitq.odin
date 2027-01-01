@@ -36,6 +36,8 @@ FITQ_FQ5P5_TILE_BYTES      :: FITQ_FQ5P5_WORDS * 4
 FITQ_FQ6_WORDS             :: 48
 FITQ_FQ6_TILE_BYTES        :: FITQ_FQ6_WORDS * 4
 FITQ_A8_DEFAULT_BLOCK_SIZE :: 128
+// FITQ_A8_WHOLE_TOKEN encodes `meta.a8_block_size = null` (one A8 block over all of K).
+FITQ_A8_WHOLE_TOKEN        :: -1
 FITQ_A8_FLOOR              :: f32(1e-8)
 
 // Frozen 32-bit hash multiplier tables shared by every FITQ 2.0 code.
@@ -180,7 +182,7 @@ Fitq_Matrix :: struct {
 	unit:          f32,
 	rot_in:        int,
 	rot_out:       int,
-	a8_block_size: int, // 0 uses FITQ_A8_DEFAULT_BLOCK_SIZE
+	a8_block_size: int, // 0 uses FITQ_A8_DEFAULT_BLOCK_SIZE, FITQ_A8_WHOLE_TOKEN uses width k
 	streams:       []u32,
 	s_row:         []f32,
 	sign_in:       []u32,
@@ -235,8 +237,10 @@ fitq_valid_matrix :: proc "contextless" (mat: ^Fitq_Matrix) -> bool {
 	if mat.rot_out > 1 && len(mat.out_signs) < (mat.n + 31) / 32 {
 		return false
 	}
-	if mat.a8_block_size != 0 && (!fitq_power_of_two(mat.a8_block_size) || mat.a8_block_size < 16) {
-		return false
+	if mat.a8_block_size != 0 && mat.a8_block_size != FITQ_A8_WHOLE_TOKEN {
+		if !fitq_power_of_two(mat.a8_block_size) || mat.a8_block_size < 16 {
+			return false
+		}
 	}
 	return true
 }
@@ -661,8 +665,12 @@ fitq_sign_bit_to_f32 :: proc "contextless" (bits: []u32, index: int) -> f32 {
 }
 
 // fitq_a8_effective_block_size returns `min(requested, largest_pow2_divisor(k))`.
-// A zero `requested` value selects FITQ_A8_DEFAULT_BLOCK_SIZE.
+// A zero `requested` selects FITQ_A8_DEFAULT_BLOCK_SIZE, and FITQ_A8_WHOLE_TOKEN
+// selects one whole-token block of width `k`.
 fitq_a8_effective_block_size :: proc "contextless" (k, requested: int) -> int {
+	if requested == FITQ_A8_WHOLE_TOKEN {
+		return k > 0 ? k : FITQ_A8_DEFAULT_BLOCK_SIZE
+	}
 	req := requested
 	if req <= 0 {
 		req = FITQ_A8_DEFAULT_BLOCK_SIZE
@@ -672,6 +680,38 @@ fitq_a8_effective_block_size :: proc "contextless" (k, requested: int) -> int {
 	}
 	largest_pow2 := k & -k
 	return min(req, largest_pow2)
+}
+
+// fitq_matvec_a16 computes `y = W_tilde * x` for one FP32 activation vector in A16
+// (no dynamic A8 quantization), with dequantized weights `(q - centre) * unit * s_row`.
+fitq_matvec_a16 :: proc(mat: ^Fitq_Matrix, x: []f32, y: []f32) {
+	assert(fitq_valid_matrix(mat))
+	assert(len(x) >= mat.k && len(y) >= mat.n)
+	spec := FITQ_SPECS[mat.code]
+	n_tiles := mat.n / FITQ_TILE_SIDE
+	k_tiles := mat.k / FITQ_TILE_SIDE
+	tile_q: [FITQ_TILE_ELEMENTS]u8
+	for n_tile in 0 ..< n_tiles {
+		row_base := n_tile * FITQ_TILE_SIDE
+		sums: [FITQ_TILE_SIDE]f32
+		for k_tile in 0 ..< k_tiles {
+			off := fitq_tile_offset(k_tile, n_tile, n_tiles, spec.words_per_tile)
+			fitq_decode_tile(mat.code, mat.streams[off:off + spec.words_per_tile], &tile_q)
+			col := k_tile * FITQ_TILE_SIDE
+			for r_local in 0 ..< FITQ_TILE_SIDE {
+				row_off := r_local * FITQ_TILE_SIDE
+				acc: f32
+				for c in 0 ..< FITQ_TILE_SIDE {
+					w := ((f32(tile_q[row_off + c]) - spec.centre) * mat.unit) * mat.s_row[row_base + r_local]
+					acc += w * x[col + c]
+				}
+				sums[r_local] += acc
+			}
+		}
+		for r_local in 0 ..< FITQ_TILE_SIDE {
+			y[row_base + r_local] = sums[r_local]
+		}
+	}
 }
 
 @(private)

@@ -1,6 +1,7 @@
 package model
 
 import "core:encoding/json"
+import "core:math"
 import "core:mem"
 import "core:strings"
 import gguf "../gguf"
@@ -35,7 +36,7 @@ Fitq_Entry :: struct {
 	scale:      []u8,
 	data:       []u8,
 	bits:       []u8,
-	dtype:          tensor.DType,
+	dtype:      tensor.DType,
 	info:           ^gguf.Tensor, // primary payload tensor (streams, u8, data, or bits)
 	info_s_row:     ^gguf.Tensor,
 	info_out_signs: ^gguf.Tensor,
@@ -44,6 +45,8 @@ Fitq_Entry :: struct {
 
 // Fitq_Index holds parsed FITQ 2.0 manifest entries indexed by GGUF base name.
 // JSON parse memory is freed before fitq_index_build returns.
+// `a8_block_size` holds a power-of-two block size >= 16, `quant.FITQ_A8_DEFAULT_BLOCK_SIZE`
+// when `meta.a8_block_size` is absent, or `quant.FITQ_A8_WHOLE_TOKEN` when it is null.
 Fitq_Index :: struct {
 	allocator:     mem.Allocator,
 	a8_block_size: int,
@@ -78,10 +81,31 @@ fitq_code_from_string :: proc(s: string) -> (quant.Fitq_Code, bool) {
 	return .FQ0P5, false
 }
 
+@(private)
+fitq_pow2 :: proc "contextless" (v: int) -> bool {
+	return v > 0 && (v & (v - 1)) == 0
+}
+
+// fitq_a8_block_size_from_meta resolves `meta.a8_block_size` strictly per FORMAT.md §4:
+// absent -> 128, null -> whole-token, integer power of two >= 16 -> that size. Floats,
+// booleans, strings and invalid integers are rejected.
+@(private)
+fitq_a8_block_size_from_meta :: proc(meta_val: json.Value) -> (int, bool) {
+	if _, is_null := meta_val.(json.Null); is_null {
+		return quant.FITQ_A8_WHOLE_TOKEN, true
+	}
+	bs, ok := fitq_json_int(meta_val)
+	if !ok || bs < 16 || !fitq_pow2(bs) {
+		return 0, false
+	}
+	return bs, true
+}
+
 // fitq_index_build parses `fitq.manifest` and `fitq.tensor_map` from `file`,
 // resolves borrowed payload spans and shared `sign_in_id` indices, and frees
 // all temporary JSON memory before returning. Records whose GGUF part tensor
-// is absent from `file` (for example cold n-gram table shards) are skipped.
+// is absent from `file` (for example cold n-gram table shards) are skipped,
+// but unknown tensor kinds and malformed manifest fields are refused.
 fitq_index_build :: proc(
 	file: ^gguf.File,
 	allocator := context.allocator,
@@ -100,13 +124,13 @@ fitq_index_build :: proc(
 	}
 
 	temp := context.temp_allocator
-	manifest_val, m_err := json.parse(transmute([]u8)manifest_str, .JSON, false, temp)
+	manifest_val, m_err := json.parse(transmute([]u8)manifest_str, .JSON, true, temp)
 	if m_err != .None {
 		return {}, .Invalid_Manifest
 	}
 	defer json.destroy_value(manifest_val, temp)
 
-	tmap_val, tm_err := json.parse(transmute([]u8)tmap_str, .JSON, false, temp)
+	tmap_val, tm_err := json.parse(transmute([]u8)tmap_str, .JSON, true, temp)
 	if tm_err != .None {
 		return {}, .Invalid_Tensor_Map
 	}
@@ -129,20 +153,57 @@ fitq_index_build :: proc(
 		return {}, .Invalid_Manifest
 	}
 
+	if ver_val, has_ver := m_obj["version"]; has_ver {
+		ver, v_ok := fitq_json_int(ver_val)
+		if !v_ok || ver != 2 {
+			return {}, .Invalid_Manifest
+		}
+	}
+	if _, has_fmt := m_obj["format"]; has_fmt {
+		fmt_s, f_ok := fitq_json_string(m_obj, "format")
+		if !f_ok || fmt_s != "FITQ" {
+			return {}, .Invalid_Manifest
+		}
+	}
+	if to_val, has_to := m_obj["tile_order"]; has_to {
+		to_s, to_ok := to_val.(json.String)
+		if !to_ok || to_s != "input_major" {
+			return {}, .Invalid_Manifest
+		}
+	}
+
 	a8_block_size := quant.FITQ_A8_DEFAULT_BLOCK_SIZE
 	if meta_val, has_meta := m_obj["meta"]; has_meta {
-		if meta_obj, ok := meta_val.(json.Object); ok {
-			if bs_val, has_bs := meta_obj["a8_block_size"]; has_bs {
-				if bs, bs_ok := fitq_json_int(bs_val); bs_ok && bs >= 16 && (bs & (bs - 1)) == 0 {
-					a8_block_size = bs
-				}
+		meta_obj, ok := meta_val.(json.Object)
+		if !ok {
+			return {}, .Invalid_Manifest
+		}
+		// Ternshift implements no FITQ 2.0 required_features tokens, so any non-empty
+		// list requests features this reader cannot execute.
+		if rf_val, has_rf := meta_obj["required_features"]; has_rf {
+			rf_arr, is_arr := rf_val.(json.Array)
+			if !is_arr || len(rf_arr) != 0 {
+				return {}, .Invalid_Manifest
 			}
+		}
+		if opt_val, has_opt := meta_obj["optional_extensions"]; has_opt {
+			if _, is_obj := opt_val.(json.Object); !is_obj {
+				return {}, .Invalid_Manifest
+			}
+		}
+		if bs_val, has_bs := meta_obj["a8_block_size"]; has_bs {
+			bs, bs_ok := fitq_a8_block_size_from_meta(bs_val)
+			if !bs_ok {
+				return {}, .Invalid_Manifest
+			}
+			a8_block_size = bs
 		}
 	}
 
 	entries_dyn := make([dynamic]Fitq_Entry, 0, len(tensors_obj), temp)
 	raw_to_id := make(map[string]int, len(tensors_obj), temp)
 	sign_refs := make([dynamic]Fitq_Sign_Ref, 0, 256, temp)
+	sign_block_by_id := make(map[int]int, 256, temp)
 	by_name := make(map[string]int, len(tensors_obj), allocator, loc)
 
 	built_ok := false
@@ -162,9 +223,15 @@ fitq_index_build :: proc(
 		if !kind_ok {
 			return {}, .Invalid_Manifest
 		}
+		// `packedrow` and unknown kinds are refused even when their parts are not stored here.
+		switch kind_str {
+		case "packed", "plain8", "int8row", "exact", "signs":
+		case:
+			return {}, .Invalid_Manifest
+		}
 		parts_val, has_parts := rec["parts"]
 		if !has_parts {
-			continue
+			return {}, .Invalid_Manifest
 		}
 		parts, p_ok := parts_val.(json.Object)
 		if !p_ok {
@@ -174,6 +241,9 @@ fitq_index_build :: proc(
 		entry := Fitq_Entry{sign_in_id = -1}
 		base_name := ""
 		skip := false
+		sign_key := ""
+		sign_block := 0
+		has_sign_block := false
 
 		switch kind_str {
 		case "packed":
@@ -188,18 +258,29 @@ fitq_index_build :: proc(
 			}
 			entry.code = code
 			n, k, s_ok := fitq_json_shape2(rec)
-			if !s_ok {
+			if !s_ok || n % quant.FITQ_TILE_SIDE != 0 || k % quant.FITQ_TILE_SIDE != 0 {
 				return {}, .Invalid_Manifest
 			}
 			entry.n = n
 			entry.k = k
 			unit, u_ok := fitq_json_f32(rec, "unit")
-			if !u_ok {
+			if !u_ok || unit <= 0 || math.is_nan(unit) || math.is_inf(unit) {
 				return {}, .Invalid_Manifest
 			}
 			entry.unit = unit
-			entry.rot_in = fitq_json_int_or(rec, "rot_in", 1)
-			entry.rot_out = fitq_json_int_or(rec, "rot_out", 1)
+			rot_in, rot_out, sk, r_ok := fitq_json_matrix_rot(rec, n, k)
+			if !r_ok {
+				return {}, .Invalid_Manifest
+			}
+			entry.rot_in = rot_in
+			entry.rot_out = rot_out
+			sign_key = sk
+			if to_val, has_to := rec["tile_order"]; has_to {
+				to_s, to_ok := to_val.(json.String)
+				if !to_ok || to_s != "input_major" {
+					return {}, .Invalid_Manifest
+				}
+			}
 
 			streams_gguf, streams_bytes, streams_info, s_found := fitq_resolve_part_info(file, tm_obj, parts, "streams")
 			if !s_found {
@@ -214,6 +295,11 @@ fitq_index_build :: proc(
 			if streams_bytes == nil || srow_bytes == nil {
 				return {}, .Missing_Tensor_Data
 			}
+			spec := quant.FITQ_SPECS[entry.code]
+			expected_words := (n / quant.FITQ_TILE_SIDE) * (k / quant.FITQ_TILE_SIDE) * spec.words_per_tile
+			if len(streams_bytes) < expected_words * size_of(u32) || !fitq_check_srow(srow_bytes, n) {
+				return {}, .Invalid_Manifest
+			}
 			entry.streams = streams_bytes
 			entry.s_row = srow_bytes
 			entry.info = streams_info
@@ -227,6 +313,9 @@ fitq_index_build :: proc(
 				if os_bytes == nil {
 					return {}, .Missing_Tensor_Data
 				}
+				if !fitq_check_sign_bits(os_bytes, n) {
+					return {}, .Invalid_Manifest
+				}
 				entry.out_signs = os_bytes
 				entry.info_out_signs = os_info
 			}
@@ -235,13 +324,18 @@ fitq_index_build :: proc(
 		case "plain8":
 			entry.kind = .Plain8
 			n, k, s_ok := fitq_json_shape2(rec)
-			if !s_ok {
+			if !s_ok || n % quant.FITQ_TILE_SIDE != 0 || k % quant.FITQ_TILE_SIDE != 0 {
 				return {}, .Invalid_Manifest
 			}
 			entry.n = n
 			entry.k = k
-			entry.rot_in = fitq_json_int_or(rec, "rot_in", 1)
-			entry.rot_out = fitq_json_int_or(rec, "rot_out", 1)
+			rot_in, rot_out, sk, r_ok := fitq_json_matrix_rot(rec, n, k)
+			if !r_ok {
+				return {}, .Invalid_Manifest
+			}
+			entry.rot_in = rot_in
+			entry.rot_out = rot_out
+			sign_key = sk
 
 			q_gguf, q_bytes, q_info, q_found := fitq_resolve_part_info(file, tm_obj, parts, "u8")
 			if !q_found {
@@ -256,6 +350,9 @@ fitq_index_build :: proc(
 			if q_bytes == nil || srow_bytes == nil {
 				return {}, .Missing_Tensor_Data
 			}
+			if len(q_bytes) < n * k || !fitq_check_srow(srow_bytes, n) {
+				return {}, .Invalid_Manifest
+			}
 			entry.u8_data = q_bytes
 			entry.s_row = srow_bytes
 			entry.info = q_info
@@ -268,6 +365,9 @@ fitq_index_build :: proc(
 				}
 				if os_bytes == nil {
 					return {}, .Missing_Tensor_Data
+				}
+				if !fitq_check_sign_bits(os_bytes, n) {
+					return {}, .Invalid_Manifest
 				}
 				entry.out_signs = os_bytes
 				entry.info_out_signs = os_info
@@ -295,6 +395,9 @@ fitq_index_build :: proc(
 			if q_bytes == nil || scale_bytes == nil {
 				return {}, .Missing_Tensor_Data
 			}
+			if len(q_bytes) < n * k || !fitq_check_scale_f16(scale_bytes, n) {
+				return {}, .Invalid_Manifest
+			}
 			entry.u8_data = q_bytes
 			entry.scale = scale_bytes
 			entry.info = q_info
@@ -303,6 +406,14 @@ fitq_index_build :: proc(
 
 		case "exact":
 			entry.kind = .Exact
+			dtype_str, dt_ok := fitq_json_string(rec, "dtype")
+			if !dt_ok || dtype_str == "" {
+				return {}, .Invalid_Manifest
+			}
+			if _, has_bf := rec["block_float"]; has_bf {
+				// block_float changes exact values with a scale tensor; unsupported here.
+				return {}, .Invalid_Manifest
+			}
 			data_gguf, data_bytes, data_info, d_found := fitq_resolve_part_info(file, tm_obj, parts, "data")
 			if !d_found {
 				skip = true
@@ -311,9 +422,16 @@ fitq_index_build :: proc(
 			if data_bytes == nil {
 				return {}, .Missing_Tensor_Data
 			}
+			if dtype_str == "BOOL" {
+				for b in data_bytes {
+					if b > 1 {
+						return {}, .Invalid_Manifest
+					}
+				}
+			}
 			entry.data = data_bytes
 			entry.info = data_info
-			if dt, dt_ok := dtype_from_ggml(data_info.type); dt_ok {
+			if dt, ok_dt := dtype_from_ggml(data_info.type); ok_dt {
 				entry.dtype = dt
 			}
 			dims := gguf.tensor_dims(data_info)
@@ -337,13 +455,29 @@ fitq_index_build :: proc(
 			if bits_bytes == nil {
 				return {}, .Missing_Tensor_Data
 			}
+			n := len(bits_bytes) * 8
+			if n_val, has_n := rec["n"]; has_n {
+				nv, n_ok := fitq_json_int(n_val)
+				if !n_ok || nv <= 0 {
+					return {}, .Invalid_Manifest
+				}
+				n = nv
+			}
+			if !fitq_check_sign_bits(bits_bytes, n) {
+				return {}, .Invalid_Manifest
+			}
+			if b_val, has_b := rec["block"]; has_b {
+				bv, b_ok := fitq_json_int(b_val)
+				if !b_ok || !fitq_pow2(bv) {
+					return {}, .Invalid_Manifest
+				}
+				sign_block = bv
+				has_sign_block = true
+			}
 			entry.bits = bits_bytes
 			entry.info = bits_info
-			entry.n = fitq_json_int_or(rec, "n", len(bits_bytes) * 8)
+			entry.n = n
 			base_name = bits_gguf
-
-		case:
-			continue
 		}
 
 		if skip || len(base_name) == 0 {
@@ -353,8 +487,11 @@ fitq_index_build :: proc(
 		id := len(entries_dyn)
 		append(&entries_dyn, entry)
 		raw_to_id[raw_name] = id
-		if sign_key, has_sign := fitq_json_string(rec, "sign_in"); has_sign && len(sign_key) > 0 {
+		if len(sign_key) > 0 {
 			append(&sign_refs, Fitq_Sign_Ref{entry_id = id, sign_key = sign_key})
+		}
+		if has_sign_block {
+			sign_block_by_id[id] = sign_block
 		}
 		if _, dup := by_name[base_name]; !dup {
 			owned_key, clone_err := strings.clone(base_name, allocator, loc)
@@ -366,9 +503,19 @@ fitq_index_build :: proc(
 	}
 
 	for ref in sign_refs {
-		if sign_id, ok := raw_to_id[ref.sign_key]; ok {
-			entries_dyn[ref.entry_id].sign_in_id = sign_id
+		sign_id, ok := raw_to_id[ref.sign_key]
+		if !ok {
+			return {}, .Invalid_Manifest
 		}
+		se := entries_dyn[sign_id]
+		e := entries_dyn[ref.entry_id]
+		if se.kind != .Signs || se.n != e.k {
+			return {}, .Invalid_Manifest
+		}
+		if block, has_block := sign_block_by_id[sign_id]; has_block && block != e.rot_in {
+			return {}, .Invalid_Manifest
+		}
+		entries_dyn[ref.entry_id].sign_in_id = sign_id
 	}
 
 	entries, alloc_err := make([]Fitq_Entry, len(entries_dyn), allocator, loc)
@@ -460,28 +607,14 @@ fitq_json_string :: proc(obj: json.Object, key: string) -> (string, bool) {
 	return s, is_str
 }
 
+// fitq_json_int accepts only JSON integers, never JSON floats or booleans.
 @(private)
 fitq_json_int :: proc(val: json.Value) -> (int, bool) {
 	#partial switch v in val {
 	case json.Integer:
 		return int(v), true
-	case json.Float:
-		return int(v), true
 	}
 	return 0, false
-}
-
-@(private)
-fitq_json_int_or :: proc(obj: json.Object, key: string, fallback: int) -> int {
-	val, ok := obj[key]
-	if !ok {
-		return fallback
-	}
-	n, n_ok := fitq_json_int(val)
-	if !n_ok {
-		return fallback
-	}
-	return n
 }
 
 @(private)
@@ -515,4 +648,96 @@ fitq_json_shape2 :: proc(rec: json.Object) -> (n, k: int, ok: bool) {
 		return 0, 0, false
 	}
 	return nv, kv, true
+}
+
+// fitq_json_matrix_rot validates power-of-two rotation divisors and the rule that
+// `sign_in` is a non-empty reference iff `rot_in > 1` (and null/absent otherwise).
+@(private)
+fitq_json_matrix_rot :: proc(rec: json.Object, n, k: int) -> (rot_in, rot_out: int, sign_key: string, ok: bool) {
+	rot_in = 1
+	rot_out = 1
+	if rv, has_r := rec["rot_in"]; has_r {
+		v, v_ok := fitq_json_int(rv)
+		if !v_ok {
+			return 0, 0, "", false
+		}
+		rot_in = v
+	}
+	if rv, has_r := rec["rot_out"]; has_r {
+		v, v_ok := fitq_json_int(rv)
+		if !v_ok {
+			return 0, 0, "", false
+		}
+		rot_out = v
+	}
+	if !fitq_pow2(rot_in) || k % rot_in != 0 || !fitq_pow2(rot_out) || n % rot_out != 0 {
+		return 0, 0, "", false
+	}
+	if rot_in == 1 {
+		if sv, has_s := rec["sign_in"]; has_s {
+			if _, is_null := sv.(json.Null); !is_null {
+				return 0, 0, "", false
+			}
+		}
+		return rot_in, rot_out, "", true
+	}
+	sk, s_ok := fitq_json_string(rec, "sign_in")
+	if !s_ok || sk == "" {
+		return 0, 0, "", false
+	}
+	return rot_in, rot_out, sk, true
+}
+
+// fitq_check_srow checks that `s_row` holds `n` finite, non-zero normal FP32 scales.
+@(private)
+fitq_check_srow :: proc "contextless" (b: []u8, n: int) -> bool {
+	if n <= 0 || len(b) < n * size_of(f32) {
+		return false
+	}
+	for i in 0 ..< n {
+		o := i * 4
+		bits := u32(b[o]) | (u32(b[o + 1]) << 8) | (u32(b[o + 2]) << 16) | (u32(b[o + 3]) << 24)
+		exp := (bits >> 23) & 0xFF
+		if exp == 0 || exp == 0xFF {
+			return false
+		}
+	}
+	return true
+}
+
+// fitq_check_scale_f16 checks that `scale` holds `n` finite, non-zero FP16 scales.
+@(private)
+fitq_check_scale_f16 :: proc "contextless" (b: []u8, n: int) -> bool {
+	if n <= 0 || len(b) < n * size_of(u16) {
+		return false
+	}
+	for i in 0 ..< n {
+		w := u16(b[2 * i]) | (u16(b[2 * i + 1]) << 8)
+		if (w & 0x7FFF) == 0 || ((w >> 10) & 0x1F) == 0x1F {
+			return false
+		}
+	}
+	return true
+}
+
+// fitq_check_sign_bits checks LSB-first packed sign bytes: enough bytes for `n`
+// signs and every unused bit beyond `n` is zero (FITQ 2.0 `unpack_signs`).
+@(private)
+fitq_check_sign_bits :: proc "contextless" (b: []u8, n: int) -> bool {
+	if n <= 0 || n > len(b) * 8 {
+		return false
+	}
+	full := n / 8
+	if n % 8 != 0 {
+		if (b[full] >> uint(n % 8)) != 0 {
+			return false
+		}
+		full += 1
+	}
+	for by in b[full:] {
+		if by != 0 {
+			return false
+		}
+	}
+	return true
 }

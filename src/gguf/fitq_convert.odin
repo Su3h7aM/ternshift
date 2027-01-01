@@ -485,7 +485,9 @@ append_text_config_kvs :: proc(kvs: ^[dynamic]Write_KV, arch: string, cfg_obj: j
 	}
 }
 
-@(private)
+// fitq_manifest_validate checks the manifest-level FITQ 2.0 rules that can be
+// decided before reading shard payloads. Returns whether table tensors or
+// offset-binary tensors are present.
 fitq_manifest_validate :: proc(manifest_obj: json.Object) -> (has_tables: bool, has_offset_binary: bool, err: Error) {
 	meta_obj, has_meta := manifest_obj["meta"].(json.Object)
 	if !has_meta {
@@ -519,6 +521,20 @@ fitq_manifest_validate :: proc(manifest_obj: json.Object) -> (has_tables: bool, 
 			return false, false, .Invalid_Argument
 		}
 	}
+	if opt_ext, has_opt := meta_obj["optional_extensions"]; has_opt {
+		if _, is_obj := opt_ext.(json.Object); !is_obj {
+			return false, false, .Invalid_Argument
+		}
+	}
+	if a8_val, has_a8 := meta_obj["a8_block_size"]; has_a8 {
+		if _, is_null := a8_val.(json.Null); !is_null {
+			bs, is_int := a8_val.(json.Integer)
+			b := int(bs)
+			if !is_int || b < 16 || (b & (b - 1)) != 0 {
+				return false, false, .Invalid_Argument
+			}
+		}
+	}
 	if shards, has_shards := meta_obj["shards"].(json.Array); has_shards {
 		for shard_val in shards {
 			if shard, ok := shard_val.(json.Object); ok {
@@ -542,8 +558,9 @@ fitq_manifest_validate :: proc(manifest_obj: json.Object) -> (has_tables: bool, 
 			return false, false, .Invalid_Argument
 		}
 		switch kind {
-		case "packed", "plain8", "int8row", "packedrow", "exact", "signs":
+		case "packed", "plain8", "int8row", "exact", "signs":
 		case:
+			// `packedrow` and unknown kinds are not supported by the GGUF layout.
 			return false, false, .Invalid_Argument
 		}
 		if kind == "plain8" || kind == "int8row" {
@@ -1638,7 +1655,7 @@ fitq_convert_to_gguf :: proc(
 	manifest_raw := read_file_bytes(manifest_path, allocator) or_return
 	defer delete(manifest_raw, allocator)
 
-	manifest_val, manifest_parse_err := json.parse(manifest_raw, allocator = allocator)
+	manifest_val, manifest_parse_err := json.parse(manifest_raw, parse_integers = true, allocator = allocator)
 	if manifest_parse_err != nil {
 		return {}, .Invalid_Argument
 	}

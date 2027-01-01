@@ -60,6 +60,11 @@ done
 compile_kernel fitq_quantize_a8
 link_spv "fitq_quantize_a8.spv" --entry=main \
   "$SBC_DIR/fitq_quantize_a8.sbc"
+compile_kernel fitq_quantize_a8_generic
+link_spv "fitq_quantize_a8_generic.spv" --entry=main \
+  "$SBC_DIR/fitq_quantize_a8_generic.sbc"
+link_spv "fitq_dequantize_a8.spv" --entry=dequantize_a8 \
+  "$SBC_DIR/fitq_quantize_a8_generic.sbc"
 
 compile_kernel fitq_gemv_row_i8
 link_spv "fitq_gemv_row_i8.spv" --entry=main \
@@ -90,6 +95,8 @@ done
 for code in fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5 fq6; do
   enum_code=${code^^}
   link_spv "fitq_gemm_m16_${code}.spv" --entry=small16 \
+    --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
+  link_spv "fitq_gemm_a16_${code}.spv" --entry=a16 \
     --feature="FitqMultiSpec.Code=${enum_code}" "${fitq_multi_sbcs[@]}"
 done
 

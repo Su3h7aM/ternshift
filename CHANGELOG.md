@@ -50,6 +50,12 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- FITQ 2.0 format and execution conformance (`src/model/fitq_index.odin`, `src/gguf/fitq_convert.odin`, `src/quant/fitq.odin`, `src/cpu/fitq.odin`, `src/cpu/hadamard.odin`, `src/vk/fitq_runtime.odin`):
+  - `a8_block_size: null` runs as one A8 block over the full token width and no longer falls back to 128. JSON floats or invalid block sizes are refused.
+  - The manifest reader refuses `packedrow` and unknown tensor kinds, unknown required features, non-zero pad bits in packed signs, non-finite or zero scales, non-boolean `exact` bytes, invalid `sign_in` references, invalid rotations, and non-positive `unit` values.
+  - Packed matrices with `rot_in == 1` run in A16 on CPU and Vulkan, with no input rotation and no A8 quantization.
+  - Fused block-128 rotate-quantize and dense unrotation run only for 128-wide rotations and A8 blocks. Other valid block sizes and rotations use the generic path.
+  - Original-basis weight unrotation computes in FP64 and rounds to FP32 once.
 - `--mtp auto` keeps an approved draft cap only while its measured cost supports it. Each stream now resets the cap to 4, grows it only after three fresh probe samples show a 1.05 gain over the best approved depth, uses a median of the first three per-window samples, does not extrapolate an unmeasured cost across the M=4/5/8 verify boundaries, demotes with a 1.02 margin and two confirmations, backs off 64 to 512 rounds after a rejected probe, and lowers the cap after eight rounds below it. `--mtp auto` rejects `--adaptive-depth` and `--spec-gate=off`.
 - `mise run build --release` does not print thousands of "is not a recognized feature for this target" lines when the system linker has a newer LLVM than Odin. The executable has the same instructions.
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan: the shared expert runs beside the routed experts again, in decode and in MTP verify windows. It ran alone before them.

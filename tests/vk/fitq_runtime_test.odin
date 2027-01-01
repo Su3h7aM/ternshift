@@ -127,13 +127,14 @@ run_fitq_linear_case :: proc(
 	rt: ^Fitq_Runtime,
 	code: quant.Fitq_Code,
 	rot_in, rot_out: int,
+	block_size: int = 128,
+	k: int = 256,
 ) {
 	n :: 128
-	k :: 256
-	block_size :: 128
+	bs := quant.fitq_a8_effective_block_size(k, block_size)
 	n_tiles := n / quant.FITQ_TILE_SIDE
 	k_tiles := k / quant.FITQ_TILE_SIDE
-	n_blocks := k / block_size
+	n_blocks := k / bs
 	spec := quant.FITQ_SPECS[code]
 
 	streams := make([]u32, k_tiles * n_tiles * spec.words_per_tile)
@@ -242,13 +243,13 @@ run_fitq_linear_case :: proc(
 	cmd, cmd_err := cmd_begin(ctx)
 	testing.expectf(t, cmd_err == .None, "cmd_begin: %s", vk_error_string(cmd_err))
 	in_signs_range := fitq_full_range(&in_signs_buf)
-	if rot_in == 128 && block_size == 128 {
+	if rot_in == 128 && bs == 128 {
 		in_signs_range = fitq_full_range(&in_bits_buf)
 	}
 	err := cmd_fitq_linear(
 		&cmd, rt, code,
 		fitq_full_range(&streams_buf), fitq_full_range(&s_row_buf),
-		in_signs_range, fitq_full_range(&out_signs_buf),
+		in_signs_range, fitq_full_range(&in_signs_buf), fitq_full_range(&out_signs_buf),
 		fitq_full_range(&x_buf), fitq_full_range(&scratch_rot_buf),
 		fitq_full_range(&aq_buf), fitq_full_range(&asc_buf), fitq_full_range(&asum_buf),
 		fitq_full_range(&out_buf), fitq_full_range(&scratch_out_buf),
@@ -283,6 +284,28 @@ test_fitq_linear_vk_parity :: proc(t: ^testing.T) {
 		run_fitq_linear_case(t, &ctx, &rt, code, 1, 1)
 		run_fitq_linear_case(t, &ctx, &rt, code, 128, 128)
 	}
+}
+
+@(test)
+test_fitq_linear_non128_block_and_rot_vk :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	rt: Fitq_Runtime
+	fitq_runtime_init(&rt, &ctx)
+	defer fitq_runtime_destroy(&rt, &ctx)
+
+	// Non-128 A8 blocks and non-128 rotations must use the generic rotate and quantize path.
+	run_fitq_linear_case(t, &ctx, &rt, .FQ4, 64, 64, 64, 256)
+	run_fitq_linear_case(t, &ctx, &rt, .FQ2P5, 128, 128, 64, 256)
+	run_fitq_linear_case(t, &ctx, &rt, .FQ3, 16, 1, 32, 256)
+	// Whole-token A8 over a non-power-of-two width.
+	run_fitq_linear_case(t, &ctx, &rt, .FQ5, 128, 32, quant.FITQ_A8_WHOLE_TOKEN, 384)
+	// Unrotated packed matrix runs in A16 with output rotation.
+	run_fitq_linear_case(t, &ctx, &rt, .FQ6, 1, 64, 64, 256)
 }
 
 @(test)
@@ -781,7 +804,7 @@ test_fitq_grouped_gemv_and_linears_vk_parity :: proc(t: ^testing.T) {
 		base := 1 + ci * fields
 		err = cmd_fitq_linear(
 			&cmd_b, &rt, code,
-			ranges_b[base + 0], ranges_b[base + 1], ranges_b[base + 3], ranges_b[base + 4],
+			ranges_b[base + 0], ranges_b[base + 1], ranges_b[base + 3], ranges_b[base + 2], ranges_b[base + 4],
 			ranges_b[base + 2], ranges_b[base + 6],
 			ranges_b[base + 7], ranges_b[base + 8], ranges_b[base + 9],
 			ranges_b[base + 5], ranges_b[base + 10],

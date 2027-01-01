@@ -1,8 +1,10 @@
 package gguf
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -240,5 +242,42 @@ expect_bytes_equal :: proc(t: ^testing.T, got, want: []u8) {
 		if got[i] != want[i] {
 			testing.fail_now(t, "tensor payload mismatch")
 		}
+	}
+}
+
+@(test)
+test_fitq_manifest_validate_strict_fields :: proc(t: ^testing.T) {
+	base_meta := `"names":{"embedding":"e","experts":"x","head":"h","layers":"l"},"partial":null`
+	base_tensors := `"w":{"kind":"packed","code":"fq4"}`
+	for a8, i in ([]string{"", `,"a8_block_size":null`, `,"a8_block_size":64`}) {
+		js := strings.concatenate([]string{`{"meta":{`, base_meta, a8, `},"tensors":{`, base_tensors, `}}`}, context.temp_allocator)
+		val, err := json.parse(transmute([]u8)js, .JSON, true, context.temp_allocator)
+		testing.expect_value(t, err, json.Error.None)
+		if err != nil {
+			continue
+		}
+		_, _, m_err := fitq_manifest_validate(val.(json.Object))
+		testing.expectf(t, m_err == .None, "valid case %d gave %v", i, m_err)
+		json.destroy_value(val, context.temp_allocator)
+	}
+
+	bad_manifests := []string{
+		strings.concatenate([]string{`{"meta":{`, base_meta, `,"a8_block_size":128.5},"tensors":{`, base_tensors, `}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `,"a8_block_size":0},"tensors":{`, base_tensors, `}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `,"a8_block_size":24},"tensors":{`, base_tensors, `}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `,"a8_block_size":true},"tensors":{`, base_tensors, `}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `,"optional_extensions":[]},"tensors":{`, base_tensors, `}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `},"tensors":{"w":{"kind":"packedrow"}}}`}, context.temp_allocator),
+		strings.concatenate([]string{`{"meta":{`, base_meta, `},"tensors":{"w":{"kind":"weird"}}}`}, context.temp_allocator),
+	}
+	for bad in bad_manifests {
+		val, err := json.parse(transmute([]u8)bad, .JSON, true, context.temp_allocator)
+		testing.expect_value(t, err, json.Error.None)
+		if err != nil {
+			continue
+		}
+		_, _, m_err := fitq_manifest_validate(val.(json.Object))
+		testing.expectf(t, m_err == .Invalid_Argument, "bad manifest must fail: %s (got %v)", bad, m_err)
+		json.destroy_value(val, context.temp_allocator)
 	}
 }

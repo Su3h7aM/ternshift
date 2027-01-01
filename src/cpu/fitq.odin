@@ -65,6 +65,20 @@ fitq_gemv :: proc(
 	assert(quant.fitq_valid_matrix(mat))
 	assert(len(x) >= mat.k && len(y) >= mat.n)
 
+	// FORMAT.md §4: matrices with `rot_in == 1` execute in A16 (no input rotation, no A8).
+	if mat.rot_in <= 1 {
+		out_buf := y[:mat.n]
+		if mat.rot_out > 1 {
+			assert(len(y_rot) >= mat.n)
+			out_buf = y_rot[:mat.n]
+		}
+		quant.fitq_matvec_a16(mat, x[:mat.k], out_buf)
+		if mat.rot_out > 1 {
+			fitq_unrotate_out(y, out_buf, mat.n, mat.rot_out, mat.out_signs, sign_scratch)
+		}
+		return
+	}
+
 	when ODIN_ARCH == .amd64 {
 		if fitq_avx2_available() &&
 			fitq_avx2_gemv_full(mat, x, y, x_rot, a_q, a_blocks, y_rot, sign_scratch) {

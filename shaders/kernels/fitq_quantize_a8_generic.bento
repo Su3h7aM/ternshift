@@ -1,0 +1,113 @@
+module fitq_quantize_a8_generic;
+
+import std;
+
+// Generic FITQ 2.0 block-A8 quantizer for block widths other than 128.
+// One workgroup handles one A8 block with subgroup reductions, so any
+// power-of-two block size >= 16 and whole-token widths (multiples of 16) work.
+// Dispatch grid: (k / a8_block_size, 1, 1).
+
+[[layout(.Std430)]]
+struct Params {
+	k: u32,
+	a8_block_size: u32,
+}
+
+struct Q_Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] x: [array; _]f32,
+	[[storage(1)]] a_q: [array; _]u32,
+	[[storage(2)]] a_scales: [array; _]f32,
+	[[storage(3)]] a_sums: [array; _]i32,
+}
+
+fn reduce_max_32(v: f32) -> f32 {
+	let r0 = std::max(v, std::simdgroup_shuffle_xor(v, 16));
+	let r1 = std::max(r0, std::simdgroup_shuffle_xor(r0, 8));
+	let r2 = std::max(r1, std::simdgroup_shuffle_xor(r1, 4));
+	let r3 = std::max(r2, std::simdgroup_shuffle_xor(r2, 2));
+	return std::max(r3, std::simdgroup_shuffle_xor(r3, 1));
+}
+
+fn reduce_sum_i32_32(v: i32) -> i32 {
+	let r0 = v + std::simdgroup_shuffle_xor(v, 16);
+	let r1 = r0 + std::simdgroup_shuffle_xor(r0, 8);
+	let r2 = r1 + std::simdgroup_shuffle_xor(r1, 4);
+	let r3 = r2 + std::simdgroup_shuffle_xor(r2, 2);
+	return r3 + std::simdgroup_shuffle_xor(r3, 1);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Q_Bindings) with (wg: std::WorkGroup) {
+	let sm: workgroup [array; 2]f32;
+	let si: workgroup [array; 2]i32;
+	let tid = wg.thread.id.x;
+	let blk = wg.id.x;
+	let bs = b.pc.a8_block_size;
+	let n_blocks = b.pc.k / bs;
+	let active = blk < n_blocks;
+	let limit: u32 = active ? (bs >> 2) : 0;
+	let base = blk * bs;
+	let word_base = blk * limit;
+
+	let local_max: f32 = 1.0e-8;
+	for let w: u32 = tid; w < limit; w += 64 {
+		let i = base + (w << 2);
+		local_max = std::max(local_max, std::abs(b.x[i + 0]));
+		local_max = std::max(local_max, std::abs(b.x[i + 1]));
+		local_max = std::max(local_max, std::abs(b.x[i + 2]));
+		local_max = std::max(local_max, std::abs(b.x[i + 3]));
+	}
+	let part_max = reduce_max_32(local_max);
+	thread if tid == 0 || tid == 32 {
+		sm[tid >> 5] = part_max;
+	}
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let amax = std::max(sm[0], sm[1]);
+	let s_inv = 127.0 / amax;
+	let scale = amax / 127.0;
+
+	let local_sum: i32 = 0;
+	for let w: u32 = tid; w < limit; w += 64 {
+		let i = base + (w << 2);
+		let q0 = std::clamp(std::round(b.x[i + 0] * s_inv), -127.0, 127.0) as i32;
+		let q1 = std::clamp(std::round(b.x[i + 1] * s_inv), -127.0, 127.0) as i32;
+		let q2 = std::clamp(std::round(b.x[i + 2] * s_inv), -127.0, 127.0) as i32;
+		let q3 = std::clamp(std::round(b.x[i + 3] * s_inv), -127.0, 127.0) as i32;
+		b.a_q[word_base + w] = ((q0 & 0xFF) as u32) | (((q1 & 0xFF) as u32) << 8) | (((q2 & 0xFF) as u32) << 16) | (((q3 & 0xFF) as u32) << 24);
+		local_sum += q0 + q1 + q2 + q3;
+	}
+	let part_sum = reduce_sum_i32_32(local_sum);
+	thread if tid == 0 || tid == 32 {
+		si[tid >> 5] = part_sum;
+	}
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	thread if tid == 0 && active {
+		b.a_scales[blk] = scale;
+		b.a_sums[blk] = si[0] + si[1];
+	}
+}
+
+struct Deq_Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] a_q: [array; _]u32,
+	[[storage(1)]] a_scales: [array; _]f32,
+	[[storage(2)]] x_deq: [array; _]f32,
+}
+
+// dequantize_a8 expands block-A8 codes and scales back to FP32 activations.
+// `pc.k` is the total element count and `pc.a8_block_size` the block width.
+// Dispatch grid: ceil((k / 4) / 64).
+[[stage(.Compute), workgroup_size(64)]]
+fn dequantize_a8(b: Deq_Bindings) with (wg: std::WorkGroup) {
+	let w = wg.id.x * 64 + wg.thread.id.x;
+	thread if w * 4 < b.pc.k {
+		let ai = b.a_q[w] as i32;
+		let sc = b.a_scales[(w * 4) / b.pc.a8_block_size];
+		let base = w * 4;
+		b.x_deq[base + 0] = (std::bitfield_extract(ai, 0, 8) as f32) * sc;
+		b.x_deq[base + 1] = (std::bitfield_extract(ai, 8, 8) as f32) * sc;
+		b.x_deq[base + 2] = (std::bitfield_extract(ai, 16, 8) as f32) * sc;
+		b.x_deq[base + 3] = (std::bitfield_extract(ai, 24, 8) as f32) * sc;
+	}
+}

@@ -202,7 +202,8 @@ qwen4_fitq_project_vec :: proc(
 	s_row := fitq_bytes_as_f32(entry.s_row)
 
 	when ODIN_ARCH == .amd64 {
-		if cpu.fitq_avx2_available() {
+		// Unrotated packed matrices (`rot_in == 1`) execute in A16 below, not in the AVX2 A8 path.
+		if cpu.fitq_avx2_available() && !(entry.kind == .Packed && entry.rot_in <= 1) {
 			can_reuse := reuse_prep &&
 				entry.sign_in_id >= 0 &&
 				fs.last_sign_id == entry.sign_in_id &&
