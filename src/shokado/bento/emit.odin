@@ -419,14 +419,18 @@ emit_function :: proc(e: ^Emitter, decl: ^Decl) {
 	}
 	params := ast_list(e.ast, data.params)
 	kept := make([dynamic]ir.Type_Id, context.temp_allocator)
+	kept_const_params: bit_set[0 ..< ir.MAX_CONST_PARAMS; u32]
+	dropped_bindings := false
 	spills := make([dynamic]Var, context.temp_allocator)
 	for id, index in params {
 		param := e.ast.nodes[id].data.(Param) or_continue
 		type := signature.params[index] if index < len(signature.params) else e.c.poison_type
-		if entry {
+		if entry || is_bindings_struct(&e.c, type) {
+			if !entry { dropped_bindings = true }
 			declare(e, {name = param.name, kind = .Bindings, type = type, fields = bind_fields(e, id, type)})
 			continue
 		}
+		if param.is_const && len(kept) < ir.MAX_CONST_PARAMS { kept_const_params += {len(kept)} }
 		append(&kept, type)
 		// A callee cannot know how uniform its arguments are, so a parameter claims the widest scope
 		// a call can be uniform in, and each call checks its own control flow.
@@ -439,10 +443,10 @@ emit_function :: proc(e: ^Emitter, decl: ^Decl) {
 			declare(e, {name = name, kind = .Value, type = type, operand = value})
 		}
 	}
-	if entry {
+	if entry || dropped_bindings {
 		fn.signature = ir.type_intern(&e.mod.types, ir.Signature{
 			params = kept[:], contexts = signature.contexts, result = signature.result, second = signature.second,
-			const_params = signature.const_params,
+			const_params = kept_const_params,
 			generics = signature.generics, compile_time = signature.compile_time,
 		})
 	}
@@ -1742,6 +1746,11 @@ emit_call :: proc(e: ^Emitter, id: Node_Id, data: Call) -> (value, second: ir.Op
 	operands := make([dynamic]ir.Operand, context.temp_allocator)
 	signature := ir.type_get(&callee.module.types, target.signature).(ir.Signature)
 	for arg, index in args {
+		if ident, is_ident := e.ast.nodes[arg].data.(Ident); is_ident {
+			if var, found := find_var(e, ident.name); found && var.kind == .Bindings {
+				continue
+			}
+		}
 		want := type_at(e, arg)
 		if index < len(signature.params) {
 			param := xlate_type(&e.c, callee.module, signature.params[index])

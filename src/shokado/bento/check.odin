@@ -1277,6 +1277,7 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 	}
 	params := make([dynamic]ir.Type_Id, context.temp_allocator)
 	const_params: bit_set[0 ..< ir.MAX_CONST_PARAMS; u32]
+	kept_count: u32 = 0
 	for id in ast_list(c.ast, data.params) {
 		param := c.ast.nodes[id].data.(Param) or_continue
 		if param.name != "" {
@@ -1285,9 +1286,15 @@ resolve_fn_decl :: proc(c: ^Checker, decl: ^Decl) {
 		}
 		type := resolve_signature_type(c, param.type)
 		if !is_poison(c, type) && !data_type(c, type) { error_at(c, id, "a parameter cannot have this type") }
+		is_bindings := !entry && is_bindings_struct(c, type)
 		if param.is_const && len(params) < ir.MAX_CONST_PARAMS { const_params += {len(params)} }
 		append(&params, type)
-		if param.is_const && param.name != "" { scope_add(c, {kind = .Const_Param, name = param.name, type = type, node = id, comptime = true, position = u32(len(params))}) }
+		if !is_bindings {
+			kept_count += 1
+			if param.is_const && param.name != "" {
+				scope_add(c, {kind = .Const_Param, name = param.name, type = type, node = id, comptime = true, position = kept_count})
+			}
+		}
 	}
 	contexts := make([dynamic]ir.Context_Param, context.temp_allocator)
 	for id in ast_list(c.ast, data.with) {
@@ -1410,6 +1417,19 @@ validate_entries :: proc(c: ^Checker) {
 Binding_Use :: struct {
 	kind: string,
 	slot: u32,
+}
+
+// is_bindings_struct reports whether a struct type declares resource binding
+// attributes (storage, constant, or immediate) on any of its fields.
+is_bindings_struct :: proc(c: ^Checker, type: ir.Type_Id) -> bool {
+	structure, ok := ir.type_get(c.types, type).(ir.Struct)
+	if !ok { return false }
+	spaces, has := c.r.field_spaces[structure.identity]
+	if !has { return false }
+	for space in spaces {
+		if space != nil { return true }
+	}
+	return false
 }
 
 validate_bindings :: proc(c: ^Checker, bound: ir.Struct) {

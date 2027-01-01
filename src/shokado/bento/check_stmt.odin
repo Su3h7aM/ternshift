@@ -29,16 +29,21 @@ check_fn_body :: proc(c: ^Checker, decl: ^Decl) {
 	defer scope_pop(c)
 	push_generics(c, decl, data)
 	// Parameters.
-	for id, position in ast_list(c.ast, data.params) {
+	kept_count: u32 = 0
+	for id in ast_list(c.ast, data.params) {
 		param := c.ast.nodes[id].data.(Param) or_continue
 		type := resolve_signature_type(c, param.type)
+		is_bindings := state.stage != nil || is_bindings_struct(c, type)
 		local := Local{kind = .Var, name = param.name, type = type, node = id, uniformity = .Thread, access = .Read_Write}
 		if ref, is_ref := ir.type_get(c.types, type).(ir.Ref); is_ref { local.space = ref.space }
 		if param.is_self { local.name = "self" }
-		if param.is_const {
-			// The value of a const parameter is the argument of each specialization.
-			local.kind, local.comptime, local.uniformity = .Const_Param, true, .Const
-			local.position = u32(position) + 1
+		if !is_bindings {
+			kept_count += 1
+			if param.is_const {
+				// The value of a const parameter is the argument of each specialization.
+				local.kind, local.comptime, local.uniformity = .Const_Param, true, .Const
+				local.position = kept_count
+			}
 		}
 		scope_add(c, local)
 	}

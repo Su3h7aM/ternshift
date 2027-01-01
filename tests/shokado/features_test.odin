@@ -380,3 +380,53 @@ fn main_256(cs: Bindings) {
 		}
 	}
 }
+
+@(test)
+test_features_bindings_forwarding :: proc(t: ^testing.T) {
+	source := `
+enum Phase { Decode, Prefill }
+feature PhaseSpec { Phase: Phase }
+const HEAD_DIM: u32 = 128;
+const WG_SIZE: u32 = PhaseSpec.Phase == .Prefill ? 256 : 128;
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+	[[storage(1)]] extra: [array; _]u32,
+}
+fn inner(b: Bindings, const W: u32) {
+	b.out[0] = b.extra[0] + W;
+}
+fn run(cs: Bindings, const W: u32) {
+	const STATE_VEC4: u32 = HEAD_DIM / (W / 32);
+	let s: [array; STATE_VEC4][vector; 4]f32;
+	let pred_sh: workgroup [array; W]f32;
+	pred_sh[0] = 1.0;
+	inner(cs, W);
+	s[0] = { pred_sh[0], 0.0, 0.0, 0.0 };
+	if s[0].x > 2.0 { cs.out[1] = STATE_VEC4; }
+}
+[[stage(.Compute), workgroup_size(WG_SIZE)]]
+fn main(cs: Bindings) {
+	run(cs, WG_SIZE);
+}
+`
+	sbc_bytes, compiled := features_compile(t, "features_bindings_forwarding.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+
+	for variant in ([?]struct {
+		phase, want_mode, want_state: string,
+	}{
+		{"Prefill", "LocalSize 256 1 1", "%uint_16 = OpConstant %uint 16"},
+		{"Decode", "LocalSize 128 1 1", "%uint_32 = OpConstant %uint 32"},
+	}) {
+		features := []Feature_Override{{"", "PhaseSpec", "Phase", variant.phase}}
+		bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", features = features, flags = {.Opt}}, variant.phase)
+		defer delete(bytes)
+		defer delete(dis)
+		if ok {
+			testing.expectf(t, strings.contains(dis, variant.want_mode), "%s missing %q:\n%s", variant.phase, variant.want_mode, dis)
+			testing.expectf(t, strings.contains(dis, variant.want_state), "%s missing %q:\n%s", variant.phase, variant.want_state, dis)
+			testing.expectf(t, strings.contains(dis, "Binding 0") && strings.contains(dis, "Binding 1"), "%s missing bindings:\n%s", variant.phase, dis)
+		}
+	}
+}
