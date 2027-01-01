@@ -214,13 +214,14 @@ export fn quantize_block(
 	}
 }
 
-// Common block-128 Hadamard unrotation body shared by single-row and multi-row
-// FITQ unrotate kernels.
+// Common block-128 Hadamard unrotation body shared by single-row, multi-row,
+// and grouped FITQ unrotate kernels.
 export fn unrotate_block(
 	input_data: &storage [array; _]f32,
 	signs: &storage [array; _]u32,
 	output_data: &storage [array; _]f32,
 	row_off: u32,
+	sign_off: u32,
 	out_off: u32,
 	block: u32,
 	lane: u32,
@@ -247,11 +248,12 @@ export fn unrotate_block(
 	};
 	let h = hadamard128_4(v, lane);
 	thread if is_active {
-		let scale_h = scale / std::sqrt(128.0);
-		let o0 = h.x * scale_h * sign_at(signs, i + 0);
-		let o1 = h.y * scale_h * sign_at(signs, i + 1);
-		let o2 = h.z * scale_h * sign_at(signs, i + 2);
-		let o3 = h.w * scale_h * sign_at(signs, i + 3);
+		let scale_h = scale * HADAMARD_SCALE;
+		let s = signs4(signs, sign_off + i);
+		let o0 = h.x * scale_h * s.x;
+		let o1 = h.y * scale_h * s.y;
+		let o2 = h.z * scale_h * s.z;
+		let o3 = h.w * scale_h * s.w;
 		let out_base = out_off + (dest_block << 7) + (lane << 2);
 		if accumulate != 0 {
 			output_data[out_base + 0] = output_data[out_base + 0] + o0;
