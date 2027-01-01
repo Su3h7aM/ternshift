@@ -311,7 +311,11 @@ try_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg, explicit: []ir.Type
 	param_types := make([]ir.Type_Id, len(params))
 	cand.const_params = make([]bool, len(params))
 	for id, i in params {
-		param := c.ast.nodes[id].data.(Param)
+		param, is_param := c.ast.nodes[id].data.(Param)
+		if !is_param {
+			cand.reason = "invalid parameter declaration"
+			return
+		}
 		cand.const_params[i] = param.is_const
 		if args[i].open || args[i].selector != "" { continue }
 		ty := args[i].ty
@@ -322,7 +326,11 @@ try_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg, explicit: []ir.Type
 		}
 	}
 	for id, i in params {
-		param := c.ast.nodes[id].data.(Param)
+		param, is_param := c.ast.nodes[id].data.(Param)
+		if !is_param {
+			cand.reason = "invalid parameter declaration"
+			return
+		}
 		ty := args[i].ty
 		if selector := args[i].selector; selector != "" {
 			enum_type, is_enum := ir.type_get(c.types, resolve_type(c, param.type)).(ir.Enum)
@@ -379,12 +387,21 @@ try_candidate :: proc(c: ^Checker, decl: ^Decl, args: []Arg, explicit: []ir.Type
 	}
 	cand.params = make([]ir.Type_Id, len(params))
 	for id, i in params {
-		cand.params[i] = resolve_type(c, c.ast.nodes[id].data.(Param).type)
+		param, is_param := c.ast.nodes[id].data.(Param)
+		if !is_param {
+			cand.reason = "invalid parameter declaration"
+			return
+		}
+		cand.params[i] = resolve_type(c, param.type)
 		param_types[i] = cand.params[i]
 	}
 	// `requires` reads the const parameters, whose values are the arguments.
 	for id, i in params {
-		param := c.ast.nodes[id].data.(Param)
+		param, is_param := c.ast.nodes[id].data.(Param)
+		if !is_param {
+			cand.reason = "invalid parameter declaration"
+			return
+		}
 		if !param.is_const || param.name == "" { continue }
 		local := Local{kind = .Const_Param, name = param.name, type = cand.params[i], node = id, comptime = true, uniformity = .Const, position = u32(i) + 1}
 		if !args[i].open && args[i].ty.comptime && args[i].selector == "" {

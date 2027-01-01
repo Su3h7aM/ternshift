@@ -819,8 +819,12 @@ parse_binding_type :: proc(p: ^Parser) -> Node_Id {
 	advance(p)
 	next := peek_char(p)
 	is_space := token_has(p.tok.kind, .Space) || (p.tok.kind == .Ident && (is_letter(next) || next == '[' || next == '('))
-	if !is_space { return poison(p, .Type, "a memory space after '&'") }
-	return add(p, start, Type_Ref{parse_space_type(p, true)})
+	if is_space { return add(p, start, Type_Ref{parse_space_type(p, true)}) }
+	if p.tok.kind == .LBracket || p.tok.kind == .Ident {
+		target := parse_type(p)
+		return add(p, start, Type_Ref{add(p, start, Type_Space{"thread", target})})
+	}
+	return poison(p, .Type, "a memory space after '&'")
 }
 
 @(private = "file")

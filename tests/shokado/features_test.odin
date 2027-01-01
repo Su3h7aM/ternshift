@@ -540,3 +540,58 @@ fn main(cs: Bindings) {
 		testing.expectf(t, strings.contains(dis, "DontUnroll"), "expected OpLoopMerge DontUnroll:\n%s", dis)
 	}
 }
+
+@(test)
+test_ref_param_fixed_array_and_poison_guard :: proc(t: ^testing.T) {
+	source := `
+struct Bindings { [[storage(0)]] out: [array; _]f32 }
+fn scale_vec4(s: &[array; 8][vector; 4]f32, factor: f32) {
+	const for let i: u32 = 0; i < 8; i += 1 {
+		s[i] = s[i] * factor;
+	}
+}
+fn scale_f32(s: &[array; 8]f32, factor: f32) {
+	const for let i: u32 = 0; i < 8; i += 1 {
+		s[i] = s[i] * factor;
+	}
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	let sv: [array; 8][vector; 4]f32;
+	let sf: [array; 8]f32;
+	const for let i: u32 = 0; i < 8; i += 1 {
+		sv[i] = { 1.0, 2.0, 3.0, 4.0 };
+		sf[i] = 2.0;
+	}
+	scale_vec4(&sv, 0.5);
+	scale_f32(&sf, 0.5);
+	cs.out[0] = sv[0].x + sf[0];
+}
+`
+	sbc_bytes, compiled := features_compile(t, "ref_param_array.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+	bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", flags = {.Opt}}, "ref_param_array")
+	defer delete(bytes)
+	defer delete(dis)
+	if ok {
+		testing.expectf(t, strings.contains(dis, "OpTypePointer Function %_arr_v4float_uint_8"), "expected function pointer to [8]v4f32:\n%s", dis)
+		testing.expectf(t, strings.contains(dis, "OpTypePointer Function %_arr_float_uint_8"), "expected function pointer to [8]f32:\n%s", dis)
+		testing.expectf(t, strings.contains(dis, "OpFunctionCall"), "expected helper OpFunctionCall:\n%s", dis)
+	}
+
+	// Malformed parameter must fail cleanly without a type-assertion panic.
+	bad_src := `
+struct Bindings { [[storage(0)]] out: [array; _]f32 }
+fn bad(x: &123) {}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	bad(0);
+	cs.out[0] = 0.0;
+}
+`
+	bad_sbc, bad_diag, bad_err := compile_sbc("poison_param.bento", bad_src)
+	defer delete(bad_sbc)
+	defer delete(bad_diag)
+	testing.expectf(t, bad_err == .Compile_Failed, "expected Compile_Failed on malformed param, got %v: %s", bad_err, bad_diag)
+}
