@@ -149,8 +149,8 @@ qwen4_vram_detach :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, bytes: u64) -> Qw
 		}
 		layer := int(slab.layer)
 		stat_index := layer*manager.expert_count+int(slab.expert)
-		hits := residency_decode_hits(manager.access[stat_index], manager.step)+1
-		value := residency_decode_benefit(manager, layer, f64(hits))/residency_rank_bytes(manager, layer, int(slab.expert))
+		hits := residency_expert_score(manager.access[stat_index], manager.step)+1
+		value := residency_decode_benefit(manager, layer, hits)/residency_rank_bytes(manager, layer, int(slab.expert))
 		for block in first ..= last {
 			if block >= 0 && block < len(heat[chunk]) {
 				heat[chunk][block] += value

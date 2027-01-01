@@ -16,6 +16,7 @@ when tracy.ENABLED {
 	@(private)
 	Expert_Trace :: struct {
 		hits, misses, promotions, evictions, cpu_experts: u64,
+		ple_hits, ple_misses: u64,
 		evicted_read: time.Tick,
 	}
 } else {
@@ -24,6 +25,13 @@ when tracy.ENABLED {
 }
 
 when tracy.ENABLED {
+	// tier_trace_rate is the hit share of one sample, or 0 with no routes.
+	@(private = "file")
+	tier_trace_rate :: proc(hits, misses: f64) -> f64 {
+		total := hits + misses
+		return hits / total if total > 0 else 0
+	}
+
 	// The change of a counter. A counter that starts again gives its value.
 	@(private = "file")
 	expert_delta :: proc(last: ^u64, now: u64) -> f64 {
@@ -61,11 +69,19 @@ qwen4_trace_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, rows: int, pref
 			promotions += cache.promotions
 			cpu_experts += cache.cpu_misses
 		}
-		tracy.plot("moe.hits", expert_delta(&last.hits, hits))
-		tracy.plot("moe.misses", expert_delta(&last.misses, misses))
+		hits_delta := expert_delta(&last.hits, hits)
+		misses_delta := expert_delta(&last.misses, misses)
+		tracy.plot("moe.hits", hits_delta)
+		tracy.plot("moe.misses", misses_delta)
 		tracy.plot("moe.promotions", expert_delta(&last.promotions, promotions))
 		tracy.plot("moe.evictions", expert_delta(&last.evictions, manager.evictions))
 		tracy.plot("moe.cpu_experts", expert_delta(&last.cpu_experts, cpu_experts))
+		tracy.plot("tier.vram_hit_rate", tier_trace_rate(hits_delta, misses_delta))
+		if cache := executor.ple_cache; cache != nil {
+			ple_hits := expert_delta(&last.ple_hits, cache.hits)
+			ple_misses := expert_delta(&last.ple_misses, cache.misses)
+			tracy.plot("tier.ple_hit_rate", tier_trace_rate(ple_hits, ple_misses))
+		}
 		if time.tick_since(last.evicted_read) >= 100*time.Millisecond {
 			last.evicted_read = time.tick_now()
 			tracy.plot("mem.vram_evicted_bytes", f64(qwen4_vram_evicted_bytes(&executor.vram_follow)))

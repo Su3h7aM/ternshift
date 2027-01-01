@@ -196,8 +196,8 @@ qwen4_lookahead_plan :: proc(
 		if expert >= manager.expert_count || manager.slab_for_expert[layer*manager.expert_count+expert] != -1 {
 			continue
 		}
-		hits := residency_decode_hits(manager.access[layer*manager.expert_count+expert], step)
-		if hits < QWEN4_LOOKAHEAD_MIN_HITS {
+		hits := residency_expert_score(manager.access[layer*manager.expert_count+expert], step)
+		if hits < f64(QWEN4_LOOKAHEAD_MIN_HITS) {
 			continue
 		}
 		bytes := residency_expert_total(manager, layer, expert)

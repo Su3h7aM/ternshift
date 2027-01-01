@@ -1048,8 +1048,8 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 		return -1, false
 	}
 	stat := &manager.access[expert_index]
-	incoming_hits := residency_decode_hits(stat^, step)+1
-	if incoming_hits < manager.promote_min_hits ||
+	incoming_hits := residency_expert_score(stat^, step)+1
+	if incoming_hits < f64(manager.promote_min_hits) ||
 	   (stat.demoted && step-min(step, stat.demote_step) < manager.promote_cooldown_steps) {
 		return -1, false
 	}
@@ -1100,7 +1100,7 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 				continue
 			}
 			stat := manager.access[stat_index]
-			value := residency_decode_benefit(manager, victim_layer, f64(residency_decode_hits(stat, step))) /
+			value := residency_decode_benefit(manager, victim_layer, residency_expert_score(stat, step)) /
 				residency_rank_bytes(manager, victim_layer, victim_expert)
 			if value < victim_value || (value == victim_value && stat.last_step < victim_step) {
 				victim = index
@@ -1112,7 +1112,7 @@ qwen4_vk_decode_graph_stream_place_slab :: proc(
 			victim = transient
 		} else if victim >= 0 && executor.promote_hysteresis_margin > 0 {
 			rank_bytes := residency_rank_bytes(manager, layer, expert)
-			candidate_value := residency_decode_benefit(manager, layer, f64(incoming_hits)) / rank_bytes
+			candidate_value := residency_decode_benefit(manager, layer, incoming_hits) / rank_bytes
 			margin_value := residency_decode_benefit(manager, layer, f64(executor.promote_hysteresis_margin)) /
 				rank_bytes
 			if candidate_value < victim_value+max(margin_value, victim_value/4) {

@@ -405,3 +405,7 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 ### Load the HC up weights per column half inside the token loop
 - 2026-12, microbenchmark, RX 580: the M=2 and M=4 kernels kept 128 VGPRs and the same time (28.48 and 32.64 us against 28.32 and 32.48 us), and the compiler still allocated 8 VGPRs for the weights before the loop.
 - Why: the 32 weight VGPRs were not the live range that set 128 VGPRs. Retry if: the Hadamard and sigmoid stage gets smaller, so the token loop defines the maximum live range.
+
+### Long-plus-recent heat score for the learned tier tables
+- 2026-12, offline access-sequence simulation, no model: a programming task of 3000 accesses over experts 0..11, a 300-access research task over experts 20..31, then 3000 programming accesses again, in a 16-slot cache. LRU reaches 0.66 overall, a single decaying window (halves every 64 steps) reaches 0.77, and the combined score `long + 8 * recent` (long halves every 1024 steps) reaches 0.75. The combined score keeps the programming experts during the short research task and learns the research set, while LRU has no frequency memory. The real-model hit rate is not measured yet.
+- Sources: W-TinyLFU (Einziger, Friedman, Manes, "TinyLFU: A Highly Efficient Cache Admission Policy", 2014) for splitting frequency and recency; ARC (Megiddo, Modha, "ARC: A Self-Tuning, Low Overhead Replacement Cache", FAST 2003) for keeping both a recent and a frequent view of the cache.

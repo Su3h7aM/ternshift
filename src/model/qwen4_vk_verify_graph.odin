@@ -593,6 +593,7 @@ qwen4_vk_verify_graph_commit_residency :: proc(
 	}
 	graph.account_epoch = 0
 	executor.decode_tokens += u64(accepted)
+	qwen4_vk_hybrid_maybe_sync(executor)
 	if fitq := executor.fitq_vk; fitq != nil {
 		// The verify has retired: no submission reads the pool.
 		if !graph.fitq_accounted {

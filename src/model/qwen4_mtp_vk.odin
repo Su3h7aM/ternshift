@@ -792,6 +792,7 @@ qwen4_mtp_vk_destroy :: proc(state: ^Qwen4_Mtp_Vk_State, loc := #caller_location
 	}
 	if state.ctx.device != nil {
 		qwen4_mtp_gpu_save_heat(state)
+		residency_sync_destroy(&state.gpu.heat_sync)
 		qwen4_mtp_vk_fitq_destroy(state)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit_post)
 		_ = vk.destroy_command_resources(&state.ctx, &state.submit)

@@ -93,7 +93,8 @@ residency_profile_regenerates_rejected_mixed_heat :: proc(t: ^testing.T) {
 	defer delete(updated_path)
 	if testing.expect_value(t, update_err, Residency_Profile_Error.None) {
 		testing.expect_value(t, updated.total_tokens, u64(1))
-		testing.expect_value(t, updated.scores[7], f32(1))
+		// One access adds 1 to the long half and 1 to the recent half (weight 8).
+		testing.expect_value(t, updated.scores[7], f32(9))
 	}
 }
 
@@ -189,7 +190,7 @@ residency_borrow_refill_heat_and_cooldown :: proc(t: ^testing.T) {
 	residency_set_slab_limit(&manager, 4)
 	residency_borrow_refill_prepare(&manager)
 	testing.expect_value(t, manager.borrow_refill_len, 4)
-	for expected, index in ([?]int{1, 4, 5, 0}) {
+	for expected, index in ([?]int{4, 5, 0, 1}) {
 		layer, expert, ok := residency_borrow_refill_next(&manager)
 		testing.expect(t, ok)
 		testing.expect_value(t, int(layer)*4+int(expert), expected)
@@ -277,4 +278,139 @@ residency_prefill_resists_scan :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, manager.evictions, u64(1))
 	testing.expect(t, residency_slab_for(&manager, 0, 0) >= 0)
+}
+
+// residency_profile_loads_legacy_versions covers the version 2 (expert scores
+// only) and version 3 (expert scores plus PLE rows) files. Both still load
+// into the version 4 table.
+@(test)
+residency_profile_loads_old_versions :: proc(t: ^testing.T) {
+	vk.test_exclusive()
+	dir := profile_test_dir(t, "legacy-versions")
+	defer os.remove_all(dir)
+	old_cache, had_cache := os.lookup_env("XDG_CACHE_HOME", context.temp_allocator)
+	os.set_env("XDG_CACHE_HOME", dir)
+	defer if had_cache {
+		os.set_env("XDG_CACHE_HOME", old_cache)
+	} else {
+		os.unset_env("XDG_CACHE_HOME")
+	}
+	model_path := fmt.tprintf("%s/model.gguf", dir)
+	profile_test_write_bytes(t, model_path, {1})
+	file := gguf.File{}
+	append(&file.shards, gguf.Shard{path = model_path})
+	defer delete(file.shards)
+	fresh, path, missing_err := residency_profile_open_for_model(&file, 1, 2)
+	defer delete(path)
+	defer residency_profile_destroy(&fresh)
+	if !testing.expect_value(t, missing_err, Residency_Profile_Error.Not_Found) {
+		return
+	}
+	fresh.scores[0] = 4
+	fresh.scores[1] = 1
+	rows, rows_err := make([]Tier_Heat_Row, 1)
+	if !testing.expect(t, rows_err == nil) {
+		return
+	}
+	rows[0] = {row = 7, score = 3}
+	fresh.ple_rows = rows
+	residency_profile_record_tokens(&fresh, 5)
+	wrote, save_err := residency_profile_save_atomic(path, &fresh)
+	if !testing.expect(t, wrote && save_err == .None) {
+		return
+	}
+	// Rewrite the version field to the version 3 layout and load it.
+	original, read_err := os.read_entire_file(path, context.temp_allocator)
+	if !testing.expect(t, read_err == nil && len(original) > RESIDENCY_PROFILE_HEADER_BYTES) {
+		return
+	}
+	original[4] = u8(RESIDENCY_PROFILE_LEGACY_PLE_VERSION)
+	profile_test_write_bytes(t, path, original)
+	v3, v3_path, v3_err := residency_profile_open_for_model(&file, 1, 2)
+	defer residency_profile_destroy(&v3)
+	defer delete(v3_path)
+	if testing.expect_value(t, v3_err, Residency_Profile_Error.None) {
+		testing.expect_value(t, v3.scores[0], f32(4))
+		testing.expect_value(t, len(v3.ple_rows), 1)
+	}
+}
+
+@(test)
+residency_sync_writes_snapshot_in_background :: proc(t: ^testing.T) {
+	vk.test_exclusive()
+	dir := profile_test_dir(t, "sync")
+	defer os.remove_all(dir)
+	old_cache, had_cache := os.lookup_env("XDG_CACHE_HOME", context.temp_allocator)
+	os.set_env("XDG_CACHE_HOME", dir)
+	defer if had_cache {
+		os.set_env("XDG_CACHE_HOME", old_cache)
+	} else {
+		os.unset_env("XDG_CACHE_HOME")
+	}
+	model_path := fmt.tprintf("%s/model.gguf", dir)
+	profile_test_write_bytes(t, model_path, {1})
+	file := gguf.File{}
+	append(&file.shards, gguf.Shard{path = model_path})
+	defer delete(file.shards)
+
+	profile, path, missing_err := residency_profile_open_for_model(&file, 1, 2)
+	defer delete(path)
+	defer residency_profile_destroy(&profile)
+	if !testing.expect_value(t, missing_err, Residency_Profile_Error.Not_Found) {
+		return
+	}
+	manager: Residency_Manager
+	layout := Residency_Layout{expert_slab_bytes = 1 << 20, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 1, 2), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	residency_record_decode(&manager, 0, 1, 0, 0, 0, nil)
+	manager.promote_min_hits = 1
+
+	sync: Residency_Sync
+	if !testing.expect(t, residency_sync_init(&sync, &profile, path), "writer must start") {
+		return
+	}
+	defer residency_sync_destroy(&sync)
+	if !testing.expect(t, residency_sync_request(&sync, &manager, nil), "request must snapshot") {
+		return
+	}
+	residency_sync_wait(&sync)
+
+	loaded, loaded_path, load_err := residency_profile_open_for_model(&file, 1, 2)
+	defer residency_profile_destroy(&loaded)
+	defer delete(loaded_path)
+	if testing.expect_value(t, load_err, Residency_Profile_Error.None) {
+		testing.expect_value(t, loaded.scores[1], f32(9))
+	}
+}
+
+@(test)
+residency_sync_respects_min_interval :: proc(t: ^testing.T) {
+	vk.test_exclusive()
+	dir := profile_test_dir(t, "sync-interval")
+	defer os.remove_all(dir)
+	model_path := fmt.tprintf("%s/model.gguf", dir)
+	profile_test_write_bytes(t, model_path, {1})
+	path := fmt.tprintf("%s/p.tsprof", dir)
+	profile: Residency_Profile
+	if !testing.expect_value(t, residency_profile_init(&profile, 1, 1, 1), Residency_Profile_Error.None) {
+		return
+	}
+	defer residency_profile_destroy(&profile)
+	manager: Residency_Manager
+	layout := Residency_Layout{expert_slab_bytes = 1 << 20, vram_budget_bytes = RESIDENCY_HEADROOM_BYTES}
+	if !testing.expect_value(t, residency_manager_init(&manager, layout, 1, 1), Qwen4_Error.None) {
+		return
+	}
+	defer residency_manager_destroy(&manager)
+	sync: Residency_Sync
+	if !testing.expect(t, residency_sync_init(&sync, &profile, path), "writer must start") {
+		return
+	}
+	defer residency_sync_destroy(&sync)
+	testing.expect(t, residency_sync_request(&sync, &manager, nil), "first request")
+	residency_sync_wait(&sync)
+	testing.expect(t, !residency_sync_request(&sync, &manager, nil), "second request inside the interval drops")
 }

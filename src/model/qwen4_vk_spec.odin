@@ -1267,6 +1267,12 @@ qwen4_vk_spec_init :: proc(
 
 	built.ready = true
 	spec^ = built
+	// The writer thread keeps the address of its state, thus it starts after the
+	// last copy of the drafter.
+	if spec.mtp_ready {
+		gpu := &spec.mtp.gpu
+		_ = residency_sync_init(&gpu.heat_sync, &gpu.heat, gpu.heat_path, spec.mtp.allocator)
+	}
 	if spec.mtp_ready {
 		spec.mtp.owner_executor = executor
 		if spec.mtp.gpu.active > 0 {

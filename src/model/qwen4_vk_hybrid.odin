@@ -1093,6 +1093,13 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	residency_profile: ^Residency_Profile,
 	profile_path:      string,
 	ple_cache:         ^PLE_Cold_Cache,
+	// residency_sync writes periodic snapshots of the learned tables to the
+	// profile without a stall in a decode step.
+	residency_sync:     Residency_Sync,
+	// heat_accesses counts routed-expert accesses since the last periodic save.
+	heat_accesses:      u64,
+	// tokens_at_record is the decode token count already added to total_tokens.
+	tokens_at_record:   u64,
 	// lora is the active adapter's GPU runtime. Base GGUF weights stay immutable.
 	lora:              Qwen4_Vk_LoRA_Runtime,
 	// Optional `prism.hadamard.*` runtime state (zero/unallocated when disabled).
@@ -1275,6 +1282,10 @@ qwen4_vk_hybrid_init :: proc(
 	   residency_profile_seed_table(&built.residency, built.residency_profile.scores, RESIDENCY_PROFILE_PRIOR_WEIGHT) == .None {
 		qwen4_vk_hybrid_preload_from_profile(built)
 	}
+	if built.residency_profile != nil && built.profile_path != "" && !built.freeze_promotions &&
+	   !residency_profile_disk_cache_disabled() {
+		_ = residency_sync_init(&built.residency_sync, built.residency_profile, built.profile_path, allocator)
+	}
 
 	// The CPU MoE workspace sizes the per-expert SwiGLU arena by the absolute
 	// expert id the tiled path indexes, not by the miss count.
@@ -1390,6 +1401,29 @@ qwen4_vk_hybrid_preload_from_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 	}
 }
 
+// qwen4_vk_hybrid_maybe_sync requests a periodic snapshot once enough routed
+// accesses were recorded. It copies counters and wakes the writer, and never
+// waits for the file system, so a decode step does not stall.
+@(private)
+qwen4_vk_hybrid_maybe_sync :: proc(executor: ^Qwen4_Vk_Hybrid_Executor) {
+	if executor == nil || executor.residency_sync.worker == nil || executor.freeze_promotions ||
+	   executor.residency_profile == nil || residency_profile_disk_cache_disabled() {
+		return
+	}
+	mgr := &executor.fitq_vk.pool.residency if executor.fitq_vk != nil else &executor.residency
+	accesses := mgr.expert_hits + mgr.expert_misses
+	if accesses < TIER_HEAT_ACCESS_INTERVAL || accesses - executor.heat_accesses < TIER_HEAT_ACCESS_INTERVAL {
+		return
+	}
+	executor.heat_accesses = accesses
+	delta := executor.decode_tokens - executor.tokens_at_record
+	if delta > 0 {
+		residency_profile_record_tokens(executor.residency_profile, delta)
+		executor.tokens_at_record = executor.decode_tokens
+	}
+	_ = residency_sync_request(&executor.residency_sync, mgr, executor.ple_cache)
+}
+
 // qwen4_vk_hybrid_save_residency_profile persists the live hit table on
 // clean close through the atomic writer. It writes only when tokens were
 // recorded for this run, promotions are not frozen, and again respects
@@ -1401,8 +1435,13 @@ qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 		return
 	}
 	mgr := &executor.fitq_vk.pool.residency if executor.fitq_vk != nil else &executor.residency
-	residency_profile_record_tokens(profile, executor.decode_tokens)
+	delta := executor.decode_tokens - executor.tokens_at_record
+	if delta > 0 {
+		residency_profile_record_tokens(profile, delta)
+		executor.tokens_at_record = executor.decode_tokens
+	}
 	_, _ = residency_profile_flush_with_ple(executor.profile_path, profile, mgr, executor.ple_cache)
+	executor.heat_accesses = 0
 }
 
 // qwen4_vk_hybrid_last_vk_error reports the Vulkan failure behind the last
@@ -1420,6 +1459,7 @@ qwen4_vk_hybrid_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #cal
 	if executor == nil {
 		return .None
 	}
+	residency_sync_destroy(&executor.residency_sync)
 	if executor.ctx.device != nil {
 		if vk.submission_wait_failed(&executor.ctx) {
 			return qwen4_vk_hybrid_vk_failure(executor, vk.submission_status(&executor.ctx))
@@ -3272,6 +3312,7 @@ qwen4_vk_hybrid_forward_token_gpu :: proc(
 	executor.counters.tokens += 1
 	if executor.residency_phase == .Decode {
 		executor.decode_tokens += 1
+		qwen4_vk_hybrid_maybe_sync(executor)
 	}
 	if !compute_logits || argmax_out != nil {
 		return nil, .None
@@ -3596,6 +3637,7 @@ qwen4_vk_hybrid_forward_token_cpu :: proc(
 	executor.counters.tokens += 1
 	if executor.residency_phase == .Decode {
 		executor.decode_tokens += 1
+		qwen4_vk_hybrid_maybe_sync(executor)
 	}
 	if !compute_logits {
 		return nil, .None

@@ -32,6 +32,9 @@ Qwen4_Mtp_Gpu_State :: struct {
 	persist:     bool,
 	heat:        Residency_Profile,
 	heat_path:   string,
+	// heat_sync writes periodic snapshots of the MTP heat through the shared
+	// background writer.
+	heat_sync:   Residency_Sync,
 	input_pipe:  vk.Compute_Pipeline,
 	route_pipe:  vk.Compute_Pipeline,
 	project:     [QWEN4_VK_HYBRID_GEMV_COUNT]vk.Compute_Pipeline,
@@ -284,6 +287,9 @@ qwen4_mtp_gpu_save_heat :: proc(state: ^Qwen4_Mtp_Vk_State) {
 		score = RESIDENCY_PROFILE_PRIOR_WEIGHT*score + f32(counts[expert])
 	}
 	residency_profile_record_tokens(&gpu.heat, state.drafts)
+	if gpu.heat_sync.worker != nil {
+		_ = residency_sync_request_scores(&gpu.heat_sync, gpu.heat.scores)
+	}
 	_, _ = residency_profile_save_atomic(gpu.heat_path, &gpu.heat)
 }
 

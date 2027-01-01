@@ -13,8 +13,9 @@ import "core:time"
 // RESIDENCY_PROFILE_MAGIC opens every profile file.
 RESIDENCY_PROFILE_MAGIC :: "TSRP"
 
-RESIDENCY_PROFILE_VERSION :: u32(3)
+RESIDENCY_PROFILE_VERSION :: u32(4)
 RESIDENCY_PROFILE_LEGACY_VERSION :: u32(2)
+RESIDENCY_PROFILE_LEGACY_PLE_VERSION :: u32(3)
 RESIDENCY_PROFILE_MIXED_HEAT_VERSION :: u32(1)
 RESIDENCY_PROFILE_PRIOR_WEIGHT :: f32(0.5)
 
@@ -233,7 +234,8 @@ residency_profile_load :: proc(
 	if version == RESIDENCY_PROFILE_MIXED_HEAT_VERSION {
 		return {}, .Legacy_Mixed_Heat
 	}
-	if version != RESIDENCY_PROFILE_VERSION && version != RESIDENCY_PROFILE_LEGACY_VERSION {
+	if version != RESIDENCY_PROFILE_VERSION && version != RESIDENCY_PROFILE_LEGACY_PLE_VERSION &&
+	   version != RESIDENCY_PROFILE_LEGACY_VERSION {
 		return {}, .Bad_Version
 	}
 	fingerprint := profile_get_u64(data[8:16])
@@ -253,7 +255,7 @@ residency_profile_load :: proc(
 		return {}, .Truncated
 	}
 	ple_count := 0
-	if version == RESIDENCY_PROFILE_VERSION {
+	if version != RESIDENCY_PROFILE_LEGACY_VERSION {
 		if body < count * 4 + 4 {
 			return {}, .Truncated
 		}
@@ -263,7 +265,7 @@ residency_profile_load :: proc(
 		}
 	}
 	want_body := count * 4
-	if version == RESIDENCY_PROFILE_VERSION {
+	if version != RESIDENCY_PROFILE_LEGACY_VERSION {
 		want_body += 4 + ple_count * RESIDENCY_PROFILE_PLE_ENTRY_BYTES
 	}
 	if body < want_body {
@@ -425,7 +427,7 @@ residency_profile_export_table :: proc(table: ^Residency_Manager, out_scores: []
 		return .Invalid_Argument
 	}
 	for stat, index in table.access {
-		out_scores[index] = f32(residency_decode_hits(stat, table.step))
+		out_scores[index] = f32(residency_expert_score(stat, table.step))
 	}
 	return .None
 }
@@ -445,119 +447,67 @@ residency_profile_flush :: proc(path: string, profile: ^Residency_Profile, table
 	return residency_profile_save_atomic(path, profile)
 }
 
-// residency_profile_export_ple replaces the profile's sparse PLE heat with the
-// hottest rows of `cache`, newest first among equal scores. The table holds at
-// most RESIDENCY_PROFILE_MAX_PLE_ROWS entries.
+// residency_profile_export_ple merges the PLE rows that changed since the
+// last export into `profile.ple_rows`, keeps the hottest
+// RESIDENCY_PROFILE_MAX_PLE_ROWS entries, and clears the cache's dirty set.
+// Rows that did not change keep their old score in the profile, so a short
+// task cannot erase hours of PLE use when the work set is larger than the cap.
 residency_profile_export_ple :: proc(cache: ^PLE_Cold_Cache, profile: ^Residency_Profile) -> Residency_Profile_Error {
 	if cache == nil || profile == nil {
 		return .Invalid_Argument
 	}
-	if profile.ple_rows != nil {
-		delete(profile.ple_rows, profile.allocator)
-		profile.ple_rows = nil
-	}
-	if len(cache.slots) == 0 {
-		return .None
-	}
 	capacity := min(len(cache.slots), RESIDENCY_PROFILE_MAX_PLE_ROWS)
-	if capacity <= 0 {
+	if capacity <= 0 || len(cache.dirty) == 0 {
 		return .None
 	}
-	worst_first, alloc_err := make([]Ple_Heat_Candidate, capacity, context.temp_allocator)
-	if alloc_err != nil {
-		return .Out_Of_Memory
-	}
-	defer delete(worst_first, context.temp_allocator)
-	count := 0
-	rank := 0
-	index := cache.lru_head
-	for index >= 0 {
-		slot := &cache.slots[index]
-		score := f32(tier_heat_decayed(slot.heat, cache.step))
-		if slot.row >= 0 && score > 0 {
-			candidate := Ple_Heat_Candidate{row = u64(slot.row), score = score, rank = rank}
-			if count < capacity {
-				worst_first[count] = candidate
-				ple_heat_sift_up(worst_first[:count + 1], count)
-				count += 1
-			} else if ple_heat_better(candidate, worst_first[0]) {
-				worst_first[0] = candidate
-				ple_heat_sift_down(worst_first, 0, count)
+	merged := make([dynamic]Tier_Heat_Row, 0, min(len(profile.ple_rows) + len(cache.dirty), capacity), context.temp_allocator)
+	defer delete(merged)
+	// Carry over the entries that did not change in this interval.
+	for entry in profile.ple_rows {
+		stale := false
+		for index in cache.dirty {
+			if cache.slots[index].row == i64(entry.row) {
+				stale = true
+				break
 			}
 		}
-		index = slot.next
-		rank += 1
+		if stale || entry.score <= 0 {
+			continue
+		}
+		append(&merged, entry)
 	}
-	if count == 0 {
+	for index in cache.dirty {
+		slot := &cache.slots[index]
+		score := tier_heat_score(slot.heat, cache.step)
+		if slot.row < 0 || score <= 0 {
+			continue
+		}
+		append(&merged, Tier_Heat_Row{row = u64(slot.row), score = score})
+		slot.dirty = false
+	}
+	clear(&cache.dirty)
+	if len(merged) == 0 {
+		if profile.ple_rows != nil {
+			delete(profile.ple_rows, profile.allocator)
+			profile.ple_rows = nil
+		}
 		return .None
 	}
-	slice.sort_by(worst_first[:count], proc(left, right: Ple_Heat_Candidate) -> bool {
-		return ple_heat_better(left, right)
+	// Keep the highest scores; equal scores keep the first entry.
+	slice.sort_by(merged[:], proc(left, right: Tier_Heat_Row) -> bool {
+		return left.score > right.score
 	})
+	count := min(len(merged), capacity)
 	rows, rows_err := make([]Tier_Heat_Row, count, profile.allocator)
 	if rows_err != nil {
 		return .Out_Of_Memory
 	}
-	for candidate, slot in worst_first[:count] {
-		rows[slot] = {row = candidate.row, score = candidate.score}
+	copy(rows, merged[:count])
+	if profile.ple_rows != nil {
+		delete(profile.ple_rows, profile.allocator)
 	}
 	profile.ple_rows = rows
 	return .None
-}
-
-@(private)
-Ple_Heat_Candidate :: struct {
-	row:   u64,
-	score: f32,
-	rank:  int,
-}
-
-// ple_heat_better orders candidates by score, then by recency (smaller rank).
-@(private)
-ple_heat_better :: proc(left, right: Ple_Heat_Candidate) -> bool {
-	if left.score != right.score {
-		return left.score > right.score
-	}
-	return left.rank < right.rank
-}
-
-// The heap keeps its worst candidate at index 0.
-@(private)
-ple_heat_worse :: proc(left, right: Ple_Heat_Candidate) -> bool {
-	return ple_heat_better(right, left)
-}
-
-@(private)
-ple_heat_sift_up :: proc(heap: []Ple_Heat_Candidate, position: int) {
-	cursor := position
-	for cursor > 0 {
-		parent := (cursor - 1) / 2
-		if !ple_heat_worse(heap[cursor], heap[parent]) {
-			return
-		}
-		heap[cursor], heap[parent] = heap[parent], heap[cursor]
-		cursor = parent
-	}
-}
-
-@(private)
-ple_heat_sift_down :: proc(heap: []Ple_Heat_Candidate, position, count: int) {
-	cursor := position
-	for {
-		left := 2*cursor + 1
-		if left >= count {
-			return
-		}
-		worst := left
-		if right := left + 1; right < count && ple_heat_worse(heap[right], heap[left]) {
-			worst = right
-		}
-		if !ple_heat_worse(heap[worst], heap[cursor]) {
-			return
-		}
-		heap[cursor], heap[worst] = heap[worst], heap[cursor]
-		cursor = worst
-	}
 }
 
 // residency_profile_flush_with_ple exports the expert table and the PLE row
@@ -605,8 +555,13 @@ residency_profile_seed_table :: proc(table: ^Residency_Manager, scores: []f32, b
 	}
 	weight := min(max(blend_weight, 0), 1)
 	for &stat, index in table.access {
-		blended := f32(stat.hits) * (1 - weight) + scores[index] * weight
-		stat.hits = profile_hits_from_f32(blended)
+		// A saved score is the combined long-plus-recent value. Put it in the
+		// long half at the prior weight and start the recent half at zero, so
+		// the loaded score is the score of the first access.
+		blended := f32(stat.long_hits) * (1 - weight) + scores[index] * weight
+		stat.long_hits = profile_hits_from_f32(blended)
+		stat.long_epoch = table.step / TIER_HEAT_LONG_INTERVAL
+		stat.hits = 0
 		stat.decay_epoch = table.step / RESIDENCY_DECAY_INTERVAL
 	}
 	return .None

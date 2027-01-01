@@ -68,6 +68,7 @@ Ple_Cold_Slot :: struct {
 	next:      i32,
 	hash_next: i32,
 	heat:      Tier_Heat,
+	dirty:     bool,
 	data:      []u8,
 }
 
@@ -96,6 +97,8 @@ PLE_Cold_Cache :: struct {
 	// step counts decode steps or batches, so heat decays per token and not
 	// per table row lookup.
 	step:            u64,
+	// dirty lists the slots whose heat changed since the last profile export.
+	dirty:           [dynamic]i32,
 	hits:            u64,
 	misses:          u64,
 	disk_bytes_read: u64,
@@ -173,12 +176,14 @@ ple_cold_cache_init :: proc(
 		slot.next = i32(index + 1)
 		slot.hash_next = -1
 		slot.heat = {}
+		slot.dirty = false
 		slot.data = built.storage[index * table.row_bytes:(index + 1) * table.row_bytes]
 	}
 	built.slots[capacity - 1].next = -1
 	built.free_head = 0
 	built.lru_head = -1
 	built.lru_tail = -1
+	built.dirty = make([dynamic]i32, 0, min(capacity, 65536), allocator)
 
 	cache^ = built
 	return .None
@@ -194,6 +199,7 @@ ple_cold_cache_destroy :: proc(cache: ^PLE_Cold_Cache, loc := #caller_location) 
 	delete(cache.storage, allocator, loc)
 	delete(cache.slots, allocator, loc)
 	delete(cache.buckets, allocator, loc)
+	delete(cache.dirty)
 	cache^ = {}
 }
 
@@ -215,6 +221,7 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 		if slot.row == i64(row) {
 			cache.hits += 1
 			tier_heat_record(&slot.heat, cache.step)
+			ple_cold_cache_mark_dirty(cache, index)
 			ple_cold_cache_touch(cache, index)
 			when tracy.ENABLED {
 				move := tracy.zone("tier.move")
@@ -278,6 +285,8 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 	slot.hash_next = cache.buckets[bucket]
 	cache.buckets[bucket] = index
 	slot.heat = tier_heat_new(cache.step)
+	slot.dirty = false
+	ple_cold_cache_mark_dirty(cache, index)
 	cache.slots[index].prev = -1
 	cache.slots[index].next = -1
 	ple_cold_cache_lru_push_front(cache, index)
@@ -301,6 +310,7 @@ ple_cold_cache_admit :: proc(cache: ^PLE_Cold_Cache, row: i64, data: []u8, count
 		slot := &cache.slots[index]
 		if slot.row == row {
 			tier_heat_record(&slot.heat, cache.step)
+			ple_cold_cache_mark_dirty(cache, index)
 			ple_cold_cache_touch(cache, index)
 			return true
 		}
@@ -325,6 +335,8 @@ ple_cold_cache_admit :: proc(cache: ^PLE_Cold_Cache, row: i64, data: []u8, count
 	slot.hash_next = cache.buckets[bucket]
 	cache.buckets[bucket] = index
 	slot.heat = tier_heat_new(cache.step)
+	slot.dirty = false
+	ple_cold_cache_mark_dirty(cache, index)
 	ple_cold_cache_lru_push_front(cache, index)
 	if from_pool {
 		cache.used += 1
@@ -336,6 +348,21 @@ ple_cold_cache_admit :: proc(cache: ^PLE_Cold_Cache, row: i64, data: []u8, count
 	return true
 }
 
+// ple_cold_cache_mark_dirty records a slot whose heat changed, at most one
+// time until the next export. The index list is bounded by the cache slots.
+@(private)
+ple_cold_cache_mark_dirty :: proc(cache: ^PLE_Cold_Cache, index: i32) {
+	if index < 0 || int(index) >= len(cache.slots) {
+		return
+	}
+	slot := &cache.slots[index]
+	if slot.dirty {
+		return
+	}
+	slot.dirty = true
+	append(&cache.dirty, index)
+}
+
 // ple_cold_cache_victim finds the coldest slot among the least recently used
 // candidates, with recency breaking equal heat. It returns -1 for an empty
 // cache.
@@ -345,13 +372,13 @@ ple_cold_cache_victim :: proc(cache: ^PLE_Cold_Cache) -> i32 {
 	if best < 0 {
 		return -1
 	}
-	best_hits := tier_heat_decayed(cache.slots[best].heat, cache.step)
+	best_hits := tier_heat_score(cache.slots[best].heat, cache.step)
 	index := cache.slots[best].prev
 	for _ in 1 ..< PLE_EVICTION_SAMPLE {
 		if index < 0 {
 			break
 		}
-		hits := tier_heat_decayed(cache.slots[index].heat, cache.step)
+		hits := tier_heat_score(cache.slots[index].heat, cache.step)
 		if hits < best_hits {
 			best = index
 			best_hits = hits
@@ -489,6 +516,10 @@ Expert_Access_Stat :: struct {
 	hits:        u32,
 	last_step:   u64,
 	decay_epoch: u64,
+	// long_hits is the long-term frequency half of the shared Tier_Heat score.
+	// It halves every TIER_HEAT_LONG_INTERVAL steps.
+	long_hits:   u32,
+	long_epoch:  u64,
 	touched:     bool,
 	demoted:     bool,
 	demote_step: u64,
@@ -1095,7 +1126,7 @@ residency_target_counts :: proc(manager: ^Residency_Manager, available: u64, lim
 	candidates := make([dynamic]Qwen4_Slab_Rank, 0, len(manager.records), context.temp_allocator)
 	defer delete(candidates)
 	for &stat, index in manager.access {
-		score := f32(residency_decode_hits(stat, manager.step))
+		score := f32(residency_expert_score(stat, manager.step))
 		if score <= 0 && !hot_placeholder(stat) {
 			score = 1
 		}
@@ -1273,7 +1304,7 @@ residency_record_refill :: proc(manager: ^Residency_Manager, slab: Expert_Slab) 
 	}
 	layer := int(slab.layer)
 	index := layer*manager.expert_count + int(slab.expert)
-	hits := f64(residency_decode_hits(manager.access[index], manager.step))
+	hits := residency_expert_score(manager.access[index], manager.step)
 	if hits == 0 && index < len(manager.borrow_profile) {
 		hits = f64(manager.borrow_profile[index])
 	}
@@ -1609,6 +1640,21 @@ residency_decode_hits :: proc(stat: Expert_Access_Stat, step: u64) -> u32 {
 	return stat.hits >> shifts if shifts < 32 else 0
 }
 
+// residency_long_hits returns the long-term frequency half of an expert score.
+@(private)
+residency_long_hits :: proc(stat: Expert_Access_Stat, step: u64) -> u32 {
+	epoch := step / TIER_HEAT_LONG_INTERVAL
+	shifts := epoch - min(epoch, stat.long_epoch)
+	return stat.long_hits >> shifts if shifts < 32 else 0
+}
+
+// residency_expert_score returns the shared long-and-recent score of an expert.
+@(private)
+residency_expert_score :: proc(stat: Expert_Access_Stat, step: u64) -> f64 {
+	return f64(residency_long_hits(stat, step)) +
+		f64(TIER_HEAT_RECENT_WEIGHT)*f64(residency_decode_hits(stat, step))
+}
+
 @(private)
 residency_cpu_cost :: proc(manager: ^Residency_Manager, layer: int) -> f64 {
 	cost := manager.decode_layers[layer].cpu_ns_per_miss
@@ -1625,7 +1671,7 @@ residency_decode_victim :: proc(
 	manager: ^Residency_Manager,
 	layer, expert: int,
 	step: u64,
-	incoming_hits: u32,
+	incoming_hits: f64,
 	margin: u32,
 	selected: []u32,
 	cold_only := false,
@@ -1648,7 +1694,7 @@ residency_decode_victim :: proc(
 	transient := -1
 	transient_value := max(f64)
 	incoming_stride := residency_rank_bytes(manager, layer, expert)
-	incoming_benefit := residency_decode_benefit(manager, layer, f64(incoming_hits))
+	incoming_benefit := residency_decode_benefit(manager, layer, incoming_hits)
 	incoming_value := max(incoming_benefit-move_ns, 0)/max(incoming_stride, 1)
 	first, end := residency_slab_range(manager, layer, expert)
 	for slab_index in first ..< end {
@@ -1665,8 +1711,8 @@ residency_decode_victim :: proc(
 		}
 		stat_index := victim_layer*manager.expert_count+int(slab.expert)
 		victim_stride := residency_rank_bytes(manager, victim_layer, int(slab.expert))
-		victim_hits := residency_decode_hits(manager.access[stat_index], step)
-		victim_per_byte := residency_decode_benefit(manager, victim_layer, f64(victim_hits)) /
+		victim_hits := residency_expert_score(manager.access[stat_index], step)
+		victim_per_byte := residency_decode_benefit(manager, victim_layer, victim_hits) /
 			max(victim_stride, 1)
 		if cold_only {
 			stat := manager.access[stat_index]
@@ -1733,6 +1779,10 @@ residency_touch_decode :: proc(manager: ^Residency_Manager, layer, expert: int, 
 	stat := &manager.access[layer*manager.expert_count+expert]
 	aged_hits := residency_decode_hits(stat^, step)
 	stat.hits = min(aged_hits, max(u32)-1)+1
+	long_epoch := step / TIER_HEAT_LONG_INTERVAL
+	long := residency_long_hits(stat^, step)
+	stat.long_hits = min(long, max(u32)-1)+1
+	stat.long_epoch = long_epoch
 	stat.last_step = step
 	stat.decay_epoch = step / RESIDENCY_DECAY_INTERVAL
 	stat.touched = true
@@ -1803,7 +1853,7 @@ residency_admit_decode :: proc(
 			return .Miss
 		}
 		if slab < 0 {
-		slab = residency_decode_victim(manager, layer, expert, step, stat.hits, margin, selected, move_ns = move_ns)
+		slab = residency_decode_victim(manager, layer, expert, step, residency_expert_score(stat^, step), margin, selected, move_ns = move_ns)
 			if slab < 0 {
 				return .Miss
 			}
@@ -1928,12 +1978,7 @@ residency_slab_score :: proc(manager: ^Residency_Manager, slab_index: int, step:
 		return 0
 	}
 	stat := &manager.access[index]
-	age := u64(0)
-	if step > stat.last_step {
-		age = step - stat.last_step
-	}
-	decayed := residency_decayed_hits(stat.hits, age)
-	benefit := residency_decode_benefit(manager, int(slab.layer), f64(decayed))
+	benefit := residency_decode_benefit(manager, int(slab.layer), residency_expert_score(stat^, step))
 	return benefit / residency_rank_bytes(manager, int(slab.layer), int(slab.expert))
 }
 
