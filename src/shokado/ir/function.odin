@@ -33,6 +33,8 @@ Inst :: struct {
 Loop_Flag :: enum u8 {
 	Descending,
 	Inclusive,
+	Unroll,
+	Dont_Unroll,
 }
 Loop_Flags :: bit_set[Loop_Flag; u8]
 

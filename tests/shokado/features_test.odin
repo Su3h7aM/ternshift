@@ -506,3 +506,37 @@ fn main(cs: Bindings) {
 		testing.expectf(t, strings.contains(dis, "OpLoopMerge"), "loop with continue inside selection must remain a structured loop:\n%s", dis)
 	}
 }
+
+@(test)
+test_loop_unroll_attributes :: proc(t: ^testing.T) {
+	source := `
+struct Bindings {
+	[[storage(0)]] out: [array; _]u32,
+	[[constant(0)]] n: u32,
+}
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	let a: u32 = 0;
+	[[unroll]]
+	for let i: u32 = 0; i < cs.n; i += 1 {
+		a += i;
+	}
+	let b: u32 = 0;
+	[[dont_unroll]]
+	for let j: u32 = 0; j < 4; j += 1 {
+		b += j;
+	}
+	cs.out[0] = a + b;
+}
+`
+	sbc_bytes, compiled := features_compile(t, "loop_unroll_attrs.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+	bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", flags = {.Opt}}, "loop_unroll_attrs")
+	defer delete(bytes)
+	defer delete(dis)
+	if ok {
+		testing.expectf(t, strings.contains(dis, "Unroll"), "expected OpLoopMerge Unroll:\n%s", dis)
+		testing.expectf(t, strings.contains(dis, "DontUnroll"), "expected OpLoopMerge DontUnroll:\n%s", dis)
+	}
+}

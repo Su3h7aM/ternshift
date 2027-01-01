@@ -1014,7 +1014,7 @@ emit_loop :: proc(e: ^Emitter, id: Node_Id, cond, step, body: Node_Id, scope: ir
 	header, head, continue_block, merge := new_block(e), new_block(e), new_block(e), new_block(e)
 	branch(e, header)
 	position(e, header)
-	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, {}})
+	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, e.r.loop_flags[id]})
 	append(&e.loops, Loop_Target{merge, continue_block, 0})
 	position(e, head)
 	work := head
@@ -1063,7 +1063,7 @@ emit_for_in :: proc(e: ^Emitter, id: Node_Id, data: For_In) {
 	scope := scope_uniformity(data.scope, .Thread)
 	saved_scope := e.control_scope
 	e.control_scope = max(e.control_scope, explicit_control_scope(data.scope))
-	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, {}})
+	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, e.r.loop_flags[id]})
 	append(&e.loops, Loop_Target{merge, continue_block, 0})
 	position(e, head)
 	current := emit_value(e, .LOAD, type, slot)

@@ -30,6 +30,7 @@ Sema_Result :: struct {
 	field_spaces: map[ir.Nominal_Id][]Maybe(ir.Address_Space), // where each field of a bound struct lives
 	field_requirements: map[Node_Id]ir.Requirement,
 	zero_init: map[Node_Id]bool, // workgroup lets declared with [[zero_init]]
+	loop_flags: map[Node_Id]ir.Loop_Flags, // loop attributes from [[unroll]] / [[dont_unroll]]
 	ok: bool,
 }
 
@@ -113,6 +114,7 @@ check :: proc(ast: ^AST, diagnostics: ^ir.Diagnostics, options: Options = {}, al
 	result.field_spaces = make(map[ir.Nominal_Id][]Maybe(ir.Address_Space))
 	result.field_requirements = make(map[Node_Id]ir.Requirement)
 	result.zero_init = make(map[Node_Id]bool)
+	result.loop_flags = make(map[Node_Id]ir.Loop_Flags)
 
 	c := Checker {
 		r = result,
@@ -170,8 +172,8 @@ record :: proc(c: ^Checker, id: Node_Id, ty: Ty) {
 
 // ---- attributes ----
 
-Attr_Subject :: enum u8 {Fn, Entry, Type, Const, Struct, Field, Block, Let}
-Attr_Subjects :: bit_set[Attr_Subject; u8]
+Attr_Subject :: enum u8 {Fn, Entry, Type, Const, Struct, Field, Block, Let, Loop}
+Attr_Subjects :: bit_set[Attr_Subject; u16]
 
 Attrs :: struct {
 	stage: Maybe(ir.Stage),
@@ -189,6 +191,8 @@ Attrs :: struct {
 	math: Maybe(ir.Math_Flags),
 	inline: Maybe(bool),
 	zero_init: bool,
+	unroll: bool,
+	dont_unroll: bool,
 }
 
 @(rodata)
@@ -202,6 +206,8 @@ attr_table := [?]struct {
 	{"workgroup_limit", {.Entry}, 1, 1},
 	{"spec_id", {.Const}, 1, 1},
 	{"zero_init", {.Let}, 0, 0},
+	{"unroll", {.Loop}, 0, 0},
+	{"dont_unroll", {.Loop}, 0, 0},
 	{"early_depth_test", {.Entry}, 0, 0},
 	{"export", {.Fn, .Entry, .Type, .Const}, 0, 0},
 	{"opcode", {.Fn}, 1, 1},
@@ -413,6 +419,8 @@ apply_attr :: proc(c: ^Checker, id: Node_Id, attr: Attr, args: []Node_Id, attrs:
 			if !found { error_at(c, arg, "unknown math flag '.%s'", name) }
 		}
 		attrs.math = flags
+	case "unroll": attrs.unroll = true
+	case "dont_unroll": attrs.dont_unroll = true
 	}
 }
 

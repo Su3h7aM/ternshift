@@ -173,12 +173,24 @@ check_stmt :: proc(c: ^Checker, id: Node_Id) {
 check_attributed :: proc(c: ^Checker, id: Node_Id, data: Attributed) {
 	inner := c.ast.nodes[data.node].data
 	_, is_let := inner.(Let)
-	attrs := parse_attrs(c, data.attrs, .Let if is_let else .Block)
+	_, is_for := inner.(For)
+	_, is_for_in := inner.(For_In)
+	is_loop := is_for || is_for_in
+	subject := Attr_Subject.Let if is_let else (.Loop if is_loop else .Block)
+	attrs := parse_attrs(c, data.attrs, subject)
 	_, is_block := inner.(Block)
 	saved_math, saved_policy := c.fn.math, c.fn.math_policy
 	if math, ok := attrs.math.?; ok {
 		if !is_block { error_at(c, id, "'math' applies to a block") }
 		c.fn.math, c.fn.math_policy = math, .Explicit_Flags if card(math) != 0 else .Explicit_Strict
+	}
+	if attrs.unroll && attrs.dont_unroll {
+		error_at(c, id, "'unroll' and 'dont_unroll' cannot be used on the same loop")
+	} else if attrs.unroll || attrs.dont_unroll {
+		flags: ir.Loop_Flags
+		if attrs.unroll { flags += {.Unroll} }
+		if attrs.dont_unroll { flags += {.Dont_Unroll} }
+		c.r.loop_flags[data.node] = flags
 	}
 	if attrs.zero_init {
 		if let_data, has_let := inner.(Let); has_let {

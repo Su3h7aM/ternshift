@@ -93,6 +93,7 @@ opt_flip_icmp :: proc(op: ir.Op) -> (ir.Op, bool) {
 opt_analyze_unroll :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, header: ir.Block_Id,
                            scratch: mem.Allocator) -> (plan: Unroll_Plan, ok: bool) {
 	header_block := ir.block_get(function, header)
+	if .Dont_Unroll in header_block.region.loop_flags { return {}, false }
 	merge := header_block.region.merge
 	cont := header_block.region.continue_block
 	if merge == 0 || cont == 0 || cfg.index[merge] == 0 || cfg.index[cont] == 0 { return {}, false }

@@ -1187,7 +1187,10 @@ emit_terminator :: proc(ctx: ^Emit_Context, block_id: ir.Block_Id, block: ir.Blo
 		continue_label := ctx.blocks[block.region.continue_block]
 		body_label := ctx.blocks[block.edges[0].target]
 		if continue_label == 0 || body_label == 0 { return false }
-		emit_op(&ctx.writer.functions, 246, merge, continue_label, 0)
+		control: u32
+		if .Unroll in block.region.loop_flags { control |= 0x1 }
+		if .Dont_Unroll in block.region.loop_flags { control |= 0x2 }
+		emit_op(&ctx.writer.functions, 246, merge, continue_label, control)
 		emit_op(&ctx.writer.functions, 249, body_label)
 		return true
 	case .BR, .YIELD, .BREAK, .CONTINUE:
