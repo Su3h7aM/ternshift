@@ -9,6 +9,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 ### Added
 
 - `mise run trace --report FILE transfers` lists each tier move with its purpose, mechanism, label, outcome, count, bytes, GB/s, latency p50/p95/p99/max, queue depth, compute wait time, hits, misses, CPU time and page faults. The Tracy build also has `tier-bench`, which measures SSD-to-RAM and RAM/VRAM moves without a model.
+- `mise run fitq-bench` builds the FITQ microbenchmark, with `--tracy` for a build that records zones and kernels for `mise run trace --report`. The tool only loads the GPU and prints no timings.
 - Qwen4-35B-A3B FITQ 2.0 on Vulkan accepts `--mtp N` (`src/model/qwen4_mtp_cpu.odin`, `src/model/qwen4_fitq.odin`, `src/model/qwen4_mtp_vk_fitq.odin`, `src/model/qwen4_mtp_vk.odin`, `src/model/qwen4_vk_hybrid_batch.odin`, `src/model/qwen4_vk_spec.odin`): it loads the `mtp.*` tensors, runs the FITQ2 drafter inside the shared MTP state with shared `output.weight` and adaptive SpecGate/confidence depth, and verifies through the shared batch path (`qwen4_vk_hybrid_batch_run_layers`) with GPU argmax and snapshots.
 - `mise run debug` finds faults: LLDB with the Odin formatters (a run, a test or a core dump), the Vulkan validation layer with synchronization checks, RADV hang reports and UMR. A debug build gives each compute pipeline the name of its shader.
 - `mise run trace --submissions` times only complete GPU command buffers, for the true idle time of the GPU in a run with many small dispatches.

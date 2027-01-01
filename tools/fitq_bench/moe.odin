@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "../../src/quant"
+import "../../src/tracy"
 import vk "../../src/vk"
 
 MOE_WIDTH :: 2048
@@ -143,7 +144,6 @@ bench_fitq_moe_layer :: proc(
 	}
 	slab_sizes := make([dynamic]u64)
 	defer delete(slab_sizes)
-	gate_weight_bytes, down_weight_bytes: u64
 	for e in 0 ..< MOE_TOTAL {
 		code := mo.shared if e == MOE_ROUTED else mo.gate_codes[e]
 		down_code := mo.shared if e == MOE_ROUTED else mo.down_codes[e]
@@ -169,8 +169,6 @@ bench_fitq_moe_layer :: proc(
 		append(&slab_sizes, u64(2 * MOE_HIDDEN) * 4)
 		append(&slab_sizes, u64(down_words) * 4)
 		append(&slab_sizes, u64(MOE_WIDTH) * 4)
-		gate_weight_bytes += u64(gate_words) * 4 + u64(2 * MOE_HIDDEN) * 4
-		down_weight_bytes += u64(down_words) * 4 + u64(MOE_WIDTH) * 4
 	}
 	weight_offsets, weight_total := moe_layout(slab_sizes[:], 256)
 	defer delete(weight_offsets)
@@ -326,84 +324,47 @@ bench_fitq_moe_layer :: proc(
 	defer vk.fitq_runtime_destroy(&rt, ctx)
 
 	timed := BENCH_PASSES * MOE_ITERS
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(6 * timed))
-	if q_err != .None || !queries.valid {
-		fmt.printf("  FITQ MoE rows=%d: timestamp queries failed\n", rows)
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		fmt.printf("  FITQ MoE rows=%d: cmd_begin failed\n", rows)
 		return
 	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
+	for _ in 0 ..< MOE_WARMUP {
+		if err := vk.fitq_moe_record_layer(&warmup, &rt, &layer, &scratch, rows); err != .None {
+			fmt.printf("  FITQ MoE rows=%d: record failed: %s\n", rows, vk.vk_error_string(err))
+			return
+		}
+		vk.cmd_barrier_compute(&warmup)
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		fmt.printf("  FITQ MoE rows=%d: submit failed\n", rows)
+		return
+	}
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
 		fmt.printf("  FITQ MoE rows=%d: cmd_begin failed\n", rows)
 		return
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	for _ in 0 ..< MOE_WARMUP {
-		if err := vk.fitq_moe_record_layer(&cmd, &rt, &layer, &scratch, rows); err != .None {
-			fmt.printf("  FITQ MoE rows=%d: record failed: %s\n", rows, vk.vk_error_string(err))
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.moe.%s.rows%d", mo.label, rows)
+		}
+		tracy.zone_dynamic(zone_name)
+		for iter in 0 ..< timed {
+			if err := vk.fitq_moe_record_layer(&cmd, &rt, &layer, &scratch, rows); err != .None {
+				fmt.printf("  FITQ MoE rows=%d: record failed: %s\n", rows, vk.vk_error_string(err))
+				return
+			}
+			vk.cmd_barrier_compute(&cmd)
+		}
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			fmt.printf("  FITQ MoE rows=%d: submit failed\n", rows)
 			return
 		}
-		vk.cmd_barrier_compute(&cmd)
 	}
-	for iter in 0 ..< timed {
-		if err := vk.fitq_moe_record_layer(&cmd, &rt, &layer, &scratch, rows, timestamps = &queries, timestamp_base = u32(6 * iter)); err != .None {
-			fmt.printf("  FITQ MoE rows=%d: record failed: %s\n", rows, vk.vk_error_string(err))
-			return
-		}
-		vk.cmd_barrier_compute(&cmd)
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		fmt.printf("  FITQ MoE rows=%d: submit failed\n", rows)
-		return
-	}
-
-	phase_samples: [MOE_PHASES][]f64
-	total_samples := make([]f64, timed)
-	defer delete(total_samples)
-	for phase in 0 ..< MOE_PHASES {
-		phase_samples[phase] = make([]f64, timed)
-	}
-	defer {
-		for phase in 0 ..< MOE_PHASES {
-			delete(phase_samples[phase])
-		}
-	}
-	for iter in 0 ..< timed {
-		base := u32(6 * iter)
-		for phase in 0 ..< MOE_PHASES {
-			ns, _ := vk.elapsed_ns(ctx, queries, base + u32(phase), base + u32(phase) + 1)
-			phase_samples[phase][iter] = f64(ns) / 1000.0
-		}
-		total_ns, _ := vk.elapsed_ns(ctx, queries, base, base + 5)
-		total_samples[iter] = f64(total_ns) / 1000.0
-	}
-	fmt.printf("  FITQ MoE %s rows=%d gate_splits=%d down_splits=%d:\n", mo.label, rows, gate_splits, down_splits)
-	for phase in 0 ..< MOE_PHASES {
-		us := median_f64(phase_samples[phase])
-		bytes: u64
-		switch phase {
-		case 0:
-			bytes = u64(rows * MOE_WIDTH) * 4 + u64(len(gate_in_bits) * 4) +
-				u64(rows * MOE_WIDTH) + u64(rows * MOE_WIDTH / MOE_BLOCK) * 8
-		case 1:
-			bytes = gate_weight_bytes +
-				u64(rows * MOE_TOTAL * gate_splits) * (u64(MOE_WIDTH) + u64(MOE_WIDTH / MOE_BLOCK) * 8)
-		case 2:
-			bytes = u64(rows * MOE_TOTAL * gate_splits * 2 * MOE_HIDDEN) * 4 +
-				u64(len(gate_out_bits) * 4 + len(down_in_bits) * 4) +
-				u64(rows * MOE_TOTAL) * (u64(MOE_HIDDEN) + u64(MOE_HIDDEN / MOE_BLOCK) * 8)
-		case 3:
-			bytes = down_weight_bytes +
-				u64(rows * MOE_TOTAL * down_splits) * (u64(MOE_HIDDEN) + u64(MOE_HIDDEN / MOE_BLOCK) * 8)
-		case:
-			bytes = u64(rows * MOE_TOTAL * down_splits * MOE_WIDTH) * 4 +
-				u64(len(down_out_bits) * 4) + u64(rows * MOE_TOTAL * MOE_WIDTH) * 4
-		}
-		gbs := f64(bytes) / (us * 1000.0)
-		fmt.printf("    %-10s %7.2f us  %7.1f KB  %6.2f GB/s (%5.1f%% peak)\n",
-			moe_phase_labels[phase], us, f64(bytes) / 1024.0, gbs, 100.0 * gbs / PEAK_VRAM_GBS)
-	}
-	fmt.printf("    %-10s %7.2f us\n", "total", median_f64(total_samples))
+	fmt.printf("  FITQ MoE %s rows=%d gate_splits=%d down_splits=%d\n",
+		mo.label, rows, gate_splits, down_splits)
 }
 
 @(private)
@@ -576,71 +537,36 @@ bench_q3k_moe_layer :: proc(ctx: ^vk.Compute_Context) {
 	pipes := [4]^vk.Compute_Pipeline{&gate_pipe, &down_pipe, &ham_pipe, &combine_pipe}
 
 	timed := BENCH_PASSES * MOE_ITERS
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(6 * timed))
-	if q_err != .None || !queries.valid {
-		fmt.printf("  Q3_K MoE: timestamp queries failed\n")
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		fmt.printf("  Q3_K MoE: cmd_begin failed\n")
 		return
 	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
+	for _ in 0 ..< MOE_WARMUP {
+		record_q3k_layer(&warmup, pipes, &gate_params, &down_params, &ham_in_params, &ham_sw_params, &combine_params,
+			gate_ranges[:], down_ranges[:], ham_in_ranges[:], ham_sw_ranges[:], combine_ranges[:],
+			gate_groups, MOE_TOTAL, down_groups, nil, 0)
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		fmt.printf("  Q3_K MoE: submit failed\n")
+		return
+	}
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
 		fmt.printf("  Q3_K MoE: cmd_begin failed\n")
 		return
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	for _ in 0 ..< MOE_WARMUP {
-		record_q3k_layer(&cmd, pipes, &gate_params, &down_params, &ham_in_params, &ham_sw_params, &combine_params,
-			gate_ranges[:], down_ranges[:], ham_in_ranges[:], ham_sw_ranges[:], combine_ranges[:],
-			gate_groups, MOE_TOTAL, down_groups, nil, 0)
-	}
-	for iter in 0 ..< timed {
-		record_q3k_layer(&cmd, pipes, &gate_params, &down_params, &ham_in_params, &ham_sw_params, &combine_params,
-			gate_ranges[:], down_ranges[:], ham_in_ranges[:], ham_sw_ranges[:], combine_ranges[:],
-			gate_groups, MOE_TOTAL, down_groups, &queries, u32(6 * iter))
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		fmt.printf("  Q3_K MoE: submit failed\n")
-		return
-	}
-	phase_samples: [MOE_PHASES][]f64
-	total_samples := make([]f64, timed)
-	defer delete(total_samples)
-	for phase in 0 ..< MOE_PHASES {
-		phase_samples[phase] = make([]f64, timed)
-	}
-	defer {
-		for phase in 0 ..< MOE_PHASES {
-			delete(phase_samples[phase])
+	{
+		tracy.zone_dynamic("fitq.bench.moe.Q3_K")
+		for iter in 0 ..< timed {
+			record_q3k_layer(&cmd, pipes, &gate_params, &down_params, &ham_in_params, &ham_sw_params, &combine_params,
+				gate_ranges[:], down_ranges[:], ham_in_ranges[:], ham_sw_ranges[:], combine_ranges[:],
+				gate_groups, MOE_TOTAL, down_groups, nil, 0)
+		}
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			fmt.printf("  Q3_K MoE: submit failed\n")
+			return
 		}
 	}
-	for iter in 0 ..< timed {
-		base := u32(6 * iter)
-		for phase in 0 ..< MOE_PHASES {
-			ns, _ := vk.elapsed_ns(ctx, queries, base + u32(phase), base + u32(phase) + 1)
-			phase_samples[phase][iter] = f64(ns) / 1000.0
-		}
-		total_ns, _ := vk.elapsed_ns(ctx, queries, base, base + 5)
-		total_samples[iter] = f64(total_ns) / 1000.0
-	}
-	q3k_gate_bytes := u64(MOE_TOTAL) * u64(2 * gate_rows_bytes)
-	q3k_down_bytes := u64(MOE_TOTAL) * u64(down_rows_bytes)
-	labels := [MOE_PHASES]string{"hadamard", "gate_up", "hadamard", "down", "combine"}
-	fmt.printf("  Q3_K MoE (gemv_expert_*):\n")
-	for phase in 0 ..< MOE_PHASES {
-		us := median_f64(phase_samples[phase])
-		switch phase {
-		case 1:
-			gbs := f64(q3k_gate_bytes) / (us * 1000.0)
-			fmt.printf("    %-10s %7.2f us  %6.2f GB/s (%5.1f%% peak)\n", labels[phase], us, gbs, 100.0 * gbs / PEAK_VRAM_GBS)
-		case 3:
-			gbs := f64(q3k_down_bytes) / (us * 1000.0)
-			fmt.printf("    %-10s %7.2f us  %6.2f GB/s (%5.1f%% peak)\n", labels[phase], us, gbs, 100.0 * gbs / PEAK_VRAM_GBS)
-		case:
-			fmt.printf("    %-10s %7.2f us\n", labels[phase], us)
-		}
-	}
-	fmt.printf("    %-10s %7.2f us\n", "total", median_f64(total_samples))
+	fmt.printf("  Q3_K MoE (gemv_expert_*)\n")
 }
-
-@(private)
-moe_phase_labels := [MOE_PHASES]string{"rotate+a8", "gate_up", "swiglu+a8", "down", "combine"}

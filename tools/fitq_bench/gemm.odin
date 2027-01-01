@@ -2,9 +2,10 @@ package main
 
 import "core:fmt"
 import quant "../../src/quant"
+import "../../src/tracy"
 import vk "../../src/vk"
 
-GEMM_ROWS := [?]int{1, 4, 8, 16, 32, 64, 128}
+GEMM_ROWS := [?]int{1, 2, 4, 5, 6, 7, 8, 9, 16, 32, 64, 128}
 
 Gemm_State :: struct {
 	pipeline:     vk.Compute_Pipeline,
@@ -76,14 +77,10 @@ gemm_bench :: proc(ctx: ^vk.Compute_Context, code: quant.Fitq_Code, tier, n, k: 
 			break
 		}
 		s.rows = rows
-		us, ok := dense_bench_record(ctx, 8, gemm_record, &s)
-		if !ok {
+		if !dense_bench_record(ctx, 8, gemm_record, &s,
+			fmt.tprintf("fitq.bench.gemm.%s.tier%d.%dx%d.rows%d", label, tier, n, k, rows)) {
 			fmt.printf("  %s %dx%d rows=%d failed\n", label, n, k, rows)
-			continue
 		}
-		fmt.printf("  %-6s tier=%-2d %5dx%-5d rows=%-3d %8.1f us  %7.2f us/row  %6.1f GB/s weights  %6.0f GMAC/s\n",
-			label, tier, n, k, rows, us, us / f64(rows), f64(s.weight_bytes) / us / 1000.0,
-			f64(n * k * rows) / us / 1000.0)
 	}
 }
 

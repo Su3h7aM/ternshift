@@ -1,17 +1,17 @@
-// Focused microbenchmark for all 15 FITQ 2.0 GEMV kernels (`fq0p5`..`fq6`)
-// against Ternshift Q2_K, Q3_K and Q4_K GEMV kernels. It uses synthetic
-// deterministic weights in memory and reads no model files. Run with:
-//   odin run tools/fitq_bench -o:speed -define:TERNSHIFT_RUNTIME_SHADERS=true
+// FITQ 2.0 load generator for the GEMV and multi-column GEMM kernels
+// (`fq0p5`..`fq6`) and their Q2_K, Q3_K and Q4_K reference kernels. It uses
+// synthetic deterministic weights in memory and reads no model files. Build
+// `scripts/fitq-bench --tracy` and capture `build/fitq_bench-tracy` with
+// `mise run trace`, then read all numbers from the trace.
 package main
 
 import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
-import "core:slice"
-import "core:time"
 import cpu "../../src/cpu"
 import quant "../../src/quant"
+import "../../src/tracy"
 import vk "../../src/vk"
 
 Bench_Shape :: struct {
@@ -36,7 +36,7 @@ ROW8_SHAPES := [?]Bench_Shape{
 
 BENCH_WARMUP :: 24
 BENCH_PASSES :: 5
-bench_multi_m := [6]int{2, 3, 4, 8, 16, 67}
+bench_multi_m := [10]int{2, 3, 4, 5, 6, 7, 8, 9, 16, 67}
 // Theoretical GDDR5 peak for RX 580: 256-bit bus at 8000 MT/s = 256 GB/s.
 PEAK_VRAM_GBS :: 256.0
 
@@ -47,11 +47,6 @@ QB_Gemv_Params :: struct #packed {
 	lanes_per_row_log2: u32,
 	single_row:         u32,
 	reserved:           u32,
-}
-
-median_f64 :: proc(values: []f64) -> f64 {
-	slice.sort(values)
-	return values[len(values) / 2]
 }
 
 make_streams :: proc(n, k, words_per_tile: int) -> []u32 {
@@ -90,7 +85,7 @@ bench_ggml_gemv :: proc(
 	block_elements: int,
 	unit: int,
 	n, k, iters: int,
-) -> (us: f64, ok: bool) {
+) -> bool {
 	blocks := (n * k) / block_elements
 	weight_bytes := blocks * block_bytes
 	weights := make([]u8, weight_bytes + 16)
@@ -109,18 +104,18 @@ bench_ggml_gemv :: proc(
 	shader, shader_err := vk.load_shader(shader_name, ctx = ctx)
 	if shader_err != .None {
 		fmt.printf("  %-8s load_shader failed: %s\n", label, vk.vk_error_string(shader_err))
-		return 0, false
+		return false
 	}
 	defer vk.destroy_shader(&shader)
 	pipeline, pipe_err := vk.create_compute_pipeline(ctx, shader, 3, size_of(QB_Gemv_Params))
 	if pipe_err != .None {
 		fmt.printf("  %-8s pipeline failed: %s\n", label, vk.vk_error_string(pipe_err))
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &pipeline)
 	set, set_err := vk.allocate_descriptor_set(ctx, &pipeline)
 	if set_err != .None {
-		return 0, false
+		return false
 	}
 
 	w_buf, _ := vk.create_buffer(ctx, u64(len(weights)), .Device_Local)
@@ -134,71 +129,60 @@ bench_ggml_gemv :: proc(
 	vk.upload_bytes(ctx, &w_buf, weights)
 	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
 
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return 0, false
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
-
 	groups, lanes_log2 := ggml_gemv_plan(n, k, unit)
-	cmd, cmd_err := vk.cmd_begin(ctx)
-	if cmd_err != .None {
-		return 0, false
-	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	vk.cmd_bind_pipeline(&cmd, &pipeline)
 	bufs := [3]^vk.Buffer{&w_buf, &x_buf, &y_buf}
-	vk.cmd_bind_buffers(&cmd, set, bufs[:])
-
 	params := QB_Gemv_Params {
 		n                  = u32(n),
 		k                  = u32(k),
 		lanes_per_row_log2 = lanes_log2,
 	}
+
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
+	}
+	vk.cmd_bind_pipeline(&warmup, &pipeline)
+	vk.cmd_bind_buffers(&warmup, set, bufs[:])
 	for i in 0 ..< BENCH_WARMUP {
 		params.output_offset = u32(i * n)
-		vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
-		vk.cmd_dispatch(&cmd, groups)
+		vk.cmd_push_constants(&warmup, &pipeline, &params, size_of(params))
+		vk.cmd_dispatch(&warmup, groups)
 	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for i in 0 ..< iters {
-			params.output_offset = u32((BENCH_WARMUP + pass * iters + i) * n)
-			vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
-			vk.cmd_dispatch(&cmd, groups)
-		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if err := vk.cmd_end_and_submit(&cmd); err != .None {
-		return 0, false
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
 	}
 
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, false
-		}
-		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
+	cmd, cmd_err := vk.cmd_begin(ctx)
+	if cmd_err != .None {
+		return false
 	}
-	us = median_f64(samples[:])
-	gbs := f64(weight_bytes) / (us * 1000.0)
-	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB)\n",
-		label, us, gbs, 100.0 * gbs / PEAK_VRAM_GBS, f64(n) * f64(k) / (us * 1000.0),
-		f64(weight_bytes) / (1024.0 * 1024.0))
-	return us, true
-}
-
-Q3K_Multi_Times :: struct {
-	per_token: [len(bench_multi_m)]f64,
-	ok:        [len(bench_multi_m)]bool,
+	vk.cmd_bind_pipeline(&cmd, &pipeline)
+	vk.cmd_bind_buffers(&cmd, set, bufs[:])
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.gemv.%s.%dx%d", label, n, k)
+		}
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for i in 0 ..< iters {
+				params.output_offset = u32((BENCH_WARMUP + pass * iters + i) * n)
+				vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+				vk.cmd_dispatch(&cmd, groups)
+			}
+		}
+		if err := vk.cmd_end_and_submit(&cmd); err != .None {
+			return false
+		}
+	}
+	return true
 }
 
 bench_multi_iters :: proc(shape: Bench_Shape, m: int) -> int {
 	return max(3, shape.iters / m)
 }
 
-bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (times: Q3K_Multi_Times) {
+bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) {
 	n := shape.n
 	k := shape.k
 	max_tokens := bench_multi_m[len(bench_multi_m) - 1]
@@ -226,13 +210,7 @@ bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (ti
 	vk.upload_bytes(ctx, &w_buf, weights)
 	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
 
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
-
-	for m, mi in bench_multi_m {
+	for m in bench_multi_m {
 		iters := bench_multi_iters(shape, m)
 		shader_name := "gemm64_q3_k.spv"
 		if m <= 4 {
@@ -260,15 +238,7 @@ bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (ti
 			fmt.printf("  Q3_K M=%d descriptor set failed: %s\n", m, vk.vk_error_string(set_err))
 			continue
 		}
-		cmd, cmd_err := vk.cmd_begin(ctx)
-		if cmd_err != .None {
-			vk.destroy_compute_pipeline(ctx, &pipeline)
-			continue
-		}
-		vk.cmd_reset_timestamps(&cmd, &queries)
-		vk.cmd_bind_pipeline(&cmd, &pipeline)
 		bufs := [3]^vk.Buffer{&w_buf, &x_buf, &y_buf}
-		_ = vk.cmd_bind_buffers(&cmd, set, bufs[:])
 		params: QB_Gemv_Params
 		plan_groups, lanes_log2 := ggml_gemv_plan(n, k, 32)
 		gemm_x, gemm_y, _ := vk.gemm_small_plan(n, k, m, false)
@@ -277,6 +247,13 @@ bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (ti
 			gemm_y = u32((m + 63) / 64)
 		}
 		dispatch_index := 0
+		warmup, warmup_err := vk.cmd_begin(ctx)
+		if warmup_err != .None {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+			continue
+		}
+		vk.cmd_bind_pipeline(&warmup, &pipeline)
+		_ = vk.cmd_bind_buffers(&warmup, set, bufs[:])
 		for _ in 0 ..< 4 {
 			offset := u32((dispatch_index & 1) * m * n)
 			if m <= 4 {
@@ -287,67 +264,58 @@ bench_q3k_multi_ref :: proc(ctx: ^vk.Compute_Context, shape: Bench_Shape) -> (ti
 					lanes_per_row_log2 = lanes_log2,
 					single_row         = u32(m),
 				}
-				vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
-				vk.cmd_dispatch(&cmd, plan_groups)
+				vk.cmd_push_constants(&warmup, &pipeline, &params, size_of(params))
+				vk.cmd_dispatch(&warmup, plan_groups)
 			} else {
 				gp := vk.Gemm_Params {
 					rows = u32(n), cols = u32(k), tokens = u32(m), output_offset = offset,
 				}
-				vk.cmd_push_constants(&cmd, &pipeline, &gp, size_of(gp))
-				vk.cmd_dispatch(&cmd, gemm_x, gemm_y, 1)
+				vk.cmd_push_constants(&warmup, &pipeline, &gp, size_of(gp))
+				vk.cmd_dispatch(&warmup, gemm_x, gemm_y, 1)
 			}
 			dispatch_index += 1
 		}
-		for pass in 0 ..< BENCH_PASSES {
-			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-			for _ in 0 ..< iters {
-				offset := u32((dispatch_index & 1) * m * n)
-				if m <= 4 {
-					params.output_offset = offset
-					vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
-					vk.cmd_dispatch(&cmd, plan_groups)
-				} else {
-					gp := vk.Gemm_Params {
-						rows = u32(n), cols = u32(k), tokens = u32(m), output_offset = offset,
-					}
-					vk.cmd_push_constants(&cmd, &pipeline, &gp, size_of(gp))
-					vk.cmd_dispatch(&cmd, gemm_x, gemm_y, 1)
-				}
-				dispatch_index += 1
-			}
-			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-		}
-		if vk.cmd_end_and_submit(&cmd) != .None {
+		if vk.cmd_end_and_submit(&warmup) != .None {
 			vk.destroy_compute_pipeline(ctx, &pipeline)
 			continue
 		}
-		samples: [BENCH_PASSES]f64
-		valid := true
-		for pass in 0 ..< BENCH_PASSES {
-			ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-			if elapsed_err != .None {
-				valid = false
-				break
+		cmd, cmd_err := vk.cmd_begin(ctx)
+		if cmd_err != .None {
+			vk.destroy_compute_pipeline(ctx, &pipeline)
+			continue
+		}
+		vk.cmd_bind_pipeline(&cmd, &pipeline)
+		_ = vk.cmd_bind_buffers(&cmd, set, bufs[:])
+		{
+			zone_name: string
+			when tracy.ENABLED {
+				zone_name = fmt.tprintf("fitq.bench.q3k.%dx%d.m%d", n, k, m)
 			}
-			samples[pass] = (f64(ns) / f64(iters)) / 1000.0 / f64(m)
+			tracy.zone_dynamic(zone_name)
+			for pass in 0 ..< BENCH_PASSES {
+				for _ in 0 ..< iters {
+					offset := u32((dispatch_index & 1) * m * n)
+					if m <= 4 {
+						params.output_offset = offset
+						vk.cmd_push_constants(&cmd, &pipeline, &params, size_of(params))
+						vk.cmd_dispatch(&cmd, plan_groups)
+					} else {
+						gp := vk.Gemm_Params {
+							rows = u32(n), cols = u32(k), tokens = u32(m), output_offset = offset,
+						}
+						vk.cmd_push_constants(&cmd, &pipeline, &gp, size_of(gp))
+						vk.cmd_dispatch(&cmd, gemm_x, gemm_y, 1)
+					}
+					dispatch_index += 1
+				}
+			}
+			if vk.cmd_end_and_submit(&cmd) != .None {
+				vk.destroy_compute_pipeline(ctx, &pipeline)
+				continue
+			}
 		}
 		vk.destroy_compute_pipeline(ctx, &pipeline)
-		if valid {
-			times.per_token[mi] = median_f64(samples[:])
-			times.ok[mi] = true
-			kind := "gemm64"
-			if m <= 4 {
-				kind = "gemv"
-			} else if m <= 8 {
-				kind = "gemm8"
-			} else if m <= 16 {
-				kind = "gemm16"
-			}
-			fmt.printf("  Q3_K-M%-2d %7.2f us/tok  (%s)\n",
-				m, times.per_token[mi], kind)
-		}
 	}
-	return
 }
 
 bench_fitq_code :: proc(
@@ -355,7 +323,6 @@ bench_fitq_code :: proc(
 	has_vk: bool,
 	code: quant.Fitq_Code,
 	shape: Bench_Shape,
-	q3_ref: Q3K_Multi_Times,
 ) {
 	n := shape.n
 	k := shape.k
@@ -397,16 +364,7 @@ bench_fitq_code :: proc(
 	y_cpu := make([]f32, n)
 	defer delete(y_cpu)
 
-	weight_bytes := f64(len(streams) * 4 + len(s_row) * 4)
 	cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
-	cpu_iters := max(1, shape.iters / 16)
-	t0 := time.now()
-	for _ in 0 ..< cpu_iters {
-		cpu.fitq_gemv(&mat, x, y_cpu, x_rot, a_q, a_blocks)
-	}
-	cpu_ns := f64(time.duration_nanoseconds(time.since(t0))) / f64(cpu_iters)
-	fmt.printf("  cpu-%-4s %7.2f us/iter  %6.2f GB/s  (%.2f MiB, CPU 1T ref)\n",
-		spec.name, cpu_ns / 1000.0, weight_bytes / cpu_ns, weight_bytes / (1024.0 * 1024.0))
 
 	if !has_vk {
 		return
@@ -449,49 +407,46 @@ bench_fitq_code :: proc(
 	vk.upload_bytes(ctx, &a_scales_buf, mem.slice_to_bytes(a_scales))
 	vk.upload_bytes(ctx, &a_sums_buf, mem.slice_to_bytes(a_sums))
 
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
-
 	bufs := [6]^vk.Buffer{&streams_buf, &s_row_buf, &a_q_buf, &a_scales_buf, &a_sums_buf, &out_buf}
 	params, groups := vk.fitq_gemv_params(code, n, k, block_size, 0, spec.default_unit, spec.centre)
+
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return
+	}
+	vk.cmd_bind_pipeline(&warmup, &pipeline)
+	vk.cmd_bind_buffers(&warmup, set, bufs[:])
+	for i in 0 ..< BENCH_WARMUP {
+		params.out_offset = u32(i * n)
+		vk.cmd_fitq_gemv(&warmup, &pipeline, code, params, groups)
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return
+	}
 
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
 		return
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
 	vk.cmd_bind_pipeline(&cmd, &pipeline)
 	vk.cmd_bind_buffers(&cmd, set, bufs[:])
-	for i in 0 ..< BENCH_WARMUP {
-		params.out_offset = u32(i * n)
-		vk.cmd_fitq_gemv(&cmd, &pipeline, code, params, groups)
-	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for i in 0 ..< shape.iters {
-			params.out_offset = u32((BENCH_WARMUP + pass * shape.iters + i) * n)
-			vk.cmd_fitq_gemv(&cmd, &pipeline, code, params, groups)
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.gemv.%s.%dx%d", spec.name, n, k)
 		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if err := vk.cmd_end_and_submit(&cmd); err != .None {
-		fmt.printf("  %-8s submit failed: %s\n", spec.name, vk.vk_error_string(err))
-		return
-	}
-
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for i in 0 ..< shape.iters {
+				params.out_offset = u32((BENCH_WARMUP + pass * shape.iters + i) * n)
+				vk.cmd_fitq_gemv(&cmd, &pipeline, code, params, groups)
+			}
+		}
+		if err := vk.cmd_end_and_submit(&cmd); err != .None {
+			fmt.printf("  %-8s submit failed: %s\n", spec.name, vk.vk_error_string(err))
 			return
 		}
-		samples[pass] = (f64(ns) / f64(shape.iters)) / 1000.0
 	}
-	fq_us := median_f64(samples[:])
-	fq_gbs := weight_bytes / (fq_us * 1000.0)
 
 	y_all := make([]f32, y_count)
 	defer delete(y_all)
@@ -503,9 +458,7 @@ bench_fitq_code :: proc(
 			max_err = diff
 		}
 	}
-	fmt.printf("  %-8s %7.2f us/iter  %6.2f GB/s (%5.1f%% peak)  %6.2f GW/s  (%.2f MiB, max_err=%.2e)\n",
-		spec.name, fq_us, fq_gbs, 100.0 * fq_gbs / PEAK_VRAM_GBS,
-		f64(n) * f64(k) / (fq_us * 1000.0), weight_bytes / (1024.0 * 1024.0), max_err)
+	fmt.printf("  %-8s %dx%d max_err=%.2e\n", spec.name, n, k, max_err)
 
 	max_tokens := bench_multi_m[len(bench_multi_m) - 1]
 	multi_a_q := make([]i8, max_tokens * k)
@@ -561,7 +514,7 @@ bench_fitq_code :: proc(
 		{buffer = &multi_sums_buf},
 		{buffer = &multi_out_buf},
 	}
-	for m, mi in bench_multi_m {
+	for m in bench_multi_m {
 		iters := bench_multi_iters(shape, m)
 		multi_params: vk.Fitq_Multi_Params
 		plan: vk.Fitq_Multi_Plan
@@ -578,71 +531,58 @@ bench_fitq_code :: proc(
 			multi_params, plan = vk.fitq_multi_params(
 				n, k, block_size, m, 0, 0, spec.default_unit, spec.centre)
 		}
+		dispatch_index := 0
+		warmup, warmup_err := vk.cmd_begin(ctx)
+		if warmup_err != .None {
+			continue
+		}
+		for _ in 0 ..< 4 {
+			multi_params.out_offset = u32((dispatch_index & 1) * m * n)
+			if m <= 4 {
+				_ = vk.cmd_fitq_multi_small(&warmup, &small_pipe, code, ranges[:], multi_params, plan)
+			} else if m <= 8 {
+				_ = vk.cmd_fitq_multi_small8(&warmup, &small8_pipe, code, ranges[:], multi_params, plan)
+			} else if m <= 16 {
+				_ = vk.cmd_fitq_multi_small16(
+					&warmup, &small16_pipe, code, ranges[:], multi_params, plan)
+			} else {
+				_ = vk.cmd_fitq_multi(&warmup, &gemm_pipe, code, ranges[:], multi_params, plan)
+			}
+			dispatch_index += 1
+		}
+		if vk.cmd_end_and_submit(&warmup) != .None {
+			continue
+		}
 		cmd, multi_cmd_err := vk.cmd_begin(ctx)
 		if multi_cmd_err != .None {
 			continue
 		}
-		vk.cmd_reset_timestamps(&cmd, &queries)
-		dispatch_index := 0
-		for _ in 0 ..< 4 {
-			multi_params.out_offset = u32((dispatch_index & 1) * m * n)
-			if m <= 4 {
-				_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
-			} else if m <= 8 {
-				_ = vk.cmd_fitq_multi_small8(&cmd, &small8_pipe, code, ranges[:], multi_params, plan)
-			} else if m <= 16 {
-				_ = vk.cmd_fitq_multi_small16(
-					&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
-			} else {
-				_ = vk.cmd_fitq_multi(&cmd, &gemm_pipe, code, ranges[:], multi_params, plan)
+		{
+			zone_name: string
+			when tracy.ENABLED {
+				zone_name = fmt.tprintf("fitq.bench.multi.%s.%dx%d.m%d", spec.name, n, k, m)
 			}
-			dispatch_index += 1
-		}
-		for pass in 0 ..< BENCH_PASSES {
-			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-			for _ in 0 ..< iters {
-				multi_params.out_offset = u32((dispatch_index & 1) * m * n)
-				if m <= 4 {
-					_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
-				} else if m <= 8 {
-					_ = vk.cmd_fitq_multi_small8(
-						&cmd, &small8_pipe, code, ranges[:], multi_params, plan)
-				} else if m <= 16 {
-					_ = vk.cmd_fitq_multi_small16(
-						&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
-				} else {
-					_ = vk.cmd_fitq_multi(&cmd, &gemm_pipe, code, ranges[:], multi_params, plan)
+			tracy.zone_dynamic(zone_name)
+			for pass in 0 ..< BENCH_PASSES {
+				for _ in 0 ..< iters {
+					multi_params.out_offset = u32((dispatch_index & 1) * m * n)
+					if m <= 4 {
+						_ = vk.cmd_fitq_multi_small(&cmd, &small_pipe, code, ranges[:], multi_params, plan)
+					} else if m <= 8 {
+						_ = vk.cmd_fitq_multi_small8(
+							&cmd, &small8_pipe, code, ranges[:], multi_params, plan)
+					} else if m <= 16 {
+						_ = vk.cmd_fitq_multi_small16(
+							&cmd, &small16_pipe, code, ranges[:], multi_params, plan)
+					} else {
+						_ = vk.cmd_fitq_multi(&cmd, &gemm_pipe, code, ranges[:], multi_params, plan)
+					}
+					dispatch_index += 1
 				}
-				dispatch_index += 1
 			}
-			vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-		}
-		if vk.cmd_end_and_submit(&cmd) != .None {
-			continue
-		}
-		mux_samples: [BENCH_PASSES]f64
-		valid := true
-		for pass in 0 ..< BENCH_PASSES {
-			ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-			if elapsed_err != .None {
-				valid = false
-				break
+			if vk.cmd_end_and_submit(&cmd) != .None {
+				continue
 			}
-			mux_samples[pass] = (f64(ns) / f64(iters)) / 1000.0 / f64(m)
-		}
-		if !valid {
-			continue
-		}
-		us_token := median_f64(mux_samples[:])
-		us_dispatch := us_token * f64(m)
-		vs_gemv := (fq_us * f64(m)) / us_dispatch
-		if q3_ref.ok[mi] {
-			vs_q3 := q3_ref.per_token[mi] / us_token
-			fmt.printf("  %-8s M=%-2d %7.2f us/tok  %5.2fx vs MxGEMV  %5.2fx vs Q3_K\n",
-				spec.name, m, us_token, vs_gemv, vs_q3)
-		} else {
-			fmt.printf("  %-8s M=%-2d %7.2f us/tok  %5.2fx vs MxGEMV\n",
-				spec.name, m, us_token, vs_gemv)
 		}
 	}
 }
@@ -654,26 +594,25 @@ bench_shape :: proc(
 	code_filter: string,
 ) {
 	fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
-	q3_ref: Q3K_Multi_Times
 	if has_vk && code_filter == "" {
-		_, _ = bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 256, 32, shape.n, shape.k, shape.iters)
-		q3_ref = bench_q3k_multi_ref(ctx, shape)
+		_ = bench_ggml_gemv(ctx, "Q3_K", "gemv_q3_k.spv", size_of(quant.Block_Q3_K), 256, 32, shape.n, shape.k, shape.iters)
+		bench_q3k_multi_ref(ctx, shape)
 	}
 	for code in quant.Fitq_Code {
 		if code_filter == "" || quant.FITQ_SPECS[code].name == code_filter {
-			bench_fitq_code(ctx, has_vk, code, shape, q3_ref)
+			bench_fitq_code(ctx, has_vk, code, shape)
 		}
 	}
 	if !has_vk {
 		return
 	}
-	bench_ggml_gemv(ctx, "Q2_K", "gemv_q2_k.spv", size_of(quant.Block_Q2_K), 256, 32, shape.n, shape.k, shape.iters)
-	bench_ggml_gemv(ctx, "Q4_K", "gemv_q4_k.spv", size_of(quant.Block_Q4_K), 256, 32, shape.n, shape.k, shape.iters)
+	_ = bench_ggml_gemv(ctx, "Q2_K", "gemv_q2_k.spv", size_of(quant.Block_Q2_K), 256, 32, shape.n, shape.k, shape.iters)
+	_ = bench_ggml_gemv(ctx, "Q4_K", "gemv_q4_k.spv", size_of(quant.Block_Q4_K), 256, 32, shape.n, shape.k, shape.iters)
 }
 
 bench_row_i8 :: proc(
 	ctx: ^vk.Compute_Context, shape: Bench_Shape, iters: int,
-) -> (us: f64, gbs: f64, ok: bool) {
+) -> bool {
 	n := shape.n
 	k := shape.k
 	weights := make([]u8, n * k)
@@ -711,59 +650,54 @@ bench_row_i8 :: proc(
 	vk.upload_bytes(ctx, &srow_buf, mem.slice_to_bytes(s_row))
 	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
 
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return 0, 0, false
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
 	w_range := vk.Buffer_Range{buffer = &w_buf}
 	sc_range := vk.Buffer_Range{buffer = &srow_buf}
 	x_range := vk.Buffer_Range{buffer = &x_buf}
 	out_range := vk.Buffer_Range{buffer = &out_buf}
 
-	cmd, cmd_err := vk.cmd_begin(ctx)
-	if cmd_err != .None {
-		return 0, 0, false
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
 	for i in 0 ..< BENCH_WARMUP {
 		out_range.offset = u64(i * n) * 4
 		out_range.size = u64(n * 4)
-		if vk.cmd_fitq_row_i8_gemv(&cmd, &rt, w_range, sc_range, x_range, out_range, n, k, 0, false) != .None {
-			return 0, 0, false
+		if vk.cmd_fitq_row_i8_gemv(&warmup, &rt, w_range, sc_range, x_range, out_range, n, k, 0, false) != .None {
+			return false
 		}
 	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for i in 0 ..< iters {
-			out_range.offset = u64((BENCH_WARMUP + pass * iters + i) * n) * 4
-			out_range.size = u64(n * 4)
-			if vk.cmd_fitq_row_i8_gemv(&cmd, &rt, w_range, sc_range, x_range, out_range, n, k, 0, false) != .None {
-				return 0, 0, false
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
+	}
+	cmd, cmd_err := vk.cmd_begin(ctx)
+	if cmd_err != .None {
+		return false
+	}
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.row8.%dx%d", n, k)
+		}
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for i in 0 ..< iters {
+				out_range.offset = u64((BENCH_WARMUP + pass * iters + i) * n) * 4
+				out_range.size = u64(n * 4)
+				if vk.cmd_fitq_row_i8_gemv(&cmd, &rt, w_range, sc_range, x_range, out_range, n, k, 0, false) != .None {
+					return false
+				}
 			}
 		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		return 0, 0, false
-	}
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, 0, false
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			return false
 		}
-		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
 	}
-	us = median_f64(samples[:])
-	weight_bytes := f64(len(weights) + len(s_row) * 4)
-	gbs = weight_bytes / (us * 1000.0)
-	return us, gbs, true
+	return true
 }
 
 bench_quantize_a8 :: proc(
 	ctx: ^vk.Compute_Context, k: int, iters: int,
-) -> (us: f64, ok: bool) {
+) -> bool {
 	block_size :: 128
 	n_blocks := k / block_size
 	x := make([]f32, k)
@@ -783,54 +717,52 @@ bench_quantize_a8 :: proc(
 	defer vk.destroy_buffer(ctx, &asc_buf)
 	defer vk.destroy_buffer(ctx, &asum_buf)
 	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return 0, false
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
 	x_range := vk.Buffer_Range{buffer = &x_buf}
 	aq_range := vk.Buffer_Range{buffer = &aq_buf}
 	asc_range := vk.Buffer_Range{buffer = &asc_buf}
 	asum_range := vk.Buffer_Range{buffer = &asum_buf}
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
+	}
+	for _ in 0 ..< BENCH_WARMUP {
+		if vk.cmd_fitq_quantize_a8(&warmup, &rt, x_range, aq_range, asc_range, asum_range, k, block_size) != .None {
+			return false
+		}
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
+	}
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
-		return 0, false
+		return false
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	for _ in 0 ..< BENCH_WARMUP {
-		if vk.cmd_fitq_quantize_a8(&cmd, &rt, x_range, aq_range, asc_range, asum_range, k, block_size) != .None {
-			return 0, false
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.quantize_a8.k%d", k)
 		}
-	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for _ in 0 ..< iters {
-			if vk.cmd_fitq_quantize_a8(&cmd, &rt, x_range, aq_range, asc_range, asum_range, k, block_size) != .None {
-				return 0, false
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for _ in 0 ..< iters {
+				if vk.cmd_fitq_quantize_a8(&cmd, &rt, x_range, aq_range, asc_range, asum_range, k, block_size) != .None {
+					return false
+				}
 			}
 		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		return 0, false
-	}
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, false
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			return false
 		}
-		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
 	}
-	return median_f64(samples[:]), true
+	return true
 }
 
 bench_rotate_128 :: proc(
 	ctx: ^vk.Compute_Context, k, rows, iters: int,
-) -> (us: f64, ok: bool) {
+) -> bool {
 	pipeline, pipe_err := vk.create_fitq_rotate_pipeline(ctx)
 	if pipe_err != .None {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &pipeline)
 	src := make([]f32, rows * k)
@@ -853,47 +785,45 @@ bench_rotate_128 :: proc(
 	defer vk.destroy_buffer(ctx, &signs_buf)
 	vk.upload_bytes(ctx, &src_buf, mem.slice_to_bytes(src))
 	vk.upload_bytes(ctx, &signs_buf, mem.slice_to_bytes(signs))
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return 0, false
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
 	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
+	for _ in 0 ..< BENCH_WARMUP {
+		if vk.fitq_rotate_apply(&warmup, &pipeline, &src_buf, &dst_buf, &signs_buf, rows, k, 128, false) != .None {
+			return false
+		}
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
+	}
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
-		return 0, false
+		return false
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	for _ in 0 ..< BENCH_WARMUP {
-		if vk.fitq_rotate_apply(&cmd, &pipeline, &src_buf, &dst_buf, &signs_buf, rows, k, 128, false) != .None {
-			return 0, false
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.rotate.k%d.rows%d", k, rows)
 		}
-	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for _ in 0 ..< iters {
-			if vk.fitq_rotate_apply(&cmd, &pipeline, &src_buf, &dst_buf, &signs_buf, rows, k, 128, false) != .None {
-				return 0, false
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for _ in 0 ..< iters {
+				if vk.fitq_rotate_apply(&cmd, &pipeline, &src_buf, &dst_buf, &signs_buf, rows, k, 128, false) != .None {
+					return false
+				}
 			}
 		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		return 0, false
-	}
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, false
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			return false
 		}
-		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
 	}
-	return median_f64(samples[:]), true
+	return true
 }
 
 bench_fused_rotate_quantize :: proc(
 	ctx: ^vk.Compute_Context, k, rows, iters: int,
-) -> (us: f64, ok: bool) {
+) -> bool {
 	block_size :: 128
 	n_blocks := k / block_size
 	x := make([]f32, rows * k)
@@ -921,85 +851,75 @@ bench_fused_rotate_quantize :: proc(
 	defer vk.destroy_buffer(ctx, &asum_buf)
 	vk.upload_bytes(ctx, &x_buf, mem.slice_to_bytes(x))
 	vk.upload_bytes(ctx, &signs_buf, mem.slice_to_bytes(signs))
-	queries, q_err := vk.create_timestamp_queries(ctx, u32(2 * BENCH_PASSES))
-	if q_err != .None || !queries.valid {
-		return 0, false
-	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
 	x_range := vk.Buffer_Range{buffer = &x_buf}
 	signs_range := vk.Buffer_Range{buffer = &signs_buf}
 	aq_range := vk.Buffer_Range{buffer = &aq_buf}
 	asc_range := vk.Buffer_Range{buffer = &asc_buf}
 	asum_range := vk.Buffer_Range{buffer = &asum_buf}
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
+	}
+	for _ in 0 ..< BENCH_WARMUP {
+		if vk.cmd_fitq_rotate_quantize_a8(&warmup, &rt, x_range, signs_range, aq_range, asc_range, asum_range, k, rows) != .None {
+			return false
+		}
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
+	}
 	cmd, cmd_err := vk.cmd_begin(ctx)
 	if cmd_err != .None {
-		return 0, false
+		return false
 	}
-	vk.cmd_reset_timestamps(&cmd, &queries)
-	for _ in 0 ..< BENCH_WARMUP {
-		if vk.cmd_fitq_rotate_quantize_a8(&cmd, &rt, x_range, signs_range, aq_range, asc_range, asum_range, k, rows) != .None {
-			return 0, false
+	{
+		zone_name: string
+		when tracy.ENABLED {
+			zone_name = fmt.tprintf("fitq.bench.rotate_quantize.k%d.rows%d", k, rows)
 		}
-	}
-	for pass in 0 ..< BENCH_PASSES {
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass))
-		for _ in 0 ..< iters {
-			if vk.cmd_fitq_rotate_quantize_a8(&cmd, &rt, x_range, signs_range, aq_range, asc_range, asum_range, k, rows) != .None {
-				return 0, false
+		tracy.zone_dynamic(zone_name)
+		for pass in 0 ..< BENCH_PASSES {
+			for _ in 0 ..< iters {
+				if vk.cmd_fitq_rotate_quantize_a8(&cmd, &rt, x_range, signs_range, aq_range, asc_range, asum_range, k, rows) != .None {
+					return false
+				}
 			}
 		}
-		vk.cmd_write_timestamp(&cmd, &queries, u32(2 * pass + 1))
-	}
-	if vk.cmd_end_and_submit(&cmd) != .None {
-		return 0, false
-	}
-	samples: [BENCH_PASSES]f64
-	for pass in 0 ..< BENCH_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, false
+		if vk.cmd_end_and_submit(&cmd) != .None {
+			return false
 		}
-		samples[pass] = (f64(ns) / f64(iters)) / 1000.0
 	}
-	return median_f64(samples[:]), true
+	return true
 }
 
 bench_row8_section :: proc(ctx: ^vk.Compute_Context) {
 	for shape in ROW8_SHAPES {
 		fmt.printf("\nshape=%s (%dx%d)\n", shape.label, shape.n, shape.k)
-		us, gbs, ok := bench_row_i8(ctx, shape, shape.iters)
-		if !ok {
+		if !bench_row_i8(ctx, shape, shape.iters) {
 			fmt.printf("  %-11s failed\n", "plain8-A16")
-		} else {
-			fmt.printf("  %-11s %7.2f us/iter  %6.2f GB/s  (%.2f MiB)\n",
-				"plain8-A16", us, gbs, f64(shape.n * shape.k) / (1024.0 * 1024.0))
 		}
-		bench_ggml_gemv(ctx, "Q8_0", "gemv_q8_0.spv", 36, 32, 32, shape.n, shape.k, shape.iters)
+		_ = bench_ggml_gemv(ctx, "Q8_0", "gemv_q8_0.spv", 36, 32, 32, shape.n, shape.k, shape.iters)
 	}
 	fmt.printf("\nquantize_a8 (block 128, rows 1)\n")
 	for k in ([3]int{512, 2048, 8192}) {
-		us, ok := bench_quantize_a8(ctx, k, 256)
-		if !ok {
+		if !bench_quantize_a8(ctx, k, 256) {
 			fmt.printf("  k=%-5d failed\n", k)
-		} else {
-			fmt.printf("  k=%-5d %7.2f us/iter\n", k, us)
 		}
 	}
 	fmt.printf("\nrotate (block 128) vs fused rotate+quantize\n")
 	for k in ([3]int{512, 2048, 8192}) {
 		for rows in ([2]int{1, 128}) {
-			rot_us, rot_ok := bench_rotate_128(ctx, k, rows, 256)
-			fused_us, fused_ok := bench_fused_rotate_quantize(ctx, k, rows, 256)
+			rot_ok := bench_rotate_128(ctx, k, rows, 256)
+			fused_ok := bench_fused_rotate_quantize(ctx, k, rows, 256)
 			if !rot_ok || !fused_ok {
 				fmt.printf("  k=%-5d rows=%-3d failed\n", k, rows)
-			} else {
-				fmt.printf("  k=%-5d rows=%-3d rotate=%7.2f us  fused=%7.2f us\n", k, rows, rot_us, fused_us)
 			}
 		}
 	}
 }
 
 main :: proc() {
+	defer tracy.end(0)
 	ctx: vk.Compute_Context
 	has_vk := vk.vk_init(&ctx) == .None
 	defer if has_vk {

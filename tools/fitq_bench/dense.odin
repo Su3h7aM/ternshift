@@ -2,8 +2,8 @@ package main
 
 import "core:fmt"
 import "core:mem"
-import "core:slice"
 import quant "../../src/quant"
+import "../../src/tracy"
 import vk "../../src/vk"
 
 DENSE_WARMUP :: 16
@@ -133,48 +133,38 @@ dense_bench_record :: proc(
 	iters: int,
 	record: Dense_Record_Proc,
 	data: rawptr,
-) -> (
-	us: f64,
-	ok: bool,
-) {
-	queries, query_err := vk.create_timestamp_queries(ctx, u32(2 * DENSE_PASSES))
-	if query_err != .None || !queries.valid {
-		return 0, false
+	name: string = "",
+) -> bool {
+	warmup, warmup_err := vk.cmd_begin(ctx)
+	if warmup_err != .None {
+		return false
 	}
-	defer vk.destroy_timestamp_queries(ctx, &queries)
-
+	for _ in 0 ..< DENSE_WARMUP {
+		if !record(ctx, &warmup, data) {
+			return false
+		}
+	}
+	if vk.cmd_end_and_submit(&warmup) != .None {
+		return false
+	}
 	command, command_err := vk.cmd_begin(ctx)
 	if command_err != .None {
-		return 0, false
+		return false
 	}
-	vk.cmd_reset_timestamps(&command, &queries)
-	for _ in 0 ..< DENSE_WARMUP {
-		if !record(ctx, &command, data) {
-			return 0, false
-		}
-	}
-	for pass in 0 ..< DENSE_PASSES {
-		vk.cmd_write_timestamp(&command, &queries, u32(2 * pass))
-		for _ in 0 ..< iters {
-			if !record(ctx, &command, data) {
-				return 0, false
+	{
+		tracy.zone_dynamic(name)
+		for pass in 0 ..< DENSE_PASSES {
+			for _ in 0 ..< iters {
+				if !record(ctx, &command, data) {
+					return false
+				}
 			}
 		}
-		vk.cmd_write_timestamp(&command, &queries, u32(2 * pass + 1))
-	}
-	if vk.cmd_end_and_submit(&command) != .None {
-		return 0, false
-	}
-	samples: [DENSE_PASSES]f64
-	for pass in 0 ..< DENSE_PASSES {
-		ns, elapsed_err := vk.elapsed_ns(ctx, queries, u32(2 * pass), u32(2 * pass + 1))
-		if elapsed_err != .None {
-			return 0, false
+		if vk.cmd_end_and_submit(&command) != .None {
+			return false
 		}
-		samples[pass] = f64(ns) / f64(iters) / 1000.0
 	}
-	slice.sort(samples[:])
-	return samples[DENSE_PASSES / 2], true
+	return true
 }
 
 Dense_Fitq_Matrix :: struct {
@@ -256,10 +246,7 @@ dense_bench_fitq_gdn_in :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	code: quant.Fitq_Code,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	qkv := dense_fitq_matrix_create(ctx, code, 8192, DENSE_WIDTH)
 	defer dense_fitq_matrix_destroy(ctx, &qkv)
 	z := dense_fitq_matrix_create(ctx, code, 4096, DENSE_WIDTH)
@@ -318,7 +305,8 @@ dense_bench_fitq_gdn_in :: proc(
 			},
 		},
 	}
-	return dense_bench_record(ctx, 16, dense_record_fitq_gdn_in, &state)
+	return dense_bench_record(ctx, 16, dense_record_fitq_gdn_in, &state,
+		fmt.tprintf("fitq.bench.dense.gdn_in.%s", quant.FITQ_SPECS[code].name))
 }
 
 Dense_Fitq_GDN_Out_State :: struct {
@@ -340,10 +328,7 @@ dense_bench_fitq_gdn_out :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	code: quant.Fitq_Code,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	proj := dense_fitq_matrix_create(ctx, code, 2048, 4096)
 	defer dense_fitq_matrix_destroy(ctx, &proj)
 	x := dense_f32_buffer(ctx, make([]f32, 4096), 0.1)
@@ -385,7 +370,8 @@ dense_bench_fitq_gdn_out :: proc(
 			},
 		},
 	}
-	return dense_bench_record(ctx, 16, dense_record_fitq_gdn_out, &state)
+	return dense_bench_record(ctx, 16, dense_record_fitq_gdn_out, &state,
+		fmt.tprintf("fitq.bench.dense.gdn_out.%s", quant.FITQ_SPECS[code].name))
 }
 
 Dense_Fitq_Attn_In_State :: struct {
@@ -409,10 +395,7 @@ dense_bench_fitq_attn_in :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	code: quant.Fitq_Code,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	rows := [4]int{8192, 512, 512, 640}
 	matrices: [4]Dense_Fitq_Matrix
 	for row, index in rows {
@@ -459,7 +442,8 @@ dense_bench_fitq_attn_in :: proc(
 			projections = projections[:],
 		},
 	}
-	return dense_bench_record(ctx, 16, dense_record_fitq_attn_in, &state)
+	return dense_bench_record(ctx, 16, dense_record_fitq_attn_in, &state,
+		fmt.tprintf("fitq.bench.dense.attn_in.%s", quant.FITQ_SPECS[code].name))
 }
 
 Dense_Fitq_Attn_Out_State :: struct {
@@ -488,10 +472,7 @@ dense_bench_fitq_attn_out :: proc(
 	rt: ^vk.Fitq_Dense_Runtime,
 	code: quant.Fitq_Code,
 	plain8: bool,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	x := dense_f32_buffer(ctx, make([]f32, 4096), 0.1)
 	defer vk.destroy_buffer(ctx, &x)
 	in_signs := dense_device_buffer(ctx, (4096 / 32) * 4, 0xA5)
@@ -546,7 +527,8 @@ dense_bench_fitq_attn_out :: proc(
 				proj = proj,
 			},
 		}
-		return dense_bench_record(ctx, 16, dense_record_fitq_attn_out, &state)
+		return dense_bench_record(ctx, 16, dense_record_fitq_attn_out, &state,
+			fmt.tprintf("fitq.bench.dense.attn_out.plain8"))
 	}
 	mat := dense_fitq_matrix_create(ctx, code, 2048, 4096)
 	defer dense_fitq_matrix_destroy(ctx, &mat)
@@ -565,7 +547,8 @@ dense_bench_fitq_attn_out :: proc(
 			proj = proj,
 		},
 	}
-	return dense_bench_record(ctx, 16, dense_record_fitq_attn_out, &state)
+	return dense_bench_record(ctx, 16, dense_record_fitq_attn_out, &state,
+		fmt.tprintf("fitq.bench.dense.attn_out.%s", quant.FITQ_SPECS[code].name))
 }
 
 Dense_Fitq_Head_State :: struct {
@@ -587,10 +570,7 @@ dense_bench_fitq_head :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	code: quant.Fitq_Code,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	mat := dense_fitq_matrix_create(ctx, code, 248320, DENSE_WIDTH)
 	defer dense_fitq_matrix_destroy(ctx, &mat)
 	x := dense_f32_buffer(ctx, make([]f32, DENSE_WIDTH), 0.1)
@@ -619,7 +599,7 @@ dense_bench_fitq_head :: proc(
 			out = dense_range(&out),
 		},
 	}
-	return dense_bench_record(ctx, 8, dense_record_fitq_head, &state)
+	return dense_bench_record(ctx, 8, dense_record_fitq_head, &state, "fitq.bench.dense.head")
 }
 
 Dense_Fitq_HC_State :: struct {
@@ -645,20 +625,14 @@ dense_bench_fitq_hc_stage :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	stage: u32,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	return dense_bench_fitq_hc_impl(ctx, rt, stage)
 }
 
 dense_bench_fitq_hc :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	return dense_bench_fitq_hc_impl(ctx, rt, 0)
 }
 
@@ -670,11 +644,7 @@ dense_bench_fitq_hc_window :: proc(
 	tokens: int,
 	inject: bool,
 	quantize: bool,
-) -> (
-	down_us: f64,
-	total_us: f64,
-	ok: bool,
-) {
+) -> bool {
 	hidden := DENSE_HC_STREAMS * DENSE_WIDTH
 	blocks := DENSE_WIDTH / vk.FITQ_DENSE_BLOCK
 	residual_values := make([]f32, tokens * hidden)
@@ -769,29 +739,26 @@ dense_bench_fitq_hc_window :: proc(
 		params = base_params,
 	}
 	state.params.stage = 1
-	down_t, down_ok := dense_bench_record(ctx, 16, dense_record_fitq_hc, &state)
+	down_ok := dense_bench_record(ctx, 16, dense_record_fitq_hc, &state,
+		fmt.tprintf("fitq.bench.hc.m%d.down", tokens))
 	if !down_ok {
-		return 0, 0, false
+		return false
 	}
 	state.step = 0
 	state.params.stage = 0
-	total_t, total_ok := dense_bench_record(ctx, 16, dense_record_fitq_hc, &state)
-	return down_t, total_t, total_ok
+	return dense_bench_record(ctx, 16, dense_record_fitq_hc, &state,
+		fmt.tprintf("fitq.bench.hc.m%d.total", tokens))
 }
 
 bench_hc_section :: proc(ctx: ^vk.Compute_Context) {
 	rt: vk.Fitq_Dense_Runtime
 	vk.fitq_dense_runtime_init(&rt, ctx)
 	defer vk.fitq_dense_runtime_destroy(&rt, ctx)
-	fmt.printf("\nFITQ HC mixer windows: inject=true quantize=true, us\n")
+	fmt.printf("\nFITQ HC mixer windows: inject=true quantize=true\n")
 	for tokens in 1 ..= vk.FITQ_DENSE_MAX_WINDOW {
-		down, total, ok := dense_bench_fitq_hc_window(ctx, &rt, tokens, true, true)
-		if !ok {
+		if !dense_bench_fitq_hc_window(ctx, &rt, tokens, true, true) {
 			fmt.printf("  HC M=%d failed\n", tokens)
-			continue
 		}
-		fmt.printf("  HC M=%d down=%7.2f up=%7.2f total=%7.2f\n",
-			tokens, down, total - down, total)
 	}
 }
 
@@ -799,10 +766,7 @@ dense_bench_fitq_hc_impl :: proc(
 	ctx: ^vk.Compute_Context,
 	rt: ^vk.Fitq_Dense_Runtime,
 	stage: u32,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	residual_values := make([]f32, DENSE_HC_HIDDEN)
 	defer delete(residual_values)
 	down_scales_values := make([]f32, DENSE_HC_LOW_RANK)
@@ -868,7 +832,8 @@ dense_bench_fitq_hc_impl :: proc(
 			stage = stage,
 		},
 	}
-	return dense_bench_record(ctx, 16, dense_record_fitq_hc, &state)
+	return dense_bench_record(ctx, 16, dense_record_fitq_hc, &state,
+		fmt.tprintf("fitq.bench.dense.hc.stage%d", stage))
 }
 
 Dense_Present_Op_Spec :: struct {
@@ -925,23 +890,20 @@ dense_bench_plain8 :: proc(
 	n, k: int,
 	iters := 32,
 	barrier := false,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	small := k <= 256 && k % 128 == 0
 	shader, shader_err := vk.load_shader(
 		vk.FITQ_DENSE_PLAIN8_SMALL_SHADER if small else vk.FITQ_DENSE_PLAIN8_SHADER, ctx = ctx,
 	)
 	if shader_err != .None {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_shader(&shader)
 	pipeline, pipe_err := vk.create_compute_pipeline(
 		ctx, shader, 4, u32(size_of(vk.Fitq_Dense_Plain8_Params)), push_descriptors = true,
 	)
 	if pipe_err != .None || !pipeline.push_descriptors {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &pipeline)
 	x_values := make([]f32, k)
@@ -963,7 +925,8 @@ dense_bench_plain8 :: proc(
 	defer vk.destroy_buffer(ctx, &state.scales)
 	defer vk.destroy_buffer(ctx, &state.x)
 	defer vk.destroy_buffer(ctx, &state.out)
-	return dense_bench_record(ctx, iters, dense_record_plain8, &state)
+	return dense_bench_record(ctx, iters, dense_record_plain8, &state,
+		fmt.tprintf("fitq.bench.dense.plain8.%dx%d.barrier%v", n, k, state.barrier))
 }
 
 Dense_Rotate_State :: struct {
@@ -1009,20 +972,17 @@ dense_bench_rotate :: proc(
 	k, rows: int,
 	rotate: bool,
 	barrier := false,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	shader_name := rotate ? vk.FITQ_DENSE_ROTATE_SHADER : vk.FITQ_DENSE_UNROTATE_SHADER
 	shader, shader_err := vk.load_shader(shader_name, ctx = ctx)
 	if shader_err != .None {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_shader(&shader)
 	push_size := rotate ? u32(size_of(vk.Fitq_Dense_Input_Params)) : u32(size_of(vk.Fitq_Unrotate_M_Params))
 	pipeline, pipe_err := vk.create_compute_pipeline(ctx, shader, 3, push_size, push_descriptors = true)
 	if pipe_err != .None || !pipeline.push_descriptors {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &pipeline)
 	x_values := make([]f32, rows * k)
@@ -1039,7 +999,9 @@ dense_bench_rotate :: proc(
 	defer vk.destroy_buffer(ctx, &state.x)
 	defer vk.destroy_buffer(ctx, &state.signs)
 	defer vk.destroy_buffer(ctx, &state.out)
-	return dense_bench_record(ctx, 64, dense_record_rotate, &state)
+	return dense_bench_record(ctx, 64, dense_record_rotate, &state,
+		fmt.tprintf("fitq.bench.dense.rotate.k%d.rows%d.%v.barrier%v",
+			k, rows, state.rotate, state.barrier))
 }
 
 Dense_Present_State :: struct {
@@ -1137,23 +1099,20 @@ dense_bench_present_ops :: proc(
 	specs: []Dense_Present_Op_Spec,
 	iters: int,
 	barrier := true,
-) -> (
-	us: f64,
-	ok: bool,
-) {
+) -> bool {
 	state: Dense_Present_State
 	state.barrier = barrier
 	for spec, index in specs {
 		op, op_ok := dense_present_op_create(ctx, spec)
 		if !op_ok {
 			dense_present_state_destroy(ctx, &state)
-			return 0, false
+			return false
 		}
 		state.ops[index] = op
 		state.count += 1
 	}
 	defer dense_present_state_destroy(ctx, &state)
-	return dense_bench_record(ctx, iters, dense_record_present_ops, &state)
+	return dense_bench_record(ctx, iters, dense_record_present_ops, &state, "fitq.bench.dense.present")
 }
 
 Dense_HC_Down_Params :: struct #packed {
@@ -1232,29 +1191,29 @@ dense_record_present_hc :: proc(ctx: ^vk.Compute_Context, command: ^vk.Command, 
 	return true
 }
 
-dense_bench_present_hc :: proc(ctx: ^vk.Compute_Context) -> (us: f64, ok: bool) {
+dense_bench_present_hc :: proc(ctx: ^vk.Compute_Context) -> bool {
 	down_shader, down_err := vk.load_shader("hc_premix_down_q8_0.spv", ctx = ctx)
 	if down_err != .None {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_shader(&down_shader)
 	down_pipeline, down_pipe_err := vk.create_compute_pipeline(
 		ctx, down_shader, 6, u32(size_of(Dense_HC_Down_Params)), push_descriptors = true,
 	)
 	if down_pipe_err != .None || !down_pipeline.push_descriptors {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &down_pipeline)
 	up_shader, up_err := vk.load_shader("hc_premix_up_q8_0.spv", ctx = ctx)
 	if up_err != .None {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_shader(&up_shader)
 	up_pipeline, up_pipe_err := vk.create_compute_pipeline(
 		ctx, up_shader, 7, u32(size_of(Dense_HC_Up_Params)), push_descriptors = true,
 	)
 	if up_pipe_err != .None || !up_pipeline.push_descriptors {
-		return 0, false
+		return false
 	}
 	defer vk.destroy_compute_pipeline(ctx, &up_pipeline)
 
@@ -1301,7 +1260,7 @@ dense_bench_present_hc :: proc(ctx: ^vk.Compute_Context) -> (us: f64, ok: bool) 
 		inject_input = &inject_input,
 		mixed_out = &mixed_out,
 	}
-	return dense_bench_record(ctx, 16, dense_record_present_hc, &state)
+	return dense_bench_record(ctx, 16, dense_record_present_hc, &state, "fitq.bench.dense.present_hc")
 }
 
 bench_dense_section :: proc(ctx: ^vk.Compute_Context) {
@@ -1309,151 +1268,93 @@ bench_dense_section :: proc(ctx: ^vk.Compute_Context) {
 	vk.fitq_dense_runtime_init(&rt, ctx)
 	defer vk.fitq_dense_runtime_destroy(&rt, ctx)
 
-	fmt.printf("\nDense decode token: Qwen4 40 layers = 30 GDN, 10 attention, 80 HC, 1 head\n")
+	fmt.printf("\nDense decode token loads: Qwen4 40 layers = 30 GDN, 10 attention, 80 HC, 1 head\n")
 	fmt.printf("FITQ layer-code counts follow Qwen4-35B-A3B-FITQ2-2.75bpw; baseline follows Q3_K_XXS GGUF\n")
 	for barrier in ([2]bool{false, true}) {
 		for shape in ([5]struct {n, k: int}{{8, 4096}, {256, 8192}, {8192, 256}, {2048, 512}, {2048, 4096}}) {
-			us, ok := dense_bench_plain8(ctx, shape.n, shape.k, 32, barrier)
-			fmt.printf("  plain8 %dx%d barrier=%v: %s%.2f us\n",
-				shape.n, shape.k, barrier, ok ? "" : "failed ", us)
+			if !dense_bench_plain8(ctx, shape.n, shape.k, 32, barrier) {
+				fmt.printf("  plain8 %dx%d barrier=%v failed\n", shape.n, shape.k, barrier)
+			}
 		}
 		for shape in ([3]struct {n, k: int}{{256, 8192}, {8192, 256}, {2048, 4096}}) {
-			q8_us, q8_ok := dense_bench_present_ops(
+			if !dense_bench_present_ops(
 				ctx, []Dense_Present_Op_Spec{{"gemv_q8_0.spv", shape.n, shape.k, 32}}, 32, barrier,
-			)
-			fmt.printf("  q8_0   %dx%d barrier=%v: %s%.2f us\n",
-				shape.n, shape.k, barrier, q8_ok ? "" : "failed ", q8_us)
+			) {
+				fmt.printf("  q8_0 %dx%d barrier=%v failed\n", shape.n, shape.k, barrier)
+			}
 		}
 	}
 	for barrier in ([2]bool{false, true}) {
-		rot_us, rot_ok := dense_bench_rotate(ctx, 4096, 1, true, barrier)
-		fmt.printf("  rotate 4096 barrier=%v: %s%.2f us\n",
-			barrier, rot_ok ? "" : "failed ", rot_us)
+		if !dense_bench_rotate(ctx, 4096, 1, true, barrier) {
+			fmt.printf("  rotate 4096 barrier=%v failed\n", barrier)
+		}
 	}
 
-	{
-		hc_s, hc_s_ok := dense_bench_fitq_hc_stage(ctx, &rt, 1)
-		fmt.printf("  HC FITQ down pass: %s%.2f us\n", hc_s_ok ? "" : "failed ", hc_s)
+	if !dense_bench_fitq_hc_stage(ctx, &rt, 1) {
+		fmt.printf("  HC FITQ down pass failed\n")
 	}
-	hc_fitq, hc_ok := dense_bench_fitq_hc(ctx, &rt)
-	if !hc_ok {
+	if !dense_bench_fitq_hc(ctx, &rt) {
 		fmt.printf("  HC FITQ failed\n")
 	}
-	hc_base, hc_base_ok := dense_bench_present_hc(ctx)
-	if !hc_base_ok {
+	if !dense_bench_present_hc(ctx) {
 		fmt.printf("  HC present failed\n")
 	}
 
-	gdn_in_fitq: f64
-	fmt.printf("  GDN in variants (us/call):")
 	for entry in DENSE_GDN_IN_COUNTS {
-		us, ok := dense_bench_fitq_gdn_in(ctx, &rt, entry.code)
-		if !ok {
-			fmt.printf(" %s=failed", quant.FITQ_SPECS[entry.code].name)
-			continue
+		if !dense_bench_fitq_gdn_in(ctx, &rt, entry.code) {
+			fmt.printf("  GDN in %s failed\n", quant.FITQ_SPECS[entry.code].name)
 		}
-		fmt.printf(" %s(%d)=%.2f", quant.FITQ_SPECS[entry.code].name, entry.count, us)
-		gdn_in_fitq += us * f64(entry.count) / 30.0
 	}
-	fmt.printf("\n")
-	gdn_in_base, gdn_in_base_ok := dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
+	if !dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
 		{"gemv_q8_0.spv", 12288, DENSE_WIDTH, 32},
-	}, 16)
-	if !gdn_in_base_ok {
+	}, 16) {
 		fmt.printf("  GDN in present failed\n")
 	}
 
-	gdn_out_fitq: f64
-	fmt.printf("  GDN out variants (us/call):")
 	for entry in DENSE_GDN_OUT_COUNTS {
-		us, ok := dense_bench_fitq_gdn_out(ctx, &rt, entry.code)
-		if !ok {
-			fmt.printf(" %s=failed", quant.FITQ_SPECS[entry.code].name)
-			continue
+		if !dense_bench_fitq_gdn_out(ctx, &rt, entry.code) {
+			fmt.printf("  GDN out %s failed\n", quant.FITQ_SPECS[entry.code].name)
 		}
-		fmt.printf(" %s(%d)=%.2f", quant.FITQ_SPECS[entry.code].name, entry.count, us)
-		gdn_out_fitq += us * f64(entry.count) / 30.0
 	}
-	fmt.printf("\n")
-	gdn_out_base, gdn_out_base_ok := dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
+	if !dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
 		{"gemv_q8_0.spv", DENSE_WIDTH, 4096, 32},
-	}, 16)
-	if !gdn_out_base_ok {
+	}, 16) {
 		fmt.printf("  GDN out present failed\n")
 	}
 
-	attn_in_fitq: f64
-	fmt.printf("  attention in variants (us/call):")
 	for entry in DENSE_ATTN_IN_COUNTS {
-		us, ok := dense_bench_fitq_attn_in(ctx, &rt, entry.code)
-		if !ok {
-			fmt.printf(" %s=failed", quant.FITQ_SPECS[entry.code].name)
-			continue
+		if !dense_bench_fitq_attn_in(ctx, &rt, entry.code) {
+			fmt.printf("  attention in %s failed\n", quant.FITQ_SPECS[entry.code].name)
 		}
-		fmt.printf(" %s(%d)=%.2f", quant.FITQ_SPECS[entry.code].name, entry.count, us)
-		attn_in_fitq += us * f64(entry.count) / 10.0
 	}
-	fmt.printf("\n")
-	attn_in_base, attn_in_base_ok := dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
+	if !dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
 		{"gemv_q8_0.spv", 8192, DENSE_WIDTH, 32},
 		{"gemv_bf16.spv", 512, DENSE_WIDTH, 32},
 		{"gemv_bf16.spv", 512, DENSE_WIDTH, 32},
 		{"gemv_bf16.spv", 512, DENSE_WIDTH, 32},
 		{"gemv_bf16.spv", 128, DENSE_WIDTH, 32},
-	}, 16)
-	if !attn_in_base_ok {
+	}, 16) {
 		fmt.printf("  attention in present failed\n")
 	}
 
-	attn_out_fitq: f64
-	fmt.printf("  attention out variants (us/call):")
 	for entry in DENSE_ATTN_OUT_COUNTS {
 		label := entry.plain8 ? "plain8" : quant.FITQ_SPECS[entry.code].name
-		us, ok := dense_bench_fitq_attn_out(ctx, &rt, entry.code, entry.plain8)
-		if !ok {
-			fmt.printf(" %s=failed", label)
-			continue
+		if !dense_bench_fitq_attn_out(ctx, &rt, entry.code, entry.plain8) {
+			fmt.printf("  attention out %s failed\n", label)
 		}
-		fmt.printf(" %s(%d)=%.2f", label, entry.count, us)
-		attn_out_fitq += us * f64(entry.count) / 10.0
 	}
-	fmt.printf("\n")
-	attn_out_base, attn_out_base_ok := dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
+	if !dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
 		{"gemv_q8_0.spv", DENSE_WIDTH, 4096, 32},
-	}, 16)
-	if !attn_out_base_ok {
+	}, 16) {
 		fmt.printf("  attention out present failed\n")
 	}
 
-	head_fitq, head_ok := dense_bench_fitq_head(ctx, &rt, .FQ5)
-	if !head_ok {
+	if !dense_bench_fitq_head(ctx, &rt, .FQ5) {
 		fmt.printf("  head FITQ failed\n")
 	}
-	head_base, head_base_ok := dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
+	if !dense_bench_present_ops(ctx, []Dense_Present_Op_Spec{
 		{"gemv_q5_k.spv", 248320, DENSE_WIDTH, 256},
-	}, 8)
-	if !head_base_ok {
+	}, 8) {
 		fmt.printf("  head present failed\n")
 	}
-
-	fmt.printf("\n%-14s %12s %16s %8s %12s\n",
-		"block", "FITQ us", "Q3_K_XXS us", "ratio", "FITQ token")
-	dense_print_row :: proc(label: string, fitq, base: f64, count: int) {
-		ratio := fitq > 0.0 ? base / fitq : 0.0
-		fmt.printf("%-14s %12.2f %16.2f %7.2fx %12.1f\n",
-			label, fitq, base, ratio, fitq * f64(count))
-	}
-	dense_print_row("HC mixer", hc_fitq, hc_base, 80)
-	dense_print_row("GDN in", gdn_in_fitq, gdn_in_base, 30)
-	dense_print_row("GDN out", gdn_out_fitq, gdn_out_base, 30)
-	dense_print_row("attention in", attn_in_fitq, attn_in_base, 10)
-	dense_print_row("attention out", attn_out_fitq, attn_out_base, 10)
-	dense_print_row("head", head_fitq, head_base, 1)
-	fitq_sum := 80.0 * hc_fitq + 30.0 * gdn_in_fitq + 30.0 * gdn_out_fitq +
-		10.0 * attn_in_fitq + 10.0 * attn_out_fitq + head_fitq
-	base_sum := 80.0 * hc_base + 30.0 * gdn_in_base + 30.0 * gdn_out_base +
-		10.0 * attn_in_base + 10.0 * attn_out_base + head_base
-	ratio := fitq_sum > 0.0 ? base_sum / fitq_sum : 0.0
-	fmt.printf("%-14s %12.2f %16.2f %7.2fx %12.1f\n",
-		"token sum", fitq_sum, base_sum, ratio, fitq_sum)
 }

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+#MISE description="Build the FITQ microbenchmark (default: build/fitq_bench, --tracy: build/fitq_bench-tracy)"
+#USAGE flag "--tracy" help="build with Tracy zones for mise run trace and TERNSHIFT_TRACE_BIN"
+set -eu
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+	echo "usage: scripts/fitq-bench [--tracy]"
+	echo "  --tracy  build build/fitq_bench-tracy with Tracy zones"
+	exit 0
+fi
+tracy=false
+if [ "${1:-}" = "--tracy" ]; then
+	tracy=true
+fi
+cd "$(dirname "$0")/.."
+scripts/bento-lib
+scripts/shaders --prepare
+out=build/fitq_bench
+flags=(-o:speed)
+if $tracy; then
+	scripts/tracy-lib
+	out=build/fitq_bench-tracy
+	flags=(-o:speed -debug -lto:thin -microarch:native -no-bounds-check -define:TERNSHIFT_TRACY=true)
+fi
+odin build tools/fitq_bench -out:"$out" "${flags[@]}" -define:TERNSHIFT_RUNTIME_SHADERS=true
