@@ -131,6 +131,23 @@ shader_variant_local_size_id :: proc(t: ^testing.T) {
 }
 
 @(test)
+shader_device_rejects_disabled_capabilities :: proc(t: ^testing.T) {
+	caps: Device_Caps
+	for capability in ([?]u32{9, 10, 11, 12, 22, 39, 4466, 5584, 5612, 5629, 6019, 6024, 6029, 6033, 6912}) {
+		words := spirv_words({{17, 1}, {17, capability}})
+		testing.expectf(t, !shader_device_supported(&caps, shader_properties(words[:])), "capability %d", capability)
+	}
+	caps.shader_int8 = true
+	caps.shader_float16 = true
+	caps.shader_integer_dot_product = true
+	caps.shader_signed_zero_inf_nan_preserve_float32 = true
+	enabled := spirv_words({{17, 1}, {17, 9}, {17, 39}, {17, 6018}, {17, 6019}, {17, 4466}, {16, 1, 4461, 32}})
+	testing.expect(t, shader_device_supported(&caps, shader_properties(enabled[:])))
+	enabled[len(enabled) - 1] = 16
+	testing.expect(t, !shader_device_supported(&caps, shader_properties(enabled[:])))
+}
+
+@(test)
 shader_device_supported_checks_limits_and_variable_pointers :: proc(t: ^testing.T) {
 	// Parse VariablePointersStorageBuffer (4441), VariablePointers (4442),
 	// GroupNonUniformPartitioned (5297), GroupNonUniformRotate (6026), and LocalSize.
@@ -151,6 +168,7 @@ shader_device_supported_checks_limits_and_variable_pointers :: proc(t: ^testing.
 	caps := Device_Caps{
 		subgroup_supported_stages = {.COMPUTE},
 		subgroup_supported_operations = {.PARTITIONED_EXT, .ROTATE},
+		shader_subgroup_rotate = true,
 		max_compute_workgroup_invocations = 1024,
 		max_compute_workgroup_size = {256, 4, 2},
 		max_compute_shared_memory_size = 16 * 1024,

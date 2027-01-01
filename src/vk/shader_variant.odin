@@ -68,6 +68,8 @@ Shader_Properties :: struct {
 	shared_memory_bytes:              u32,
 	variable_pointers_storage_buffer: bool,
 	variable_pointers:                bool,
+	required_flags:                   Bento_Gen_Flags,
+	float16, int8, unsupported:         bool,
 }
 
 // resolved_local_size returns the workgroup size after applying `overrides`
@@ -95,6 +97,7 @@ resolved_local_size :: proc(props: Shader_Properties, overrides: []Spec_Override
 @(private)
 shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 	SPIRV_HEADER_WORDS :: 5
+	OP_EXTENSION :: 10
 	OP_ENTRY_POINT :: 15
 	OP_MEMBER_DECORATE :: 72
 	DECORATION_OFFSET :: 35
@@ -141,6 +144,21 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 			break
 		}
 		switch instruction & 0xffff {
+		case OP_EXTENSION:
+			name := slice.reinterpret([]u8, words[offset + 1:offset + count])
+			switch strings.trim_right(string(name), "\x00") {
+			case "SPV_KHR_variable_pointers", "SPV_KHR_float_controls":
+			case "SPV_KHR_integer_dot_product":
+				properties.required_flags += {.Vk_Integer_Dot_Product}
+			case "SPV_KHR_subgroup_rotate":
+				properties.required_flags += {.Vk_Subgroup_Rotate}
+			case "SPV_KHR_float_controls2":
+				properties.required_flags += {.Vk_Float_Controls2}
+			case "SPV_KHR_expect_assume":
+				properties.required_flags += {.Vk_Expect_Assume}
+			case:
+				properties.unsupported = true
+			}
 		case OP_ENTRY_POINT:
 			if count >= 4 {
 				name := slice.reinterpret([]u8, words[offset + 3:offset + count])
@@ -161,18 +179,41 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 					properties.subgroup_operations += {.PARTITIONED_EXT}
 				} else if capability == GROUP_NON_UNIFORM_ROTATE {
 					properties.subgroup_operations += {.ROTATE}
+					properties.required_flags += {.Vk_Subgroup_Rotate}
 				} else if capability == VARIABLE_POINTERS_STORAGE_BUFFER {
 					properties.variable_pointers_storage_buffer = true
 				} else if capability == VARIABLE_POINTERS {
 					properties.variable_pointers = true
+				} else {
+					switch capability {
+					case 0, 1:
+					case 9:
+						properties.float16 = true
+					case 39:
+						properties.int8 = true
+					case 4466:
+						properties.required_flags += {.Vk_Signed_Zero_Inf_Nan_Preserve}
+					case 5629:
+						properties.required_flags += {.Vk_Expect_Assume}
+					case 6016 ..= 6019:
+						properties.required_flags += {.Vk_Integer_Dot_Product}
+					case 6029:
+						properties.required_flags += {.Vk_Float_Controls2}
+					case:
+						properties.unsupported = true
+					}
 				}
 			}
 		case OP_EXECUTION_MODE:
+			if count == 4 && words[offset + 2] == 4461 && words[offset + 3] != 32 {
+				properties.unsupported = true
+			}
 			if count == 6 && words[offset + 2] == LOCAL_SIZE_MODE {
 				properties.local_size = {words[offset + 3], words[offset + 4], words[offset + 5]}
 			}
 		case OP_EXECUTION_MODE_ID:
 			if count == 6 && words[offset + 2] == LOCAL_SIZE_ID_MODE {
+				properties.required_flags += {.Vk_Maintenance4}
 				local_size_ids = {words[offset + 3], words[offset + 4], words[offset + 5]}
 				has_local_size_id = true
 			}
@@ -242,6 +283,7 @@ shader_properties :: proc(words: []u32) -> (properties: Shader_Properties) {
 					size := (type_sizes[elem_id] + 3) & ~u32(3)
 					switch words[offset + 3] {
 					case STORAGE_CLASS_WORKGROUP:
+						if count == 5 {properties.required_flags += {.Vk_Zero_Init_Workgroup_Memory}}
 						properties.shared_memory_bytes += size
 					case STORAGE_CLASS_PUSH_CONSTANT:
 						properties.push_bytes = size
@@ -323,6 +365,10 @@ shader_device_supported :: proc(
 	props: Shader_Properties,
 	overrides: []Spec_Override = nil,
 ) -> bool {
+	if props.unsupported || (props.float16 && !caps.shader_float16) || (props.int8 && !caps.shader_int8) ||
+	   !(props.required_flags <= shader_gen_flags(caps)) {
+		return false
+	}
 	if props.shared_memory_bytes > caps.max_compute_shared_memory_size {
 		return false
 	}
