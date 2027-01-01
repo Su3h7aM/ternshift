@@ -271,6 +271,12 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the sums and deltas of a block need 207 to 364 registers for each lane, thus one wave runs on each SIMD, or the kernel spills. With the decays kept out of the state, the walk of one token does the same number of multiplications.
 - Retry if: the compiler keeps the block below 128 registers, or the device has more registers.
 
+### Walk the GDN state by blocks of 16 tokens with 16-token prefetch (`gdn_walk.bento`)
+- 2026-12, microbenchmark, RX 580, 32 value heads: `BLOCK=16` gave 3467 -> 3355 us at 2048 tokens; a vectorized `f32x4` LDS layout for keys, queries and values gave another 4%; the `(v * inv - pred) * beta` delta form and `[[unroll]]` on the token loop then gave 3111 us (33.7 GB/s) against 3467 us (30.2 GB/s) before, 816 against 878 us at 512 tokens. 104 VGPRs, 2 subgroups/SIMD, no spills. BLOCK=8 gave 3312 us, BLOCK=12 3310 us, BLOCK=4 7549 us.
+- The rare `MIN_SCALE` rescale block inlined 16 times costs about 5% (2956 us without it). Outlining it with a helper is slower (3781 us): the helper reloads the state and stops the unrolled schedule. No unroll is 5584 us. `[[dont_unroll]]` on the rescale block gives 3391 us.
+- Other failed layouts and orders: 2 columns and 4 tiles for each head (5263 us, 76 VGPR, 3 subgroups); 512-thread workgroup (3560 us); 4 rows and 32 lanes (4286 us); 16 rows (3656 us, 149 VGPR, 1 subgroup); 16 rows and 2 columns with 3-step shuffle (4001 us); `q.s + (q.k) * delta` form with a separate q.k reduction (3761 us); per-token decay multiply of all 32 state registers (3201 us); cached inverse decay (3152 us); block-level decay product (3262 us).
+- Retry if: the compiler can put the rescale block out of line without reloading the state, or a layout keeps the state in LDS and uses local memory reads only.
+
 ### Wider GDN prefill workgroup (`gdn_prefill.bento`, 256 threads)
 - 2026-12, microbenchmark, RX 580, op 1 (state walk) with 32 value heads: 256 threads is faster on MTP windows of 1 to 3 tokens (21.9 to 22.6 us against 28.6 to 32.3 us) and slower on `pp2048` (5340 against 4585 us), and op 0 is equal or slower. Op 2 (norm and Z gate) improves on `pp512` (131 against 156 us) and `pp2048` (550 against 611 us).
 - The wide path reduces the state rows of each thread from 32 to 16 and uses 64 VGPRs, 4 subgroups/SIMD, no spills; the narrow path uses 128 VGPRs, 2 subgroups/SIMD, no spills. Kept as a second entry point for MTP state and the norm pass only.
