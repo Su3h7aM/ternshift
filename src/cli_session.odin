@@ -1152,6 +1152,9 @@ open_qwen4_vk_engine :: proc(
 		if load_err != .None && load_err != .Not_Found {
 			fmt.eprintfln("ternshift: expert heat profile %q rejected (%v), starting cold", engine.profile_path, load_err)
 		}
+		if engine.state.ple.has_table && len(engine.profile.ple_rows) > 0 {
+			model.qwen4_ple_warm_rows(&engine.state.ple.cache, engine.profile.ple_rows)
+		}
 	}
 	options := qwen4_vk_exec_options(vram_budget_bytes, threads, low_priority, cli_accuracy)
 	options.max_seq = state.max_seq
@@ -1166,6 +1169,7 @@ open_qwen4_vk_engine :: proc(
 	options.on_submit_timeout = session_watchdog(Session_Options{serve_mode = serve_mode})
 	options.residency_profile = len(engine.profile.scores) > 0 ? &engine.profile : nil
 	options.profile_path = engine.profile_path
+	options.ple_cache = engine.state.ple.has_table ? &engine.state.ple.cache : nil
 	exec_err := model.qwen4_vk_hybrid_init(&engine.exec, &session.qwen4, options)
 	// Only a trunk that runs on the CPU reads the host caches.
 	if exec_err == .None && !engine.exec.trunk_enabled && model.qwen4_state_alloc_host_kv(&engine.state) != .None {

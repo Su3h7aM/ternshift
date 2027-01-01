@@ -174,6 +174,44 @@ test_qwen4_ple_cold_cache_lru :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_qwen4_ple_cold_cache_protects_hot_row :: proc(t: ^testing.T) {
+	file, weights, ok := open_qwen4_model(t)
+	if !ok {
+		return
+	}
+	defer gguf.close(file)
+	defer qwen4_weights_destroy(&weights)
+
+	table := weights.ple_table
+	row_bytes := tensor.dtype_byte_size(table.dtype, 128)
+	cache: PLE_Cold_Cache
+	if init_err := ple_cold_cache_init(&cache, table, 3 * row_bytes); !testing.expectf(t, init_err == .None, "cache init: %s", qwen4_error_string(init_err)) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+	initial := [3]int{10, 20, 30}
+	for row in initial {
+		_, read_ok := ple_cold_cache_row(&cache, row)
+		testing.expectf(t, read_ok, "row %d must read", row)
+	}
+	for _ in 0 ..< 8 {
+		_, hit_ok := ple_cold_cache_row(&cache, 10)
+		testing.expect(t, hit_ok, "hot row must hit")
+	}
+	// Three new rows overflow the three-slot cache. Row 10 has the highest
+	// decaying hit count, so it must survive in place of a cold row.
+	overflow := [3]int{40, 50, 60}
+	for row in overflow {
+		_, read_ok := ple_cold_cache_row(&cache, row)
+		testing.expectf(t, read_ok, "row %d must read", row)
+	}
+	hits := cache.hits
+	_, hot_ok := ple_cold_cache_row(&cache, 10)
+	testing.expect(t, hot_ok, "the hottest row must stay resident")
+	testing.expect_value(t, cache.hits, hits + 1)
+}
+
+@(test)
 test_qwen4_kv_ssm_bytes :: proc(t: ^testing.T) {
 	ple_layers := []i32{0}
 	cfg := Qwen4_Config {

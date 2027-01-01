@@ -315,6 +315,9 @@ Qwen4_Vk_Hybrid_Options :: struct {
 	router_bf16:         bool,
 	residency_profile:   ^Residency_Profile,
 	profile_path:        string,
+	// ple_cache borrows the host PLE row cache so a clean close persists its
+	// hot rows beside the expert heat. Nil when the caller has no cache.
+	ple_cache:           ^PLE_Cold_Cache,
 	// Follow the card's free VRAM while running: expert slabs fill what is
 	// free and leave when another program needs it. `vram_total_bytes` is then
 	// only the starting plan. Ignored without sparse buffers or with an
@@ -1089,6 +1092,7 @@ Qwen4_Vk_Hybrid_Executor :: struct {
 	// recorded. Nil profile = off.
 	residency_profile: ^Residency_Profile,
 	profile_path:      string,
+	ple_cache:         ^PLE_Cold_Cache,
 	// lora is the active adapter's GPU runtime. Base GGUF weights stay immutable.
 	lora:              Qwen4_Vk_LoRA_Runtime,
 	// Optional `prism.hadamard.*` runtime state (zero/unallocated when disabled).
@@ -1184,6 +1188,7 @@ qwen4_vk_hybrid_init :: proc(
 	built.promote_hysteresis_margin = QWEN4_VK_HYBRID_DEFAULT_PROMOTE_HYSTERESIS_MARGIN
 	built.residency_profile = options.residency_profile
 	built.profile_path = options.profile_path
+	built.ple_cache = options.ple_cache
 	built.hadamard_enabled = weights.cfg.hadamard.enabled
 	defer if err != .None {
 		last_vk_error := executor.last_vk_error
@@ -1397,7 +1402,7 @@ qwen4_vk_hybrid_save_residency_profile :: proc(executor: ^Qwen4_Vk_Hybrid_Execut
 	}
 	mgr := &executor.fitq_vk.pool.residency if executor.fitq_vk != nil else &executor.residency
 	residency_profile_record_tokens(profile, executor.decode_tokens)
-	_, _ = residency_profile_flush(executor.profile_path, profile, mgr)
+	_, _ = residency_profile_flush_with_ple(executor.profile_path, profile, mgr, executor.ple_cache)
 }
 
 // qwen4_vk_hybrid_last_vk_error reports the Vulkan failure behind the last
@@ -9154,6 +9159,7 @@ qwen4_vk_hybrid_compute_ple_emb :: proc(
 		}
 	} else {
 		dummy := [1]u32{0}
+		ple_cold_cache_begin_step(&ple.cache)
 		for head in 0 ..< heads {
 			row := int(s.ple_rows[head])
 			data, ok := ple_cold_cache_row(&ple.cache, row)

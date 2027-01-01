@@ -194,6 +194,7 @@ qwen4_ple_batch_fetch :: proc(
 		}
 	}
 
+	ple_cold_cache_begin_step(cache)
 	count := len(tokens)
 	pairs := scratch.pairs[:count]
 	for token, index in tokens {
@@ -280,6 +281,68 @@ qwen4_ple_batch_fetch :: proc(
 	return unique_rows, cache_hits, disk_reads, true
 }
 
+// qwen4_ple_warm_rows loads the persisted hot rows into the cold PLE cache
+// before the first token. It admits at most one row per cache slot, reads in
+// ascending chunks through the batched read path, and does not count the warm
+// load as decode misses. A row outside the table is skipped. The return value
+// is the number of rows admitted.
+qwen4_ple_warm_rows :: proc(cache: ^PLE_Cold_Cache, rows: []Tier_Heat_Row) -> int {
+	tracy.zone("qwen4.ple_warm")
+	if cache == nil || len(rows) == 0 || len(cache.slots) == 0 || cache.table.file == nil ||
+	   cache.table.info == nil || cache.row_bytes <= 0 || cache.table.row_bytes != cache.row_bytes ||
+	   len(cache.buckets) == 0 {
+		return 0
+	}
+	count := min(len(rows), len(cache.slots))
+	if count > max(int) / size_of(i32) {
+		return 0
+	}
+	ordered, alloc_err := make([]i32, count, context.temp_allocator)
+	if alloc_err != nil {
+		return 0
+	}
+	defer delete(ordered, context.temp_allocator)
+	for entry, index in rows[:count] {
+		if entry.row >= u64(cache.table.n_rows) {
+			ordered[index] = -1
+		} else {
+			ordered[index] = i32(entry.row)
+		}
+	}
+	slice.sort(ordered)
+	scratch: Qwen4_Ple_Batch_Scratch
+	if init_err := qwen4_ple_batch_init(&scratch, PLE_IO_DEPTH); init_err != .None {
+		return 0
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+	admitted := 0
+	for start := 0; start < len(ordered); start += PLE_IO_DEPTH {
+		end := min(start + PLE_IO_DEPTH, len(ordered))
+		batch := ordered[start:end]
+		valid := 0
+		for row in batch {
+			if row >= 0 {
+				batch[valid] = row
+				valid += 1
+			}
+		}
+		if valid == 0 {
+			continue
+		}
+		batch = batch[:valid]
+		if !ple_io_read(&scratch, cache.table, batch) {
+			break
+		}
+		for row, slot in batch {
+			first := slot * cache.row_bytes
+			if ple_cold_cache_admit(cache, i64(row), scratch.io.raw[first:first + cache.row_bytes], count_stats = false) {
+				admitted += 1
+			}
+		}
+	}
+	return admitted
+}
+
 @(private)
 ple_batch_group :: proc(pairs: []Qwen4_Ple_Batch_Pair, starts: []int, index: int) -> []Qwen4_Ple_Batch_Pair {
 	end := index + 1 < len(starts) ? starts[index + 1] : len(pairs)
@@ -288,25 +351,7 @@ ple_batch_group :: proc(pairs: []Qwen4_Ple_Batch_Pair, starts: []int, index: int
 
 @(private)
 ple_batch_insert :: proc(cache: ^PLE_Cold_Cache, row: i32, data: []u8) {
-	index := cache.free_head
-	if index >= 0 {
-		cache.free_head = cache.slots[index].next
-		cache.used += 1
-	} else {
-		index = cache.lru_tail
-		ple_cold_cache_index_remove(cache, index)
-		ple_cold_cache_lru_remove(cache, index)
-		cache.evictions += 1
-	}
-	slot := &cache.slots[index]
-	copy(slot.data, data)
-	slot.row = i64(row)
-	bucket := u64(row) & cache.bucket_mask
-	slot.hash_next = cache.buckets[bucket]
-	cache.buckets[bucket] = index
-	ple_cold_cache_lru_push_front(cache, index)
-	cache.misses += 1
-	cache.disk_bytes_read += u64(len(data))
+	_ = ple_cold_cache_admit(cache, i64(row), data)
 }
 
 // qwen4_ple_batch_cache_resident reports whether `row` currently occupies a

@@ -53,6 +53,11 @@ RESIDENCY_DECODE_SLABS_PER_LAYER_FLOOR :: 4
 // always a power of two so the bucket index is a mask.
 PLE_COLD_SLOT_BUCKETS_MIN :: 8
 
+// PLE_EVICTION_SAMPLE is the number of least-recently-used slots the cache
+// compares when it must evict a row. The lowest decaying hit count wins, and
+// the least recently used slot breaks ties.
+PLE_EVICTION_SAMPLE :: 8
+
 // Ple_Cold_Slot is one pre-allocated cache line group: a row number, its LRU and
 // hash links, and the row bytes it owns inside the cache's single storage block.
 //
@@ -62,6 +67,7 @@ Ple_Cold_Slot :: struct {
 	prev:      i32,
 	next:      i32,
 	hash_next: i32,
+	heat:      Tier_Heat,
 	data:      []u8,
 }
 
@@ -87,6 +93,9 @@ PLE_Cold_Cache :: struct {
 	lru_head:        i32,
 	lru_tail:        i32,
 	used:            int,
+	// step counts decode steps or batches, so heat decays per token and not
+	// per table row lookup.
+	step:            u64,
 	hits:            u64,
 	misses:          u64,
 	disk_bytes_read: u64,
@@ -163,6 +172,7 @@ ple_cold_cache_init :: proc(
 		slot.prev = -1
 		slot.next = i32(index + 1)
 		slot.hash_next = -1
+		slot.heat = {}
 		slot.data = built.storage[index * table.row_bytes:(index + 1) * table.row_bytes]
 	}
 	built.slots[capacity - 1].next = -1
@@ -204,6 +214,7 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 		slot := &cache.slots[index]
 		if slot.row == i64(row) {
 			cache.hits += 1
+			tier_heat_record(&slot.heat, cache.step)
 			ple_cold_cache_touch(cache, index)
 			when tracy.ENABLED {
 				move := tracy.zone("tier.move")
@@ -228,7 +239,7 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 		index = cache.free_head
 		cache.free_head = cache.slots[index].next
 	} else {
-		index = cache.lru_tail
+		index = ple_cold_cache_victim(cache)
 		if index < 0 {
 			return nil, false
 		}
@@ -266,6 +277,7 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 	slot.row = i64(row)
 	slot.hash_next = cache.buckets[bucket]
 	cache.buckets[bucket] = index
+	slot.heat = tier_heat_new(cache.step)
 	cache.slots[index].prev = -1
 	cache.slots[index].next = -1
 	ple_cold_cache_lru_push_front(cache, index)
@@ -273,6 +285,80 @@ ple_cold_cache_row :: proc(cache: ^PLE_Cold_Cache, row: int) -> (data: []u8, ok:
 		cache.used += 1
 	}
 	return slot.data, true
+}
+
+// ple_cold_cache_admit puts `data` in the cache as `row`, evicting the coldest
+// candidate when the cache is full. A row that is already resident only has
+// its heat and LRU position refreshed. `count_stats` is false for a warm-start
+// load that must not appear as a decode miss.
+ple_cold_cache_admit :: proc(cache: ^PLE_Cold_Cache, row: i64, data: []u8, count_stats := true) -> bool {
+	if cache == nil || len(cache.slots) == 0 || row < 0 || row >= i64(cache.table.n_rows) ||
+	   len(data) != cache.row_bytes {
+		return false
+	}
+	bucket := u64(row) & cache.bucket_mask
+	for index := cache.buckets[bucket]; index >= 0; {
+		slot := &cache.slots[index]
+		if slot.row == row {
+			tier_heat_record(&slot.heat, cache.step)
+			ple_cold_cache_touch(cache, index)
+			return true
+		}
+		index = slot.hash_next
+	}
+	from_pool := cache.free_head >= 0
+	index := cache.free_head
+	if index >= 0 {
+		cache.free_head = cache.slots[index].next
+	} else {
+		index = ple_cold_cache_victim(cache)
+		if index < 0 {
+			return false
+		}
+		ple_cold_cache_index_remove(cache, index)
+		ple_cold_cache_lru_remove(cache, index)
+		cache.evictions += 1
+	}
+	slot := &cache.slots[index]
+	copy(slot.data, data)
+	slot.row = row
+	slot.hash_next = cache.buckets[bucket]
+	cache.buckets[bucket] = index
+	slot.heat = tier_heat_new(cache.step)
+	ple_cold_cache_lru_push_front(cache, index)
+	if from_pool {
+		cache.used += 1
+	}
+	if count_stats {
+		cache.misses += 1
+		cache.disk_bytes_read += u64(len(data))
+	}
+	return true
+}
+
+// ple_cold_cache_victim finds the coldest slot among the least recently used
+// candidates, with recency breaking equal heat. It returns -1 for an empty
+// cache.
+@(private)
+ple_cold_cache_victim :: proc(cache: ^PLE_Cold_Cache) -> i32 {
+	best := cache.lru_tail
+	if best < 0 {
+		return -1
+	}
+	best_hits := tier_heat_decayed(cache.slots[best].heat, cache.step)
+	index := cache.slots[best].prev
+	for _ in 1 ..< PLE_EVICTION_SAMPLE {
+		if index < 0 {
+			break
+		}
+		hits := tier_heat_decayed(cache.slots[index].heat, cache.step)
+		if hits < best_hits {
+			best = index
+			best_hits = hits
+		}
+		index = cache.slots[index].prev
+	}
+	return best
 }
 
 // ple_cold_cache_hit_ratio is `hits / (hits + misses)`, or 0 before any lookup.
@@ -293,6 +379,14 @@ ple_cold_cache_rows :: proc(cache: ^PLE_Cold_Cache) -> int {
 		return 0
 	}
 	return len(cache.slots)
+}
+
+// ple_cold_cache_begin_step advances the decay clock once for one token or one
+// batch, before its PLE rows are looked up.
+ple_cold_cache_begin_step :: proc(cache: ^PLE_Cold_Cache) {
+	if cache != nil {
+		cache.step += 1
+	}
 }
 
 // ple_cold_cache_touch moves a resident slot to the most recently used end.

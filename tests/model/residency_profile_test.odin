@@ -98,6 +98,70 @@ residency_profile_regenerates_rejected_mixed_heat :: proc(t: ^testing.T) {
 }
 
 @(test)
+residency_profile_persists_ple_rows :: proc(t: ^testing.T) {
+	vk.test_exclusive()
+	dir := profile_test_dir(t, "ple-rows")
+	defer os.remove_all(dir)
+	old_cache, had_cache := os.lookup_env("XDG_CACHE_HOME", context.temp_allocator)
+	os.set_env("XDG_CACHE_HOME", dir)
+	defer if had_cache {
+		os.set_env("XDG_CACHE_HOME", old_cache)
+	} else {
+		os.unset_env("XDG_CACHE_HOME")
+	}
+	model_path := fmt.tprintf("%s/model.gguf", dir)
+	profile_test_write_bytes(t, model_path, {1})
+	file := gguf.File{}
+	append(&file.shards, gguf.Shard{path = model_path})
+	defer delete(file.shards)
+
+	fresh, path, missing_err := residency_profile_open_for_model(&file, 1, 2)
+	defer delete(path)
+	defer residency_profile_destroy(&fresh)
+	if !testing.expect_value(t, missing_err, Residency_Profile_Error.Not_Found) {
+		return
+	}
+	fresh.scores[0] = 4
+	rows, rows_err := make([]Tier_Heat_Row, 2)
+	if !testing.expect(t, rows_err == nil) {
+		return
+	}
+	rows[0] = {row = 900, score = 7}
+	rows[1] = {row = 12, score = 2}
+	fresh.ple_rows = rows
+	residency_profile_record_tokens(&fresh, 1)
+	wrote, save_err := residency_profile_save_atomic(path, &fresh)
+	if !testing.expect(t, wrote && save_err == .None) {
+		return
+	}
+
+	loaded, loaded_path, load_err := residency_profile_open_for_model(&file, 1, 2)
+	defer residency_profile_destroy(&loaded)
+	defer delete(loaded_path)
+	if !testing.expect_value(t, load_err, Residency_Profile_Error.None) {
+		return
+	}
+	testing.expect_value(t, len(loaded.ple_rows), 2)
+	if len(loaded.ple_rows) == 2 {
+		testing.expect_value(t, loaded.ple_rows[0], Tier_Heat_Row{row = 900, score = 7})
+		testing.expect_value(t, loaded.ple_rows[1], Tier_Heat_Row{row = 12, score = 2})
+	}
+
+	// A version 2 file has expert scores only and still loads with no PLE rows.
+	legacy, legacy_err := os.read_entire_file(path, context.temp_allocator)
+	if testing.expect(t, legacy_err == nil && len(legacy) > RESIDENCY_PROFILE_HEADER_BYTES) {
+		legacy[4] = 2
+		profile_test_write_bytes(t, path, legacy[:RESIDENCY_PROFILE_HEADER_BYTES + 2 * 4])
+		old, old_path, old_err := residency_profile_open_for_model(&file, 1, 2)
+		defer residency_profile_destroy(&old)
+		defer delete(old_path)
+		testing.expect_value(t, old_err, Residency_Profile_Error.None)
+		testing.expect_value(t, len(old.ple_rows), 0)
+		testing.expect_value(t, old.scores[0], f32(4))
+	}
+}
+
+@(test)
 residency_borrow_refill_heat_and_cooldown :: proc(t: ^testing.T) {
 	manager: Residency_Manager
 	layout := Residency_Layout {

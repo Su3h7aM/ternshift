@@ -240,8 +240,10 @@ test_qwen4_ple_batch_parity_dedup_overflow :: proc(t: ^testing.T) {
 	unique, hits, reads, fetch_ok = qwen4_ple_batch_fetch(&cache, &scratch, duplicates, got)
 	testing.expect(t, fetch_ok)
 	testing.expect_value(t, unique, 1)
-	testing.expect_value(t, hits, 0)
-	testing.expect_value(t, reads, 1)
+	// Row 55 was hit by the warm fetch, so its heat keeps it resident over the
+	// newer, colder rows loaded during that fetch.
+	testing.expect_value(t, hits, 1)
+	testing.expect_value(t, reads, 0)
 	if ple_batch_reference(t, table, duplicates, want) {
 		testing.expect(t, ple_batch_expect_bits(t, got, want))
 	}
@@ -401,4 +403,37 @@ test_qwen4_ple_prefetch :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, qwen4_ple_batch_prefetch(&cache, &scratch, changed))
+}
+
+@(test)
+test_qwen4_ple_warm_rows :: proc(t: ^testing.T) {
+	file, table, path, ok := ple_batch_setup(t, "ternshift_ple_warm.gguf")
+	if !ok {
+		delete(path)
+		return
+	}
+	defer ple_batch_teardown(file, path)
+	cache: PLE_Cold_Cache
+	if !testing.expect(t, ple_cold_cache_init(&cache, table, 4 * table.row_bytes) == .None) {
+		return
+	}
+	defer ple_cold_cache_destroy(&cache)
+	rows := []Tier_Heat_Row{{row = 7, score = 9}, {row = 2, score = 3}, {row = 13, score = 1}}
+	testing.expect_value(t, qwen4_ple_warm_rows(&cache, rows), 3)
+	testing.expect_value(t, cache.misses, u64(0))
+	testing.expect_value(t, cache.disk_bytes_read, u64(0))
+
+	scratch: Qwen4_Ple_Batch_Scratch
+	if !testing.expect(t, qwen4_ple_batch_init(&scratch, 8) == .None) {
+		return
+	}
+	defer qwen4_ple_batch_destroy(&scratch)
+	tokens := []i32{2, 7, 13}
+	got := make([]f32, len(tokens) * table.cols)
+	defer delete(got)
+	unique, hits, reads, fetch_ok := qwen4_ple_batch_fetch(&cache, &scratch, tokens, got)
+	testing.expect(t, fetch_ok)
+	testing.expect_value(t, unique, 3)
+	testing.expect_value(t, hits, 3)
+	testing.expect_value(t, reads, 0)
 }

@@ -430,6 +430,7 @@ qwen4_ple_embed :: proc(state: ^Qwen4_State, embedding: []f32, token_id: i32, pr
 		i64(cfg.ple.image_token_id),
 	)
 	dummy := [1]u32{0}
+	ple_cold_cache_begin_step(&ple.cache)
 	for head in 0 ..< heads {
 		row := int(s.ple_rows[head])
 		data, ok := ple_cold_cache_row(&ple.cache, row)
