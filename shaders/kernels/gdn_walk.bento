@@ -33,14 +33,11 @@ const LANES: u32 = DIM / ROWS;
 const LANE_STEPS: u32 = 4;
 // The host dispatches DIM / TILE_COLS workgroups for each value head.
 const TILE_COLS: u32 = THREADS / LANES * COLS;
-const BLOCK: u32 = 8;
-const KQ_ITEMS: u32 = 2 * BLOCK * DIM / THREADS;
-const V_ITEMS: u32 = BLOCK * TILE_COLS / THREADS;
+const BLOCK: u32 = 16;
+const DIM4: u32 = DIM / 4;
+const KQ_ITEMS: u32 = 2 * BLOCK * DIM4 / THREADS;
+const V_TOTAL: u32 = BLOCK * (TILE_COLS / 4);
 const MIN_SCALE: f32 = 1.0e-6;
-
-fn load4(sh: &workgroup [array; const N]f32, base: u32) -> f32x4 {
-	return f32x4 { sh[base], sh[base + 1], sh[base + 2], sh[base + 3] };
-}
 
 fn dot_add(a: f32x4, b: f32x4, sum: f32) -> f32 {
 	return std::fma(a.w, b.w, std::fma(a.z, b.z, std::fma(a.y, b.y, std::fma(a.x, b.x, sum))));
@@ -48,9 +45,9 @@ fn dot_add(a: f32x4, b: f32x4, sum: f32) -> f32 {
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
-	// The keys of the block, then its queries.
-	let kq: workgroup [array; 2 * BLOCK * DIM]f32;
-	let v_sh: workgroup [array; BLOCK * TILE_COLS]f32;
+	// The keys of the block, then its queries, one f32x4 for each four rows.
+	let kq: workgroup [array; 2 * BLOCK * DIM4]f32x4;
+	let v_sh: workgroup [array; BLOCK * (TILE_COLS / 4)]f32x4;
 	// The beta of each token of the block, then its decay.
 	let gate: workgroup [array; 2 * BLOCK]f32;
 
@@ -83,8 +80,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		}
 	}
 
-	let kq_next: [array; KQ_ITEMS]f32;
-	let v_next: [array; V_ITEMS]f32;
+	let kq_next: [array; KQ_ITEMS]f32x4;
+	let v_next: f32x4 = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 	let beta_next: f32 = 0.0;
 	let decay_next: f32 = 1.0;
 	let scale: f32 = 1.0;
@@ -97,8 +94,8 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			const for let i: u32 = 0; i < KQ_ITEMS; i += 1 {
 				kq[tid + i * THREADS] = kq_next[i];
 			}
-			const for let i: u32 = 0; i < V_ITEMS; i += 1 {
-				v_sh[tid + i * THREADS] = v_next[i];
+			thread if tid < V_TOTAL {
+				v_sh[tid] = v_next;
 			}
 			thread if tid < BLOCK {
 				gate[tid] = beta_next;
@@ -108,18 +105,23 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 		if pass < blocks {
 			const for let i: u32 = 0; i < KQ_ITEMS; i += 1 {
 				let index = tid + i * THREADS;
-				let token = pass * BLOCK + (index / DIM) % BLOCK;
-				kq_next[i] = 0.0;
+				let part = index / (BLOCK * DIM4);
+				let row_index = index % (BLOCK * DIM4);
+				let token = pass * BLOCK + row_index / DIM4;
+				let col = (row_index % DIM4) * 4;
+				kq_next[i] = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 				if token < tokens {
-					kq_next[i] = cs.conv_input[token * channels + (index / DIM >= BLOCK ? 0 : qk_width) + q_base + index % DIM];
+					let base = token * channels + (part == 0 ? qk_width : 0) + q_base + col;
+					kq_next[i] = f32x4 { cs.conv_input[base], cs.conv_input[base + 1], cs.conv_input[base + 2], cs.conv_input[base + 3] };
 				}
 			}
-			const for let i: u32 = 0; i < V_ITEMS; i += 1 {
-				let index = tid + i * THREADS;
-				let token = pass * BLOCK + index / TILE_COLS;
-				v_next[i] = 0.0;
+			thread if tid < V_TOTAL {
+				let token = pass * BLOCK + tid / (TILE_COLS / 4);
+				let col = (tid % (TILE_COLS / 4)) * 4;
+				v_next = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 				if token < tokens {
-					v_next[i] = cs.conv_input[token * channels + v_base + index % TILE_COLS];
+					let base = token * channels + v_base + col;
+					v_next = f32x4 { cs.conv_input[base], cs.conv_input[base + 1], cs.conv_input[base + 2], cs.conv_input[base + 3] };
 				}
 			}
 			thread if tid < BLOCK && pass * BLOCK + tid < tokens {
@@ -132,6 +134,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 			subgroups::wg_barrier();
 			let first = (pass - 1) * BLOCK;
 			let live = std::min(BLOCK, tokens - first);
+			[[unroll]]
 			for let t: u32 = 0; t < live; t += 1 {
 				let beta = gate[t];
 				// The true state is `s * scale`.
@@ -145,20 +148,22 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 				let k: [array; ROWS / 4]f32x4;
 				let pred = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 				const for let r: u32 = 0; r < ROWS / 4; r += 1 {
-					k[r] = load4(&kq, t * DIM + row_base + r * 4);
+					k[r] = kq[t * DIM4 + row_base / 4 + r];
 					const for let c: u32 = 0; c < COLS; c += 1 {
 						pred[c] = dot_add(s[c * (ROWS / 4) + r], k[r], pred[c]);
 					}
 				}
 				pred = subgroups::shuffle_sum_vec4(pred, LANES, LANE_STEPS);
 				let inv = 1.0 / scale;
+				let v4 = v_sh[t * (TILE_COLS / 4) + col_base / 4];
+				let vvals = [array; 4]f32 { v4.x, v4.y, v4.z, v4.w };
 				let delta: [array; COLS]f32;
 				const for let c: u32 = 0; c < COLS; c += 1 {
-					delta[c] = gdn_core::finite_or_zero((v_sh[t * TILE_COLS + col_base + c] - pred[c] * scale) * beta) * inv;
+					delta[c] = gdn_core::finite_or_zero((vvals[c] * inv - pred[c]) * beta);
 				}
 				let out = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 				const for let r: u32 = 0; r < ROWS / 4; r += 1 {
-					let q = load4(&kq, (BLOCK + t) * DIM + row_base + r * 4);
+					let q = kq[(BLOCK + t) * DIM4 + row_base / 4 + r];
 					const for let c: u32 = 0; c < COLS; c += 1 {
 						let d = delta[c];
 						s[c * (ROWS / 4) + r] = std::fma(k[r], f32x4 { d, d, d, d }, s[c * (ROWS / 4) + r]);
