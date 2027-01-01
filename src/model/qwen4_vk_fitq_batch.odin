@@ -409,6 +409,7 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 	scale: f32 = 1.0,
 	accumulate: bool = false,
 	perm_out: Qwen4_Vk_Fitq_Perm = {},
+	out_stride := 0,
 ) -> Qwen4_Vk_Hybrid_Error {
 	if ref.rot_out <= 1 {
 		return qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, ref, dst_r, rows, 0, block_size, out_offset)
@@ -422,7 +423,7 @@ qwen4_vk_fitq_batch_gemm_packed :: proc(
 		out_target.offset += u64(out_offset) * size_of(f32)
 		out_target.size -= u64(out_offset) * size_of(f32)
 	}
-	return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out)
+	return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out, out_stride)
 }
 
 @(private)
@@ -451,13 +452,22 @@ qwen4_vk_fitq_batch_record_unrotate :: proc(
 	return .None
 }
 
+// qwen4_vk_fitq_batch_strided tells if the last step of a projection is the block-128
+// unrotation, which can leave a gap between its output rows.
+@(private)
+qwen4_vk_fitq_batch_strided :: proc(ref: Qwen4_Vk_Fitq_Ref, block_size: int) -> bool {
+	return ref.rot_out == 128 && (ref.kind == .Plain8 ||
+		ref.rot_in > 1 && quant.fitq_a8_effective_block_size(ref.k, block_size) == 128)
+}
+
 // qwen4_vk_fitq_batch_project_rows projects `rows` FP32 activations through
 // one FITQ matrix (`Packed` or `Plain8`), handling optional input rotation,
 // A8 quantization, GEMM tier selection, and optional output unrotation.
 // Scratch (`a_q`, `a_scales`, `a_sums`, `rot`, `y`) is shared across calls;
 // insert a compute barrier between consecutive calls on the same `fb`.
 // Requires `qwen4_vk_fitq_batch_alloc_scratch` before recording. With `input_ready`,
-// the scratch already holds the quantized input.
+// the scratch already holds the quantized input. `out_stride` needs a projection that
+// qwen4_vk_fitq_batch_strided accepts.
 qwen4_vk_fitq_batch_project_rows :: proc(
 	ctx: ^vk.Compute_Context,
 	command: ^vk.Command,
@@ -472,7 +482,11 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 	perm_in: Qwen4_Vk_Fitq_Perm = {},
 	perm_out: Qwen4_Vk_Fitq_Perm = {},
 	input_ready := false,
+	out_stride := 0,
 ) -> Qwen4_Vk_Hybrid_Error {
+	if out_stride != 0 && !qwen4_vk_fitq_batch_strided(ref, block_size) {
+		return .Invalid_Argument
+	}
 	n := ref.n
 	k := ref.k
 	if rows <= 0 || n <= 0 || k <= 0 {
@@ -530,7 +544,7 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 				}
 				return .None
 			}
-			return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out)
+			return qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, ref, y_r, out_target, rows, scale, accumulate, perm_out, out_stride)
 		}
 		return .None
 	}
@@ -649,7 +663,7 @@ qwen4_vk_fitq_batch_project_rows :: proc(
 		return .None
 	}
 	return qwen4_vk_fitq_batch_gemm_packed(
-		ctx, command, fb, ref, dst_r, rows, bs, out_offset, scale, accumulate, perm_out,
+		ctx, command, fb, ref, dst_r, rows, bs, out_offset, scale, accumulate, perm_out, out_stride,
 	)
 }
 
@@ -761,6 +775,7 @@ qwen4_vk_fitq_batch_project :: proc(
 	dst := out
 	ref, before: ^Qwen4_Vk_Fitq_Ref // `before` left its quantized input in the scratch.
 	perm_in, perm_out: Qwen4_Vk_Fitq_Perm
+	stride := 0
 	#partial switch target {
 	case .Hc_Attn_Down:   ref = &fl.hc_attn_down
 	case .Hc_Attn_Up:     ref = &fl.hc_attn_up
@@ -780,6 +795,10 @@ qwen4_vk_fitq_batch_project :: proc(
 	case .Attn_Qkv_Gate:
 		ref, dst, perm_out = &fl.attn_qkv, &fb.gdn_qkv, v_heads
 		perm_out.start = u32(2 * cfg.head_count * cfg.ssm_state_size / 128)
+		if qwen4_vk_fitq_batch_strided(fl.attn_qkv, fv.a8_block_size) && qwen4_vk_fitq_batch_strided(fl.attn_z, fv.a8_block_size) {
+			// Both matrices write their columns of the joined rows.
+			dst, stride = out, fl.attn_qkv.n + fl.attn_z.n
+		}
 	case .Indexer_Q:
 		ref, before, dst = &fl.indexer_qk, &fl.attn_q, &fb.idx_qk
 	case .Indexer_K:
@@ -791,23 +810,31 @@ qwen4_vk_fitq_batch_project :: proc(
 	record :: proc(
 		executor: ^Qwen4_Vk_Hybrid_Executor, fb: ^Qwen4_Vk_Fitq_Batch, command: ^vk.Command,
 		ref, before: ^Qwen4_Vk_Fitq_Ref, act, dst: ^vk.Buffer, tokens: int, perm_in, perm_out: Qwen4_Vk_Fitq_Perm,
+		first := 0, stride := 0, // column and row distance of `dst`
 	) -> Qwen4_Vk_Hybrid_Error {
 		fv := executor.fitq_vk
 		same_input := ref.rot_in > 1 && before != nil && before.kind == .Packed && ref.kind == .Packed &&
 			before.rot_in > 1 && before.k == ref.k &&
 			before.rot_in == ref.rot_in && before.in_signs_packed == ref.in_signs_packed
 		act_r := vk.Buffer_Range{buffer = act, size = u64(tokens * ref.k) * size_of(f32)}
-		dst_r := vk.Buffer_Range{buffer = dst, size = u64(tokens * ref.n) * size_of(f32)}
+		dst_r := vk.Buffer_Range{
+			buffer = dst, offset = u64(first) * size_of(f32),
+			size   = u64((tokens-1)*(stride if stride > 0 else ref.n) + ref.n) * size_of(f32),
+		}
 		qwen4_vk_fitq_batch_project_rows(
 			&executor.ctx, command, &fv.rt, fb, ref^, act_r, dst_r, tokens, fv.a8_block_size,
-			perm_in = perm_in, perm_out = perm_out, input_ready = same_input,
+			perm_in = perm_in, perm_out = perm_out, input_ready = same_input, out_stride = stride,
 		) or_return
 		vk.cmd_barrier_compute(command) // The next projection uses the same scratch.
 		return .None
 	}
-	record(executor, fb, command, ref, before, act, dst, tokens, perm_in, perm_out) or_return
+	record(executor, fb, command, ref, before, act, dst, tokens, perm_in, perm_out, stride = stride) or_return
 	#partial switch target {
 	case .Attn_Qkv_Gate:
+		if stride > 0 {
+			record(executor, fb, command, &fl.attn_z, ref, act, out, tokens, {}, v_heads, first = ref.n, stride = stride) or_return
+			return true, .None
+		}
 		record(executor, fb, command, &fl.attn_z, ref, act, &fb.gdn_z, tokens, {}, v_heads) or_return
 		row := ref.n + fl.attn_z.n
 		qwen4_vk_fitq_batch_copy_columns(command, dst, out, tokens, ref.n, 0, row, 0, ref.n)

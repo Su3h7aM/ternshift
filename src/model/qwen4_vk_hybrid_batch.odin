@@ -6641,7 +6641,8 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		if route_err := qwen4_gpu_route_check(route_u32, cfg.expert_count); route_err != .None {
 			if route_err == .Non_Finite_Logits {
 				stage_name := mode == .Prefill ? "prefill" : "verify_batch"
-				qwen4_gpu_route_failure(executor, stage_name, layer, start_pos, tokens, route_u32, &batch.ffn_read_b)
+				ffn_rows := &batch.ffn_read_b if qwen4_vk_hybrid_batch_host_reads_ffn(executor, batch, layer, tokens, mode) else nil
+				qwen4_gpu_route_failure(executor, stage_name, layer, start_pos, tokens, route_u32, ffn_rows)
 			}
 			return route_err
 		}
@@ -6669,6 +6670,9 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 	moe.gpu_entries, moe.cpu_entries = qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, mode == .Prefill) or_return
 	shared_bias_gpu := executor.layers[layer].shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
 	if !ffn_copied && (moe.cpu_entries > 0 || !shared_bias_gpu) {
+		if !qwen4_vk_hybrid_batch_host_reads_ffn(executor, batch, layer, tokens, mode) {
+			return .Invalid_Argument // The dense pass did not copy the rows.
+		}
 		mem.copy(raw_data(batch.ffn_host_ram), batch.ffn_read_b.mapped, tokens*width*size_of(f32))
 	}
 	route_count := tokens*cfg.expert_used_count
@@ -7084,6 +7088,19 @@ qwen4_vk_hybrid_batch_record_dense :: proc(
 	return .None
 }
 
+// qwen4_vk_hybrid_batch_host_reads_ffn tells if the host can read the FFN rows of a
+// layer. In a FITQ prefill the GPU does all of it: the router, the shared expert, and
+// each expert, because those that are not resident stream to the scratch slabs.
+@(private)
+qwen4_vk_hybrid_batch_host_reads_ffn :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor, batch: ^Qwen4_Vk_Hybrid_Batch, layer, tokens: int, mode: Qwen4_Vk_Hybrid_Batch_Mode,
+) -> bool {
+	return mode != .Prefill || executor.fitq_vk == nil || executor.prefill_cpu_permille != 0 || !executor.prefill_cpu_fixed ||
+		len(batch.routes.offload_storage) < executor.weights.cfg.expert_count ||
+		!executor.layers[layer].shared_gpu || !qwen4_vk_hybrid_batch_router_on_gpu(executor, batch, tokens) ||
+		!qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, executor.weights.cfg.embedding_length, tokens)
+}
+
 @(private)
 qwen4_vk_hybrid_batch_record_ffn_readback :: proc(command: ^vk.Command, batch: ^Qwen4_Vk_Hybrid_Batch, rows, width: int) {
 	qwen4_vk_hybrid_cmd_copy_begin(command)
@@ -7417,7 +7434,9 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			qwen4_vk_hybrid_batch_record_head(executor, batch, &command, tokens_count, mode, compute_logits, score_rows, snap, skip_argmax) or_return
 		} else {
 			qwen4_vk_hybrid_batch_record_dense(executor, batch, &command, layer, start_pos, tokens_count, snap, split_dense, &trunk_submitted, &dense_slot) or_return
-			qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens_count, cfg.embedding_length)
+			if qwen4_vk_hybrid_batch_host_reads_ffn(executor, batch, layer, tokens_count, mode) {
+				qwen4_vk_hybrid_batch_record_ffn_readback(&command, batch, tokens_count, cfg.embedding_length)
+			}
 			vk.cmd_barrier_host_read(&command)
 		}
 		if mode == .Verify && layer > 0 {

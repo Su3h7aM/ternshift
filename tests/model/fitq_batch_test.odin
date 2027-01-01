@@ -265,14 +265,16 @@ test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
 		rot_in:  int,
 		rot_out: int,
 		bs:      int,
+		gap:     int, // values between the output rows
 	}{
-		{"rot64_bs64", 64, 64, 64},
-		{"rot128_bs64", 128, 128, 64},
-		{"rot128_bs16", 128, 1, 16},
-		{"rot1_a16", 1, 1, 128},
-		{"whole_token", 128, 32, quant.FITQ_A8_WHOLE_TOKEN},
-		{"whole_token_ro1", 128, 1, quant.FITQ_A8_WHOLE_TOKEN},
-		{"whole_token_pow2", 128, 32, quant.FITQ_A8_WHOLE_TOKEN},
+		{"rot64_bs64", 64, 64, 64, 0},
+		{"rot128_bs64", 128, 128, 64, 0},
+		{"rot128_bs16", 128, 1, 16, 0},
+		{"rot1_a16", 1, 1, 128, 0},
+		{"whole_token", 128, 32, quant.FITQ_A8_WHOLE_TOKEN, 0},
+		{"whole_token_ro1", 128, 1, quant.FITQ_A8_WHOLE_TOKEN, 0},
+		{"rot128_strided", 128, 128, 128, 64},
+		{"whole_token_pow2", 128, 32, quant.FITQ_A8_WHOLE_TOKEN, 0},
 	}
 	for c in cases {
 		eff_k := k
@@ -288,7 +290,8 @@ test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
 		out_bits := make([]u32, (n + 31) / 32)
 		out_f32 := make([]f32, n)
 		x := make([]f32, rows * eff_k)
-		got := make([]f32, rows * n)
+		stride := n + c.gap
+		got := make([]f32, rows * stride)
 		want := make([]f32, rows * n)
 		defer delete(streams)
 		defer delete(s_row)
@@ -392,7 +395,7 @@ test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
 			&ctx, &cmd, &rt, fb, ref,
 			{buffer = &x_buf, size = u64(len(x) * 4)},
 			{buffer = &o_buf, size = u64(len(got) * 4)},
-			rows, c.bs,
+			rows, c.bs, out_stride = stride if c.gap > 0 else 0,
 		)
 		testing.expectf(t, err == .None, "%s project_rows err: %v", c.name, err)
 		testing.expect_value(t, vk.cmd_end_and_submit(&cmd), vk.Vk_Error.None)
@@ -402,7 +405,8 @@ test_fitq_batch_project_rows_non128_and_a16 :: proc(t: ^testing.T) {
 			if c.rot_in <= 1 {
 				tol = f32(2e-4) * (1.0 + math.abs(want[i]))
 			}
-			testing.expectf(t, math.abs(got[i] - want[i]) <= tol, "%s elem %d: gpu=%f cpu=%f", c.name, i, got[i], want[i])
+			value := got[i/n*stride + i%n]
+			testing.expectf(t, math.abs(value - want[i]) <= tol, "%s elem %d: gpu=%f cpu=%f", c.name, i, value, want[i])
 		}
 	}
 }
