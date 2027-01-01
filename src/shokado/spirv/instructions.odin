@@ -265,11 +265,18 @@ resolve_operands :: proc(ctx: ^Emit_Context, operands: []ir.Operand, ids: []u32)
 
 @(private)
 emit_op_typed :: proc(section: ^Words, opcode: u32, prefix: []u32, operands: []u32) -> bool {
-	if len(prefix) + len(operands) > 32 {return false}
-	words: [34]u32
+	total := len(prefix) + len(operands)
+	if total >= WORD_LIMIT {return false}
+	if total <= 34 {
+		words: [34]u32
+		copy(words[:], prefix)
+		copy(words[len(prefix):], operands)
+		return emit_op_words(section, opcode, words[:total])
+	}
+	words := make([]u32, total, context.temp_allocator)
 	copy(words[:], prefix)
 	copy(words[len(prefix):], operands)
-	return emit_op_words(section, opcode, words[:len(prefix) + len(operands)])
+	return emit_op_words(section, opcode, words)
 }
 
 @(private)
@@ -284,7 +291,7 @@ emit_result_op :: proc(
 	result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
 	if result_type == 0 {return false}
 	id := alloc_id(ctx.writer)
-	emit_op_typed(&ctx.writer.functions, opcode, []u32{result_type, id}, operands)
+	if !emit_op_typed(&ctx.writer.functions, opcode, []u32{result_type, id}, operands) {return false}
 	ctx.values[inst.result] = id
 	if math {emit_math_decorations(ctx.writer, id, math_flags_of(ctx, inst), opcode_supports_no_contraction(opcode))}
 	return true
@@ -1335,7 +1342,7 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		if !broadcast_binary_operands(ctx, operands[1:], arms[:], inst.type) {return false}
 		return emit_result_op(ctx, inst, 169, []u32{condition, arms[0], arms[1]})
 	case .CONSTRUCT:
-		if len(operands) == 0 || len(operands) > 16 {return false}
+		if len(operands) == 0 {return false}
 		if len(operands) == 1 {
 			if operand_ir_type(ctx, operands[0]) == inst.type {
 				value := operand_id(ctx, operands[0])
@@ -1347,8 +1354,9 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 				return false
 			}
 		}
-		ids: [16]u32
-		if !resolve_operands(ctx, operands, ids[:]) {return false}
+		ids := make([]u32, len(operands), ctx.writer.allocator)
+		defer delete(ids, ctx.writer.allocator)
+		if !resolve_operands(ctx, operands, ids) {return false}
 		all_lit := true
 		for op in operands {
 			c, ok := op.(ir.Const_Id)
@@ -1360,15 +1368,15 @@ emit_instruction :: proc(ctx: ^Emit_Context, inst: ir.Inst, operands: []ir.Opera
 		if all_lit && inst.result != 0 {
 			result_type := emit_type(ctx.writer, &ctx.module.types, inst.type)
 			if result_type == 0 {return false}
-			ctx.values[inst.result] = emit_composite(ctx.writer, result_type, ..ids[:len(operands)])
+			ctx.values[inst.result] = emit_composite(ctx.writer, result_type, ..ids)
 			return ctx.values[inst.result] != 0
 		}
-		if vec, is_vec := ir.type_get(&ctx.module.types, inst.type).(ir.Vector); is_vec && int(vec.lanes) == len(operands) && can_replicate(ctx.writer, ids[:len(operands)]) {
+		if vec, is_vec := ir.type_get(&ctx.module.types, inst.type).(ir.Vector); is_vec && int(vec.lanes) == len(operands) && can_replicate(ctx.writer, ids) {
 			require_extension(ctx.writer, "SPV_EXT_replicated_composites")
 			require_capability(ctx.writer, 6024)
 			return emit_result_op(ctx, inst, 4463, ids[:1])
 		}
-		return emit_result_op(ctx, inst, 80, ids[:len(operands)])
+		return emit_result_op(ctx, inst, 80, ids)
 	case .EXTRACT:
 		return emit_extract(ctx, inst, operands)
 	case .INSERT:

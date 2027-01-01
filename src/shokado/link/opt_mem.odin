@@ -575,7 +575,7 @@ opt_mem2reg :: proc(mod: ^ir.Module, function: ^ir.Function, cfg: Opt_CFG, scrat
 }
 
 @(private)
-SROA_LIMIT :: 16
+SROA_LIMIT :: 64
 @(private)
 SROA_DEPTH :: 4
 
