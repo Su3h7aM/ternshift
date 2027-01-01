@@ -46,6 +46,12 @@ FITQ_ARENA_CHUNK_MAX_BYTES :: u64(1024 * 1024 * 1024)
 FITQ_ARENA_HOLE :: i32(-1)
 @(private)
 FITQ_ARENA_OFFLINE :: i32(-2)
+@(private)
+FITQ_HEAT_DECAY_TICKS :: u64(8192)
+@(private)
+FITQ_HEAT_PRELOAD_CAP :: f32(64.0)
+@(private)
+FITQ_HEAT_FLOOR :: f32(1e-4)
 
 @(private)
 Qwen4_Vk_Fitq_Arena_Seg :: struct {
@@ -84,6 +90,8 @@ Qwen4_Vk_Fitq_Pool :: struct {
 	expert_in_flight:  []bool,
 	last_use:        []u64,
 	lru_tick:        u64,
+	heat:            []f32,
+	heat_window:     u64,
 	pack_buf:           []u8,
 	promo_stage:        vk.Buffer,
 	// Async promotion worker (dedicated transfer queue, off critical path).
@@ -395,6 +403,20 @@ qwen4_vk_fitq_pool_init :: proc(
 	}
 	p.last_use = last_use
 	p.lru_tick = 1
+	heat, h_err := make([]f32, total_experts, allocator, loc)
+	if h_err != nil {
+		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
+		return .Out_Of_Memory
+	}
+	p.heat = heat
+	if has_profile {
+		for score, flat in options.residency_profile.scores {
+			seeded := score * RESIDENCY_PROFILE_PRIOR_WEIGHT
+			if seeded > 0 && seeded < max(f32) {
+				p.heat[flat] = min(seeded, FITQ_HEAT_PRELOAD_CAP)
+			}
+		}
+	}
 	eif, eif_err := make([]bool, total_experts, allocator, loc)
 	if eif_err != nil {
 		qwen4_vk_fitq_pool_destroy(ctx, p, loc)
@@ -639,6 +661,7 @@ qwen4_vk_fitq_pool_destroy :: proc(
 	delete(p.uploaded, p.allocator, loc)
 	delete(p.expert_in_flight, p.allocator, loc)
 	delete(p.last_use, p.allocator, loc)
+	delete(p.heat, p.allocator, loc)
 	delete(p.pack_buf, p.allocator, loc)
 	vk.destroy_buffer(ctx, &p.expert_signs)
 	vk.destroy_buffer(ctx, &p.promo_stage)
@@ -656,9 +679,35 @@ qwen4_vk_fitq_pool_destroy :: proc(
 }
 
 @(private)
+qwen4_vk_fitq_pool_decay_heat :: proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool) {
+	for &h in p.heat {
+		h *= 0.5
+		if h < FITQ_HEAT_FLOOR {
+			h = 0
+		}
+	}
+	p.heat_window = 0
+}
+
+@(private)
+qwen4_vk_fitq_seg_density :: #force_inline proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool, owner: int, len_g: u32) -> f32 {
+	if owner >= len(p.heat) || len_g == 0 {
+		return 0
+	}
+	return p.heat[owner] / f32(len_g)
+}
+
+@(private)
 qwen4_vk_fitq_pool_touch :: #force_inline proc "contextless" (p: ^Qwen4_Vk_Fitq_Pool, flat: int) {
 	p.lru_tick += 1
 	p.last_use[flat] = p.lru_tick
+	if flat >= 0 && flat < len(p.heat) {
+		p.heat[flat] += 1
+		p.heat_window += 1
+		if p.heat_window >= FITQ_HEAT_DECAY_TICKS {
+			qwen4_vk_fitq_pool_decay_heat(p)
+		}
+	}
 }
 
 // qwen4_vk_fitq_sign_row is the row of expert `flat` in a sign buffer of all experts.
@@ -783,8 +832,9 @@ qwen4_vk_fitq_arena_find_free :: proc(p: ^Qwen4_Vk_Fitq_Pool, need_g: u32, owner
 }
 
 // qwen4_vk_fitq_arena_alloc allocates a contiguous `need_g`-granule window in
-// the global arena by evicting the coldest contiguous run containing no
-// in-flight segment and no expert used in `cur_epoch`. Caller holds `promo_mu`.
+// the global arena by evicting the lowest heat-per-byte contiguous run
+// containing no in-flight segment and no expert used in `cur_epoch`. Ties in
+// heat-per-byte fall back to the oldest LRU timestamp. Caller holds `promo_mu`.
 @(private)
 qwen4_vk_fitq_arena_alloc :: proc(
 	p: ^Qwen4_Vk_Fitq_Pool,
@@ -796,6 +846,7 @@ qwen4_vk_fitq_arena_alloc :: proc(
 	best_c := -1
 	best_i := -1
 	best_j := -1
+	best_max_d := max(f32)
 	best_max_t := max(u64)
 
 	for ci in 0 ..< len(p.arena_segs) {
@@ -804,11 +855,11 @@ qwen4_vk_fitq_arena_alloc :: proc(
 		for si in 0 ..< n {
 			seg := segs[si]
 			if seg.owner == FITQ_ARENA_HOLE && !seg.inflight && seg.len_g >= need_g {
-				best_c = ci; best_i = si; best_j = si + 1; best_max_t = 0
+				best_c = ci; best_i = si; best_j = si + 1; best_max_d = -1; best_max_t = 0
 				break
 			}
 		}
-		if best_max_t == 0 {
+		if best_max_d < 0 {
 			break
 		}
 		j := 0
@@ -822,7 +873,8 @@ qwen4_vk_fitq_arena_alloc :: proc(
 				break
 			}
 			blocked := false
-			mx: u64 = 0
+			mx_d: f32 = 0
+			mx_t: u64 = 0
 			for k := i; k < j; k += 1 {
 				seg := segs[k]
 				if seg.inflight || seg.owner == FITQ_ARENA_OFFLINE {
@@ -835,14 +887,19 @@ qwen4_vk_fitq_arena_alloc :: proc(
 						blocked = true
 						break
 					}
+					d := qwen4_vk_fitq_seg_density(p, ow, seg.len_g)
+					if d > mx_d {
+						mx_d = d
+					}
 					t := p.last_use[ow]
-					if t > mx {
-						mx = t
+					if t > mx_t {
+						mx_t = t
 					}
 				}
 			}
-			if !blocked && mx < best_max_t {
-				best_max_t = mx
+			if !blocked && (mx_d < best_max_d || (mx_d == best_max_d && mx_t < best_max_t)) {
+				best_max_d = mx_d
+				best_max_t = mx_t
 				best_c = ci
 				best_i = i
 				best_j = j
@@ -904,9 +961,10 @@ qwen4_vk_fitq_arena_alloc :: proc(
 	return best_c, start, true
 }
 
-// qwen4_vk_fitq_arena_heat gives each sparse block the last use of its hottest
-// expert, so that the least recently used blocks leave first. A block that a
-// promotion writes cannot leave. Caller holds `promo_mu`.
+// qwen4_vk_fitq_arena_heat gives each sparse block the heat-per-byte of its
+// hottest expert (with recency as a tie-breaker), so that the least valuable
+// blocks leave first. A block that a promotion writes cannot leave. Caller
+// holds `promo_mu`.
 @(private)
 qwen4_vk_fitq_arena_heat :: proc(p: ^Qwen4_Vk_Fitq_Pool, heat: [][]f64, block_bytes: u64) {
 	per_block := u32(block_bytes / FITQ_ARENA_GRANULE)
@@ -915,7 +973,15 @@ qwen4_vk_fitq_arena_heat :: proc(p: ^Qwen4_Vk_Fitq_Pool, heat: [][]f64, block_by
 			if seg.owner < 0 {
 				continue
 			}
-			value := max(f64) if seg.inflight else f64(p.last_use[seg.owner] + 1)
+			ow := int(seg.owner)
+			value: f64
+			if seg.inflight {
+				value = max(f64)
+			} else {
+				d := f64(qwen4_vk_fitq_seg_density(p, ow, seg.len_g))
+				recency := 1.0 - 1.0 / f64(p.last_use[ow] + 2)
+				value = d + recency * 1e-6 + 1e-9
+			}
 			for block in seg.start_g / per_block ..= (seg.start_g + seg.len_g - 1) / per_block {
 				heat[chunk][block] = max(heat[chunk][block], value)
 			}

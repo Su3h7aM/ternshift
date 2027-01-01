@@ -99,6 +99,7 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 		delete(p.uploaded)
 		delete(p.expert_in_flight)
 		delete(p.last_use)
+		delete(p.heat)
 	}
 	for ci in 0 ..< len(chunk_granules) {
 		p.arena_segs[ci] = make([dynamic]Qwen4_Vk_Fitq_Arena_Seg, 0, 256)
@@ -113,6 +114,7 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 	p.expert_in_flight = make([]bool, total_experts)
 	p.last_use = make([]u64, total_experts)
 	p.lru_tick = 1
+	p.heat = make([]f32, total_experts)
 
 	sizes: [total_experts]u32
 	rng: u64 = 0x9e3779b97f4a7c15
@@ -227,17 +229,21 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 
 @(test)
 test_fitq_offload_prefetch_match_and_peek :: proc(t: ^testing.T) {
-	// Verify non_resident skips uploaded and non-inflight experts without touching LRU state.
+	// Verify non_resident skips uploaded and non-inflight experts without touching LRU or heat state.
 	uploaded := [6]bool{true, false, true, false, false, true}
 	inflight := [6]bool{false, false, true, false, false, false}
 	last_use := [6]u64{10, 20, 30, 40, 50, 60}
 	in_use_pos := [6]u64{1, 2, 3, 4, 5, 6}
+	heat := [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0}
 	p := Qwen4_Vk_Fitq_Pool{
 		layer_count       = 1,
 		expert_count      = 6,
 		uploaded          = uploaded[:],
 		expert_in_flight  = inflight[:],
 		last_use          = last_use[:],
+		lru_tick          = 60,
+		heat              = heat[:],
+		heat_window       = 42,
 		expert_in_use_pos = in_use_pos[:],
 	}
 	picked: [4]i32
@@ -245,6 +251,9 @@ test_fitq_offload_prefetch_match_and_peek :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 4)
 	testing.expect_value(t, picked, [4]i32{1, 2, 3, 4})
 	testing.expect_value(t, last_use, [6]u64{10, 20, 30, 40, 50, 60})
+	testing.expect_value(t, p.lru_tick, u64(60))
+	testing.expect_value(t, heat, [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0})
+	testing.expect_value(t, p.heat_window, u64(42))
 	testing.expect_value(t, in_use_pos, [6]u64{1, 2, 3, 4, 5, 6})
 
 	// Verify consume_offload_prefetch swaps hits to their matching scratch slot
@@ -284,4 +293,98 @@ test_fitq_offload_prefetch_match_and_peek :: proc(t: ^testing.T) {
 	err = qwen4_vk_hybrid_batch_consume_offload_prefetch(&executor, &batch, 4, buckets[:])
 	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
 	testing.expect_value(t, batch.offload_prefetch.count, 0)
+}
+
+@(private)
+init_test_fitq_arena :: proc(p: ^Qwen4_Vk_Fitq_Pool, chunk_g: u32, total_experts: int) {
+	p.arena_segs = make([][dynamic]Qwen4_Vk_Fitq_Arena_Seg, 1)
+	p.arena_segs[0] = make([dynamic]Qwen4_Vk_Fitq_Arena_Seg, 0, 16)
+	append(&p.arena_segs[0], Qwen4_Vk_Fitq_Arena_Seg{start_g = 0, len_g = chunk_g, owner = FITQ_ARENA_HOLE})
+	p.expert_chunk = make([]i32, total_experts)
+	for &v in p.expert_chunk { v = -1 }
+	p.expert_start_g = make([]u32, total_experts)
+	p.expert_len_g = make([]u32, total_experts)
+	p.expert_in_use_pos = make([]u64, total_experts)
+	p.uploaded = make([]bool, total_experts)
+	p.expert_in_flight = make([]bool, total_experts)
+	p.last_use = make([]u64, total_experts)
+	p.lru_tick = 1
+	p.heat = make([]f32, total_experts)
+}
+
+@(private)
+destroy_test_fitq_arena :: proc(p: ^Qwen4_Vk_Fitq_Pool) {
+	for &s in p.arena_segs { delete(s) }
+	delete(p.arena_segs)
+	delete(p.expert_chunk)
+	delete(p.expert_start_g)
+	delete(p.expert_len_g)
+	delete(p.expert_in_use_pos)
+	delete(p.uploaded)
+	delete(p.expert_in_flight)
+	delete(p.last_use)
+	delete(p.heat)
+}
+
+@(test)
+test_fitq_heat_per_byte_eviction_protects_small_hot :: proc(t: ^testing.T) {
+	// Chunk holds 10-granule hot expert 0 and 20-granule colder expert 1.
+	// Expert 1 has higher total heat (12 vs 10) and a newer LRU tick, but
+	// lower heat-per-granule (0.6 vs 1.0). Admitting expert 2 must evict 1.
+	p: Qwen4_Vk_Fitq_Pool
+	init_test_fitq_arena(&p, 30, 3)
+	defer destroy_test_fitq_arena(&p)
+
+	_, _, ok0 := qwen4_vk_fitq_arena_alloc(&p, 10, 0, 1, false)
+	_, _, ok1 := qwen4_vk_fitq_arena_alloc(&p, 20, 1, 1, false)
+	testing.expect(t, ok0 && ok1, "initial placements must succeed")
+
+	// Bring expert 0 to heat 10 (density 1.0) at older ticks.
+	for _ in 0 ..< 9 {
+		qwen4_vk_fitq_pool_touch(&p, 0)
+	}
+	// Bring expert 1 to heat 12 (density 0.6) at newer ticks.
+	for _ in 0 ..< 11 {
+		qwen4_vk_fitq_pool_touch(&p, 1)
+	}
+	testing.expect_value(t, p.heat[0], f32(10))
+	testing.expect_value(t, p.heat[1], f32(12))
+	testing.expect(t, p.last_use[1] > p.last_use[0], "expert 1 must be more recent")
+
+	_, _, ok2 := qwen4_vk_fitq_arena_alloc(&p, 20, 2, 2, false)
+	testing.expect(t, ok2, "evicting expert 1 must admit expert 2")
+	testing.expect(t, p.uploaded[0], "small hot expert 0 must remain resident")
+	testing.expect(t, !p.uploaded[1], "large lower-density expert 1 must be evicted")
+	testing.expect(t, p.uploaded[2], "new expert 2 must be resident")
+}
+
+@(test)
+test_fitq_heat_decay_ages_out_stale_hot_experts :: proc(t: ^testing.T) {
+	// Chunk holds two 10-granule experts: 0 starts much hotter than 1,
+	// then stops receiving touches while a new working set runs across
+	// multiple decay windows. Expert 0 must age out and be evicted first.
+	p: Qwen4_Vk_Fitq_Pool
+	init_test_fitq_arena(&p, 20, 3)
+	defer destroy_test_fitq_arena(&p)
+
+	_, _, ok0 := qwen4_vk_fitq_arena_alloc(&p, 10, 0, 1, false)
+	_, _, ok1 := qwen4_vk_fitq_arena_alloc(&p, 10, 1, 1, false)
+	testing.expect(t, ok0 && ok1, "initial placements must succeed")
+
+	for _ in 0 ..< 31 {
+		qwen4_vk_fitq_pool_touch(&p, 0)
+	}
+	testing.expect_value(t, p.heat[0], f32(32))
+
+	// Run 4 full decay windows touching only expert 1.
+	for _ in 0 ..< 4 * int(FITQ_HEAT_DECAY_TICKS) {
+		qwen4_vk_fitq_pool_touch(&p, 1)
+	}
+	testing.expect(t, p.heat[0] < p.heat[1], "stale expert 0 must decay below active expert 1")
+
+	_, _, ok2 := qwen4_vk_fitq_arena_alloc(&p, 10, 2, 2, false)
+	testing.expect(t, ok2, "evicting stale expert 0 must admit expert 2")
+	testing.expect(t, !p.uploaded[0], "stale expert 0 must be evicted")
+	testing.expect(t, p.uploaded[1], "active expert 1 must stay resident")
+	testing.expect(t, p.uploaded[2], "new expert 2 must be resident")
 }
