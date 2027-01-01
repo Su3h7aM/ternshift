@@ -10,6 +10,7 @@ import "core:math"
 import "core:slice"
 import "core:testing"
 import "vendor:vulkan"
+import "../cpu"
 import "../quant"
 
 Qwen4_QSA_Batch_Params :: struct #packed {
@@ -693,5 +694,140 @@ qwen4_qsa_select_matches_op3 :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, words[0][BASE*LIST_STRIDE] == (0xabababab if seq < SEQ else QWEN4_QSA_TOP_K+u32((seq-TOKENS+BASE+1)%QWEN4_QSA_KPOOL)))
+	}
+}
+
+// The selection must match the CPU reference at select_count 128 with the
+// real kpool 16. The rows cover both refined and exact searches, the fast emit
+// path, and the slow path.
+@(test)
+qwen4_qsa_select_matches_cpu_at_128 :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping Qwen4 QSA select CPU test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+	KPOOL :: 16
+	TOP_K :: 2048
+	POOL_TOP_K :: 512
+	SELECT_COUNT :: 128
+	POOLS :: 5625
+	SEQ :: POOLS*KPOOL + 7
+	BASE :: 2
+	ROWS :: 4
+	TOKENS :: BASE + ROWS + 1
+	POS_OFFSET :: SEQ - TOKENS
+	LIST_STRIDE :: TOP_K + KPOOL
+	pipeline, ok := qwen4_pipeline_create(t, &ctx, "qsa_select.spv", 16, u32(size_of(Qwen4_QSA_Batch_Params)))
+	if !ok {
+		return
+	}
+	defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+	scores := make([]f32, ROWS*POOLS, context.temp_allocator)
+	for &score in scores {
+		score = 0.0
+	}
+	// Row 0: refined search with distinct scores and the fast emit path.
+	for k in 0 ..< 400 {
+		p := (k*7919 + 17) % POOLS
+		scores[0*POOLS + p] = 100.0 + f32(k)*0.25
+	}
+	// Row 1: refined search with 400 ties at the cutoff and the slow path.
+	for k in 0 ..< 100 {
+		scores[1*POOLS + k] = 50.0 + f32(k)*0.5
+	}
+	for p in 1000 ..< 1400 {
+		scores[1*POOLS + p] = 10.0
+	}
+	// Row 2: all zero scores with hidden NaN and -Inf values. The zero cutoff
+	// gives the exact search and the slow path.
+	for p in 0 ..< 20 {
+		scores[2*POOLS + p] = (p & 1) == 0 ? math.nan_f32() : -math.INF_F32
+	}
+	// Row 3: refined search with 28 cutoff ties, all selected, and the fast
+	// emit path.
+	for k in 0 ..< 100 {
+		scores[3*POOLS + k] = 50.0 + f32(k)*0.5
+	}
+	for p in 2000 ..< 2028 {
+		scores[3*POOLS + p] = 10.0
+	}
+	score_buf, s_ok := qwen4_upload_f32(t, &ctx, scores)
+	if !s_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &score_buf)
+	list_words := make([]u32, TOKENS*LIST_STRIDE, context.temp_allocator)
+	slice.fill(list_words, 0xabababab)
+	list_buf, l_ok := qwen4_buffer_create(t, &ctx, u64(len(list_words)*size_of(u32)), .Readback)
+	if !l_ok {
+		return
+	}
+	defer destroy_buffer(&ctx, &list_buf)
+	slice.fill(([^]u32)(list_buf.mapped)[:len(list_words)], 0xabababab)
+	buffers: [16]^Buffer
+	for &buffer in buffers {
+		buffer = &score_buf
+	}
+	buffers[12], buffers[13] = &score_buf, &list_buf
+	params := qwen4_qsa_batch_params(3, SEQ, POS_OFFSET, TOKENS)
+	params.kpool = KPOOL
+	params.top_k = TOP_K
+	params.pool_top_k = POOL_TOP_K
+	params.token_base = BASE
+	params.slice_rows = ROWS
+	params.score_row = BASE
+	command, command_err := cmd_begin(&ctx)
+	if !testing.expect_value(t, command_err, Vk_Error.None) {
+		return
+	}
+	defer cmd_cancel(&command)
+	cmd_bind_pipeline(&command, &pipeline.pipeline)
+	if !testing.expect_value(t, cmd_bind_buffers(&command, pipeline.set, buffers[:]), Vk_Error.None) {
+		return
+	}
+	cmd_push_constants(&command, &pipeline.pipeline, &params, u32(size_of(params)))
+	cmd_dispatch(&command, 1, ROWS)
+	cmd_barrier_host_read(&command)
+	if !testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None) {
+		return
+	}
+
+	got := ([^]u32)(list_buf.mapped)[:len(list_words)]
+	for row in 0 ..< ROWS {
+		token := BASE + row
+		visible := POS_OFFSET + token + 1
+		pool_count := visible / KPOOL
+		tail := visible - pool_count*KPOOL
+		if !testing.expectf(t, pool_count == POOLS, "row %d: %d pools, want %d", row, pool_count, POOLS) {
+			return
+		}
+		row_scores := scores[row*POOLS:][:pool_count]
+		selected := make([]int, POOL_TOP_K, context.temp_allocator)
+		working := make([]f32, pool_count, context.temp_allocator)
+		count := cpu.qwen4_qsa_select_pools(selected, row_scores, working, nil, pool_count, TOP_K, KPOOL)
+		if !testing.expectf(t, count == SELECT_COUNT, "row %d: selected %d pools, want %d", row, count, SELECT_COUNT) {
+			return
+		}
+		slice.sort(selected[:count])
+		base := token*LIST_STRIDE
+		list_words[base] = u32(count*KPOOL + tail)
+		for i in 0 ..< count {
+			first := selected[i]*KPOOL
+			out := base + 1 + i*KPOOL
+			for m in 0 ..< KPOOL {
+				list_words[out + m] = u32(first + m)
+			}
+		}
+		for m in 0 ..< tail {
+			list_words[base + 1 + count*KPOOL + m] = u32(pool_count*KPOOL + m)
+		}
+	}
+	for value, index in got {
+		if !testing.expectf(t, value == list_words[index], "word %d (token %d word %d): %d, want %d", index, index/LIST_STRIDE, index%LIST_STRIDE, value, list_words[index]) {
+			break
+		}
 	}
 }

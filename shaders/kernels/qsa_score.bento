@@ -114,11 +114,12 @@ fn score_tile_staged(
 	pc: qsa_core::Params,
 	first: u32,
 	query_tile: &workgroup [array; 256]f32,
-	const GROUPS: u32,
+	const ROWS: u32,
 	const F16_KEYS: b32,
 	const LINE: u32,
 ) with (wg: std::WorkGroup) {
-	const RGROUP: u32 = 2;
+	const RGROUP: u32 = ROWS < 2 ? ROWS : 2;
+	const GROUPS: u32 = (ROWS + RGROUP - 1) / RGROUP;
 	let pool = wg.id.x * LANES + wg.thread.id.x;
 	let pools = pc.seq_len / pc.kpool;
 	let end = pc.slice_rows == 0 ? pc.token_count : std::min(pc.token_count, pc.token_base + pc.slice_rows);
@@ -200,9 +201,9 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	workgroup if rows == 1 {
 		score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, 1, HEADS, true, 32);
 	} else if rows == 2 {
-		score_tile_staged(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, &query_tile, 1, true, 32);
-	} else if total_rows <= 4 {
 		score_tile_staged(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, &query_tile, 2, true, 32);
+	} else if total_rows <= 4 {
+		score_tile_staged(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, &query_tile, 4, true, 32);
 	} else {
 		score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, 4, 4 * HEADS, true, 32);
 	}
