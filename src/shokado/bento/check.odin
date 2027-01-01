@@ -639,6 +639,13 @@ resolve_bracket :: proc(c: ^Checker, id: Node_Id, data: Type_Bracket) -> ir.Type
 				count = known
 			} else if param := const_generic_in(c, data.count); param != nil {
 				count = const_count(c, data.count, param)
+			} else if cid, has_const := c.r.consts[data.count]; has_const {
+				if expr, is_expr := ir.const_get(&c.module.constants, cid).value.(ir.Expr_Id); is_expr {
+					count = expr
+				} else {
+					error_at(c, data.count, "the length of an array must be a constant")
+					return c.poison_type
+				}
 			} else {
 				error_at(c, data.count, "the length of an array must be a constant")
 				return c.poison_type

@@ -870,6 +870,12 @@ generic_value_type :: proc(types: ^Type_Table, function: ^Function, id: Type_Id)
 	for formal in signature.generics {
 		if formal == id { return type }
 	}
+	if param.owner.decl & 0x8000_0000 != 0 {
+		pos := int(param.owner.decl & ~Decl_Id(0x8000_0000))
+		if pos < len(signature.params) && pos in signature.const_params && signature.params[pos] == type {
+			return type
+		}
+	}
 	return 0
 }
 

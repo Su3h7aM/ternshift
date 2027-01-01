@@ -261,7 +261,8 @@ fn main(cs: Bindings) {
 	defer delete(fast_dis)
 	if fast_ok {
 		testing.expectf(t, strings.contains(fast_dis, "%uint_3 = OpConstant %uint 3"), "inclusive const for must include iteration i=3:\n%s", fast_dis)
-		testing.expectf(t, strings.count(fast_dis, "OpIAdd %uint") == 7, "expected 6 adds from i=0..3 plus 1 in helper_arr:\n%s", fast_dis)
+		testing.expectf(t, strings.contains(fast_dis, "%uint_22 = OpConstant %uint 22"), "inclusive const for must fold sum to 22:\n%s", fast_dis)
+		testing.expectf(t, strings.count(fast_dis, "OpIAdd %uint") == 1, "expected 1 add in helper_arr after folding the const loop:\n%s", fast_dis)
 		testing.expectf(t, !strings.contains(fast_dis, "Workgroup"), "dead arm workgroup var must be pruned:\n%s", fast_dis)
 		testing.expectf(t, !strings.contains(fast_dis, "Binding 1"), "dead arm storage binding must be pruned:\n%s", fast_dis)
 	}
@@ -327,6 +328,55 @@ fn inline_main(cs: Bindings) {
 			if variant.want == 64 { want_mode = "LocalSize 64 1 1" }
 			if variant.want == 32 { want_mode = "LocalSize 32 1 1" }
 			testing.expectf(t, strings.contains(dis, want_mode), "%s/%s missing %q:\n%s", variant.entry, variant.phase, want_mode, dis)
+		}
+	}
+}
+
+@(test)
+test_features_const_param_array_lengths :: proc(t: ^testing.T) {
+	source := `
+const HEAD_DIM: u32 = 128;
+fn helper(pred_sh: &workgroup [array; const N]f32) -> f32 {
+	return pred_sh[0];
+}
+fn run(out: &storage [array; _]u32, const WG_SIZE: u32) {
+	const STATE_VEC4: u32 = HEAD_DIM / (WG_SIZE / 32);
+	let s: [array; STATE_VEC4][vector; 4]f32;
+	let pred_sh: workgroup [array; WG_SIZE]f32;
+	pred_sh[0] = 1.0;
+	let x: f32 = helper(&pred_sh);
+	if x > 0.0 {
+		out[0] = STATE_VEC4;
+	}
+	s[0] = { x, x, x, x };
+	if s[0].x > 2.0 { out[1] = WG_SIZE; }
+}
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(128)]]
+fn main_128(cs: Bindings) {
+	run(&cs.out, 128);
+}
+[[stage(.Compute), workgroup_size(256)]]
+fn main_256(cs: Bindings) {
+	run(&cs.out, 256);
+}
+`
+	sbc_bytes, compiled := features_compile(t, "features_const_param_arrays.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+
+	for variant in ([?]struct {
+		entry, want_wg, want_state: string,
+	}{
+		{"main_128", "%uint_128 = OpConstant %uint 128", "%uint_32 = OpConstant %uint 32"},
+		{"main_256", "%uint_256 = OpConstant %uint 256", "%uint_16 = OpConstant %uint 16"},
+	}) {
+		bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = variant.entry, flags = {.Opt}}, variant.entry)
+		defer delete(bytes)
+		defer delete(dis)
+		if ok {
+			testing.expectf(t, strings.contains(dis, variant.want_wg), "%s missing %q:\n%s", variant.entry, variant.want_wg, dis)
+			testing.expectf(t, strings.contains(dis, variant.want_state), "%s missing %q:\n%s", variant.entry, variant.want_state, dis)
 		}
 	}
 }

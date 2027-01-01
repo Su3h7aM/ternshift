@@ -121,7 +121,14 @@ check_ident :: proc(c: ^Checker, id: Node_Id, data: Ident) -> Ty {
 		case .Const_Param:
 			if c.requirement != nil { c.requirement.parameter = true }
 			ty := Ty{type = local.type, comptime = true, uniformity = .Const}
-			if local.known { ty.val = local.val }
+			if local.known {
+				ty.val = local.val
+			} else if local.position != 0 && c.requirement == nil {
+				expr := ir.Feature_Expr{op = .Const_Param, feature = ir.Feature_Id(local.position - 1)}
+				if sym := ir.feature_expr_intern(&c.module.constants, expr); sym != 0 {
+					ty.val = {kind = .Sym, sym = sym}
+				}
+			}
 			return ty
 		case .Context:
 			return {type = local.type, place = true, space = .Thread, access = .Read, local = local, uniformity = .Thread}
@@ -456,6 +463,25 @@ check_binary :: proc(c: ^Checker, id: Node_Id, data: Binary) -> Ty {
 		result.lit = .None
 		result.type = c.b32_type
 		if lanes != 0 && !both_lit && !is_matrix { result.type = ir.type_intern(c.types, ir.Vector{c.b32_type, u8(lanes)}) }
+	}
+	if result.comptime && (left.val.kind == .Sym || right.val.kind == .Sym) && lanes == 0 && !is_matrix && class != .Float && class != .Bool {
+		sym_op: ir.Feature_Op
+		has_sym_op := true
+		#partial switch op {
+		case .Add: sym_op = .Add
+		case .Sub: sym_op = .Sub
+		case .Mul: sym_op = .Mul
+		case .Div: sym_op = .Div
+		case .Mod: sym_op = .Mod
+		case .BAnd: sym_op = .Bit_And
+		case .BOr: sym_op = .Bit_Or
+		case .BXor: sym_op = .Bit_Xor
+		case: has_sym_op = false
+		}
+		if has_sym_op && left.val.kind != .None && right.val.kind != .None {
+			result.val = make_symbolic(c, sym_op, left, right, result.type)
+			return result
+		}
 	}
 	if result.comptime && left.val.kind != .None && right.val.kind != .None && lanes == 0 && !is_matrix {
 		shape := shape_of_scalar(scalar) if !both_lit else Fold_Shape{class = class}

@@ -7,7 +7,10 @@ Literal :: struct {lanes: []u64}
 Const_Value :: union {Literal, Expr_Id, Spec_Const_Id}
 Constant :: struct {type: Type_Id, value: Const_Value}
 
-Feature_Op :: enum u8 {Feature, Not, And, Or, Equal, Not_Equal, Select}
+Feature_Op :: enum u8 {
+	Feature, Not, And, Or, Equal, Not_Equal, Select,
+	Const_Param, Add, Sub, Mul, Div, Mod, Shift_Left, Shift_Right, Bit_And, Bit_Or, Bit_Xor,
+}
 Feature_Expr :: struct {
 	op: Feature_Op,
 	feature: Feature_Id,
@@ -53,8 +56,11 @@ feature_expr_intern :: proc(table: ^Const_Table, expr: Feature_Expr) -> Expr_Id 
 	switch expr.op {
 	case .Feature:
 		if expr.feature == 0 { return 0 }
+	case .Const_Param:
 	case .Not: count = 1
-	case .And, .Or, .Equal, .Not_Equal: count = 2
+	case .And, .Or, .Equal, .Not_Equal,
+	     .Add, .Sub, .Mul, .Div, .Mod, .Shift_Left, .Shift_Right, .Bit_And, .Bit_Or, .Bit_Xor:
+		count = 2
 	case .Select: count = 3
 	}
 	if expr.op > max(Feature_Op) || (count != 0 && expr.feature != 0) { return 0 }

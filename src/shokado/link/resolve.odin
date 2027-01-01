@@ -289,6 +289,11 @@ remap_argument :: proc(remap: ^Remap, arg: ir.Generic_Arg) -> ir.Generic_Arg {
 	case nil: return nil
 	case ir.Type_Id:
 		if bound, ok := remap.bindings[id]; ok { return bound }
+		if remap.concrete {
+			if constant, is_const_param := const_argument_id(remap, id); is_const_param {
+				return constant
+			}
+		}
 		return remap_type(remap, id)
 	case ir.Const_Id: return remap_constant(remap, id)
 	case ir.Expr_Id:
@@ -333,7 +338,7 @@ remap_expression :: proc(remap: ^Remap, id: ir.Expr_Id) -> ir.Expr_Id {
 	}
 	expr, ok := ir.feature_expr_get(&remap.source.constants, id)
 	if !ok { return 0 }
-	expr.feature = lookup(remap.features, expr.feature)
+	if expr.op != .Const_Param { expr.feature = lookup(remap.features, expr.feature) }
 	for &operand in expr.operands { operand = remap_constant(remap, operand) }
 	result := ir.feature_expr_intern(&remap.target.constants, expr)
 	if int(id) < len(remap.expressions) { remap.expressions[id] = result if result != 0 else max(ir.Expr_Id) }
@@ -413,10 +418,53 @@ evaluate_feature :: proc(remap: ^Remap, id: ir.Expr_Id, result_type: ir.Type_Id 
 	expr, ok := ir.feature_expr_get(&remap.source.constants, id)
 	if !ok { return 0 }
 	if expr.op == .Feature { return feature_constant(remap, expr.feature) }
+	if expr.op == .Const_Param {
+		position := int(expr.feature)
+		if position < len(remap.const_arguments) && remap.const_arguments[position] != 0 {
+			return remap.const_arguments[position]
+		}
+		remap_error(remap, 0, "missing constant parameter value")
+		return 0
+	}
+	#partial switch expr.op {
+	case .Add, .Sub, .Mul, .Div, .Mod, .Shift_Left, .Shift_Right, .Bit_And, .Bit_Or, .Bit_Xor:
+		left := remap_constant(remap, expr.operands[0])
+		right := remap_constant(remap, expr.operands[1])
+		left_const := ir.const_get(&remap.target.constants, left)
+		scalar, scalar_ok := ir.type_get(&remap.target.types, left_const.type).(ir.Scalar)
+		a, a_ok := literal_lane(remap.target, left)
+		b, b_ok := literal_lane(remap.target, right)
+		if !scalar_ok || !a_ok || !b_ok {
+			remap_error(remap, 0, "invalid operands in constant expression")
+			return 0
+		}
+		info := ir.scalar_info(scalar)
+		is_signed := info.class == .Sint
+		value: u64
+		#partial switch expr.op {
+		case .Add: value = a + b
+		case .Sub: value = a - b
+		case .Mul: value = a * b
+		case .Div:
+			if b == 0 { remap_error(remap, 0, "division by zero in constant expression"); return 0 }
+			value = u64(signed_lane(a, info.bits) / signed_lane(b, info.bits)) if is_signed else a / b
+		case .Mod:
+			if b == 0 { remap_error(remap, 0, "division by zero in constant expression"); return 0 }
+			value = u64(signed_lane(a, info.bits) % signed_lane(b, info.bits)) if is_signed else a % b
+		case .Shift_Left: value = a << uint(b)
+		case .Shift_Right:
+			value = u64(signed_lane(a, info.bits) >> uint(b)) if is_signed else a >> uint(b)
+		case .Bit_And: value = a & b
+		case .Bit_Or: value = a | b
+		case .Bit_Xor: value = a ~ b
+		}
+		value &= lane_mask(info.bits)
+		return intern_lane(remap.target, result_type if result_type != 0 else left_const.type, value)
+	}
 	left := remap_constant(remap, expr.operands[0])
 	condition, boolean := boolean_literal(remap.target, left)
 	value: bool
-	switch expr.op {
+	#partial switch expr.op {
 	case .Feature:
 	case .Select:
 		if !boolean { break }

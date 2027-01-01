@@ -22,9 +22,16 @@ Instance :: struct {
 }
 
 @(private)
+Specialized_Global_Key :: struct {
+	global: ir.Global_Id,
+	type: ir.Type_Id,
+}
+
+@(private)
 Specializer :: struct {
 	base: Remap,
 	instances: [][dynamic]^Instance,
+	specialized_globals: map[Specialized_Global_Key]ir.Global_Id,
 	remaining, depth: int,
 }
 
@@ -225,14 +232,68 @@ retain_spec_constant :: proc(state: ^Specializer, id: ir.Spec_Const_Id) -> bool 
 }
 
 @(private)
-specialize_global :: proc(state: ^Specializer, id: ir.Global_Id) -> ir.Global_Id {
+type_uses_const_param :: proc(mod: ^ir.Module, id: ir.Type_Id) -> bool {
+	#partial switch data in ir.type_get(&mod.types, id) {
+	case ir.Generic_Param:
+		_, is_const := const_param_position(data)
+		return is_const
+	case ir.Array:
+		#partial switch count in data.count {
+		case ir.Type_Id: return type_uses_const_param(mod, count)
+		case ir.Expr_Id: return expr_uses_const_param(mod, count)
+		}
+		return type_uses_const_param(mod, data.element)
+	case ir.Vector: return type_uses_const_param(mod, data.element)
+	case ir.Matrix: return type_uses_const_param(mod, data.element)
+	case ir.Ref: return type_uses_const_param(mod, data.target)
+	case ir.Struct:
+		for field in data.fields {
+			if type_uses_const_param(mod, field.type) { return true }
+		}
+	}
+	return false
+}
+
+@(private)
+expr_uses_const_param :: proc(mod: ^ir.Module, id: ir.Expr_Id) -> bool {
+	expr, ok := ir.feature_expr_get(&mod.constants, id)
+	if !ok { return false }
+	if expr.op == .Const_Param { return true }
+	for operand in expr.operands {
+		if operand == 0 { continue }
+		if nested, is_expr := ir.const_get(&mod.constants, operand).value.(ir.Expr_Id); is_expr {
+			if expr_uses_const_param(mod, nested) { return true }
+		}
+	}
+	return false
+}
+
+@(private)
+specialize_global :: proc(state: ^Specializer, id: ir.Global_Id, active: ^Remap = nil) -> ir.Global_Id {
 	remap := &state.base
-	if found := lookup(remap.globals, id); found != 0 { return found }
 	global, ok := ir.global_get(remap.source, id)
 	if !ok || (global.feature != 0 && !feature_enabled(remap, global.feature)) {
 		remap_error(remap, global.span, "reference to an invalid or disabled global")
 		return 0
 	}
+	if _, is_wg := global.binding.(ir.Workgroup_Binding); is_wg && active != nil && type_uses_const_param(remap.source, global.type) {
+		resolved_type := remap_type(active, global.type)
+		if resolved_type == 0 { return 0 }
+		key := Specialized_Global_Key{id, resolved_type}
+		if found, exists := state.specialized_globals[key]; exists { return found }
+		if state.specialized_globals == nil {
+			state.specialized_globals = make(map[Specialized_Global_Key]ir.Global_Id, remap.scratch)
+		}
+		global.name = remap_name(remap, global.name)
+		global.span = remap_span(remap, global.span)
+		global.type = resolved_type
+		global.initializer = remap_constant(active, global.initializer)
+		global.feature = 0
+		result := ir.global_add(remap.target, global)
+		state.specialized_globals[key] = result
+		return result
+	}
+	if found := lookup(remap.globals, id); found != 0 { return found }
 	global.name = remap_name(remap, global.name)
 	global.span = remap_span(remap, global.span)
 	global.type = remap_type(remap, global.type)
@@ -527,7 +588,7 @@ specialize_operand :: proc(clone: ^Function_Clone, key: Block_Key, operand: ir.O
 		if constant, bound := clone.remap.bindings[id].(ir.Const_Id); bound { return constant }
 		return remap_type(&clone.remap, id)
 	case ir.Global_Id:
-		result := specialize_global(clone.state, id)
+		result := specialize_global(clone.state, id, &clone.remap)
 		if result == 0 { clone.remap.failed = true }
 		return result
 	}
