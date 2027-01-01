@@ -65,7 +65,7 @@ struct Bindings {
 const ROWS: u32 = 64;
 const TOKENS: u32 = 64;
 const STAGE_TILES: u32 = 2;
-const ROW_SLOTS: u32 = 17;
+const K_STEP_SLOTS: u32 = 16;
 
 fn code_words(const CODE: Code) -> u32 {
 	const if CODE == .FQ0P5 { return fitq_decode::FQ0P5_WORDS; }
@@ -270,7 +270,7 @@ fn unpack_code4_f32(packed: u32) -> f32x4 {
 }
 
 fn stage_weights(
-	tile_w: &workgroup [array; ROWS * ROW_SLOTS]f32x2,
+	tile_w: &workgroup [array; K_STEP_SLOTS * ROWS]f32x2,
 	streams: &storage [array; _]u32,
 	row_base: u32,
 	n: u32,
@@ -304,26 +304,26 @@ fn stage_weights(
 		let f1 = unpack_code4_f32(cw.y);
 		let f2 = unpack_code4_f32(cw.z);
 		let f3 = unpack_code4_f32(cw.w);
-		let slot = row_slot * ROW_SLOTS + (lt << 3);
-		tile_w[slot + 0] = f32x2 { f0.x, f0.y };
-		tile_w[slot + 1] = f32x2 { f0.z, f0.w };
-		tile_w[slot + 2] = f32x2 { f1.x, f1.y };
-		tile_w[slot + 3] = f32x2 { f1.z, f1.w };
-		tile_w[slot + 4] = f32x2 { f2.x, f2.y };
-		tile_w[slot + 5] = f32x2 { f2.z, f2.w };
-		tile_w[slot + 6] = f32x2 { f3.x, f3.y };
-		tile_w[slot + 7] = f32x2 { f3.z, f3.w };
+		let base_slot = row_slot + (lt << 3) * ROWS;
+		tile_w[base_slot + 0 * ROWS] = f32x2 { f0.x, f0.y };
+		tile_w[base_slot + 1 * ROWS] = f32x2 { f0.z, f0.w };
+		tile_w[base_slot + 2 * ROWS] = f32x2 { f1.x, f1.y };
+		tile_w[base_slot + 3 * ROWS] = f32x2 { f1.z, f1.w };
+		tile_w[base_slot + 4 * ROWS] = f32x2 { f2.x, f2.y };
+		tile_w[base_slot + 5 * ROWS] = f32x2 { f2.z, f2.w };
+		tile_w[base_slot + 6 * ROWS] = f32x2 { f3.x, f3.y };
+		tile_w[base_slot + 7 * ROWS] = f32x2 { f3.z, f3.w };
 	} else if slice_tiles == 1 && tid < 128 {
 		let row_slot = tid & 63;
-		let slot = row_slot * ROW_SLOTS + 8;
+		let base_slot = row_slot + 8 * ROWS;
 		const for let i: u32 = 0; i < 8; i += 1 {
-			tile_w[slot + i] = f32x2 { 0.0, 0.0 };
+			tile_w[base_slot + i * ROWS] = f32x2 { 0.0, 0.0 };
 		}
 	}
 }
 
 fn stage_activations(
-	tile_x: &workgroup [array; TOKENS * ROW_SLOTS]f32x2,
+	tile_x: &workgroup [array; K_STEP_SLOTS * TOKENS]f32x2,
 	a_q: &storage [array; _]u32,
 	a_scales: &storage [array; _]f32,
 	token_tile: u32,
@@ -362,9 +362,9 @@ fn stage_activations(
 		pairs[6] = f32x2 { v3.x, v3.y };
 		pairs[7] = f32x2 { v3.z, v3.w };
 	}
-	let slot = token_local * ROW_SLOTS + (half << 3);
+	let base_slot = token_local + (half << 3) * TOKENS;
 	const for let i: u32 = 0; i < 8; i += 1 {
-		tile_x[slot + i] = pairs[i];
+		tile_x[base_slot + i * TOKENS] = pairs[i];
 	}
 }
 
@@ -407,25 +407,26 @@ fn fma_row(acc: f32x4, weight: f32x2, xx: f32x4, xy: f32x4, const LIVE: u32) -> 
 
 fn accumulate_tile(
 	acc_in: Acc4,
-	tile_w: &workgroup [array; ROWS * ROW_SLOTS]f32x2,
-	tile_x: &workgroup [array; TOKENS * ROW_SLOTS]f32x2,
+	tile_w: &workgroup [array; K_STEP_SLOTS * ROWS]f32x2,
+	tile_x: &workgroup [array; K_STEP_SLOTS * TOKENS]f32x2,
 	row_group: u32,
 	token_group: u32,
 	const LIVE: u32,
 ) -> Acc4 {
 	let acc = acc_in;
 	const for let kstep: u32 = 0; kstep < 16; kstep += 1 {
+		let k_off = kstep * ROWS;
 		let xx = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		let xy = f32x4 { 0.0, 0.0, 0.0, 0.0 };
 		const for let col: u32 = 0; col < LIVE; col += 1 {
-			let x = tile_x[(token_group + (col << 4)) * ROW_SLOTS + kstep];
+			let x = tile_x[k_off + token_group + (col << 4)];
 			xx[col] = x.x;
 			xy[col] = x.y;
 		}
-		acc.r0 = fma_row(acc.r0, tile_w[(row_group + 0 * 16) * ROW_SLOTS + kstep], xx, xy, LIVE);
-		acc.r1 = fma_row(acc.r1, tile_w[(row_group + 1 * 16) * ROW_SLOTS + kstep], xx, xy, LIVE);
-		acc.r2 = fma_row(acc.r2, tile_w[(row_group + 2 * 16) * ROW_SLOTS + kstep], xx, xy, LIVE);
-		acc.r3 = fma_row(acc.r3, tile_w[(row_group + 3 * 16) * ROW_SLOTS + kstep], xx, xy, LIVE);
+		acc.r0 = fma_row(acc.r0, tile_w[k_off + row_group + 0 * 16], xx, xy, LIVE);
+		acc.r1 = fma_row(acc.r1, tile_w[k_off + row_group + 1 * 16], xx, xy, LIVE);
+		acc.r2 = fma_row(acc.r2, tile_w[k_off + row_group + 2 * 16], xx, xy, LIVE);
+		acc.r3 = fma_row(acc.r3, tile_w[k_off + row_group + 3 * 16], xx, xy, LIVE);
 	}
 	return acc;
 }
@@ -477,8 +478,8 @@ fn a16(b: A16_Bindings) with (wg: std::WorkGroup) {
 
 [[stage(.Compute), workgroup_size(256)]]
 fn main(b: Bindings) with (wg: std::WorkGroup) {
-	let tile_w: workgroup [array; ROWS * ROW_SLOTS]f32x2;
-	let tile_x: workgroup [array; TOKENS * ROW_SLOTS]f32x2;
+	let tile_w: workgroup [array; K_STEP_SLOTS * ROWS]f32x2;
+	let tile_x: workgroup [array; K_STEP_SLOTS * TOKENS]f32x2;
 	let tid = wg.thread.id.x;
 	let row_group = tid & 15;
 	let token_group = tid >> 4;
