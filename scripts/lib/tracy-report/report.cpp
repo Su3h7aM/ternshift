@@ -13,6 +13,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2129,15 +2130,64 @@ struct FlowStat
     int64_t count = 0, bytes = 0, time = 0, overlap = 0, decodeBytes = 0;
 };
 
+struct TierMove
+{
+    std::string move, purpose, mechanism, label;
+    int64_t bytes = 0, qd = 1, hit = -1, cpuNs = 0, faults = 0, duration = 0;
+};
+
+struct TierStat
+{
+    int64_t count = 0, bytes = 0, time = 0, qdSum = 0, qdMax = 0, waits = 0, hits = 0, misses = 0, cpuNs = 0, faults = 0;
+    std::vector<int64_t> latency;
+};
+
+struct DiskFile
+{
+    std::string label, path;
+    int64_t bytes = 0, allocated = 0;
+};
+
+using TierKey = std::tuple<std::string, std::string, std::string, std::string, std::string>;
+
 void Transfers( Reader& r, const Options& o )
 {
     std::map<std::pair<std::string, std::string>, std::vector<Flow>> flows; // direction, purpose
+    std::vector<TierMove> tierMoves;
+    std::vector<std::pair<TierKey, int64_t>> tierWaits;
+    std::vector<DiskFile> diskFiles;
     Intervals compute, decode;
     size_t decodeZones = 0, noBytes = 0;
     r.Walk( [&]( const Zone& z ) {
         if( z.pieces.empty() ) return;
         if( !z.gpu )
         {
+            if( z.name == "tier.move" )
+            {
+                const auto& t = z.text;
+                TierMove m;
+                m.move = Field( " " + t, "move" );
+                m.purpose = Field( " " + t, "purpose" );
+                m.mechanism = Field( " " + t, "mechanism" );
+                m.label = Field( " " + t, "label" );
+                m.bytes = atoll( Field( " " + t, "bytes" ).c_str() );
+                const auto qd = Field( " " + t, "qd" );
+                m.qd = qd.empty() ? 1 : atoll( qd.c_str() );
+                const auto hit = Field( " " + t, "hit" );
+                m.hit = hit.empty() ? -1 : atoll( hit.c_str() );
+                m.cpuNs = atoll( Field( " " + t, "cpu_ns" ).c_str() );
+                m.faults = atoll( Field( " " + t, "faults" ).c_str() );
+                m.duration = z.duration;
+                tierMoves.push_back( std::move( m ) );
+                return;
+            }
+            if( z.name == "tier.wait" )
+            {
+                const auto& t = z.text;
+                TierKey key { Field( " " + t, "move" ), Field( " " + t, "purpose" ), Field( " " + t, "mechanism" ), Field( " " + t, "label" ), "" };
+                tierWaits.emplace_back( std::move( key ), z.duration );
+                return;
+            }
             if( InDecode( z.name ) )
             {
                 decode.insert( decode.end(), z.pieces.begin(), z.pieces.end() );
@@ -2160,6 +2210,43 @@ void Transfers( Reader& r, const Options& o )
         }
         else if( z.leaf ) compute.insert( compute.end(), z.pieces.begin(), z.pieces.end() );
     } );
+    for( auto& m : Messages( r.worker, "tier.disk" ) )
+    {
+        DiskFile f;
+        f.label = Field( m.text, "label" );
+        f.path = Field( m.text, "path" );
+        f.bytes = atoll( Field( m.text, "bytes" ).c_str() );
+        f.allocated = atoll( Field( m.text, "allocated" ).c_str() );
+        diskFiles.push_back( std::move( f ) );
+    }
+    std::map<TierKey, TierStat> tiers;
+    for( auto& m : tierMoves )
+    {
+        const char* outcome = m.hit == 1 ? "hit" : m.hit == 0 ? "miss" : "";
+        auto& s = tiers[TierKey { m.move, m.purpose, m.mechanism, m.label, outcome }];
+        s.count += 1;
+        s.bytes += m.bytes;
+        s.time += m.duration;
+        s.latency.push_back( m.duration );
+        s.qdSum += m.qd;
+        s.qdMax = std::max( s.qdMax, m.qd );
+        s.cpuNs += m.cpuNs;
+        s.faults += m.faults;
+        if( m.hit == 1 ) s.hits += 1;
+        else if( m.hit == 0 ) s.misses += 1;
+    }
+    for( auto& [key, duration] : tierWaits )
+    {
+        auto [move, purpose, mechanism, label, outcome] = key;
+        for( auto& [groupKey, s] : tiers )
+        {
+            auto [gm, gp, gmech, glabel, goutcome] = groupKey;
+            if( gm != move || gp != purpose ) continue;
+            if( !mechanism.empty() && mechanism != gmech ) continue;
+            if( !label.empty() && label != glabel ) continue;
+            s.waits += duration;
+        }
+    }
     compute = Merge( std::move( compute ) );
     decode = Merge( std::move( decode ) );
     int64_t tokens = 0;
@@ -2215,6 +2302,31 @@ void Transfers( Reader& r, const Options& o )
                 i ? "," : "", Json( key.first ).c_str(), Json( key.second ).c_str(), s.count, s.bytes, Ms( s.time ), rate( key.second, s ),
                 tokens ? double( s.decodeBytes ) / tokens : 0, Ms( s.overlap ), Ms( s.time - s.overlap ) );
         }
+        printf( "],\"tier_moves\":[" );
+        bool first = true;
+        for( auto& [key, s] : tiers )
+        {
+        auto [move, purpose, mechanism, label, outcome] = key;
+            std::vector<int64_t> latency = s.latency;
+            std::sort( latency.begin(), latency.end() );
+            printf( "%s{\"move\":%s,\"purpose\":%s,\"mechanism\":%s,\"label\":%s,\"count\":%" PRId64 ",\"bytes\":%" PRId64
+                    ",\"ms\":%.6f,\"gb_s\":%.3f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"p99_ms\":%.6f,\"max_ms\":%.6f"
+                    ",\"qd_mean\":%.3f,\"qd_max\":%" PRId64 ",\"wait_ms\":%.6f,\"hits\":%" PRId64 ",\"misses\":%" PRId64
+                    ",\"cpu_ms\":%.6f,\"faults\":%" PRId64 ",\"outcome\":%s}",
+                first ? "" : ",", Json( move ).c_str(), Json( purpose ).c_str(), Json( mechanism ).c_str(), Json( label ).c_str(),
+                s.count, s.bytes, Ms( s.time ), s.time ? double( s.bytes ) / s.time : 0.0,
+                Ms( Rank( latency, 50 ) ), Ms( Rank( latency, 95 ) ), Ms( Rank( latency, 99 ) ), Ms( latency.empty() ? 0 : latency.back() ),
+                s.count ? double( s.qdSum ) / s.count : 0.0, s.qdMax, Ms( s.waits ), s.hits, s.misses, Ms( s.cpuNs ), s.faults,
+                Json( outcome ).c_str() );
+            first = false;
+        }
+        printf( "],\"disk_files\":[" );
+        for( size_t i = 0; i < diskFiles.size(); i++ )
+        {
+            auto& f = diskFiles[i];
+            printf( "%s{\"label\":%s,\"path\":%s,\"bytes\":%" PRId64 ",\"allocated\":%" PRId64 "}",
+                i ? "," : "", Json( f.label ).c_str(), Json( f.path ).c_str(), f.bytes, f.allocated );
+        }
         printf( "]}\n" );
         return;
     }
@@ -2230,6 +2342,27 @@ void Transfers( Reader& r, const Options& o )
         if( const double v = rate( key.second, s ); v > 0 ) printf( "%.3f\t", v ); else printf( "-\t" );
         if( tokens ) printf( "%.1f\t", s.decodeBytes / 1024.0 / tokens ); else printf( "-\t" );
         printf( "%.3f\t%.3f\n", Ms( s.overlap ), Ms( s.time - s.overlap ) );
+    }
+    if( !tiers.empty() )
+    {
+        puts( "move\tpurpose\tmechanism\tlabel\tcount\tMiB\tGB/s\tms\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tqd_mean\tqd_max\twait_ms\thits\tmisses\tcpu_ms\tfaults\toutcome" );
+        for( auto& [key, s] : tiers )
+        {
+            auto [move, purpose, mechanism, label, outcome] = key;
+            std::vector<int64_t> latency = s.latency;
+            std::sort( latency.begin(), latency.end() );
+            printf( "%s\t%s\t%s\t%s\t%" PRId64 "\t%.2f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%" PRId64 "\t%.3f\t%" PRId64 "\t%" PRId64 "\t%.3f\t%" PRId64 "\t%s\n",
+                move.c_str(), purpose.c_str(), mechanism.c_str(), label.c_str(), s.count, MiB( s.bytes ),
+                s.time ? double( s.bytes ) / s.time : 0.0, Ms( s.time ),
+                Ms( Rank( latency, 50 ) ), Ms( Rank( latency, 95 ) ), Ms( Rank( latency, 99 ) ), Ms( latency.empty() ? 0 : latency.back() ),
+                s.count ? double( s.qdSum ) / s.count : 0.0, s.qdMax, Ms( s.waits ), s.hits, s.misses, Ms( s.cpuNs ), s.faults, outcome.c_str() );
+        }
+    }
+    if( !diskFiles.empty() )
+    {
+        puts( "label\tpath\tMiB\tallocated_MiB" );
+        for( auto& f : diskFiles )
+            printf( "%s\t%s\t%.2f\t%.2f\n", f.label.c_str(), f.path.c_str(), MiB( f.bytes ), MiB( f.allocated ) );
     }
     if( noBytes ) printf( "%zu GPU copies have no size.\n", noBytes );
 }

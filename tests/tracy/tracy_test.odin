@@ -160,6 +160,27 @@ main :: proc() {
 				tracy.zone_bytes(read, 4096)
 				tracy.plot("io.read_bytes", 4096)
 				tracy.plot("host.copy_bytes", 2048)
+				{
+					move := tracy.zone("tier.move")
+					tracy.zone_text(move, "move=SSD->RAM purpose=expert mechanism=io_uring label=default bytes=8192 qd=64 hit=0 cpu_ns=1000000")
+					time.sleep(5 * time.Millisecond)
+				}
+				{
+					move := tracy.zone("tier.move")
+					tracy.zone_text(move, "move=SSD->RAM purpose=expert mechanism=io_uring label=default bytes=4096 qd=64 hit=0")
+					time.sleep(3 * time.Millisecond)
+				}
+				{
+					move := tracy.zone("tier.move")
+					tracy.zone_text(move, "move=RAM->VRAM purpose=expert mechanism=staging_sdma bytes=4096 qd=1 hit=1")
+					time.sleep(2 * time.Millisecond)
+				}
+				{
+					wait := tracy.zone("tier.wait")
+					tracy.zone_text(wait, "move=SSD->RAM purpose=expert mechanism=io_uring label=default")
+					time.sleep(time.Millisecond)
+				}
+				tracy.message("tier.disk label=default path=/tmp/sample bytes=4096 allocated=8192")
 			}
 			@(static) submit := tracy.Source_Location{"submit", "decode", "gpu", 0, 0}
 			@(static) copy := tracy.Source_Location{"copy.expert_upload", "decode", "gpu bytes=2000", 0, 0}
@@ -537,8 +558,23 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 		`"direction":"host->GPU","purpose":"copy.expert_upload","count":1,"bytes":2000,"ms":0.001000,"gb_s":2.000,`,
 		`"direction":"file->host","purpose":"io.expert_read","count":1,"bytes":4096,`,
 		`"decode_bytes_per_token":2048,`,
+		`"move":"SSD->RAM","purpose":"expert","mechanism":"io_uring","label":"default","count":2,"bytes":12288,`,
+		`"qd_mean":64.000,"qd_max":64,"wait_ms":`,
+		`"hits":0,"misses":2,`,
+		`"move":"RAM->VRAM","purpose":"expert","mechanism":"staging_sdma","label":"","count":1,"bytes":4096,`,
+		`"hits":1,"misses":0,"cpu_ms":0.000000,"faults":0,"outcome":"hit"}`,
+		`"disk_files":[{"label":"default","path":"/tmp/sample","bytes":4096,"allocated":8192}]`,
 	}) {
 		testing.expectf(t, strings.contains(transfers, want), "no %q in:\n%s", want, transfers)
+	}
+	transfers_text, _ := run(t, {report, "transfers", records})
+	for want in ([]string {
+		"move\tpurpose\tmechanism\tlabel\tcount\tMiB\tGB/s\tms\tp50_ms\tp95_ms\tp99_ms\tmax_ms\tqd_mean\tqd_max\twait_ms\thits\tmisses\tcpu_ms\tfaults\toutcome\n",
+		"SSD->RAM\texpert\tio_uring\tdefault\t2\t0.01\t",
+		"RAM->VRAM\texpert\tstaging_sdma\t\t1\t0.00\t",
+		"default\t/tmp/sample\t0.00\t0.01\n",
+	}) {
+		testing.expectf(t, strings.contains(transfers_text, want), "no %q in:\n%s", want, transfers_text)
 	}
 	// Old traces with no run or GPU state records still give a summary.
 	old, _ := run(t, {report, "summary", records, "--json"})

@@ -234,6 +234,21 @@ zone_end :: #force_inline proc "contextless" (z: Zone) {
 	}
 }
 
+// Starts a zone that the caller ends with `zone_end_manual`. Use it when the
+// text of the zone depends on the work inside it.
+zone_begin_manual :: #force_inline proc "contextless" (name: string, loc := #caller_location) -> (z: Zone) {
+	when ENABLED {
+		z = zone_begin(name, loc)
+	}
+	return
+}
+
+zone_end_manual :: #force_inline proc "contextless" (z: Zone) {
+	when ENABLED {
+		___tracy_emit_zone_end(z)
+	}
+}
+
 zone_text :: #force_inline proc "contextless" (z: Zone, text: string) {
 	when ENABLED {
 		___tracy_emit_zone_text(z, raw_data(text), len(text))

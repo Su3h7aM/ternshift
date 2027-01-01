@@ -47,6 +47,11 @@ main :: proc() {
 	if vk_queue_argument_given(rest) && !command_accepts_vk_queue(command) {
 		fail(fmt.tprintf("--vk-queue is not valid for %s", command))
 	}
+	when tracy.ENABLED && ODIN_OS == .Linux {
+		if command == "tier-bench" {
+			tracy.exit(cmd_tier_bench(rest))
+		}
+	}
 	switch command {
 	case "devices":
 		if len(rest) != 0 {
