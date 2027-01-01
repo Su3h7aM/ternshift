@@ -33,18 +33,23 @@ const OUTSIDE: u32 = 3;
 const WINDOW_SHIFT: u32 = 17;
 const WINDOW_FIRST: u32 = 0xb7800000 >> 17;
 
-fn wg_scan_u32x2(val: u32x2, tid: u32, buf: &workgroup [array; 256]u32x2) -> u32x2 {
+fn wg_scan_u32x2(val: u32x2, tid: u32, buf: &workgroup [array; 256]u32x2, tmp: &workgroup [array; 256]u32x2) -> u32x2 {
 	buf[tid] = val;
 	subgroups::wg_barrier();
 	const for let sh: u32 = 0; sh < 8; sh += 1 {
 		let step: u32 = 1 << sh;
-		let add = u32x2 { 0, 0 };
-		thread if tid >= step {
-			add = buf[tid - step];
-		}
-		subgroups::wg_barrier();
-		thread if tid >= step {
-			buf[tid] = buf[tid] + add;
+		const if (sh & 1) == 0 {
+			let add = u32x2 { 0, 0 };
+			thread if tid >= step {
+				add = buf[tid - step];
+			}
+			tmp[tid] = buf[tid] + add;
+		} else {
+			let add = u32x2 { 0, 0 };
+			thread if tid >= step {
+				add = tmp[tid - step];
+			}
+			buf[tid] = tmp[tid] + add;
 		}
 		subgroups::wg_barrier();
 	}
@@ -116,6 +121,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let above_pools: workgroup [array; 512]u32;
 	let radix: workgroup [array; 256]u32;
 	let scan: workgroup [array; 256]u32x2;
+	let scan_tmp: workgroup [array; 256]u32x2;
 	let meta: workgroup [array; 10]u32;
 
 	let tid = wg.thread.id.x;
@@ -195,7 +201,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 				group_sum += hist[group_base + j];
 			}
 		}
-		let incl = wg_scan_u32x2(u32x2 { group_sum, 0 }, tid, &scan).x;
+		let incl = wg_scan_u32x2(u32x2 { group_sum, 0 }, tid, &scan, &scan_tmp).x;
 		let cum = incl - group_sum;
 		thread if split && cum < rem && rem <= incl {
 			for let j: u32 = 0; j < 8; j += 1 {
@@ -277,7 +283,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		}
 		subgroups::wg_barrier();
 		let c: u32 = tid < bins ? radix[bins - 1 - tid] : 0;
-		let ri = wg_scan_u32x2(u32x2 { c, 0 }, tid, &scan).x;
+		let ri = wg_scan_u32x2(u32x2 { c, 0 }, tid, &scan, &scan_tmp).x;
 		let rp = ri - c;
 		thread if use_fast && tid < bins && rp < rem && rem <= ri {
 			meta[4] = bins - 1 - tid;
@@ -301,7 +307,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			t_local += (key != 0 && key == cutoff) ? 1 : 0;
 		}
 	}
-	let totals = wg_scan_u32x2(u32x2 { a_local, t_local }, tid, &scan);
+	let totals = wg_scan_u32x2(u32x2 { a_local, t_local }, tid, &scan, &scan_tmp);
 	thread if tid == WG_SIZE - 1 {
 		meta[6] = totals.x;
 		meta[7] = totals.y;
@@ -331,7 +337,10 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 		}
 	}
 	subgroups::wg_barrier();
-	workgroup for let width: u32 = 2; width <= MAX_SELECT; width = width << 1 {
+	let sort_x = select_count > 1 ? select_count - 1 : 0;
+	let sort_shift = 32 as u32 - std::leading_zeros(sort_x);
+	let sort_limit = 1 as u32 << sort_shift;
+	workgroup for let width: u32 = 2; width <= sort_limit; width = width << 1 {
 		workgroup for let stride: u32 = width >> 1; stride > 0; stride = stride >> 1 {
 			thread if fast_emit_ok {
 				let low = (tid / stride) * 2 * stride + (tid % stride);
@@ -376,7 +385,7 @@ fn main(cs: Bindings) with (wg: std::WorkGroup) {
 			count.y += (key != 0 && key == cutoff) ? 1 : 0;
 		}
 	}
-	let place = wg_scan_u32x2(count, tid, &scan);
+	let place = wg_scan_u32x2(count, tid, &scan, &scan_tmp);
 	thread if tid == WG_SIZE - 1 {
 		meta[6] = place.x;
 		meta[7] = place.y;
