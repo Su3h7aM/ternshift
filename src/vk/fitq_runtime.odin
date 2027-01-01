@@ -103,6 +103,33 @@ fitq_runtime_init :: proc(rt: ^Fitq_Runtime, ctx: ^Compute_Context) {
 	rt.ctx = ctx
 }
 
+// fitq_runtime_warm creates every pipeline this runtime can hold, so the
+// shared pipeline cache compiles their shaders at load instead of during a
+// decode or verify step.
+fitq_runtime_warm :: proc(rt: ^Fitq_Runtime) {
+	if rt == nil || rt.ctx == nil {
+		return
+	}
+	for code in quant.Fitq_Code {
+		_, _ = fitq_runtime_ensure_gemv(rt, code)
+		_, _ = fitq_runtime_ensure_gemv_a16(rt, code)
+		if fitq_moe_batch_supported(code) {
+			_, _ = fitq_runtime_ensure_gemv_batch(rt, code)
+		}
+		if fitq_gemv_shortlist_supported(code) {
+			_, _ = fitq_runtime_ensure_gemv_shortlist(rt, code)
+		}
+	}
+	_, _ = fitq_runtime_ensure_quant(rt)
+	_, _ = fitq_runtime_ensure_quant_gen(rt)
+	_, _ = fitq_runtime_ensure_quant_deq(rt)
+	_, _ = fitq_runtime_ensure_row_i8(rt)
+	_, _ = fitq_runtime_ensure_rotate(rt)
+	_, _ = fitq_runtime_ensure_rotate_quantize(rt)
+	_, _ = fitq_runtime_ensure_swiglu(rt)
+	_, _ = fitq_runtime_ensure_combine(rt)
+}
+
 // fitq_runtime_destroy destroys every pipeline the runtime created.
 fitq_runtime_destroy :: proc(rt: ^Fitq_Runtime, ctx: ^Compute_Context) {
 	if rt == nil {

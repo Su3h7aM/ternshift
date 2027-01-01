@@ -188,7 +188,7 @@ test_fitq_batch_project_rows_matches_single :: proc(t: ^testing.T) {
 		vk.cmd_barrier_compute_buffers(&cmd, {&fb.a_q, &fb.a_scales, &fb.a_sums, &fb.rot, &fb.y})
 		testing.expect(t, qwen4_vk_fitq_batch_project_rows(&ctx, &cmd, &fv.rt, fb, ref_big, xr, br, rows, bs, out_off) == .None)
 		for r in 0 ..< rows {
-			testing.expect(t, qwen4_vk_fitq_record_dense_proj(&cmd, &fv, ref_big, &x_buf, u64(r * k * 4), &single_out, u64(r * n_big * 4)) == .None)
+			testing.expect(t, qwen4_vk_fitq_record_dense_proj(&cmd, qwen4_vk_fitq_projection_state(&fv), ref_big, &x_buf, u64(r * k * 4), &single_out, u64(r * n_big * 4)) == .None)
 			vk.cmd_barrier_compute_buffers(&cmd, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf, &fv.y_buf})
 		}
 		testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)
@@ -211,7 +211,7 @@ test_fitq_batch_project_rows_matches_single :: proc(t: ^testing.T) {
 		br := vk.Buffer_Range{buffer = &batch_out, size = u64((out_off + rows * n) * 4)}
 		testing.expect(t, qwen4_vk_fitq_batch_project_rows(&ctx, &cmd, &fv.rt, fb, ref_p8, xr, br, rows, bs, out_off) == .None)
 		for r in 0 ..< rows {
-			testing.expect(t, qwen4_vk_fitq_record_dense_proj(&cmd, &fv, ref_p8, &x_buf, u64(r * k * 4), &single_out, u64(r * n * 4)) == .None)
+			testing.expect(t, qwen4_vk_fitq_record_dense_proj(&cmd, qwen4_vk_fitq_projection_state(&fv), ref_p8, &x_buf, u64(r * k * 4), &single_out, u64(r * n * 4)) == .None)
 			vk.cmd_barrier_compute_buffers(&cmd, {&fv.rot_buf, &fv.y_buf})
 		}
 		testing.expect(t, vk.cmd_end_and_submit(&cmd) == .None)

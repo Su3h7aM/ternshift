@@ -1229,6 +1229,9 @@ qwen4_vk_hybrid_init :: proc(
 	if built.trunk_enabled {
 		qwen4_vk_hybrid_batch_warm_pipelines(built)
 	}
+	if built.weights.is_fitq && built.fitq_vk != nil {
+		qwen4_vk_fitq_warm_pipelines(&built.ctx)
+	}
 	if buffer_err := qwen4_vk_hybrid_allocate_buffers(built, loc); buffer_err != .None {
 		return buffer_err
 	}
@@ -8923,7 +8926,7 @@ qwen4_vk_hybrid_record_qsa :: proc(
 		qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.q_packed, &tb.k_buf, &tb.v_buf, &tb.idx_q_buf, &tb.idx_k_buf, &tb.attn_out_buf, &bind.k_cache, &bind.v_cache, &bind.idx_raw, &bind.idx_pool, &bind.qsa_scratch, &bind.token_list})
 	}
 	if executor.fitq_vk != nil {
-		return qwen4_vk_fitq_record_dense_proj(command, executor.fitq_vk, executor.fitq_vk.layers[layer].attn_output, &tb.attn_out_buf, 0, &tb.layer_out, 0, keep_rotation = true)
+		return qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(executor.fitq_vk), executor.fitq_vk.layers[layer].attn_output, &tb.attn_out_buf, 0, &tb.layer_out, 0, keep_rotation = true)
 	}
 	if err := qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, layer_data.qsa_out_kernel,

@@ -1,6 +1,8 @@
 package model
 
 import "core:testing"
+import quant "../quant"
+import vk "../vk"
 
 @(test)
 test_qwen4_mtp_fitq_block_supported_and_layout :: proc(t: ^testing.T) {
@@ -187,4 +189,76 @@ test_qwen4_spec_gate_auto_limit :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, qwen4_vk_spec_gate_draft_len(&low_gate, .Mtp, 4) < 4)
 	testing.expect(t, qwen4_vk_spec_gate_draft_len(&low_gate, .Mtp, 8) < 4)
+}
+
+@(test)
+test_qwen4_mtp_fitq_record_dense_keeps_runtime_pipelines :: proc(t: ^testing.T) {
+	state: Qwen4_Mtp_Vk_State
+	if vk.vk_init(&state.ctx) != .None {
+		return
+	}
+	defer vk.vk_destroy(&state.ctx)
+	if !state.ctx.caps.push_descriptor || state.ctx.cmd_push_descriptor_set == nil {
+		return
+	}
+
+	f := &state.fitq
+	vk.fitq_runtime_init(&f.rt, &state.ctx)
+	defer vk.fitq_runtime_destroy(&f.rt, &state.ctx)
+	vk.fitq_dense_runtime_init(&f.dense_rt, &state.ctx)
+	defer vk.fitq_dense_runtime_destroy(&f.dense_rt, &state.ctx)
+	f.a8_block_size = 128
+
+	n :: 128
+	k :: 128
+	code :: quant.Fitq_Code.FQ0P5
+	spec := quant.FITQ_SPECS[code]
+	tile_count := (n / quant.FITQ_TILE_SIDE) * (k / quant.FITQ_TILE_SIDE)
+	stream_bytes := tile_count * spec.words_per_tile * size_of(u32)
+	weight_buf, _ := vk.create_buffer(&state.ctx, u64(stream_bytes), .Device_Local)
+	scale_buf, _ := vk.create_buffer(&state.ctx, u64(n * size_of(f32)), .Device_Local)
+	sign_buf, _ := vk.create_buffer(&state.ctx, u64((k / 32) * size_of(u32)), .Device_Local)
+	out_sign_buf, _ := vk.create_buffer(&state.ctx, u64((n / 32) * size_of(u32)), .Device_Local)
+	src_buf, _ := vk.create_buffer(&state.ctx, u64(k * size_of(f32)), .Device_Local)
+	dst_buf, _ := vk.create_buffer(&state.ctx, u64(n * size_of(f32)), .Device_Local)
+	f.rot_buf, _ = vk.create_buffer(&state.ctx, u64(k * size_of(f32)), .Device_Local)
+	f.a_q_buf, _ = vk.create_buffer(&state.ctx, u64(k), .Device_Local)
+	f.a_scales_buf, _ = vk.create_buffer(&state.ctx, 16, .Device_Local)
+	f.a_sums_buf, _ = vk.create_buffer(&state.ctx, 16, .Device_Local)
+	f.y_buf, _ = vk.create_buffer(&state.ctx, u64(n * size_of(f32)), .Device_Local)
+	defer vk.destroy_buffer(&state.ctx, &weight_buf)
+	defer vk.destroy_buffer(&state.ctx, &scale_buf)
+	defer vk.destroy_buffer(&state.ctx, &sign_buf)
+	defer vk.destroy_buffer(&state.ctx, &out_sign_buf)
+	defer vk.destroy_buffer(&state.ctx, &src_buf)
+	defer vk.destroy_buffer(&state.ctx, &dst_buf)
+	defer vk.destroy_buffer(&state.ctx, &f.rot_buf)
+	defer vk.destroy_buffer(&state.ctx, &f.a_q_buf)
+	defer vk.destroy_buffer(&state.ctx, &f.a_scales_buf)
+	defer vk.destroy_buffer(&state.ctx, &f.a_sums_buf)
+	defer vk.destroy_buffer(&state.ctx, &f.y_buf)
+
+	ref := Qwen4_Vk_Fitq_Ref{
+		kind = .Packed, code = code, n = n, k = k, unit = spec.default_unit,
+		rot_in = 128, rot_out = 128,
+		weights_range = {buffer = &weight_buf, size = u64(stream_bytes)},
+		s_row_range = {buffer = &scale_buf, size = u64(n * size_of(f32))},
+		in_signs_packed = {buffer = &sign_buf, size = u64((k / 32) * size_of(u32))},
+		out_signs_packed = {buffer = &out_sign_buf, size = u64((n / 32) * size_of(u32))},
+	}
+
+	first, first_err := vk.cmd_begin(&state.ctx)
+	testing.expect_value(t, first_err, .None)
+	qwen4_mtp_vk_fitq_record_dense(&state, &first, ref, &src_buf, 0, &dst_buf, 0)
+	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None)
+	testing.expect(t, f.dense_rt.fitq.gemv_ok[code])
+	pipeline := f.dense_rt.fitq.gemv[code]
+	vk.cmd_cancel(&first)
+
+	second, second_err := vk.cmd_begin(&state.ctx)
+	testing.expect_value(t, second_err, .None)
+	qwen4_mtp_vk_fitq_record_dense(&state, &second, ref, &src_buf, 0, &dst_buf, 0)
+	testing.expect_value(t, state.err, Qwen4_Mtp_Vk_Error.None)
+	testing.expect_value(t, f.dense_rt.fitq.gemv[code], pipeline)
+	vk.cmd_cancel(&second)
 }

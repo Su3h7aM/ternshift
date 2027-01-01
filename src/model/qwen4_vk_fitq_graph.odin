@@ -30,9 +30,35 @@ qwen4_vk_fitq_barrier_bufs :: proc(command: ^vk.Command, bufs: []^vk.Buffer) {
 // (`Packed` or `Plain8`) from `src[src_off:src_off+k]` into `dst[dst_off:dst_off+n]`
 // inside `command`.
 @(private)
+Qwen4_Vk_Fitq_Projection_State :: struct {
+	rt:            ^vk.Fitq_Runtime,
+	dense_rt:      ^vk.Fitq_Dense_Runtime,
+	a8_block_size: int,
+	rot_buf:       ^vk.Buffer,
+	a_q_buf:       ^vk.Buffer,
+	a_scales_buf:  ^vk.Buffer,
+	a_sums_buf:    ^vk.Buffer,
+	y_buf:         ^vk.Buffer,
+}
+
+@(private)
+qwen4_vk_fitq_projection_state :: #force_inline proc "contextless" (fv: ^Qwen4_Vk_Fitq) -> Qwen4_Vk_Fitq_Projection_State {
+	return {
+		rt = &fv.rt,
+		dense_rt = &fv.dense_rt,
+		a8_block_size = fv.a8_block_size,
+		rot_buf = &fv.rot_buf,
+		a_q_buf = &fv.a_q_buf,
+		a_scales_buf = &fv.a_scales_buf,
+		a_sums_buf = &fv.a_sums_buf,
+		y_buf = &fv.y_buf,
+	}
+}
+
+@(private)
 qwen4_vk_fitq_record_dense_proj :: proc(
 	command: ^vk.Command,
-	fv: ^Qwen4_Vk_Fitq,
+	state: Qwen4_Vk_Fitq_Projection_State,
 	ref: Qwen4_Vk_Fitq_Ref,
 	src: ^vk.Buffer, src_off: u64,
 	dst: ^vk.Buffer, dst_off: u64,
@@ -40,56 +66,55 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 ) -> Qwen4_Vk_Hybrid_Error {
 	n := ref.n
 	k := ref.k
-	bs := quant.fitq_a8_effective_block_size(k, fv.a8_block_size)
+	bs := quant.fitq_a8_effective_block_size(k, state.a8_block_size)
 	nb := k / bs
 	src_r := qwen4_vk_fitq_range(src, src_off, u64(k) * size_of(f32))
 	dst_r := qwen4_vk_fitq_range(dst, dst_off, u64(n) * size_of(f32))
 
-	// The MTP drafter has no dense runtime here and uses the generic kernels below.
-	if fv.dense_rt.ctx != nil && bs == 128 && ref.rot_in == bs && ref.rot_out == bs {
+	if state.dense_rt.ctx != nil && bs == 128 && ref.rot_in == bs && ref.rot_out == bs {
 		params := vk.Fitq_Dense_Attention_Out_Params{
 			input_dim = k,
 			x         = src_r,
 			in_signs  = ref.in_signs_packed,
-			a_q       = qwen4_vk_fitq_buf_range(&fv.a_q_buf, k, 1),
-			a_scales  = qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32)),
-			a_sums    = qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32)),
-			x_rot     = qwen4_vk_fitq_buf_range(&fv.rot_buf, k, size_of(f32)),
+			a_q       = qwen4_vk_fitq_buf_range(state.a_q_buf, k, 1),
+			a_scales  = qwen4_vk_fitq_buf_range(state.a_scales_buf, nb, size_of(f32)),
+			a_sums    = qwen4_vk_fitq_buf_range(state.a_sums_buf, nb, size_of(i32)),
+			x_rot     = qwen4_vk_fitq_buf_range(state.rot_buf, k, size_of(f32)),
 			proj      = {
 				mat       = qwen4_vk_fitq_dense_matrix(ref),
 				plain8    = ref.kind == .Plain8,
 				weights   = ref.weights_range,
 				scales    = ref.s_row_range,
-				raw       = dst_r if keep_rotation else qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
+				raw       = dst_r if keep_rotation else qwen4_vk_fitq_buf_range(state.y_buf, n, size_of(f32)),
 				out       = {} if keep_rotation else dst_r,
 				out_signs = ref.out_signs_packed,
 				scale     = 1.0,
 			},
 		}
-		return .None if vk.cmd_fitq_dense_attention_out(command, &fv.dense_rt, params) == .None else .Vulkan
+		return .None if vk.cmd_fitq_dense_attention_out(command, state.dense_rt, params) == .None else .Vulkan
 	}
 
 	if ref.kind == .Plain8 {
 		act_r := src_r
 		if ref.rot_in > 1 {
-			rot_r := qwen4_vk_fitq_buf_range(&fv.rot_buf, k, size_of(f32))
-			if err := vk.cmd_fitq_rotate_in(command, &fv.rt, src_r, rot_r, ref.in_signs, k, ref.rot_in); err != .None {
+			rot_r := qwen4_vk_fitq_buf_range(state.rot_buf, k, size_of(f32))
+			if err := vk.cmd_fitq_rotate_in(command, state.rt, src_r, rot_r, ref.in_signs, k, ref.rot_in); err != .None {
 				return .Vulkan
 			}
-			qwen4_vk_fitq_barrier_bufs(command, {&fv.rot_buf})
+			qwen4_vk_fitq_barrier_bufs(command, {state.rot_buf})
 			act_r = rot_r
 		}
-		y_target := qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)) if ref.rot_out > 1 else dst_r
+		y_target := qwen4_vk_fitq_buf_range(state.y_buf, n, size_of(f32)) if ref.rot_out > 1 else dst_r
 		if err := vk.cmd_fitq_row_i8_gemv(
-			command, &fv.rt,
+			command, state.rt,
 			ref.weights_range, ref.s_row_range, act_r, y_target,
 			n, k, 0, false,
 		); err != .None {
 			return .Vulkan
 		}
 		if ref.rot_out > 1 {
-			qwen4_vk_fitq_barrier_bufs(command, {&fv.y_buf})
-			if err := vk.cmd_fitq_rotate_out(command, &fv.rt, y_target, dst_r, ref.out_signs, n, ref.rot_out); err != .None {
+			qwen4_vk_fitq_barrier_bufs(command, {state.y_buf})
+			if err := vk.cmd_fitq_rotate_out(command, state.rt, y_target, dst_r, ref.out_signs, n, ref.rot_out); err != .None {
 				return .Vulkan
 			}
 		}
@@ -99,26 +124,26 @@ qwen4_vk_fitq_record_dense_proj :: proc(
 	if ref.rot_in <= 1 {
 		spec := quant.FITQ_SPECS[ref.code]
 		// Unrotated packed matrices execute in A16 (no A8 quantization).
-		y_scratch := qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32))
+		y_scratch := qwen4_vk_fitq_buf_range(state.y_buf, n, size_of(f32))
 		err := vk.cmd_fitq_packed_a16_out(
-			command, &fv.rt, ref.code,
+			command, state.rt, ref.code,
 			ref.weights_range, ref.s_row_range, ref.out_signs,
 			src_r, dst_r, y_scratch, n, k, ref.rot_out, 1, ref.unit, spec.centre,
 		)
 		return .None if err == .None else .Vulkan
 	}
 
-	aq_r := qwen4_vk_fitq_buf_range(&fv.a_q_buf, k, 1)
-	as_r := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, nb, size_of(f32))
-	am_r := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, nb, size_of(i32))
+	aq_r := qwen4_vk_fitq_buf_range(state.a_q_buf, k, 1)
+	as_r := qwen4_vk_fitq_buf_range(state.a_scales_buf, nb, size_of(f32))
+	am_r := qwen4_vk_fitq_buf_range(state.a_sums_buf, nb, size_of(i32))
 	// cmd_fitq_linear selects fused block-128, generic A8-128 or non-128 A8 paths.
 	// Fused rotate-quantize reads packed u32 signs; generic rotate_in reads f32 signs.
 	err := vk.cmd_fitq_linear(
-		command, &fv.rt, ref.code,
+		command, state.rt, ref.code,
 		ref.weights_range, ref.s_row_range, ref.in_signs_packed, ref.in_signs, ref.out_signs,
-		src_r, qwen4_vk_fitq_buf_range(&fv.rot_buf, k, size_of(f32)),
-		aq_r, as_r, am_r, dst_r, qwen4_vk_fitq_buf_range(&fv.y_buf, n, size_of(f32)),
-		n, k, fv.a8_block_size, ref.rot_in, ref.rot_out, ref.unit, quant.FITQ_SPECS[ref.code].centre,
+		src_r, qwen4_vk_fitq_buf_range(state.rot_buf, k, size_of(f32)),
+		aq_r, as_r, am_r, dst_r, qwen4_vk_fitq_buf_range(state.y_buf, n, size_of(f32)),
+		n, k, state.a8_block_size, ref.rot_in, ref.rot_out, ref.unit, quant.FITQ_SPECS[ref.code].centre,
 	)
 	return .None if err == .None else .Vulkan
 }
@@ -460,10 +485,10 @@ qwen4_vk_fitq_record_ple :: proc(
 	tb := &executor.trunk_buffers
 	width := cfg.embedding_length
 
-	if err := qwen4_vk_fitq_record_dense_proj(command, fv, fl.ple_key, &tb.ple_emb_buf, 0, &tb.ple_key_buf, 0); err != .None {
+	if err := qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), fl.ple_key, &tb.ple_emb_buf, 0, &tb.ple_key_buf, 0); err != .None {
 		return err
 	}
-	if err := qwen4_vk_fitq_record_dense_proj(command, fv, fl.ple_value, &tb.ple_emb_buf, 0, &tb.ple_val_buf, 0); err != .None {
+	if err := qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), fl.ple_value, &tb.ple_emb_buf, 0, &tb.ple_val_buf, 0); err != .None {
 		return err
 	}
 	qwen4_vk_hybrid_barrier_compute_buffers(command, {&tb.ple_key_buf, &tb.ple_val_buf})
@@ -495,7 +520,7 @@ qwen4_vk_fitq_record_lm_head :: proc(
 	tb := &executor.trunk_buffers
 	if fv.a8_block_size != quant.FITQ_A8_DEFAULT_BLOCK_SIZE || fv.output.kind != .Packed || fv.output.rot_in != 128 {
 		// The generic path reads FP32 head rows and quantizes with `a8_block_size`.
-		return qwen4_vk_fitq_record_dense_proj(command, fv, fv.output, &tb.head_buf, 0, &tb.logits_buf, 0)
+		return qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), fv.output, &tb.head_buf, 0, &tb.logits_buf, 0)
 	}
 	width := fv.output.k
 	bs := quant.fitq_a8_effective_block_size(width, fv.a8_block_size)
@@ -616,9 +641,9 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
 	staged, gate_up_signs, up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
 	if !staged {
-		qwen4_vk_fitq_record_dense_proj(command, fv, gate, input.buffer, 0, &executor.buffers.expert_gate, 0) or_return
+		qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), gate, input.buffer, 0, &executor.buffers.expert_gate, 0) or_return
 		vk.cmd_barrier_compute(command)
-		qwen4_vk_fitq_record_dense_proj(command, fv, up, input.buffer, 0, &executor.buffers.expert_up, 0) or_return
+		qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), up, input.buffer, 0, &executor.buffers.expert_up, 0) or_return
 		vk.cmd_barrier_compute(command)
 	}
 	gemv :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, command: ^vk.Command, ref: Qwen4_Vk_Fitq_Ref, a_q, a_scales, a_sums, out: vk.Buffer_Range) -> Qwen4_Vk_Hybrid_Error {
@@ -678,7 +703,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 			command, &fv.dense_rt, raw, down.out_signs_packed, qwen4_vk_fitq_buf_range(&executor.buffers.shared_out, down.n, size_of(f32)), down.n,
 		))
 	}
-	return qwen4_vk_fitq_record_dense_proj(command, fv, down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
+	return qwen4_vk_fitq_record_dense_proj(command, qwen4_vk_fitq_projection_state(fv), down, &executor.buffers.expert_swiglu, 0, &executor.buffers.shared_out, 0)
 }
 
 // qwen4_vk_fitq_window tells if `tokens` rows go through the recorders of plain decode

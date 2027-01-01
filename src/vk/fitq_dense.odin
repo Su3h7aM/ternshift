@@ -219,6 +219,30 @@ fitq_dense_runtime_init :: proc(rt: ^Fitq_Dense_Runtime, ctx: ^Compute_Context) 
 	fitq_runtime_init(&rt.fitq, ctx)
 }
 
+// fitq_dense_runtime_warm creates the dense and packed pipelines this runtime
+// can use, so their shaders compile at load and not in the first decode step.
+fitq_dense_runtime_warm :: proc(rt: ^Fitq_Dense_Runtime) {
+	if rt == nil || rt.ctx == nil {
+		return
+	}
+	fitq_runtime_warm(&rt.fitq)
+	_, _ = fitq_dense_ensure(rt, .Input, FITQ_DENSE_INPUT_SHADER, 5, u32(size_of(Fitq_Dense_Input_Params)))
+	_, _ = fitq_dense_ensure(rt, .Rotate, FITQ_DENSE_ROTATE_SHADER, 3, u32(size_of(Fitq_Dense_Input_Params)))
+	_, _ = fitq_dense_ensure(rt, .Unrotate, FITQ_DENSE_UNROTATE_SHADER, 3, u32(size_of(Fitq_Unrotate_M_Params)))
+	_, _ = fitq_dense_ensure(rt, .Plain8, FITQ_DENSE_PLAIN8_SHADER, 4, u32(size_of(Fitq_Dense_Plain8_Params)))
+	_, _ = fitq_dense_ensure(rt, .Plain8Small, FITQ_DENSE_PLAIN8_SMALL_SHADER, 4, u32(size_of(Fitq_Dense_Plain8_Params)))
+	for tokens in 1 ..= FITQ_DENSE_MAX_WINDOW {
+		_, _ = fitq_dense_ensure(
+			rt, Fitq_Dense_Slot(int(Fitq_Dense_Slot.HC_Down)+tokens-1), fitq_dense_hc_down_shaders[tokens-1],
+			11, u32(size_of(Fitq_Dense_HC_Down_Params)),
+		)
+		_, _ = fitq_dense_ensure(
+			rt, Fitq_Dense_Slot(int(Fitq_Dense_Slot.HC_Up)+tokens-1), fitq_dense_hc_up_shaders[tokens-1],
+			15, u32(size_of(Fitq_Dense_HC_Up_Params)),
+		)
+	}
+}
+
 fitq_dense_runtime_destroy :: proc(rt: ^Fitq_Dense_Runtime, ctx: ^Compute_Context) {
 	if rt == nil {
 		return

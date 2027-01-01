@@ -669,16 +669,17 @@ qwen4_mtp_vk_fitq_record_dense :: proc(
 		return
 	}
 	f := &state.fitq
-	fv_tmp := Qwen4_Vk_Fitq{
-		rt            = f.rt,
+	projection := Qwen4_Vk_Fitq_Projection_State{
+		rt            = &f.rt,
+		dense_rt      = &f.dense_rt,
 		a8_block_size = f.a8_block_size,
-		rot_buf       = f.rot_buf,
-		a_q_buf       = f.a_q_buf,
-		a_scales_buf  = f.a_scales_buf,
-		a_sums_buf    = f.a_sums_buf,
-		y_buf         = f.y_buf,
+		rot_buf       = &f.rot_buf,
+		a_q_buf       = &f.a_q_buf,
+		a_scales_buf  = &f.a_scales_buf,
+		a_sums_buf    = &f.a_sums_buf,
+		y_buf         = &f.y_buf,
 	}
-	if err := qwen4_vk_fitq_record_dense_proj(cmd, &fv_tmp, ref, src, src_off, dst, dst_off); err != .None {
+	if err := qwen4_vk_fitq_record_dense_proj(cmd, projection, ref, src, src_off, dst, dst_off); err != .None {
 		state.err = .Vulkan
 	}
 }

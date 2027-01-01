@@ -532,3 +532,16 @@ qwen4_vk_fitq_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc := #calle
 	free(fv, fv.allocator, loc)
 	executor.fitq_vk = nil
 }
+
+// qwen4_vk_fitq_warm_pipelines compiles every FITQ dense and packed pipeline
+// once at executor load and drops it again, so the shared pipeline cache holds
+// them before the first decode, MTP draft or verify step.
+@(private)
+qwen4_vk_fitq_warm_pipelines :: proc(ctx: ^vk.Compute_Context) {
+	last_result := ctx.last_result
+	rt: vk.Fitq_Dense_Runtime
+	vk.fitq_dense_runtime_init(&rt, ctx)
+	vk.fitq_dense_runtime_warm(&rt)
+	vk.fitq_dense_runtime_destroy(&rt, ctx)
+	ctx.last_result = last_result
+}
