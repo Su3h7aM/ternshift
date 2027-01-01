@@ -577,6 +577,9 @@ serve_state_setup :: proc(state: ^Serve_State, session: ^Session, model_name, mo
 	for &slot in state.marks.slots {
 		slot.res_hc = make([dynamic]f32)
 	}
+	for &slot in state.marks.prefix {
+		slot.res_hc = make([dynamic]f32)
+	}
 	serve_lora_update_info(state)
 	return true
 }
@@ -2172,6 +2175,7 @@ serve_discard_prefix :: proc(state: ^Serve_State) {
 @(private)
 serve_qwen4_prefill :: proc(
 	session: ^Session, tokens: []i32, start: int, compute_logits: bool,
+	marks: ^Serve_Marks = nil,
 ) -> (logits: []f32, err: model.Qwen4_Vk_Hybrid_Error) {
 	chunk := session_prefill_chunk(session)
 	engine, gpu := session.engine.(^Qwen4_Vk_Engine)
@@ -2206,6 +2210,9 @@ serve_qwen4_prefill :: proc(
 			return nil, err
 		}
 		session_trace_kv(start + offset + len(part))
+		if marks != nil {
+			serve_prefix_note(marks, session, start+offset+len(part), false)
+		}
 	}
 	return
 }
@@ -2277,10 +2284,13 @@ serve_decode_token :: proc(session: ^Session, token: i32, position: int, greedy:
 }
 
 @(private)
-serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compute_logits: bool) -> (logits: []f32, failure: string) {
+serve_prefill_tokens :: proc(
+	session: ^Session, tokens: []i32, start: int, compute_logits: bool,
+	marks: ^Serve_Marks = nil,
+) -> (logits: []f32, failure: string) {
 	#partial switch _ in session.engine {
 	case ^Qwen4_Vk_Engine, ^Qwen4_Cpu_Engine:
-		result, err := serve_qwen4_prefill(session, tokens, start, compute_logits)
+		result, err := serve_qwen4_prefill(session, tokens, start, compute_logits, marks)
 		if err != .None {
 			return nil, fmt.tprintf("%v", err)
 		}
@@ -2307,6 +2317,9 @@ serve_prefill_tokens :: proc(session: ^Session, tokens: []i32, start: int, compu
 			session_trace_kv(start + offset + len(part))
 		case:
 			logits = session_forward_tokens(session, part, start+offset, last)
+		}
+		if marks != nil {
+			serve_prefix_note(marks, session, start+offset+len(part), false)
 		}
 	}
 	return
@@ -2357,29 +2370,45 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 		}
 	}
 	start := 0
-	mark := serve_marks_find(&state.marks, min(common, len(prompt)-1))
+	mark, mark_is_prefix := serve_marks_find_any(&state.marks, min(common, len(prompt)-1))
 	if common > 0 && common == len(state.cached) && common < len(prompt) && !state.cached_ahead {
 		start = len(state.cached)
 		source = "the last answer"
-	} else if mark != nil && serve_mark_restore(mark, session) {
-		start = mark.snap.pos
-		source = "a mark in the last answer"
 	} else if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
 		start = min(common, max(0, len(prompt)-1))
 		if start < engine.host.oldest_snapshot {
 			start = 0
 		}
-	} else if serve_checkpoint_usable(&state.checkpoint, prompt) {
-		if serve_checkpoint_restore(&state.checkpoint, session) {
-			source = "the last prompt"
-			start = len(state.checkpoint.tokens)
-			if start == len(prompt) {
-				clear(&state.cached)
-				append(&state.cached, ..prompt)
-				state.cached_ahead = false
-				serve_marks_clear(&state.marks)
-				return state.checkpoint.logits[:], start, ""
+	} else {
+		candidates, candidate_count := serve_reuse_order(
+			serve_checkpoint_usable(&state.checkpoint, prompt),
+			len(state.checkpoint.tokens),
+			mark,
+			mark_is_prefix,
+		)
+		for candidate in candidates[:candidate_count] {
+			if candidate.checkpoint {
+				if !serve_checkpoint_restore(&state.checkpoint, session) {
+					continue
+				}
+				start = candidate.pos
+				source = "the last prompt"
+				if start == len(prompt) {
+					clear(&state.cached)
+					append(&state.cached, ..prompt)
+					state.cached_ahead = false
+					serve_marks_reset_answer(&state.marks)
+					serve_prefix_resume(&state.marks, len(prompt), len(prompt), len(prompt))
+					return state.checkpoint.logits[:], start, ""
+				}
+				break
 			}
+			if !serve_mark_restore(candidate.mark, session) {
+				continue
+			}
+			start = candidate.pos
+			source = candidate.mark_is_prefix ? "a prompt mark" : "a mark in the last answer"
+			break
 		}
 	}
 	if start == 0 {
@@ -2389,13 +2418,24 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 		if err = serve_reset(session); err != "" {
 			return
 		}
+		serve_prefix_clear(&state.marks)
+		serve_marks_reset_answer(&state.marks)
+	} else {
+		serve_prefix_resume(&state.marks, common, start, len(prompt))
+		serve_marks_reset_answer(&state.marks)
 	}
 	clear(&state.cached)
 	state.cached_ahead = false
-	serve_marks_clear(&state.marks)
 	log_line("[%s] %s %s: prompt %d tok, %d reused from %s, %d to read",
 		state.config.model_name, job.id, serve_kind_name(job.kind), len(prompt), start, source, len(prompt)-start)
-	watch := Serve_Prefill_Watch{job = job, model_name = state.config.model_name, start = start, total = len(prompt)}
+	watch := Serve_Prefill_Watch{
+		job        = job,
+		model_name = state.config.model_name,
+		start      = start,
+		total      = len(prompt),
+		marks      = &state.marks,
+		session    = session,
+	}
 	watch.progress = log_progress_begin(SERVE_PROGRESS_INTERVAL)
 	if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
 		engine.exec.prefill_progress = {serve_prefill_watch, &watch}
@@ -2403,9 +2443,12 @@ serve_prefill :: proc(state: ^Serve_State, job: ^Serve_Job) -> (logits: []f32, r
 	defer if engine, gpu := session.engine.(^Qwen4_Vk_Engine); gpu {
 		engine.exec.prefill_progress = {}
 	}
-	logits, err = serve_prefill_tokens(session, prompt[start:], start, true)
+	logits, err = serve_prefill_tokens(session, prompt[start:], start, true, &state.marks)
 	if err != "" {
 		return nil, start, err
+	}
+	if state.marks.prefix_last < len(prompt) {
+		state.marks.prefix_last = len(prompt)
 	}
 	append(&state.cached, ..prompt)
 	serve_checkpoint_save(&state.checkpoint, session, prompt, logits)
@@ -2811,11 +2854,16 @@ Serve_Prefill_Watch :: struct {
 	model_name:   string,
 	start, total: int,
 	progress:     Log_Progress,
+	marks:        ^Serve_Marks,
+	session:      ^Session,
 }
 
 @(private)
 serve_prefill_watch :: proc(data: rawptr, position: int) {
 	watch := (^Serve_Prefill_Watch)(data)
+	if watch.marks != nil {
+		serve_prefix_note(watch.marks, watch.session, position, false)
+	}
 	if mean, recent, due := log_progress_due(&watch.progress, position-watch.start, time.tick_now()); due {
 		log_line("[%s] %s %s: read %d/%d tok (%d%%), %.1f tok/s now, %.1f mean",
 			watch.model_name, watch.job.id, serve_kind_name(watch.job.kind),
@@ -2830,20 +2878,37 @@ SERVE_MARKS :: 6
 // doubles each time the slots are full.
 @(private)
 SERVE_MARK_TOKENS :: 512
+// SERVE_PREFIX_MARKS is how many periodic states the cached history keeps
+// outside the last answer, so a branch in a long prompt can resume near it.
+@(private)
+SERVE_PREFIX_MARKS :: 6
+// SERVE_PREFIX_TOKENS is the first distance between periodic prompt marks.
+@(private)
+SERVE_PREFIX_TOKENS :: 2048
 
-// Serve_Marks keeps engine states from inside the last answer. The client sends
-// the answer back, and the template or the tokenizer can write some of it with
-// other tokens. The KV rows before the first difference are still good, but
-// recurrent layers cannot rewind: the next prompt resumes at the last mark
-// before the difference and reads the rest again. The images live in system
-// memory, thus they take no VRAM from the experts.
+// Serve_Marks keeps two bounded sets of engine states. `slots` holds dense
+// marks from inside the last answer: the client sends the answer back, and the
+// template or the tokenizer can write some of it with other tokens. `prefix`
+// holds periodic marks of the cached prompt and answer, so a request that
+// shares a long prefix but changes before its end resumes near the change.
+// The KV and indexer caches need no copy: positions at and after a restored
+// mark are overwritten by the replay, and an indexer pool is read only after
+// its last member is written. The images live in system memory, thus they take
+// no VRAM from the experts. Other engine families keep their existing reuse
+// paths and leave the prefix marks empty until they have a full-state
+// snapshot.
 @(private)
 Serve_Marks :: struct {
-	slots:    [SERVE_MARKS]Serve_Mark,
-	count:    int,
-	interval: int,
-	last:     int,
-	failed:   bool,
+	slots:           [SERVE_MARKS]Serve_Mark,
+	count:           int,
+	interval:        int,
+	last:            int,
+	failed:          bool,
+	prefix:          [SERVE_PREFIX_MARKS]Serve_Mark,
+	prefix_count:    int,
+	prefix_interval: int,
+	prefix_last:     int,
+	prefix_failed:   bool,
 }
 
 @(private)
@@ -2852,11 +2917,67 @@ Serve_Mark :: struct {
 	res_hc: [dynamic]f32,
 }
 
+// Serve_Reuse is one prompt state that a request can restore before it reads
+// the rest of its prompt.
+@(private)
+Serve_Reuse :: struct {
+	checkpoint:     bool,
+	pos:            int,
+	mark:           ^Serve_Mark,
+	mark_is_prefix: bool,
+}
+
+// serve_reuse_order returns the checkpoint and the mark in the order to try
+// them, latest position first. A checkpoint at the same position comes first
+// because it can return the logits of an unchanged prompt without a read.
+@(private)
+serve_reuse_order :: proc(
+	checkpoint_ok: bool,
+	checkpoint_pos: int,
+	mark: ^Serve_Mark,
+	mark_is_prefix: bool,
+) -> (candidates: [2]Serve_Reuse, count: int) {
+	if mark != nil {
+		candidates[count] = Serve_Reuse{
+			pos            = mark.snap.pos,
+			mark           = mark,
+			mark_is_prefix = mark_is_prefix,
+		}
+		count += 1
+	}
+	if checkpoint_ok {
+		entry := Serve_Reuse{checkpoint = true, pos = checkpoint_pos}
+		if count == 0 || checkpoint_pos >= candidates[0].pos {
+			if count > 0 {
+				candidates[1] = candidates[0]
+			}
+			candidates[0] = entry
+		} else {
+			candidates[1] = entry
+		}
+		count += 1
+	}
+	return
+}
+
 @(private)
 serve_marks_clear :: proc(marks: ^Serve_Marks) {
+	serve_marks_reset_answer(marks)
+	serve_prefix_clear(marks)
+}
+
+@(private)
+serve_marks_reset_answer :: proc(marks: ^Serve_Marks) {
 	marks.count = 0
 	marks.interval = SERVE_MARK_TOKENS
 	marks.last = -1
+}
+
+@(private)
+serve_prefix_clear :: proc(marks: ^Serve_Marks) {
+	marks.prefix_count = 0
+	marks.prefix_interval = SERVE_PREFIX_TOKENS
+	marks.prefix_last = 0
 }
 
 @(private)
@@ -2867,12 +2988,47 @@ serve_marks_destroy :: proc(marks: ^Serve_Marks) {
 		}
 		delete(slot.res_hc)
 	}
+	for &slot in marks.prefix {
+		if slot.snap.ready {
+			_ = model.qwen4_vk_hybrid_snapshot_destroy(&slot.snap)
+		}
+		delete(slot.res_hc)
+	}
+}
+
+// serve_mark_capture stores the engine state in `mark` and saves the
+// hyper-connection residual that the snapshot does not carry.
+@(private)
+serve_mark_capture :: proc(mark: ^Serve_Mark, session: ^Session) -> model.Qwen4_Vk_Hybrid_Error {
+	engine, qwen4 := session.engine.(^Qwen4_Vk_Engine)
+	if !qwen4 {
+		return .Invalid_Argument
+	}
+	if !mark.snap.ready {
+		if err := model.qwen4_vk_hybrid_snapshot_init(
+			&mark.snap, &engine.exec, &engine.state, runtime.heap_allocator(), in_vram = false,
+		); err != .None {
+			return err
+		}
+	}
+	mark.snap.valid = false
+	if err := model.qwen4_vk_hybrid_snapshot_save(&engine.exec, &engine.state, &mark.snap); err != .None {
+		return err
+	}
+	if len(engine.state.res_hc) > 0 {
+		resize(&mark.res_hc, len(engine.state.res_hc))
+		copy(mark.res_hc[:], engine.state.res_hc)
+	} else {
+		clear(&mark.res_hc)
+	}
+	return .None
 }
 
 // serve_marks_note keeps the engine state at `position` when the last mark is
 // far enough away. The engine must be exactly at `position`.
 @(private)
 serve_marks_note :: proc(marks: ^Serve_Marks, session: ^Session, position: int) {
+	serve_prefix_note(marks, session, position, true)
 	engine, qwen4 := session.engine.(^Qwen4_Vk_Engine)
 	if !qwen4 || marks.failed {
 		return
@@ -2888,19 +3044,80 @@ serve_marks_note :: proc(marks: ^Serve_Marks, session: ^Session, position: int) 
 		serve_marks_thin(marks)
 	}
 	slot := &marks.slots[marks.count]
-	if !slot.snap.ready {
-		if err := model.qwen4_vk_hybrid_snapshot_init(&slot.snap, &engine.exec, &engine.state, runtime.heap_allocator(), in_vram = false); err != .None {
+	if err := serve_mark_capture(slot, session); err != .None {
+		if !slot.snap.ready {
 			log_line("no memory for the marks of an answer (%s)", model.qwen4_vk_hybrid_error_string(err))
 			marks.failed = true
-			return
 		}
-	}
-	if err := model.qwen4_vk_hybrid_snapshot_save(&engine.exec, &engine.state, &slot.snap); err != .None {
 		return
 	}
-	resize(&slot.res_hc, len(engine.state.res_hc))
-	copy(slot.res_hc[:], engine.state.res_hc)
 	marks.count += 1
+}
+
+// serve_prefix_note keeps a periodic state at `position` when the last prefix
+// mark is far enough away. Prefill calls it at block boundaries without
+// settling MTP; decode calls it only from a settled state.
+@(private)
+serve_prefix_note :: proc(marks: ^Serve_Marks, session: ^Session, position: int, settle: bool) {
+	engine, qwen4 := session.engine.(^Qwen4_Vk_Engine)
+	if !qwen4 || marks.prefix_failed || position <= 0 || marks.prefix_interval <= 0 {
+		return
+	}
+	if position-marks.prefix_last < marks.prefix_interval || engine.state.pos != position {
+		return
+	}
+	if settle && !model.qwen4_vk_spec_settle(session.spec) {
+		return
+	}
+	marks.prefix_last = position
+	if marks.prefix_count == SERVE_PREFIX_MARKS {
+		serve_prefix_thin(marks)
+	}
+	slot := &marks.prefix[marks.prefix_count]
+	if err := serve_mark_capture(slot, session); err != .None {
+		if !slot.snap.ready {
+			log_line("no memory for the prompt marks (%s)", model.qwen4_vk_hybrid_error_string(err))
+			marks.prefix_failed = true
+		}
+		return
+	}
+	marks.prefix_count += 1
+}
+
+// serve_prefix_resume keeps the prefix marks that match `common` and chooses
+// the next periodic distance for `prompt_len`.
+@(private)
+serve_prefix_resume :: proc(marks: ^Serve_Marks, common, start, prompt_len: int) {
+	kept := 0
+	for kept < marks.prefix_count && marks.prefix[kept].snap.pos <= common {
+		kept += 1
+	}
+	marks.prefix_count = kept
+	if kept > 0 {
+		old_interval := max(marks.prefix_interval, SERVE_PREFIX_TOKENS)
+		target := max(SERVE_PREFIX_TOKENS, (prompt_len+SERVE_PREFIX_MARKS-1)/SERVE_PREFIX_MARKS)
+		marks.prefix_interval = min(old_interval, target)
+	} else {
+		marks.prefix_interval = SERVE_PREFIX_TOKENS
+	}
+	last := start
+	if kept > 0 && marks.prefix[kept-1].snap.pos > last {
+		last = marks.prefix[kept-1].snap.pos
+	}
+	marks.prefix_last = last
+}
+
+// serve_prefix_thin drops each second prefix mark and doubles the distance.
+// It keeps the earliest mark, so the start of a long shared prompt stays
+// reusable.
+@(private)
+serve_prefix_thin :: proc(marks: ^Serve_Marks) {
+	kept := max(marks.prefix_count/2, 1)
+	for index in 0 ..< kept {
+		marks.prefix[index], marks.prefix[2*index] = marks.prefix[2*index], marks.prefix[index]
+	}
+	marks.prefix_count = kept
+	marks.prefix_interval = max(marks.prefix_interval*2, 1)
 }
 
 // serve_marks_thin drops each second mark and doubles the distance, so the marks
@@ -2915,15 +3132,36 @@ serve_marks_thin :: proc(marks: ^Serve_Marks) {
 	marks.interval *= 2
 }
 
-// serve_marks_find returns the last mark at or before `position`.
 @(private)
-serve_marks_find :: proc(marks: ^Serve_Marks, position: int) -> ^Serve_Mark {
-	#reverse for &slot in marks.slots[:marks.count] {
-		if slot.snap.pos <= position {
-			return &slot
+serve_marks_last_at_or_before :: proc(slots: []Serve_Mark, position: int) -> ^Serve_Mark {
+	for index := len(slots)-1; index >= 0; index -= 1 {
+		if slots[index].snap.pos <= position {
+			return &slots[index]
 		}
 	}
 	return nil
+}
+
+// serve_marks_find_any returns the last mark at or before `position` from the
+// answer or prefix set, and whether it came from the prefix set.
+@(private)
+serve_marks_find_any :: proc(marks: ^Serve_Marks, position: int) -> (mark: ^Serve_Mark, prefix: bool) {
+	answer := serve_marks_last_at_or_before(marks.slots[:marks.count], position)
+	saved := serve_marks_last_at_or_before(marks.prefix[:marks.prefix_count], position)
+	if saved == nil {
+		return answer, false
+	}
+	if answer != nil && answer.snap.pos >= saved.snap.pos {
+		return answer, false
+	}
+	return saved, true
+}
+
+// serve_marks_find returns the last mark at or before `position`.
+@(private)
+serve_marks_find :: proc(marks: ^Serve_Marks, position: int) -> ^Serve_Mark {
+	mark, _ := serve_marks_find_any(marks, position)
+	return mark
 }
 
 @(private)
