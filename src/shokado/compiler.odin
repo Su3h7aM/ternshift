@@ -330,6 +330,63 @@ link_spirv :: proc(
 	return link_decoded(inputs, opts, allocator)
 }
 
+// resolve_workgroup_x links and specializes the selected entry point and
+// returns its X workgroup size. It returns 0 if the X dimension is a
+// specialization constant or not a compute entry point.
+resolve_workgroup_x :: proc(
+	modules: [][]u8,
+	opts: Link_Options = {},
+	allocator := context.allocator,
+) -> (workgroup_x: u32, diagnostics: string, err: Error) {
+	collected: ir.Diagnostics
+	ir.diagnostics_init(&collected, allocator)
+	defer ir.diagnostics_destroy(&collected)
+	if len(modules) == 0 {
+		ir.diagnostic_add(&collected, .Error, {}, "no input modules")
+		return 0, format_diagnostics(&collected, allocator), .Link_Failed
+	}
+	decoded := make([]ir.Module, len(modules), allocator)
+	count := 0
+	defer {
+		for index in 0 ..< count { ir.module_destroy(&decoded[index]) }
+		delete(decoded, allocator)
+	}
+	for bytes, index in modules {
+		label := fmt.tprintf("module %d", index)
+		if !decode_verified(bytes, &decoded[index], &collected, allocator, label) {
+			return 0, format_diagnostics(&collected, allocator), .Decode_Failed
+		}
+		count += 1
+	}
+	inputs := make([]^ir.Module, len(decoded), allocator)
+	defer delete(inputs, allocator)
+	for &module, index in decoded { inputs[index] = &module }
+
+	bindings, bound := bind_features(opts.features, inputs, &collected, allocator)
+	if !bound { return 0, format_diagnostics(&collected, allocator), .Link_Failed }
+	defer delete(bindings, allocator)
+	link_options := link.Link_Options{entry = opts.entry, export_name = opts.export_name, features = bindings}
+
+	resolved: ir.Module
+	if !link.resolve_modules(inputs, link_options, &resolved, &collected, allocator) {
+		return 0, format_diagnostics(&collected, allocator), .Link_Failed
+	}
+	linked: ir.Module
+	ok := link.specialize_module(&resolved, link_options, &linked, &collected, allocator)
+	ir.module_destroy(&resolved)
+	if !ok { return 0, format_diagnostics(&collected, allocator), .Specialize_Failed }
+	defer ir.module_destroy(&linked)
+
+	if len(linked.entry_points) == 0 {
+		ir.diagnostic_add(&collected, .Error, {}, "linked module has no entry point")
+		return 0, format_diagnostics(&collected, allocator), .Specialize_Failed
+	}
+	if size, is_lit := linked.entry_points[0].workgroup_size[0].(u32); is_lit {
+		return size, format_diagnostics(&collected, allocator), .None
+	}
+	return 0, format_diagnostics(&collected, allocator), .None
+}
+
 // link_decoded runs the link, specialize, optimize, lower and emit stages on
 // decoded modules. It only reads inputs, so concurrent calls may share them.
 @(private)

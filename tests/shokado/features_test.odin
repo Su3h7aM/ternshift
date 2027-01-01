@@ -282,3 +282,51 @@ fn main(cs: Bindings) {
 		testing.expectf(t, strings.contains(slow_dis, "Binding 1"), "live arm storage binding must remain:\n%s", slow_dis)
 	}
 }
+
+@(test)
+test_features_workgroup_size_expr :: proc(t: ^testing.T) {
+	source := `
+enum Phase { Decode, Prefill }
+feature PhaseSpec { Phase: Phase }
+const WG_SIZE: u32 = PhaseSpec.Phase == .Prefill ? 256 : 128;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(WG_SIZE)]]
+fn main(cs: Bindings) {
+	cs.out[0] = WG_SIZE;
+}
+[[stage(.Compute), workgroup_size(PhaseSpec.Phase == .Prefill ? 64 : 32)]]
+fn inline_main(cs: Bindings) {
+	cs.out[0] = 1;
+}
+`
+	sbc_bytes, compiled := features_compile(t, "features_wg_size.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+
+	for variant in ([?]struct {
+		entry, phase: string,
+		want: u32,
+	}{
+		{"main", "Prefill", 256},
+		{"main", "Decode", 128},
+		{"inline_main", "Prefill", 64},
+		{"inline_main", "Decode", 32},
+	}) {
+		features := []Feature_Override{{"", "PhaseSpec", "Phase", variant.phase}}
+		wg_x, q_diag, q_err := resolve_workgroup_x({sbc_bytes}, {entry = variant.entry, features = features})
+		defer delete(q_diag)
+		testing.expectf(t, q_err == .None && wg_x == variant.want, "query %s/%s: got %d (%v)\n%s", variant.entry, variant.phase, wg_x, q_err, q_diag)
+
+		label := variant.entry
+		bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = variant.entry, features = features, flags = {.Opt}}, label)
+		defer delete(bytes)
+		defer delete(dis)
+		if ok {
+			want_mode := "LocalSize 256 1 1"
+			if variant.want == 128 { want_mode = "LocalSize 128 1 1" }
+			if variant.want == 64 { want_mode = "LocalSize 64 1 1" }
+			if variant.want == 32 { want_mode = "LocalSize 32 1 1" }
+			testing.expectf(t, strings.contains(dis, want_mode), "%s/%s missing %q:\n%s", variant.entry, variant.phase, want_mode, dis)
+		}
+	}
+}

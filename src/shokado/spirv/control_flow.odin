@@ -97,7 +97,7 @@ workgroup_size_value :: proc(ctx: ^Emit_Context, type: ir.Type_Id) -> u32 {
 				if id != 0 && ctx.spec_ids != nil { ctx.spec_ids[value] = id }
 			}
 			parts[index] = id
-		case:
+		case ir.Const_Id, nil:
 			return 0
 		}
 		if parts[index] == 0 { return 0 }

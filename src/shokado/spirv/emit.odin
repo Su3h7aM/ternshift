@@ -335,7 +335,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 					ctx.spec_ids[value] = id
 				}
 				append(&words, id)
-			case:
+			case ir.Const_Id, nil:
 				return nil, .Invalid_Interface
 			}
 		}
@@ -357,7 +357,7 @@ emit_module :: proc(mod: ^ir.Module, iface: ^ir.Entry_Interface, opts: Target_Op
 					break
 				}
 				if !found { return nil, .Invalid_Interface }
-			case:
+			case ir.Const_Id, nil:
 				return nil, .Invalid_Interface
 			}
 		}

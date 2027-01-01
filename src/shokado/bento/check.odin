@@ -274,7 +274,7 @@ attr_u32 :: proc(c: ^Checker, arg: Node_Id) -> (value: u32, ok: bool) {
 }
 
 // attr_workgroup_dimension reads one workgroup_size argument: a literal
-// integer or a u32 specialization constant.
+// integer, a u32 specialization constant, or a u32 feature expression.
 attr_workgroup_dimension :: proc(c: ^Checker, arg: Node_Id) -> (dimension: ir.Local_Size_Dimension, ok: bool) {
 	ty := check_expr(c, arg, {want = c.u32_type})
 	if is_poison(c, ty.type) { return nil, false }
@@ -295,9 +295,21 @@ attr_workgroup_dimension :: proc(c: ^Checker, arg: Node_Id) -> (dimension: ir.Lo
 				return nil, false
 			}
 			return ty.val.spec, true
+		case .Sym:
+			scalar, scalar_ok := type_scalar(c, ty.type)
+			if !scalar_ok || scalar != .U32 {
+				error_at(c, arg, "a workgroup size expression must have type u32")
+				return nil, false
+			}
+			id := const_id(c, ty.val, c.u32_type)
+			if id == 0 {
+				error_at(c, arg, "invalid workgroup size expression")
+				return nil, false
+			}
+			return id, true
 		}
 	}
-	error_at(c, arg, "expected a constant integer or u32 specialization constant")
+	error_at(c, arg, "expected a constant integer, u32 specialization constant, or u32 feature expression")
 	return nil, false
 }
 

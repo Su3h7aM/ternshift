@@ -246,6 +246,7 @@ enc_exports :: proc(buf: ^[dynamic]u8, mod: ^ir.Module) {
 			case nil: put_u8(buf, 255)
 			case u32: put_u8(buf, u8(Local_Size_Tag.U32)); put_u32(buf, d)
 			case ir.Spec_Const_Id: put_u8(buf, u8(Local_Size_Tag.Spec_Const_Id)); put_u32(buf, u32(d))
+			case ir.Const_Id: put_u8(buf, u8(Local_Size_Tag.Const_Id)); put_u32(buf, u32(d))
 			}
 		}
 	}

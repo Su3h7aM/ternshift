@@ -122,12 +122,15 @@ link_spv() {
     fi
   done
   if [[ $mode == Native || $mode == Subgroup ]]; then
-    local source="${modules[0]%.sbc}.bento" workgroup
+    local source="${modules[0]%.sbc}.bento" workgroup=""
     if [[ ! -f $source ]]; then source="shaders/kernels/${source##*/}"; fi
     workgroup=$(awk -v entry="$entry" '
       match($0, /workgroup_size\([0-9]+\)/) { size = substr($0, RSTART + 15, RLENGTH - 16) }
       $1 == "fn" { if (index($2, entry "(") == 1) { print size; exit } size = "" }
     ' "$source")
+    if [[ ! $workgroup =~ ^[1-9][0-9]*$ ]]; then
+      workgroup=$("$BENTO" --query-workgroup-x "$@")
+    fi
     [[ $workgroup =~ ^[1-9][0-9]*$ ]] || { echo "missing workgroup size for $source:$entry" >&2; exit 1; }
     recipe=("--workgroup-x=$workgroup" "${recipe[@]}")
   fi

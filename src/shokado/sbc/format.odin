@@ -109,6 +109,7 @@ Requirement_Target_Tag :: enum u8 {
 Local_Size_Tag :: enum u8 {
 	U32 = 0,
 	Spec_Const_Id = 1,
+	Const_Id = 2,
 }
 
 Operand_Tag :: enum u8 {

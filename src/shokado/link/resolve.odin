@@ -731,6 +731,11 @@ resolve_modules :: proc(inputs: []^ir.Module, options: Link_Options, output: ^ir
 			entry.function = lookup(remap.functions, entry.function)
 			entry.export_name = remap_name(&remap, entry.export_name)
 			entry.span = remap_span(&remap, entry.span)
+			for &dimension in entry.workgroup_size {
+				if id, is_const := dimension.(ir.Const_Id); is_const {
+					dimension = remap_constant(&remap, id)
+				}
+			}
 			append(&output.entry_points, entry)
 		}
 		if remap.failed { return false }

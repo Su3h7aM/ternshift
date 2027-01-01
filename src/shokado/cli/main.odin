@@ -19,6 +19,7 @@ import "../"
 USAGE :: `usage:
   bento-compile --compile-sbc [-I dir]... -o out.sbc in.bento
   bento-compile --link-spirv [--entry=main] [--export=NAME] [--env=vulkan1.2] [--feature=F.K=V]... [--no-opt] [--strict-math] [--fast-math] [--vk-*] -o out.spv a.sbc...
+  bento-compile --query-workgroup-x [--entry=main] [--feature=F.K=V]... a.sbc...
   bento-compile --link-batch manifest [--jobs=N] [--env=vulkan1.2] [--no-opt] [--strict-math] [--fast-math] [--vk-*]
 `
 
@@ -45,7 +46,7 @@ main :: proc() {
 }
 
 run :: proc(args: []string) -> int {
-	mode_sbc, mode_spirv: bool
+	mode_sbc, mode_spirv, mode_query_wg: bool
 	manifest: string
 	jobs: int
 	out_path: string
@@ -62,6 +63,7 @@ run :: proc(args: []string) -> int {
 		switch {
 		case arg == "--compile-sbc": mode_sbc = true
 		case arg == "--link-spirv": mode_spirv = true
+		case arg == "--query-workgroup-x": mode_query_wg = true
 		case arg == "--link-batch" && index + 1 < len(args):
 			index += 1
 			manifest = args[index]
@@ -110,12 +112,14 @@ run :: proc(args: []string) -> int {
 	opts.features = features[:]
 
 	switch {
-	case manifest != "" && !mode_sbc && !mode_spirv && len(inputs) == 0 && out_path == "":
+	case manifest != "" && !mode_sbc && !mode_spirv && !mode_query_wg && len(inputs) == 0 && out_path == "":
 		return link_batch(manifest, jobs, opts)
-	case mode_sbc && !mode_spirv && len(inputs) == 1 && out_path != "":
+	case mode_sbc && !mode_spirv && !mode_query_wg && len(inputs) == 1 && out_path != "":
 		return compile(inputs[0], out_path, import_dirs[:])
-	case mode_spirv && !mode_sbc && len(inputs) >= 1 && out_path != "":
+	case mode_spirv && !mode_sbc && !mode_query_wg && len(inputs) >= 1 && out_path != "":
 		return link(inputs[:], out_path, opts)
+	case mode_query_wg && !mode_sbc && !mode_spirv && len(inputs) >= 1 && out_path == "":
+		return query_workgroup_x(inputs[:], opts)
 	}
 	fmt.eprint(USAGE)
 	return 2
@@ -137,6 +141,35 @@ compile :: proc(input, out_path: string, import_dirs: []string) -> int {
 		return 1
 	}
 	return write(out_path, sbc_bytes)
+}
+
+query_workgroup_x :: proc(inputs: []string, opts: shokado.Link_Options) -> int {
+	modules := make([dynamic][]u8)
+	defer {
+		for module in modules { delete(module) }
+		delete(modules)
+	}
+	for input in inputs {
+		bytes, read_err := os.read_entire_file(input, context.allocator)
+		if read_err != nil {
+			fmt.eprintfln("bento-compile: cannot open '%s'", input)
+			return 1
+		}
+		append(&modules, bytes)
+	}
+	size, diagnostics, err := shokado.resolve_workgroup_x(modules[:], opts)
+	defer delete(diagnostics)
+	fmt.eprint(diagnostics)
+	if err != .None {
+		fmt.eprintfln("bento-compile: workgroup query failed (%v)", err)
+		return 1
+	}
+	if size == 0 {
+		fmt.eprintfln("bento-compile: workgroup size X is not a compile-time constant")
+		return 1
+	}
+	fmt.printfln("%d", size)
+	return 0
 }
 
 link :: proc(inputs: []string, out_path: string, opts: shokado.Link_Options) -> int {

@@ -32,7 +32,7 @@ Requirement :: struct {
 Import :: struct {module: Module_Id, name, alias: Name_Id, span: Span_Id}
 Export_Target :: union {Func_Id, Global_Id, Type_Id}
 Export :: struct {name: Name_Id, target: Export_Target, span: Span_Id}
-Local_Size_Dimension :: union {u32, Spec_Const_Id}
+Local_Size_Dimension :: union {u32, Spec_Const_Id, Const_Id}
 Local_Size :: [3]Local_Size_Dimension
 Entry_Point :: struct {
 	function: Func_Id,

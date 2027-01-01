@@ -207,6 +207,11 @@ verify_entries :: proc(state: ^Verify_State, checks: []Function_Check) {
 					}
 				}
 				valid = valid && size != 0 && found
+			case Const_Id:
+				constant := const_get(&module.constants, size)
+				scalar, scalar_ok := type_get(&module.types, constant.type).(Scalar)
+				_, is_expr := constant.value.(Expr_Id)
+				valid = valid && !state.specialized && scalar_ok && scalar == .U32 && is_expr
 			}
 			if !valid { verify_error(state, entry.span, "invalid entry point local size") }
 		}

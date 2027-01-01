@@ -569,6 +569,15 @@ make_symbolic :: proc(c: ^Checker, op: ir.Feature_Op, lhs, rhs: Ty, type: ir.Typ
 	return {kind = .Sym, sym = ir.feature_expr_intern(&c.module.constants, expr)}
 }
 
+make_symbolic_select :: proc(c: ^Checker, cond, lhs, rhs: Ty, type: ir.Type_Id) -> Const_Val {
+	cond_id := const_id(c, cond.val, cond.type)
+	left := const_id(c, lhs.val, lhs.type if lhs.type != 0 else type)
+	right := const_id(c, rhs.val, rhs.type if rhs.type != 0 else type)
+	if cond_id == 0 || left == 0 || right == 0 { return {} }
+	expr := ir.Feature_Expr{op = .Select, operands = {cond_id, left, right}}
+	return {kind = .Sym, sym = ir.feature_expr_intern(&c.module.constants, expr)}
+}
+
 @(private = "file")
 check_logic :: proc(c: ^Checker, id: Node_Id, data: Binary, lhs, rhs: Ty, uniformity: ir.Uniformity) -> Ty {
 	for side, i in ([2]Ty{lhs, rhs}) {
@@ -682,6 +691,22 @@ check_conditional :: proc(c: ^Checker, id: Node_Id, data: Conditional, ctx: Expr
 		if right.lit == .Float { result.lit, result.type = .Float, right.type }
 		result.comptime, result.val = false, {}
 		result.uniformity = max(cond.uniformity, max(left.uniformity, right.uniformity))
+		if cond.comptime && left.comptime && right.comptime {
+			if cond.val.kind == .Bool {
+				result.comptime = true
+				result.val = left.val if cond.val.i != 0 else right.val
+			} else if cond.val.kind == .Sym {
+				target := ctx.want if ctx.want != 0 && !is_poison(c, ctx.want) else result.type
+				left = coerce(c, data.then, left, target)
+				right = coerce(c, data.else_, right, target)
+				if !is_poison(c, left.type) && !is_poison(c, right.type) {
+					result.lit = .None
+					result.type = target
+					result.comptime = true
+					result.val = make_symbolic_select(c, cond, left, right, target)
+				}
+			}
+		}
 		return result
 	case left.lit != .None: left = coerce(c, data.then, left, right.type)
 	case right.lit != .None: right = coerce(c, data.else_, right, left.type)
@@ -692,9 +717,14 @@ check_conditional :: proc(c: ^Checker, id: Node_Id, data: Conditional, ctx: Expr
 		return poison_ty(c)
 	}
 	result := Ty{type = left.type, uniformity = max(cond.uniformity, max(left.uniformity, right.uniformity))}
-	if cond.comptime && cond.val.kind == .Bool && left.comptime && right.comptime {
-		result.comptime = true
-		result.val = left.val if cond.val.i != 0 else right.val
+	if cond.comptime && left.comptime && right.comptime {
+		if cond.val.kind == .Bool {
+			result.comptime = true
+			result.val = left.val if cond.val.i != 0 else right.val
+		} else if cond.val.kind == .Sym {
+			result.comptime = true
+			result.val = make_symbolic_select(c, cond, left, right, left.type)
+		}
 	}
 	return result
 }

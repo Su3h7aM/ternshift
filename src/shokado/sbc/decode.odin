@@ -619,9 +619,16 @@ dec_exports :: proc(mod: ^ir.Module, r: ^Reader, version: u32) -> Error {
 		has_limit := rd_tag(r, 1); limit_val := rd_u32(r); span := rd_u32(r)
 		size: ir.Local_Size
 		for i in 0 ..< 3 {
-			tag := rd_tag(r, 1)
+			tag := rd_tag(r, 2)
 			if r.err != .None { return r.err }
-			if Local_Size_Tag(tag) == .U32 { size[i] = rd_u32(r) } else { size[i] = ir.Spec_Const_Id(rd_u32(r)) }
+			switch Local_Size_Tag(tag) {
+			case .U32: size[i] = rd_u32(r)
+			case .Spec_Const_Id: size[i] = ir.Spec_Const_Id(rd_u32(r))
+			case .Const_Id:
+				cid := rd_u32(r)
+				if !check_id(cid, len(mod.constants.items)) { return .Invalid_Reference }
+				size[i] = ir.Const_Id(cid)
+			}
 		}
 		if r.err != .None { return r.err }
 		if !check_id(func_id, len(mod.functions)) || !check_id(export_name, len(mod.names)) || !check_id(span, len(mod.spans)) { return .Invalid_Reference }

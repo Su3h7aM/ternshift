@@ -121,7 +121,16 @@ specialize_module :: proc(input: ^ir.Module, options: Link_Options, output: ^ir.
 		entry.export_name = remap_name(&state.base, entry.export_name)
 		if entry.export_name == 0 { entry.export_name = ir.function_get(output, entry.function).name }
 	}
-	for dimension in entry.workgroup_size {
+	for &dimension in entry.workgroup_size {
+		if id, is_const := dimension.(ir.Const_Id); is_const {
+			resolved := remap_constant(&state.base, id)
+			value, valid := array_length(&state.base, resolved)
+			if !valid || value == 0 || value > u64(max(u32)) {
+				remap_error(&state.base, entry.span, "workgroup size expression must evaluate to a positive u32")
+				return false
+			}
+			dimension = u32(value)
+		}
 		if id, present := dimension.(ir.Spec_Const_Id); present {
 			if !retain_spec_constant(&state, id) { return false }
 		}
