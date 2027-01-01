@@ -720,6 +720,43 @@ test_qwen4_spec_gate_m1_warmup_keeps_minimum :: proc(t: ^testing.T) {
 	testing.expect(t, gate.ema_m1_ns > 30.0e6 && gate.ema_m1_ns < 31.5e6)
 }
 
+@(private = "file")
+qwen4_vk_spec_test_extend_gate :: proc(
+	accepted, proposed: f32,
+	cost_three: f64,
+) -> Qwen4_Vk_Spec_Gate {
+	gate := Qwen4_Vk_Spec_Gate{enabled = true, backoff = 1}
+	qwen4_vk_spec_test_gate_warm(&gate, 30.0e6)
+	source := &gate.sources[.Mtp]
+	source.proposed[0] = proposed
+	source.accepted[0] = accepted
+	source.proposed[1] = proposed
+	source.accepted[1] = accepted
+	source.samples[2] = QWEN4_VK_SPEC_GATE_WINDOW_WARMUP
+	source.samples[3] = QWEN4_VK_SPEC_GATE_WINDOW_WARMUP
+	source.age[2] = 0
+	source.age[3] = 0
+	source.cost_ns[2] = 30.0e6
+	source.cost_ns[3] = cost_three
+	return gate
+}
+
+// Stochastic draft acceptance is min(1, p/q), not q(token). The chain gate
+// must use the measured conditional acceptance in that mode.
+@(test)
+test_qwen4_vk_spec_extend_chain_uses_acceptance_when_sampled :: proc(t: ^testing.T) {
+	high := qwen4_vk_spec_test_extend_gate(7, 9, 36.0e6)
+	low := qwen4_vk_spec_test_extend_gate(1, 9, 36.0e6)
+	greedy_low := qwen4_vk_spec_test_extend_gate(1, 9, 30.9e6)
+	sampled_prob := []f32{0.05}
+
+	testing.expect(t, !qwen4_vk_spec_gate_extend_chain(&high, sampled_prob))
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&high, sampled_prob, sampled = true))
+	testing.expect(t, !qwen4_vk_spec_gate_extend_chain(&low, sampled_prob, sampled = true))
+	testing.expect(t, qwen4_vk_spec_gate_extend_chain(&greedy_low, []f32{0.95}))
+	testing.expect(t, !qwen4_vk_spec_gate_extend_chain(&greedy_low, []f32{0.95}, sampled = true))
+}
+
 // Prompt tokens above the low-id base are pinned for the whole stream: a long
 // generation cycling through new rare tokens evicts only ring entries, never
 // the pinned prompt tokens, and the shortlist never repeats an id.

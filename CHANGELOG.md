@@ -27,6 +27,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Speculative decode with sampling uses less CPU time: the sampler filters the top-k with SIMD, and Qwen4 MTP verification uses the draft distributions again and does not make them a second time. With sampling, the adaptive MTP draft length follows the measured acceptance and not the probability of the draft token.
 - Qwen4-35B-A3B FITQ 2.0 prefill on Vulkan collects the input rows of the experts with a shader and not with copy commands. On an RX 580 and a prompt of 2048 tokens, this takes 45 and not 323 ms.
 - Qwen4-35B-A3B FITQ 2.0 prefill on Vulkan makes fewer copies of activations: the two matrices of a GDN layer write the joined rows directly, and the host no longer gets FFN rows that it does not read. On an RX 580 and a prompt of 2048 tokens, these copies take 6 and not 106 ms.
 - The expert router of MoE models on Vulkan does less work: the route keeps the selected experts in registers, and the FP32 matrix of the router loads each row in one step.

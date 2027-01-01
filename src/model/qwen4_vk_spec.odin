@@ -396,9 +396,15 @@ qwen4_vk_spec_mtp_match :: proc(gate: ^Qwen4_Vk_Spec_Gate, position: int, probab
 // draft's own probability being unknown before it runs). It pays when
 // E_{s+1}/C[s+1] > E_s/C[s], with C the measured round cost per window, the
 // criterion `qwen4_vk_spec_gate_draft_len` uses before drafting (EAGLE-2 style
-// confidence-driven depth). A disabled or cold gate always extends.
+// confidence-driven depth). Under stochastic sampling, q(token) does not
+// predict min(1, p/q) acceptance, so c_i is the observed conditional
+// acceptance instead. A disabled or cold gate always extends.
 @(private)
-qwen4_vk_spec_gate_extend_chain :: proc(gate: ^Qwen4_Vk_Spec_Gate, probs: []f32) -> bool {
+qwen4_vk_spec_gate_extend_chain :: proc(
+	gate: ^Qwen4_Vk_Spec_Gate,
+	probs: []f32,
+	sampled := false,
+) -> bool {
 	s := len(probs)
 	if gate == nil || !gate.enabled || gate.ema_m1_ns <= 0 || gate.m1_samples < QWEN4_VK_SPEC_GATE_M1_WARMUP ||
 	   s == 0 || s >= QWEN4_VK_SPEC_MAX_DRAFT_MTP {
@@ -407,7 +413,11 @@ qwen4_vk_spec_gate_extend_chain :: proc(gate: ^Qwen4_Vk_Spec_Gate, probs: []f32)
 	source := &gate.sources[.Mtp]
 	expected, reach: f32 = 1, 1
 	for probability, position in probs {
-		reach *= qwen4_vk_spec_mtp_match(gate, position, probability)
+		match := qwen4_vk_spec_gate_acceptance(source, position)
+		if !sampled {
+			match = qwen4_vk_spec_mtp_match(gate, position, probability)
+		}
+		reach *= match
 		expected += reach
 	}
 	longer := expected + reach*qwen4_vk_spec_gate_acceptance(source, s)
@@ -1797,7 +1807,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 			break
 		}
 		if produced < count && spec.mtp_conf_depth && !probing &&
-		   !qwen4_vk_spec_gate_extend_chain(&spec.gate, spec.mtp_probs[:produced]) {
+		   !qwen4_vk_spec_gate_extend_chain(&spec.gate, spec.mtp_probs[:produced], sampled = sampling) {
 			break
 		}
 		if produced < count {
