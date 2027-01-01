@@ -273,6 +273,11 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the GPU is the limit. In the trace of the old code only 437 ms of staging ran with no GPU compute; with the new code compute was busy for 8.5 of 9.4 s. A dispatch had a mean of 2.4 experts. `qwen4_vk_fitq_pack_expert` is already four plain copies at 10 GB/s.
 - Retry if: GPU time for each expert falls much, or staging becomes a large part of the time with no GPU compute (`trace --report FILE transfers`, `alone_ms`).
 
+### Large and small offloaded experts in turn (`qwen4_vk_hybrid_batch_moe_split`)
+- 2026-12, FITQ2 2.75bpw, RX 580, plain prefill, 6 alternating runs each, mean: pp2048 386.0 to 382.8 tok/s; the ranges overlap. The code put a small bucket after each large one, in place of the largest first.
+- Why: not traced in quiet pairs. The idea was that the host needs the same time to copy each expert, so the GPU waits in the last waves, which have only small buckets.
+- Retry if: a trace shows that the idle time of the compute queue is in the last waves of a layer.
+
 ## Prefill, recurrent layers
 
 ### Walk the GDN state in blocks of tokens (compact WY form, `gdn_walk.bento`)
