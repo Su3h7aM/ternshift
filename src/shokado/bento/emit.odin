@@ -1014,7 +1014,7 @@ emit_loop :: proc(e: ^Emitter, id: Node_Id, cond, step, body: Node_Id, scope: ir
 	header, head, continue_block, merge := new_block(e), new_block(e), new_block(e), new_block(e)
 	branch(e, header)
 	position(e, header)
-	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope})
+	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, {}})
 	append(&e.loops, Loop_Target{merge, continue_block, 0})
 	position(e, head)
 	work := head
@@ -1063,7 +1063,7 @@ emit_for_in :: proc(e: ^Emitter, id: Node_Id, data: For_In) {
 	scope := scope_uniformity(data.scope, .Thread)
 	saved_scope := e.control_scope
 	e.control_scope = max(e.control_scope, explicit_control_scope(data.scope))
-	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope})
+	terminate(e, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, scope, {}})
 	append(&e.loops, Loop_Target{merge, continue_block, 0})
 	position(e, head)
 	current := emit_value(e, .LOAD, type, slot)
@@ -1107,16 +1107,43 @@ emit_const_for :: proc(e: ^Emitter, id: Node_Id, data: Const_For) {
 	type := let_type(e, data.init, init)
 	lower := emit_expr_as(e, init.value, type)
 	upper := emit_expr_as(e, test.rhs, type)
+	if lhs_ident, lhs_ok := e.ast.nodes[test.lhs].data.(Ident); lhs_ok && lhs_ident.name == binding.name {
+		// Direct comparison against loop counter.
+	} else if lhs_bin, bin_ok := e.ast.nodes[test.lhs].data.(Binary); bin_ok && (lhs_bin.op == .Add || lhs_bin.op == .Sub) {
+		inner_ident, inner_ok := e.ast.nodes[lhs_bin.lhs].data.(Ident)
+		if !inner_ok || inner_ident.name != binding.name {
+			fail(e, data.cond, "the test of a 'const for' must compare the loop counter '%s'", binding.name)
+			return
+		}
+		offset := emit_expr_as(e, lhs_bin.rhs, type)
+		upper_lane, u_ok := const_lane(e, upper)
+		offset_lane, o_ok := const_lane(e, offset)
+		if u_ok && o_ok {
+			shape := shape_of(e, type)
+			val := wrap_int(shape_of_scalar(shape.scalar), i128(upper_lane) - i128(offset_lane) if lhs_bin.op == .Add else i128(upper_lane) + i128(offset_lane))
+			upper = const_value(e, const_int(val), type)
+		} else {
+			upper = emit_value(e, .ISUB if lhs_bin.op == .Add else .IADD, type, upper, offset)
+		}
+	} else {
+		fail(e, data.cond, "the test of a 'const for' must compare the loop counter '%s'", binding.name)
+		return
+	}
+	step_ident, step_target_ok := e.ast.nodes[step.target].data.(Ident)
+	if !step_target_ok || step_ident.name != binding.name {
+		fail(e, data.step, "the step of a 'const for' must update the loop counter '%s'", binding.name)
+		return
+	}
 	increment := emit_expr_as(e, step.value, type)
+	loop_flags: ir.Loop_Flags
 	if step.op == .Sub {
-		increment = negate_const(e, increment, type)
+		loop_flags += {.Descending}
 	} else if step.op != .Add {
 		fail(e, data.step, "the step of a 'const for' adds or subtracts")
 		return
 	}
 	#partial switch test.op {
-	case .Leq: upper = offset_const(e, upper, type, 1)
-	case .Geq: upper = offset_const(e, upper, type, -1)
+	case .Leq, .Geq: loop_flags += {.Inclusive}
 	case .Lt, .Gt:
 	case:
 		fail(e, data.cond, "the test of a 'const for' compares the counter")
@@ -1126,11 +1153,11 @@ emit_const_for :: proc(e: ^Emitter, id: Node_Id, data: Const_For) {
 	header, body, continue_block, merge := new_block(e), new_block(e), new_block(e), new_block(e)
 	branch(e, header)
 	position(e, header)
-	if ir.builder_const_for(&e.b, lower, upper, increment, {body, {lower}}, merge, continue_block) == 0 { e.failed = true }
+	if ir.builder_const_for(&e.b, lower, upper, increment, {body, {lower}}, merge, continue_block, nil, loop_flags) == 0 { e.failed = true }
 	e.dead = true
 	append(&e.loops, Loop_Target{merge, continue_block, 1})
 	position(e, body)
-	counter := ir.builder_param(&e.b, type, .Thread)
+	counter := ir.builder_param(&e.b, type, .Const)
 	declare(e, {name = binding.name, kind = .Value, type = type, operand = counter})
 	emit_block(e, data.body)
 	if !e.dead && !e.failed { terminate(e, .CONTINUE, edges = {{target = continue_block}}) }
@@ -1138,32 +1165,6 @@ emit_const_for :: proc(e: ^Emitter, id: Node_Id, data: Const_For) {
 	terminate(e, .LATCH_CONST, {counter, increment}, {{target = header}})
 	pop(&e.loops)
 	position(e, merge)
-}
-
-@(private = "file")
-negate_const :: proc(e: ^Emitter, operand: ir.Operand, type: ir.Type_Id) -> ir.Operand {
-	lane, ok := const_lane(e, operand)
-	if !ok { return emit_value(e, .INEG, type, operand) }
-	shape := shape_of(e, type)
-	value := wrap_int(shape_of_scalar(shape.scalar), -int_from_lane(shape, lane))
-	return const_value(e, const_int(value), type)
-}
-
-@(private = "file")
-offset_const :: proc(e: ^Emitter, operand: ir.Operand, type: ir.Type_Id, amount: i128) -> ir.Operand {
-	lane, ok := const_lane(e, operand)
-	if !ok {
-		delta := const_value(e, const_int(abs(amount)), type)
-		return emit_value(e, .IADD if amount >= 0 else .ISUB, type, operand, delta)
-	}
-	shape := shape_of(e, type)
-	value := wrap_int(shape_of_scalar(shape.scalar), int_from_lane(shape, lane) + amount)
-	return const_value(e, const_int(value), type)
-}
-
-@(private = "file")
-int_from_lane :: proc(shape: Shape, lane: u64) -> i128 {
-	return wrap_int(shape_of_scalar(shape.scalar), i128(lane))
 }
 
 // ---- expressions ----

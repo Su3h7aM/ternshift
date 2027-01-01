@@ -41,6 +41,7 @@ Loop_Iteration :: struct {
 	header, body, merge, continuation: ir.Block_Id,
 	index: i128,
 	induction: ir.Const_Id,
+	descending: bool,
 }
 
 @(private)
@@ -950,13 +951,22 @@ specialize_terminator :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key:
 			remap_error(&clone.remap, inst.span, "const for requires matching concrete integer bounds and a nonzero step")
 			return false
 		}
+		descending := .Descending in region.loop_flags
+		inclusive := .Inclusive in region.loop_flags
+		delta := -step if descending else step
 		iteration := key.iteration
 		if iteration == nil || iteration.header != key.source {
 			iteration = new(Loop_Iteration, clone.remap.scratch)
 			iteration^ = {key.iteration, nil, key.source, source.edges[0].target, region.merge,
-				region.continue_block, lower, 0}
+				region.continue_block, lower, 0, descending}
 		}
-		if (step > 0 && iteration.index < upper) || (step < 0 && iteration.index > upper) {
+		keep_going := false
+		if delta > 0 {
+			keep_going = iteration.index <= upper if inclusive else iteration.index < upper
+		} else {
+			keep_going = iteration.index >= upper if inclusive else iteration.index > upper
+		}
+		if keep_going {
 			scalar := ir.type_get(&module.types, type).(ir.Scalar)
 			iteration.induction = intern_lane(module, type, u64(iteration.index) & lane_mask(ir.scalar_info(scalar).bits))
 			edge := source.edges[0]
@@ -979,10 +989,11 @@ specialize_terminator :: proc(clone: ^Function_Clone, builder: ^ir.Builder, key:
 			remap_error(&clone.remap, inst.span, "const loop latch requires a matching concrete nonzero step")
 			return false
 		}
+		effective_step := -step if iteration.descending else step
 		if iteration.next == nil {
 			iteration.next = new(Loop_Iteration, clone.remap.scratch)
 			iteration.next^ = iteration^
-			iteration.next.index, iteration.next.induction, iteration.next.next = iteration.index + step, 0, nil
+			iteration.next.index, iteration.next.induction, iteration.next.next = iteration.index + effective_step, 0, nil
 		}
 		edges[0] = specialize_edge(clone, key, {edge.target, iteration.next}, edge, inst.span)
 		op, args = .BR, nil

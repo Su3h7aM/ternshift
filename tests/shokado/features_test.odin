@@ -430,3 +430,54 @@ fn main(cs: Bindings) {
 		}
 	}
 }
+
+@(test)
+test_const_for_unsigned_desc_and_inclusive_bounds :: proc(t: ^testing.T) {
+	source := `
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	let a: u32 = 0;
+	const for let i: u32 = 4; i > 0; i -= 1 {
+		a += i;
+	}
+	cs.out[0] = a;
+	let b: u32 = 0;
+	const for let j: u32 = 3; j >= 0; j -= 1 {
+		b += j + 1;
+	}
+	cs.out[1] = b;
+	let c: u32 = 0;
+	const for let k: u8 = 253; k <= 255; k += 1 {
+		c += k as u32;
+	}
+	cs.out[2] = c;
+}
+`
+	sbc_bytes, compiled := features_compile(t, "const_for_bounds.bento", source)
+	if !compiled { return }
+	defer delete(sbc_bytes)
+	bytes, dis, ok := features_link(t, {sbc_bytes}, {entry = "main", flags = {.Opt}}, "const_for_bounds")
+	defer delete(bytes)
+	defer delete(dis)
+	if ok {
+		testing.expectf(t, strings.contains(dis, "%uint_10 = OpConstant %uint 10"), "expected 4+3+2+1=10:\n%s", dis)
+		testing.expectf(t, strings.contains(dis, "%uint_762 = OpConstant %uint 762"), "expected 253+254+255=762:\n%s", dis)
+	}
+
+	// Reject mismatched test.lhs / step.target.
+	bad_src := `
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Bindings) {
+	const x: u32 = 0;
+	const for let i: u32 = 0; x < 4; i += 1 {
+		cs.out[0] = i;
+	}
+}
+`
+	bad_sbc, bad_diag, bad_err := compile_sbc("const_for_bad_lhs.bento", bad_src)
+	defer delete(bad_sbc)
+	defer delete(bad_diag)
+	testing.expectf(t, bad_err == .Compile_Failed && strings.contains(bad_diag, "loop counter"), "expected loop counter error, got %v: %s", bad_err, bad_diag)
+}

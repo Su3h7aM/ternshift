@@ -557,9 +557,12 @@ dec_blocks :: proc(f: ^ir.Function, r: ^Reader, mod: ^ir.Module) -> Error {
 	_ = reserve(&f.blocks, int(count))
 	for _ in 0 ..< int(count) {
 		name := rd_u32(r); terminator := rd_u32(r); span := rd_u32(r); region_kind := rd_enum_u8(r, u32(len(ir.Region_Kind))); merge := rd_u32(r); cont := rd_u32(r)
-		scope := rd_enum_u8(r, u32(len(ir.Uniformity)))
+		scope_and_flags := rd_u8(r)
+		scope := scope_and_flags & 0x03
+		if scope >= u8(len(ir.Uniformity)) { return .Invalid_Section }
+		loop_flags := transmute(ir.Loop_Flags)(scope_and_flags >> 2)
 		if r.err != .None { return r.err }
-		block := ir.Block{name = ir.Name_Id(name), params = make([dynamic]ir.Block_Param, f.allocator), instructions = make([dynamic]ir.Inst_Id, f.allocator), terminator = ir.Inst_Id(terminator), region = ir.Region{kind = ir.Region_Kind(region_kind), merge = ir.Block_Id(merge), continue_block = ir.Block_Id(cont), scope = ir.Uniformity(scope)}, span = ir.Span_Id(span)}
+		block := ir.Block{name = ir.Name_Id(name), params = make([dynamic]ir.Block_Param, f.allocator), instructions = make([dynamic]ir.Inst_Id, f.allocator), terminator = ir.Inst_Id(terminator), region = ir.Region{kind = ir.Region_Kind(region_kind), merge = ir.Block_Id(merge), continue_block = ir.Block_Id(cont), scope = ir.Uniformity(scope), loop_flags = loop_flags}, span = ir.Span_Id(span)}
 		param_count := rd_u32(r)
 		if !need(r, param_count, 13) { return r.err }
 		_ = reserve(&block.params, int(param_count))

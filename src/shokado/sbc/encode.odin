@@ -295,7 +295,8 @@ enc_functions :: proc(buf: ^[dynamic]u8, mod: ^ir.Module) {
 		for block in f.blocks {
 			put_u32(buf, u32(block.name)); put_u32(buf, u32(block.terminator)); put_u32(buf, u32(block.span))
 			put_u8(buf, u8(block.region.kind)); put_u32(buf, u32(block.region.merge)); put_u32(buf, u32(block.region.continue_block))
-			put_u8(buf, u8(block.region.scope))
+			scope_and_flags := (u8(block.region.scope) & 0x03) | (transmute(u8)block.region.loop_flags << 2)
+			put_u8(buf, scope_and_flags)
 			put_u32(buf, u32(len(block.params)))
 			for p in block.params { put_u32(buf, u32(p.value)); put_u32(buf, u32(p.type)); put_u8(buf, u8(p.uniformity)); put_u32(buf, u32(p.span)) }
 			put_u32(buf, u32(len(block.instructions)))

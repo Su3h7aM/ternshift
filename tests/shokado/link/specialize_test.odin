@@ -226,7 +226,7 @@ test_const_param_array_result_resolves_from_callee :: proc(t: ^testing.T) {
 	merge := ir.builder_block(&builder)
 	ir.builder_terminate(&builder, .BR, edges = {{target = header}})
 	ir.builder_position(&builder, header)
-	ir.builder_terminate(&builder, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, .Thread})
+	ir.builder_terminate(&builder, .LOOP, edges = {{target = head}}, region = {.Loop, merge, continue_block, .Thread, {}})
 	ir.builder_position(&builder, head)
 	ir.builder_terminate(&builder, .BR, edges = {{target = merge}})
 	ir.builder_position(&builder, continue_block)
