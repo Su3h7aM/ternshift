@@ -663,7 +663,7 @@ cmd_fitq_plain8_multi :: proc(
 		batch = fitq_multi_trace_batch(u32(tokens), u32((tokens+63)/64)),
 		bytes = u64(n)*u64(k) + u64(n)*size_of(f32),
 	)
-	cmd_dispatch(command, u32((n + 31) / 32), u32((tokens + 7) / 8), 1)
+	cmd_dispatch(command, u32((n + 15) / 16), u32((tokens + 15) / 16), 1)
 	return .None
 }
 
