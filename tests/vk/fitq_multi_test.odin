@@ -628,3 +628,64 @@ fitq_multi_trace_batch_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, fitq_multi_trace_batch(17, 1), 64)
 	testing.expect_value(t, fitq_multi_trace_batch(300, 5), 320)
 }
+
+@(test)
+fitq_gather_rows_copies_each_bucket :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor || ctx.cmd_push_descriptor_set == nil {
+		return
+	}
+	// The scales of one row have 256 bytes, the largest alignment that a device can need.
+	K :: 1024
+	BLOCK :: 16
+	SRC_ROWS :: 9
+	DST_ROWS :: 8
+	WORDS := [3]int{K / 4, K / BLOCK, K / BLOCK}
+	ids := [?]u32{7, 0, 3, 8, 8, 1}
+	buckets := [?]Fitq_Gather_Bucket{{0, 1, 2}, {2, 4, 4}}
+
+	pipeline, pipe_err := create_fitq_gather_rows_pipeline(&ctx)
+	testing.expect_value(t, pipe_err, Vk_Error.None)
+	defer destroy_compute_pipeline(&ctx, &pipeline)
+	ids_buf, _ := create_buffer(&ctx, size_of(ids), .Device_Local)
+	defer destroy_buffer(&ctx, &ids_buf)
+	testing.expect(t, upload_bytes(&ctx, &ids_buf, slice.reinterpret([]u8, ids[:])) == .None)
+	src, dst: [3]Buffer
+	defer for i in 0 ..< 3 {
+		destroy_buffer(&ctx, &src[i])
+		destroy_buffer(&ctx, &dst[i])
+	}
+	for words, i in WORDS {
+		src[i], _ = create_buffer(&ctx, u64(SRC_ROWS * words * 4), .Device_Local)
+		dst[i], _ = create_buffer(&ctx, u64(DST_ROWS * words * 4), .Device_Local)
+		data := make([]u32, max(SRC_ROWS, DST_ROWS) * words, context.temp_allocator)
+		testing.expect(t, upload_bytes(&ctx, &dst[i], slice.reinterpret([]u8, data[:DST_ROWS*words])) == .None)
+		for &v, j in data {
+			v = u32((i + 1) << 24 + j + 1)
+		}
+		testing.expect(t, upload_bytes(&ctx, &src[i], slice.reinterpret([]u8, data[:SRC_ROWS*words])) == .None)
+	}
+	command, cmd_err := cmd_begin(&ctx)
+	testing.expect_value(t, cmd_err, Vk_Error.None)
+	testing.expect_value(t, cmd_fitq_gather_rows(
+		&command, &pipeline, {buffer = &ids_buf},
+		{{buffer = &src[0]}, {buffer = &src[1]}, {buffer = &src[2]}},
+		{{buffer = &dst[0]}, {buffer = &dst[1]}, {buffer = &dst[2]}},
+		K, BLOCK, buckets[:],
+	), Vk_Error.None)
+	testing.expect_value(t, cmd_end_and_submit(&command), Vk_Error.None)
+	rows := [DST_ROWS]int{-1, 7, 0, -1, 3, 8, 8, 1}
+	for words, i in WORDS {
+		got := make([]u32, DST_ROWS * words, context.temp_allocator)
+		testing.expect(t, download_bytes(&ctx, &dst[i], slice.reinterpret([]u8, got)) == .None)
+		for v, j in got {
+			row := rows[j/words]
+			want := row < 0 ? 0 : u32((i + 1) << 24 + row*words + j%words + 1)
+			testing.expectf(t, v == want, "part %d row %d word %d: %x, want %x", i, j/words, j%words, v, want)
+		}
+	}
+}

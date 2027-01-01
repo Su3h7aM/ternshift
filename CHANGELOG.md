@@ -27,6 +27,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Changed
 
+- Qwen4-35B-A3B FITQ 2.0 prefill on Vulkan collects the input rows of the experts with a shader and not with copy commands. On an RX 580 and a prompt of 2048 tokens, this takes 45 and not 323 ms.
 - The expert router of MoE models on Vulkan does less work: the route keeps the selected experts in registers, and the FP32 matrix of the router loads each row in one step.
 - `scripts/eval` (suite v2) expands the evaluation to 346 items (69 in `--quick`): adds 10-option `supergpqa` (120 hard items, ODC-BY), `mmlu-pro` (80 items, MIT), 40 original `systems-mc` items (Vulkan/GPU, Linux kernel, concurrency, asm/SIMD), and 24 original compiled Odin/C11/Go tasks verified in bubblewrap; removes trivial arithmetic, factual and Python items. Adds continuous `mean_logprob` scoring of the correct option and paired 95% bootstrap confidence intervals alongside exact McNemar p-values.
 - On an RX 580, the FITQ `fq5` output head (248320 × 2048) takes 1.66 ms instead of 2.28 ms in a Vulkan decode microbenchmark. The weights stay in the same format.

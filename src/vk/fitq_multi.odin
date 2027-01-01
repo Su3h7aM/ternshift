@@ -485,6 +485,8 @@ FITQ_ROTATE_M_SHADER :: "fitq_dense_rotate.spv"
 FITQ_ROTATE_M_BINDINGS :: 3
 FITQ_UNROTATE_M_SHADER :: "fitq_dense_unrotate.spv"
 FITQ_UNROTATE_M_BINDINGS :: 3
+FITQ_GATHER_ROWS_SHADER :: "fitq_gather_rows.spv"
+FITQ_GATHER_ROWS_BINDINGS :: 7
 
 // Fitq_Plain8_Multi_Params mirrors `Params` in `fitq_gemm_plain8.bento`.
 Fitq_Plain8_Multi_Params :: struct #packed {
@@ -523,6 +525,82 @@ Fitq_Unrotate_M_Params :: struct #packed {
 }
 
 #assert(size_of(Fitq_Unrotate_M_Params) == 32)
+
+// Fitq_Gather_Rows_Params mirrors `Params` in `fitq_gather_rows.bento`.
+Fitq_Gather_Rows_Params :: struct #packed {
+	first_id:   u32,
+	row_words:  u32,
+	row_blocks: u32,
+}
+
+#assert(size_of(Fitq_Gather_Rows_Params) == 12)
+
+create_fitq_gather_rows_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_GATHER_ROWS_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_GATHER_ROWS_BINDINGS, size_of(Fitq_Gather_Rows_Params), true)
+}
+
+// Fitq_Gather_Bucket gives the rows of one bucket: `count` source rows from
+// `row_ids[first_id]`, which go to consecutive rows from `first_row`.
+Fitq_Gather_Bucket :: struct {
+	first_id, first_row, count: int,
+}
+
+// cmd_fitq_gather_rows copies the A8 rows (values, scales, sums) of the buckets
+// with one dispatch for each. The buckets write different rows, and each binds only
+// its own, so their offsets must have the storage buffer alignment. It records no barrier.
+cmd_fitq_gather_rows :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	row_ids: Buffer_Range,
+	src, dst: [3]Buffer_Range,
+	k, block_size: int,
+	buckets: []Fitq_Gather_Bucket,
+) -> Vk_Error {
+	if k <= 0 || k % 4 != 0 || block_size <= 0 || k % block_size != 0 {
+		return .Invalid_Buffer_Size
+	}
+	ids_size, ids_ok := fitq_range_bytes(row_ids)
+	if !ids_ok {
+		return .Invalid_Buffer_Size
+	}
+	row_bytes := [3]u64{u64(k), u64(k/block_size) * size_of(f32), u64(k/block_size) * size_of(i32)}
+	for bucket in buckets {
+		if bucket.count <= 0 || bucket.first_id < 0 || bucket.first_row < 0 {
+			return .Invalid_Buffer_Size
+		}
+		if u64(bucket.first_id + bucket.count) * size_of(u32) > ids_size {
+			return .Buffer_Too_Small
+		}
+		for range, i in dst {
+			size, ok := fitq_range_bytes(range)
+			if !ok || u64(bucket.first_row + bucket.count) * row_bytes[i] > size {
+				return .Buffer_Too_Small
+			}
+		}
+	}
+	cmd_bind_pipeline(command, pipeline)
+	for bucket in buckets {
+		ranges := [FITQ_GATHER_ROWS_BINDINGS]Buffer_Range{0 = row_ids, 1 = src[0], 2 = src[1], 3 = src[2]}
+		for range, i in dst {
+			ranges[4+i] = {
+				buffer = range.buffer, offset = range.offset + u64(bucket.first_row) * row_bytes[i],
+				size   = u64(bucket.count) * row_bytes[i],
+			}
+		}
+		cmd_push_descriptor_ranges(command, pipeline, ranges[:]) or_return
+		params := Fitq_Gather_Rows_Params{
+			first_id   = u32(bucket.first_id),
+			row_words  = u32(k / 4),
+			row_blocks = u32(k / block_size),
+		}
+		cmd_push_constants(command, pipeline, &params, size_of(params))
+		cmd_describe_dispatch(command, bytes = 2 * u64(bucket.count) * (row_bytes[0] + row_bytes[1] + row_bytes[2]))
+		cmd_dispatch(command, u32(bucket.count))
+	}
+	return .None
+}
 
 create_fitq_plain8_multi_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
 	shader := load_shader(FITQ_PLAIN8_MULTI_SHADER, ctx = ctx) or_return

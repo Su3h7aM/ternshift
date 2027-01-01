@@ -1,0 +1,41 @@
+module fitq_gather_rows;
+
+import std;
+
+// Copies the A8 rows of one expert bucket from the shared expert input to
+// consecutive rows: the packed values, and the scale and the sum of each block.
+// `row_ids[first_id + i]` is the source row of destination row `i`.
+// Dispatch grid: (rows, 1, 1).
+
+[[layout(.Std430)]]
+struct Params {
+	first_id:   u32,
+	row_words:  u32, // u32 words of packed values in a row
+	row_blocks: u32, // A8 blocks in a row
+}
+
+struct Bindings {
+	[[immediate(0)]] pc: Params,
+	[[storage(0)]] row_ids: [array; _]u32,
+	[[storage(1)]] src_q: [array; _]u32,
+	[[storage(2)]] src_scales: [array; _]u32,
+	[[storage(3)]] src_sums: [array; _]u32,
+	[[storage(4)]] dst_q: [array; _]u32,
+	[[storage(5)]] dst_scales: [array; _]u32,
+	[[storage(6)]] dst_sums: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(b: Bindings) with (wg: std::WorkGroup) {
+	let lane = wg.thread.id.x;
+	let src = b.row_ids[b.pc.first_id + wg.id.x];
+	let dst = wg.id.x;
+	// Each step copies 256 consecutive bytes.
+	for let w: u32 = lane; w < b.pc.row_words; w += 64 {
+		b.dst_q[dst * b.pc.row_words + w] = b.src_q[src * b.pc.row_words + w];
+	}
+	for let i: u32 = lane; i < b.pc.row_blocks; i += 64 {
+		b.dst_scales[dst * b.pc.row_blocks + i] = b.src_scales[src * b.pc.row_blocks + i];
+		b.dst_sums[dst * b.pc.row_blocks + i] = b.src_sums[src * b.pc.row_blocks + i];
+	}
+}

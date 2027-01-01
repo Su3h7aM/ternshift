@@ -28,6 +28,8 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	rotate_m_ok:   bool,
 	unrotate_m:    vk.Compute_Pipeline,
 	unrotate_m_ok: bool,
+	gather:        vk.Compute_Pipeline,
+	gather_ok:     bool,
 	swiglu:        vk.Compute_Pipeline,
 	swiglu_ok:     bool,
 
@@ -74,6 +76,9 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	}
 	if fb.unrotate_m_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.unrotate_m)
+	}
+	if fb.gather_ok {
+		vk.destroy_compute_pipeline(ctx, &fb.gather)
 	}
 	if fb.swiglu_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.swiglu)
@@ -233,6 +238,16 @@ qwen4_vk_fitq_batch_ensure_unrotate :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4
 		fb.unrotate_m_ok = true
 	}
 	return &fb.unrotate_m, .None
+}
+
+@(private)
+qwen4_vk_fitq_batch_ensure_gather :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) -> (pipeline: ^vk.Compute_Pipeline, err: vk.Vk_Error) {
+	if !fb.gather_ok {
+		p := vk.create_fitq_gather_rows_pipeline(ctx) or_return
+		fb.gather = p
+		fb.gather_ok = true
+	}
+	return &fb.gather, .None
 }
 
 // Qwen4_Vk_Fitq_Perm selects an optional block-128 V-head permutation for
@@ -915,34 +930,25 @@ qwen4_vk_fitq_batch_record_wave :: proc(
 	active := buckets[:len(wave)]
 
 	// The wave before this one can still use the scratch rows.
-	vk.cmd_barrier_buffers(
-		command, {&fb.a_q, &fb.a_scales, &fb.a_sums, &fb.moe_aq_all, &fb.moe_as_all, &fb.moe_am_all},
-		{.SHADER_READ, .SHADER_WRITE}, {.TRANSFER_READ, .TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.TRANSFER},
-	)
-	regions: [QWEN4_VK_HYBRID_BATCH_MAX_TOKENS]vulkan.BufferCopy = ---
-	pairs := [3]struct {src, dst: ^vk.Buffer, row_bytes: u64}{
-		{&fb.moe_aq_all, &fb.a_q, u64(width)},
-		{&fb.moe_as_all, &fb.a_scales, u64(width / bs) * size_of(f32)},
-		{&fb.moe_am_all, &fb.a_sums, u64(width / bs) * size_of(i32)},
+	vk.cmd_barrier_compute(command)
+	gather, gather_err := qwen4_vk_fitq_batch_ensure_gather(ctx, fb)
+	if gather_err != .None {
+		return .Vulkan
 	}
-	{
-		vk.gpu_zone(command.ctx, command.buffer, "copy.moe_gather", u64(rows) * u64(width + 8*width/bs))
-		for pair in pairs {
-			count := 0
-			for entry, index in wave {
-				for route, row in batch.routes.entries[int(entry.bucket.offset):][:int(entry.bucket.count)] {
-					regions[count] = {
-						vulkan.DeviceSize(pair.src.base + u64(route.token_idx)*pair.row_bytes),
-						vulkan.DeviceSize(pair.dst.base + u64(active[index].first+row)*pair.row_bytes),
-						vulkan.DeviceSize(pair.row_bytes),
-					}
-					count += 1
-				}
-			}
-			vulkan.CmdCopyBuffer(command.buffer, pair.src.handle, pair.dst.handle, u32(count), &regions[0])
-		}
+	gathers: [QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH]vk.Fitq_Gather_Bucket = ---
+	for entry, index in wave {
+		// `row_ids_b` has the token of each route entry of the layer.
+		gathers[index] = {int(entry.bucket.offset), active[index].first, active[index].count}
 	}
-	qwen4_vk_fitq_barrier_bufs(command, {&fb.a_q, &fb.a_scales, &fb.a_sums})
+	if err := vk.cmd_fitq_gather_rows(
+		command, gather, {buffer = &batch.row_ids_b},
+		{{buffer = &fb.moe_aq_all}, {buffer = &fb.moe_as_all}, {buffer = &fb.moe_am_all}},
+		{{buffer = &fb.a_q}, {buffer = &fb.a_scales}, {buffer = &fb.a_sums}},
+		width, bs, gathers[:len(wave)],
+	); err != .None {
+		return .Vulkan
+	}
+	vk.cmd_barrier_compute(command)
 
 	for b in active {
 		em := b.em
