@@ -12,6 +12,18 @@ import reduce;
 // computes it from the sum of squares, then scales and merges the four streams.
 // This needs no pass before it. The residual stays as it is, because other
 // workgroups read it: the up pass stores the new values.
+//
+// The Vulkan sync validation shader-access heuristic reports a false
+// SYNC-HAZARD-READ-AFTER-WRITE on `projection` (binding 4) at a decode graph
+// expand dispatch followed by an attention pre-mix. The expand mode of
+// `hc.bento` has store instructions to its `projection` binding that are
+// guarded by `pc.mode == 0` and do not run at mode 2. This kernel reads
+// `projection` only when `pc.inject != 0`, and the layer zero attention
+// pre-mix sets `inject` to zero. The heuristic evaluates neither push constant,
+// so it sees a write from expand and a read here. The decode graph barrier
+// after expand names only `res_hc`. No real access occurs. The pre-mix
+// recorder puts a barrier after each pass for the buffers of that pass, so all
+// real producer-consumer edges are ordered.
 
 // The host keeps a wider stream on the separate kernels.
 const WIDTH4: u32 = 512;
