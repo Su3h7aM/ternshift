@@ -686,6 +686,7 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	offload_indexed_ready: bool,
 	offload_slots:         int,
 	offload_scratch_slots: int,
+	offload_prefetch:      Qwen4_Vk_Hybrid_Offload_Prefetch,
 	// Feedback for the prefill CPU/GPU balance: exponential averages of the
 	// per-layer CPU expert job and GPU expert phase wall times, and the split
 	// counts of the last layer for diagnostics.
@@ -5331,6 +5332,7 @@ qwen4_vk_hybrid_batch_drain_offload_stream :: proc(
 			return qwen4_vk_hybrid_vk_failure(executor, err)
 		}
 	}
+	batch.offload_prefetch.count = 0
 	return .None
 }
 
@@ -5468,10 +5470,23 @@ qwen4_vk_hybrid_batch_wait_and_begin_expert :: proc(
 // byte length in that layer, so a staging slot's padding stays zero when it
 // wraps. transfer_stream_acquire_slot retires the previous reader first.
 @(private)
+QWEN4_VK_HYBRID_PREFILL_PREFETCH_MIN_TOKENS :: 256
+
+@(private)
+Qwen4_Vk_Hybrid_Offload_Prefetch :: struct {
+	layer:   int,
+	count:   int,
+	matched: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]bool,
+	experts: [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]i32,
+	values:  [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]u64,
+}
+
+@(private)
 Qwen4_Vk_Hybrid_Sdma_Seed :: struct {
 	submitted:     bool,
 	promotion:     u64,
 	scratch:       [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]u64,
+	prefilled:     [QWEN4_VK_HYBRID_BATCH_OFFLOAD_SCRATCH_MAX_SLOTS]bool,
 	padding_ready: [vk.TRANSFER_STREAM_MAX_SLOTS]bool,
 }
 
@@ -5511,6 +5526,151 @@ qwen4_vk_hybrid_batch_stream_expert :: proc(
 	return submitted_value, .None
 }
 
+// qwen4_vk_hybrid_batch_prefetch_offload stages and submits up to one SDMA ring
+// of non-resident FITQ experts for `layer` into the idle `offload_scratch`
+// buffer while the GPU runs `combine(layer-1) + dense(layer)`.
+// Caller must have retired all compute readers of `offload_scratch`.
+@(private)
+qwen4_vk_hybrid_batch_prefetch_offload :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer, tokens: int,
+) -> Qwen4_Vk_Hybrid_Error {
+	if executor.fitq_vk == nil || !qwen4_vk_hybrid_batch_sdma_active(batch) ||
+	   tokens < QWEN4_VK_HYBRID_PREFILL_PREFETCH_MIN_TOKENS || layer < 0 ||
+	   layer >= executor.weights.cfg.trunk_block_count {
+		return .None
+	}
+	stream := &batch.offload_stream
+	limit := min(batch.offload_scratch_slots, stream.slot_count, len(batch.offload_prefetch.experts))
+	if limit <= 0 {
+		return .None
+	}
+	// Clear any unconsumed prefetch state before reusing `offload_scratch`.
+	qwen4_vk_hybrid_batch_clear_offload_prefetch(executor, batch) or_return
+	prefetch := &batch.offload_prefetch
+	prefetch^ = {layer = layer}
+	count := qwen4_vk_fitq_pool_non_resident(&executor.fitq_vk.pool, layer, prefetch.experts[:limit])
+	if count == 0 {
+		prefetch.count = 0
+		return .None
+	}
+	seed: Qwen4_Vk_Hybrid_Sdma_Seed
+	tracy.zone("qwen4.expert_prefetch", u64(layer))
+	for i in 0 ..< count {
+		val := qwen4_vk_hybrid_batch_stream_expert(
+			executor, stream, &seed, layer, int(prefetch.experts[i]),
+			&batch.offload_scratch, u64(i)*executor.slab_stride,
+		) or_return
+		prefetch.values[i] = val
+		prefetch.count = i + 1
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_clear_offload_prefetch waits for any in-flight
+// prefetched transfers and resets the prefetch state so `offload_scratch` can
+// be safely overwritten.
+@(private)
+qwen4_vk_hybrid_batch_clear_offload_prefetch :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+) -> Qwen4_Vk_Hybrid_Error {
+	prefetch := &batch.offload_prefetch
+	if prefetch.count <= 0 {
+		return .None
+	}
+	max_val: u64
+	for v in prefetch.values[:prefetch.count] {
+		max_val = max(max_val, v)
+	}
+	prefetch.count = 0
+	if max_val > 0 && vk.transfer_stream_active(&batch.offload_stream) {
+		if err := vk.wait_timeline_semaphore(&executor.ctx, batch.offload_stream.transfer_timeline, max_val, "SDMA prefetch discard"); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_consume_offload_prefetch matches prefetched scratch
+// slots against `offload_buckets` of `layer` before `plan_outputs` computes
+// `combine_routes`. Hits stay at their matching scratch slot index so
+// `seed_sdma` skips both CPU staging and PCIe upload for them.
+@(private)
+qwen4_vk_hybrid_batch_consume_offload_prefetch :: proc(
+	executor: ^Qwen4_Vk_Hybrid_Executor,
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer: int,
+	offload_buckets: []Qwen4_Route_Bucket,
+) -> Qwen4_Vk_Hybrid_Error {
+	prefetch := &batch.offload_prefetch
+	if prefetch.count <= 0 {
+		return .None
+	}
+	if prefetch.layer != layer {
+		return qwen4_vk_hybrid_batch_clear_offload_prefetch(executor, batch)
+	}
+	stream := &batch.offload_stream
+	pref_n := prefetch.count
+	match_n := min(pref_n, len(offload_buckets))
+	prefetch.matched = {}
+	wait_miss: u64
+	hits := 0
+	for s in 0 ..< match_n {
+		want := int(prefetch.experts[s])
+		for j in 0 ..< len(offload_buckets) {
+			if j < s && prefetch.matched[j] {
+				continue
+			}
+			if int(offload_buckets[j].expert_id) == want {
+				if j != s {
+					offload_buckets[s], offload_buckets[j] = offload_buckets[j], offload_buckets[s]
+				}
+				prefetch.matched[s] = true
+				hits += 1
+				break
+			}
+		}
+		if !prefetch.matched[s] {
+			wait_miss = max(wait_miss, prefetch.values[s])
+		}
+	}
+	for s in match_n ..< pref_n {
+		wait_miss = max(wait_miss, prefetch.values[s])
+	}
+	if hits == 0 {
+		prefetch.count = 0
+	}
+	if wait_miss > 0 && vk.transfer_stream_active(stream) {
+		if err := vk.wait_timeline_semaphore(&executor.ctx, stream.transfer_timeline, wait_miss, "SDMA prefetch miss"); err != .None {
+			return qwen4_vk_hybrid_vk_failure(executor, err)
+		}
+	}
+	return .None
+}
+
+// qwen4_vk_hybrid_batch_take_offload_prefetch moves matched prefetch state
+// into `seed` when `submit_prefill_buckets_sdma` starts.
+@(private)
+qwen4_vk_hybrid_batch_take_offload_prefetch :: proc(
+	batch: ^Qwen4_Vk_Hybrid_Batch,
+	layer: int,
+	seed: ^Qwen4_Vk_Hybrid_Sdma_Seed,
+) {
+	prefetch := &batch.offload_prefetch
+	if prefetch.count <= 0 || prefetch.layer != layer {
+		return
+	}
+	for s in 0 ..< prefetch.count {
+		if prefetch.matched[s] {
+			seed.scratch[s] = prefetch.values[s]
+			seed.prefilled[s] = true
+		}
+	}
+	prefetch.count = 0
+}
+
 @(private)
 qwen4_vk_hybrid_batch_seed_sdma :: proc(
 	executor: ^Qwen4_Vk_Hybrid_Executor,
@@ -5534,6 +5694,9 @@ qwen4_vk_hybrid_batch_seed_sdma :: proc(
 	}
 	prefill_n := min(len(batch.routes.offload_buckets), batch.offload_scratch_slots)
 	for index in 0 ..< prefill_n {
+		if seed.prefilled[index] {
+			continue
+		}
 		bucket := batch.routes.offload_buckets[index]
 		seed.scratch[index] = qwen4_vk_hybrid_batch_stream_expert(
 			executor, stream, seed, layer, int(bucket.expert_id),
@@ -6061,6 +6224,7 @@ qwen4_vk_hybrid_batch_submit_prefill_buckets_sdma :: proc(
 	offload_buckets := batch.routes.offload_buckets
 
 	seed: Qwen4_Vk_Hybrid_Sdma_Seed
+	qwen4_vk_hybrid_batch_take_offload_prefetch(batch, layer, &seed)
 
 	// Phase 1: Resident non-promoted buckets run while SDMA fills promoted
 	// slabs and the initial offload scratch wave. Multi-row buckets run as
@@ -6668,6 +6832,9 @@ qwen4_vk_hybrid_batch_moe_begin :: proc(
 		}
 	}
 	moe.gpu_entries, moe.cpu_entries = qwen4_vk_hybrid_batch_moe_split(executor, batch, layer, mode == .Prefill) or_return
+	if mode == .Prefill {
+		qwen4_vk_hybrid_batch_consume_offload_prefetch(executor, batch, layer, routes.offload_buckets) or_return
+	}
 	shared_bias_gpu := executor.layers[layer].shared_gpu && (mode == .Verify || qwen4_vk_hybrid_batch_shared_bias_on_gpu(batch, width, tokens))
 	if !ffn_copied && (moe.cpu_entries > 0 || !shared_bias_gpu) {
 		if !qwen4_vk_hybrid_batch_host_reads_ffn(executor, batch, layer, tokens, mode) {
@@ -7473,6 +7640,9 @@ qwen4_vk_hybrid_batch_run_layers :: proc(
 			next_moe.expert_max_valid = true
 			qwen4_vk_hybrid_batch_submit_shared(executor, batch, layer, tokens_count) or_return
 			next_moe.last_experts = batch.expert_submits[0].buffer
+		}
+		if mode == .Prefill && !head {
+			qwen4_vk_hybrid_batch_prefetch_offload(executor, batch, layer, tokens_count) or_return
 		}
 		if wait_err := vk.cmd_wait_reuse(&executor.ctx, final_submit); wait_err != .None {
 			if (wait_err == .Submit_Timed_Out || wait_err == .Device_Lost) && batch.verify_experts.in_flight {

@@ -1167,3 +1167,35 @@ qwen4_vk_fitq_pool_slot :: proc(
 	assert(p.expert_len_g[flat] > 0, "FITQ arena resident expert has zero length")
 	return &p.arena_chunks[ci], u64(p.expert_start_g[flat]) * FITQ_ARENA_GRANULE, &p.meta[flat], true
 }
+
+// qwen4_vk_fitq_pool_non_resident writes up to len(out) expert IDs of `layer`
+// that are not currently resident in the VRAM arena. It does not update LRU
+// timestamps or epoch pins.
+@(private)
+qwen4_vk_fitq_pool_non_resident :: proc(
+	p: ^Qwen4_Vk_Fitq_Pool,
+	layer: int,
+	out: []i32,
+) -> int {
+	if p == nil || layer < 0 || layer >= p.layer_count || len(out) == 0 {
+		return 0
+	}
+	if p.promo_thread != nil {
+		sync.mutex_lock(&p.promo_mu)
+		defer sync.mutex_unlock(&p.promo_mu)
+	}
+	base := layer * p.expert_count
+	count := 0
+	for eid in 0 ..< p.expert_count {
+		flat := base + eid
+		if p.uploaded[flat] && !p.expert_in_flight[flat] {
+			continue
+		}
+		out[count] = i32(eid)
+		count += 1
+		if count >= len(out) {
+			break
+		}
+	}
+	return count
+}

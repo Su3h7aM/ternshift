@@ -224,3 +224,64 @@ test_fitq_arena_randomized_invariants :: proc(t: ^testing.T) {
 		fmt.eprintfln("fitq-arena test: %d allocs, avg=%.2f us/alloc", alloc_calls, f64(alloc_ns)/f64(alloc_calls)/1000.0)
 	}
 }
+
+@(test)
+test_fitq_offload_prefetch_match_and_peek :: proc(t: ^testing.T) {
+	// Verify non_resident skips uploaded and non-inflight experts without touching LRU state.
+	uploaded := [6]bool{true, false, true, false, false, true}
+	inflight := [6]bool{false, false, true, false, false, false}
+	last_use := [6]u64{10, 20, 30, 40, 50, 60}
+	in_use_pos := [6]u64{1, 2, 3, 4, 5, 6}
+	p := Qwen4_Vk_Fitq_Pool{
+		layer_count       = 1,
+		expert_count      = 6,
+		uploaded          = uploaded[:],
+		expert_in_flight  = inflight[:],
+		last_use          = last_use[:],
+		expert_in_use_pos = in_use_pos[:],
+	}
+	picked: [4]i32
+	n := qwen4_vk_fitq_pool_non_resident(&p, 0, picked[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, picked, [4]i32{1, 2, 3, 4})
+	testing.expect_value(t, last_use, [6]u64{10, 20, 30, 40, 50, 60})
+	testing.expect_value(t, in_use_pos, [6]u64{1, 2, 3, 4, 5, 6})
+
+	// Verify consume_offload_prefetch swaps hits to their matching scratch slot
+	// index, handles misses and out-of-order entries, and transfers state to seed.
+	batch := Qwen4_Vk_Hybrid_Batch{
+		offload_prefetch = {
+			layer   = 3,
+			count   = 4,
+			experts = {0 = 10, 1 = 99, 2 = 20, 3 = 30},
+			values  = {0 = 11, 1 = 12, 2 = 13, 3 = 14},
+		},
+	}
+	executor := Qwen4_Vk_Hybrid_Executor{}
+	buckets := [5]Qwen4_Route_Bucket{
+		{expert_id = 30, count = 8},
+		{expert_id = 5, count = 7},
+		{expert_id = 10, count = 6},
+		{expert_id = 7, count = 5},
+		{expert_id = 20, count = 4},
+	}
+	err := qwen4_vk_hybrid_batch_consume_offload_prefetch(&executor, &batch, 3, buckets[:])
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, buckets[0].expert_id, i32(10))
+	testing.expect_value(t, buckets[2].expert_id, i32(20))
+	testing.expect_value(t, buckets[3].expert_id, i32(30))
+
+	seed: Qwen4_Vk_Hybrid_Sdma_Seed
+	qwen4_vk_hybrid_batch_take_offload_prefetch(&batch, 3, &seed)
+	testing.expect_value(t, batch.offload_prefetch.count, 0)
+	testing.expect(t, seed.prefilled[0] && seed.scratch[0] == 11, "slot 0 hit must stay bound")
+	testing.expect(t, !seed.prefilled[1] && seed.scratch[1] == 0, "slot 1 miss must stay clear")
+	testing.expect(t, seed.prefilled[2] && seed.scratch[2] == 13, "slot 2 hit must stay bound")
+	testing.expect(t, seed.prefilled[3] && seed.scratch[3] == 14, "slot 3 hit must stay bound")
+
+	// A prefetch for a different layer must be discarded on consume.
+	batch.offload_prefetch = {layer = 2, count = 1, experts = {0 = 10}, values = {0 = 20}}
+	err = qwen4_vk_hybrid_batch_consume_offload_prefetch(&executor, &batch, 4, buckets[:])
+	testing.expect_value(t, err, Qwen4_Vk_Hybrid_Error.None)
+	testing.expect_value(t, batch.offload_prefetch.count, 0)
+}
