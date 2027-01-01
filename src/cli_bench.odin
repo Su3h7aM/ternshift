@@ -176,12 +176,27 @@ bench_options :: proc(args: []string) -> Options {
 			"pp", "tg", "file", "slab-limit", "threads", "reps", "device", "prio",
 			VRAM_LIMIT_OPTION, RAM_LIMIT_OPTION,
 			NGRAM_OPTION,
+			"temp", "top-k", "top-p", "repeat-penalty", "repeat-last-n", "seed",
 			"cache-type-k", "cache-type-v", KV_RAM_OPTION, "draft-model", DRAFT_STEPS_OPTION, DRAFT_TREE_OPTION,
 			FREEZE_RESIDENCY_OPTION, "mtp", "draft",
 			SPEC_GATE_OPTION, ADAPTIVE_DEPTH_OPTION, RESERVE_MTP_OPTION,
 			"mtp-active", "mtp-resident",
 		},
 	)
+}
+
+// bench_sampler_params reads the sampling flags with the defaults of `run`. A
+// temperature of zero and no repeat penalty keep the greedy benchmark path.
+@(private)
+bench_sampler_params :: proc(options: ^Options) -> model.Sampler_Params {
+	return model.Sampler_Params {
+		temp           = option_f32(options, "temp", 0),
+		top_k          = i32(option_int(options, "top-k", 50)),
+		top_p          = option_f32(options, "top-p", 1.0),
+		repeat_penalty = option_f32(options, "repeat-penalty", 1.0),
+		repeat_last_n  = i32(option_int(options, "repeat-last-n", 64)),
+		seed           = option_u64(options, "seed", 1),
+	}
 }
 
 // command_bench measures prompt processing and continuation throughput over
@@ -209,6 +224,8 @@ command_bench :: proc(args: []string) {
 	reps := option_int(&options, "reps", 3)
 	device := option_device(&options)
 	prio := option_prio(&options, BENCH_DEFAULT_PRIO)
+	params := bench_sampler_params(&options)
+	sampling := !model.sampler_is_greedy(params)
 	mtp_drafts, mtp_auto := option_mtp_drafts_auto(&options)
 	draft_path, use_dflash := options.named["draft-model"]
 	if use_dflash && (draft_path == "" || mtp_drafts > 0 || "draft" in options.named) {
@@ -261,6 +278,22 @@ command_bench :: proc(args: []string) {
 		os.exit(1)
 	}
 	defer destroy_session(session)
+	if use_dflash && session.arch == .Inkling2 && sampling {
+		fail("--draft-model on Inkling2 requires greedy decoding (--temp 0)")
+	}
+	sampler: model.Sampler
+	sampler_ptr: ^model.Sampler = nil
+	if sampling {
+		allocated, sampler_err := model.sampler_init(params, session_vocab_size(session))
+		if sampler_err != .None {
+			fail("cannot allocate the sampler")
+		}
+		sampler = allocated
+		sampler_ptr = &sampler
+	}
+	defer if sampler_ptr != nil {
+		model.sampler_destroy(&sampler)
+	}
 	if engine, gpu := session.engine.(^Inkling2_Vk_Engine); gpu {
 		fmt.eprintfln("bench: Inkling2 budget %d MiB, dense %d MiB, state and staging %d MiB, stream %d MiB, experts %d MiB",
 			engine.budget>>20, engine.dense_bytes>>20, engine.state_bytes>>20, engine.stream_bytes>>20, engine.expert_bytes>>20)
@@ -405,7 +438,7 @@ command_bench :: proc(args: []string) {
 	// the same way, so tg matches what a user sees.
 	chain: Greedy_Chain
 	use_dflash2 := session_has_dflash2(session)
-	if !use_dflash2 {
+	if !use_dflash2 && sampler_ptr == nil {
 		greedy_chain_open(&chain, session)
 	}
 	defer greedy_chain_close(&chain, session)
@@ -418,12 +451,13 @@ command_bench :: proc(args: []string) {
 		dflash2_logits = make([]f32, session_vocab_size(session))
 	}
 
-	run_info(session, &options)
+	run_info(session, &options, &params if sampler_ptr != nil else nil)
 	spec_ptr: ^Bench_Spec = &spec_ctx if spec_active else nil
 	if !tracy.windowed() {
 		bench_pass_impl(
 			false,
 			session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+			sampler = sampler_ptr,
 			freeze_after_prefill = freeze_residency_requested(&options),
 			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
 		)
@@ -433,6 +467,7 @@ command_bench :: proc(args: []string) {
 		run_prompt(prompt)
 		pp_seconds, ttft_seconds, tg_seconds, experts := bench_pass_impl(
 			true, session, prompt, gen_tokens, &chain, chain_out, spec_ptr,
+			sampler = sampler_ptr,
 			freeze_after_prefill = tracy.windowed() && freeze_residency_requested(&options),
 			dflash2_logits = dflash2_logits, dflash2_fixed = !spec_gate,
 		)
@@ -657,11 +692,18 @@ bench_pass_impl :: proc(
 	chain: ^Greedy_Chain,
 	chain_out: []i32,
 	spec: ^Bench_Spec = nil,
+	sampler: ^model.Sampler = nil,
 	freeze_after_prefill := false,
 	dflash2_logits: []f32 = nil,
 	dflash2_fixed := false,
 ) -> (pp_seconds, ttft_seconds, tg_seconds: f64, experts: Expert_Counts) {
 	session_reset(session)
+	history: [dynamic]i32
+	defer delete(history)
+	if sampler != nil {
+		model.sampler_reset(sampler, sampler.params)
+		append(&history, ..prompt)
+	}
 
 	token: i32
 	{
@@ -677,7 +719,15 @@ bench_pass_impl :: proc(
 		if freeze_after_prefill {
 			freeze_residency(session)
 		}
-		token = argmax_token(logits)
+		if sampler != nil {
+			token = model.sample(sampler, logits, history[:])
+			if token < 0 {
+				fail("bench sampling produced no token")
+			}
+			append(&history, token)
+		} else {
+			token = argmax_token(logits)
+		}
 		// The first output token now exists, so this is the request's TTFT.
 		ttft_seconds = seconds_since(started)
 	}
@@ -703,11 +753,23 @@ bench_pass_impl :: proc(
 			generated := 0
 			for generated < gen_tokens {
 				output := chain_out[generated:gen_tokens]
-				written := use_dflash2 ? session_dflash2_round(session, token, decode_start+generated, output, nil) : session_dflash_round(session, token, output, nil)
+				before := generated
+				written: int
+				if use_dflash2 {
+					written = session_dflash2_round(
+						session, token, decode_start+generated, output, nil,
+						sampler, history[:] if sampler != nil else nil,
+					)
+				} else {
+					written = session_dflash_round(session, token, output, nil)
+				}
 				if written <= 0 {
 					fail("draft-model decode produced no token")
 				}
 				generated += written
+				if sampler != nil {
+					append(&history, ..chain_out[before:generated])
+				}
 				token = chain_out[generated-1]
 			}
 		} else if spec != nil && spec.qwen != nil && gen_tokens > 0 {
@@ -717,9 +779,11 @@ bench_pass_impl :: proc(
 			generated := 0
 			for generated < gen_tokens {
 				limit := gen_tokens-generated
+				before := generated
 				written, round_err := model.qwen4_vk_spec_round(
 					spec.qwen, &spec.qwen_engine.scratch, &spec.qwen_engine.pool,
 					token, chain_out[generated:][:limit], nil,
+					sampler, history[:] if sampler != nil else nil,
 				)
 				if round_err != .None {
 					qwen4_vk_check(spec.qwen.last_hybrid_err, "speculative decode")
@@ -735,6 +799,9 @@ bench_pass_impl :: proc(
 					fail("Qwen4 speculative decode produced no token")
 				}
 				generated += written
+				if sampler != nil {
+					append(&history, ..chain_out[before:generated])
+				}
 				token = chain_out[generated-1]
 			}
 		} else if spec != nil && spec.lfm != nil && gen_tokens > 0 {
@@ -745,19 +812,34 @@ bench_pass_impl :: proc(
 			generated := 0
 			for generated < gen_tokens {
 				limit := gen_tokens-generated
+				before := generated
 				written, _, round_err := model.lfm3_vk_spec_round(
 					&spec.lfm_engine.exec, spec.lfm, token, decode_start+generated,
 					chain_out[generated:][:limit], nil, spec.lfm_stats,
+					sampler, history[:] if sampler != nil else nil,
 				)
 				vk_check(round_err, "verify prompt lookup")
 				if written <= 0 {
 					fail("prompt-lookup decode produced no token")
 				}
 				generated += written
+				if sampler != nil {
+					append(&history, ..chain_out[before:generated])
+				}
 				token = chain_out[generated-1]
 			}
-		} else if chain != nil && chain.ready && gen_tokens > 0 {
+		} else if sampler == nil && chain != nil && chain.ready && gen_tokens > 0 {
 			greedy_chain_run(chain, session, token, decode_start, chain_out[:gen_tokens])
+		} else if sampler != nil {
+			for position := decode_start; position < decode_start+gen_tokens; position += 1 {
+				logits := session_forward_token(session, token, position)
+				next := model.sample(sampler, logits, history[:])
+				if next < 0 {
+					fail("bench sampling produced no token")
+				}
+				append(&history, next)
+				token = next
+			}
 		} else {
 			for position := decode_start; position < decode_start+gen_tokens; position += 1 {
 				token = session_greedy_token(session, token, position)
