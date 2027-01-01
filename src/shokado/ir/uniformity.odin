@@ -51,6 +51,7 @@ Uniformity_State :: struct {
 	load_init:        []bool,
 	stage:            Stage,
 	is_compute_only:  bool,
+	allow_external_barrier: bool,
 }
 
 // uniformity_dominates reports whether dominator dominates block in cfg.
@@ -113,6 +114,7 @@ uniformity_state_init :: proc(
 	stage: Stage,
 	is_compute_only: bool,
 	scratch: mem.Allocator,
+	allow_external_barrier := false,
 ) -> Uniformity_State {
 	block_cap := len(cfg.idom)
 	val_cap := len(function.values) + 1
@@ -136,6 +138,7 @@ uniformity_state_init :: proc(
 		load_init        = uniformity_compute_load_init(function, cfg, scratch),
 		stage            = stage,
 		is_compute_only  = is_compute_only,
+		allow_external_barrier = allow_external_barrier,
 	}
 }
 
@@ -713,8 +716,16 @@ uniformity_global_may_write :: proc(state: ^Uniformity_State, id: Global_Id, loa
 // workgroup-scope memory barrier covering workgroup memory (0x100).
 // Direct helper calls are checked to a bounded depth so barrier wrappers
 // such as subgroups::wg_barrier() are recognized before inlining.
+// In .Mixed verification, unresolved external calls may be barriers because
+// their bodies are not linked yet. .Specialized verification requires bodies.
 @(private)
-uniformity_is_workgroup_memory_barrier :: proc(module: ^Module, function: ^Function, inst: ^Inst, depth := 0) -> bool {
+uniformity_is_workgroup_memory_barrier :: proc(
+	module: ^Module,
+	function: ^Function,
+	inst: ^Inst,
+	allow_external := false,
+	depth := 0,
+) -> bool {
 	if inst == nil { return false }
 	operands, ok := inst_operands(function, inst^)
 	if !ok { return false }
@@ -733,11 +744,13 @@ uniformity_is_workgroup_memory_barrier :: proc(module: ^Module, function: ^Funct
 		callee_id, is_func := operands[0].(Func_Id)
 		if !is_func { return false }
 		callee := function_get(module, callee_id)
-		if callee == nil || callee.definition != .Body || callee == function { return false }
+		if callee == nil || callee == function { return false }
+		if callee.definition == .External { return allow_external }
+		if callee.definition != .Body { return false }
 		entry := block_get(callee, callee.entry)
 		if entry == nil { return false }
 		for cid in entry.instructions {
-			if uniformity_is_workgroup_memory_barrier(module, callee, inst_get(callee, cid), depth + 1) {
+			if uniformity_is_workgroup_memory_barrier(module, callee, inst_get(callee, cid), allow_external, depth + 1) {
 				return true
 			}
 		}
@@ -769,7 +782,7 @@ uniformity_block_has_workgroup_barrier :: proc(state: ^Uniformity_State, block_i
 	block := block_get(state.function, block_id)
 	if block == nil { return false }
 	for inst_id in block.instructions {
-		if uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, inst_id)) {
+		if uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, inst_id), state.allow_external_barrier) {
 			return true
 		}
 	}
@@ -807,7 +820,7 @@ uniformity_workgroup_load_sync :: proc(
 				if dirty { return false }
 			}
 			inst := inst_get(state.function, iid)
-			if can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst) {
+			if can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst, state.allow_external_barrier) {
 				dirty = false
 			} else if uniformity_inst_may_write_global(state, inst, global_id) {
 				dirty = true
@@ -832,7 +845,7 @@ uniformity_workgroup_load_sync :: proc(
 				saw_barrier := false
 				for iid in lb.instructions {
 					if iid == load_inst { break }
-					if lb_can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, iid)) {
+					if lb_can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, iid), state.allow_external_barrier) {
 						saw_barrier = true
 						break
 					}

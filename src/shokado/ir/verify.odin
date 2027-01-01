@@ -707,7 +707,8 @@ verify_uniformity_cfg :: proc(cfg: Verify_CFG) -> Uniformity_CFG {
 analyze_uniformity :: proc(state: ^Verify_State, cfg: Verify_CFG, is_compute := false) -> ([]Uniformity, []Uniformity) {
 	ucfg := verify_uniformity_cfg(cfg)
 	stage: Stage = .Compute if is_compute else .Fragment
-	u := uniformity_state_init(state.module, cfg.function, ucfg, state.writes, stage, is_compute, state.scratch)
+	u := uniformity_state_init(state.module, cfg.function, ucfg, state.writes, stage, is_compute, state.scratch,
+		allow_external_barrier = !state.specialized)
 	uniformity_seed_entry_params(&u)
 	uniformity_solve(&u)
 	for id in cfg.order {

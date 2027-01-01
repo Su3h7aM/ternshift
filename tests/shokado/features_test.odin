@@ -131,6 +131,115 @@ fn main(cs: Bindings) requires Pass.Enabled == true {
 }
 
 @(test)
+test_workgroup_if_imported_barrier :: proc(t: ^testing.T) {
+	std_sbc, std_ok := compile_repo_file(t, "src/shokado/std.bento", nil)
+	if !std_ok { return }
+	defer delete(std_sbc)
+	subgroups_sbc, subgroups_ok := compile_repo_file(t, "shaders/lib/subgroups.bento", {std_sbc})
+	if !subgroups_ok { return }
+	defer delete(subgroups_sbc)
+	helper_sbc, helper_ok := features_compile(t, "helper.bento", `
+module helper;
+export fn no_barrier() {}
+`)
+	if !helper_ok { return }
+	defer delete(helper_sbc)
+
+	// Valid: the barrier is in an imported helper, so single-module mixed
+	// verification sees an external call and linking resolves the body.
+	valid_src := `
+import std;
+import subgroups;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 { meta[8] = 1; }
+	subgroups::wg_barrier();
+	let step = meta[8];
+	workgroup if step == 1 { cs.out[tid] = step; }
+}
+`
+	valid_sbc, valid_ok := features_compile(t, "wg_load_imported_barrier_ok.bento", valid_src,
+		[][]u8{std_sbc, subgroups_sbc})
+	if valid_ok {
+		defer delete(valid_sbc)
+		bytes, dis, ok := features_link(t, [][]u8{std_sbc, subgroups_sbc, valid_sbc},
+			{entry = "main", flags = {.Opt}}, "wg_load_imported_barrier_ok")
+		defer delete(bytes)
+		defer delete(dis)
+		testing.expect(t, ok)
+	}
+
+	// Reject: the imported helper has no barrier, and a write can race with
+	// the load even when the imported helper has a barrier.
+	reject_cases := []struct {
+		name:    string,
+		src:     string,
+		imports: [2][]u8,
+		base:    [2][]u8,
+	}{
+		{
+			"imported_helper_without_barrier",
+			`
+import std;
+import helper;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 { meta[8] = 1; }
+	helper::no_barrier();
+	let step = meta[8];
+	workgroup if step == 1 { cs.out[tid] = step; }
+}
+`,
+			{std_sbc, helper_sbc},
+			{std_sbc, helper_sbc},
+		},
+		{
+			"race_after_imported_barrier",
+			`
+import std;
+import subgroups;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 { meta[8] = 1; }
+	subgroups::wg_barrier();
+	thread if tid == 0 { meta[8] = 2; }
+	let step = meta[8];
+	workgroup if step == 1 { cs.out[tid] = step; }
+}
+`,
+			{std_sbc, subgroups_sbc},
+			{std_sbc, subgroups_sbc},
+		},
+	}
+	for &tc in reject_cases {
+		sbc_bytes, diag, err := compile_sbc(tc.name, tc.src, tc.imports[:])
+		defer delete(sbc_bytes)
+		defer delete(diag)
+		if err == .None {
+			bytes, link_diag, link_err := link_spirv({tc.base[0], tc.base[1], sbc_bytes},
+				{entry = "main", flags = {.Opt}})
+			defer delete(bytes)
+			defer delete(link_diag)
+			testing.expectf(t, link_err != .None &&
+				(strings.contains(link_diag, "less uniform") || strings.contains(link_diag, "divergent")),
+				"%s: expected uniformity error, got %v: %s", tc.name, link_err, link_diag)
+		} else {
+			testing.expectf(t, strings.contains(diag, "less uniform") || strings.contains(diag, "divergent"),
+				"%s: expected uniformity error, got %v: %s", tc.name, err, diag)
+		}
+	}
+}
+
+@(test)
 test_features_disabled_binding_access :: proc(t: ^testing.T) {
 	entry, compiled := features_compile(t, "disabled.bento", `
 feature Spec { UseAux: b32 }
