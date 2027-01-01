@@ -713,7 +713,8 @@ fn small_pair(
 							let token = token_tile + col;
 							let a = token * x_stride + (kt << 2);
 							let scale = a_scales[token * n_blocks + blk];
-							const if FitqMultiSpec.Code == .FQ2P5 || FitqMultiSpec.Code == .FQ5 ||
+							const if FitqMultiSpec.Code == .FQ2P5 || FitqMultiSpec.Code == .FQ3 ||
+							        FitqMultiSpec.Code == .FQ4P5 || FitqMultiSpec.Code == .FQ5 ||
 							        FitqMultiSpec.Code == .FQ5P5 || FitqMultiSpec.Code == .FQ6 {
 								let af0 = fitq_decode::unpack_i8x4_f32(a_q[a + 0]);
 								let af1 = fitq_decode::unpack_i8x4_f32(a_q[a + 1]);
