@@ -217,6 +217,15 @@ Rules: one entry for each idea, at most four lines, with the newest first in its
 - Why: the gap between two submissions falls from 42 to 12 us, but Qwen4 does not gain; the reason is not known.
 - Retry if: the reason is found, or the default can depend on the model.
 
+### K-split for the single-row F32 GEMV (`gemv_split_f32_r1`)
+- 2026-12, microbenchmark, RX 580, 64x2048 and 256x2048 FP32 GEMV, M=1: the 256-thread K-split gave 6.24 and 18.40 us against 5.12 and 13.92 us with the 64-lane row kernel.
+- Why: for M=1 the 64-lane row kernel already spreads one row over a full wave and has the 8-unit load unroll, so four waves per row add reduction and LDS traffic without hiding latency.
+
+### Unroll the loads of `strip_multi_f32` (`matvec_core.bento`)
+- 2026-12, microbenchmark, RX 580, 64x2048 and 256x2048 FP32 GEMV, M=2: unrolling two units before the first wait gave 10.88 and 24.0 us against 10.72 and 24.0 us; the driver pipeline hash did not change.
+- Why: ACO already moves the loads of the next iteration ahead of the FMA chain; the loop is not latency-bound here.
+- Retry if: the same unroll is measured on a device whose compiler does not reorder the loop.
+
 ### Fold a whole Q8_0 block in each step of the multi-column GEMV (`strip_fixed_q8_0`)
 - 2026-12, benchmark, RX 580, 12288x2048, M=2 / 3 / 4: one step for each half (M=2) or quarter of a block, 145 / 138 / 165 us. All activations of the block first 160 / 174 / 220 us. Quarters in one step, with the bits of the old result, 216 / 353 / 435 us. Activations staged in LDS 180 / 213 / 278 us.
 - Currently `gemv.bento` uses full 8-word blocks (`WORDS=8`) to avoid an intermittent NaN on RX 580. Probable cause: a core voltage too low for the card. One dispatch alone, with equal input, gave 470 wrong results in 1.76 million at 1366 MHz and 1090 mV, and none in 0.96 million at the factory 1150 mV; timings for `WORDS=8` are not measured again.

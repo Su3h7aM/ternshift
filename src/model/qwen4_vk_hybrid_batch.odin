@@ -542,6 +542,10 @@ Qwen4_Vk_Hybrid_Batch :: struct {
 	gemv_m_fixed:    [Qwen4_Vk_Hybrid_Gemv][QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX + 1]vk.Compute_Pipeline,
 	gemv_m_spec:     [Qwen4_Vk_Hybrid_Gemv]vk.Compute_Pipeline,
 	gemv_m_q8_small: vk.Compute_Pipeline,
+	// K-split F32 multi-column GEMV: one 256-thread workgroup per row, the
+	// reduction spread over the four waves of the workgroup. Small row counts
+	// do not fill the CUs with the 64-thread row blocks.
+	gemv_split_f32_m: vk.Compute_Pipeline,
 	argmax_pipe:  vk.Compute_Pipeline,
 	// `gdn_prefill` shares the trunk pipeline's 10-binding layout,
 	// so the per-layer `gdn_sets` bind to either.
@@ -969,6 +973,7 @@ qwen4_vk_hybrid_batch_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
 		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemv_m_q8_small)
+		vk.destroy_compute_pipeline(&executor.ctx, &batch.gemv_split_f32_m)
 		for &pipeline in batch.gemm_pipes {
 			vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 		}
@@ -1093,6 +1098,7 @@ qwen4_vk_hybrid_batch_warm_pipelines :: proc(executor: ^Qwen4_Vk_Hybrid_Executor
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
 	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gemv_m_q8_small)
+	vk.destroy_compute_pipeline(&executor.ctx, &scratch.gemv_split_f32_m)
 	for &pipeline in scratch.gemm_pipes {
 		vk.destroy_compute_pipeline(&executor.ctx, &pipeline)
 	}
@@ -1374,6 +1380,13 @@ qwen4_vk_hybrid_batch_load_gemv_m_pipelines :: proc(
 		executor,
 		&batch.gemv_m_q8_small,
 		"gemv_m_q8_0_small.spv",
+		3,
+		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
+	)
+	_ = qwen4_vk_hybrid_create_pipeline(
+		executor,
+		&batch.gemv_split_f32_m,
+		"gemv_split_f32_m.spv",
 		3,
 		u32(size_of(Qwen4_Vk_Hybrid_Batch_Gemv_M_Params)),
 	)
@@ -3012,7 +3025,14 @@ qwen4_vk_hybrid_batch_dispatch_gemv_m :: proc(
 	}
 	pipeline := &batch.gemv_m_pipes[kernel]
 	lds := qwen4_vk_hybrid_batch_uses_lds_gemv_m(kernel) && VK_GEMV_M_LDS[kernel][0] != ""
-	if lds && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
+	if kernel == .F32 && tokens >= 2 && tokens <= 8 &&
+		(cols >= 2048 || (cols >= 1024 && rows <= 64)) && batch.gemv_split_f32_m.pipeline != 0 {
+		split_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, 1)
+		if grid_err == .None {
+			grid = split_grid
+			pipeline = &batch.gemv_split_f32_m
+		}
+	} else if lds && cols%256 == 0 && tokens <= QWEN4_VK_HYBRID_BATCH_FIXED_GEMV_MAX && batch.gemv_m_fixed[kernel][tokens].pipeline != 0 {
 		spec_grid, grid_err := vk.gemv_plan_for_device(&executor.ctx, plan.n, VK_GEMV_M_LDS_ROWS)
 		if grid_err == .None {
 			grid = spec_grid
