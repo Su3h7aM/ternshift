@@ -5,6 +5,8 @@ Open work that is not in `su3h7am/fitq2-gguf-kernels`. Numbers are for Qwen4-35B
 ## Faults
 
 - **Start can fail** with "allocations exceed the VRAM budget". Seen while other processes held VRAM; not confirmed as the only cause.
+- The Vulkan validation layer reports possible `hc_fused.spv` synchronization hazards in MTP prefill. Not examined.
+- MTP prefill at 2049 tokens was not run again after the fix, and `ab`, `eval` and `versus` were not run on the final branch.
 - **The engine does not see a cgroup memory limit**: it reads `/proc/meminfo`.
 - The machine went down at about 13:56 under GPU load. Cause unknown (possibly power). A compute ring timeout occurred at 03:09 the same day.
 
