@@ -23,6 +23,10 @@ Bench_Shape :: struct {
 
 BENCH_SHAPES := [?]Bench_Shape{
 	{label = "expert_down", n = 2048, k = 512, iters = 80},
+	{label = "expert_down_wide", n = 512, k = 2048, iters = 80},
+	{label = "expert_gate", n = 640, k = 2048, iters = 80},
+	{label = "attn_proj", n = 4096, k = 2048, iters = 24},
+	{label = "attn_proj_wide", n = 8192, k = 2048, iters = 16},
 	{label = "large_proj", n = 4096, k = 4096, iters = 24},
 	{label = "dense_proj", n = 12288, k = 2048, iters = 16},
 }
