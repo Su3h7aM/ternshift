@@ -634,6 +634,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 	a_scales := qwen4_vk_fitq_buf_range(&fv.a_scales_buf, down.k/bs, size_of(f32))
 	a_sums := qwen4_vk_fitq_buf_range(&fv.a_sums_buf, down.k/bs, size_of(i32))
 
+	fp := &fv.pool
 	// The FFN pre-mix made the quantized input.
 	qwen4_vk_hybrid_dispatch_gemv(
 		executor, command, Qwen4_Vk_Hybrid_Gemv.F32, executor.decode_graph.shared_sets[layer].bias, 1, width, 0,
@@ -643,23 +644,33 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 		half := raw.size / 2
 		gemv(executor, command, gate, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, qwen4_vk_fitq_range(raw.buffer, 0, half)) or_return
 		gemv(executor, command, up, scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in, qwen4_vk_fitq_range(raw.buffer, half, half)) or_return
+		vk.cmd_barrier_compute_buffers(command, {&fv.y_buf, &fp.moe_gu_out})
+	} else {
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
 	if staged {
 		check(executor, vk.cmd_fitq_swiglu_a8(command, &fv.rt, raw, gate_up_signs, down.in_signs_packed, a_q, a_scales, a_sums, down.k, 1, 1, up_signs = up_signs)) or_return
+		// Include `fv.y_buf` for the WAR dependency before the shared down GEMV overwrites it.
+		vk.cmd_barrier_buffers(
+			command, {&fv.a_q_buf, &fv.a_scales_buf, &fv.a_sums_buf, &fp.moe_aq_h, &fp.moe_as_h, &fp.moe_am_h, &fv.y_buf},
+			{.SHADER_READ, .SHADER_WRITE}, {.SHADER_READ, .SHADER_WRITE},
+			{.COMPUTE_SHADER}, {.COMPUTE_SHADER},
+		)
 	} else {
 		qwen4_vk_hybrid_dispatch_swiglu(executor, command, cfg.shared_ff_len)
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_down(command, &plan, &scratch)) or_return
 	if staged {
 		raw = qwen4_vk_fitq_buf_range(&fv.y_buf, down.n, size_of(f32))
 		gemv(executor, command, down, a_q, a_scales, a_sums, raw) or_return
+		vk.cmd_barrier_compute_buffers(command, {&fv.y_buf, &fp.moe_dn_out})
+	} else {
+		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch)) or_return
 	if staged {
@@ -809,44 +820,55 @@ qwen4_vk_fitq_record_verify_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor,
 	scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in = {buffer = &fb.moe_aq_all}, {buffer = &fb.moe_as_all}, {buffer = &fb.moe_am_all}
 	staged, gate_up_signs, up_signs := qwen4_vk_fitq_shared_staged(executor, layer)
 	gate, up, down := fl.sh_gate, fl.sh_up, fl.sh_down
+	fp := &fv.pool
 	half := tokens * gate.n
 	if staged {
+		// Launch the routed indirect dispatches first so the slowest code classes
+		// overlap the smaller shared expert dispatches before the stage barrier.
+		check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
 		input := [3]vk.Buffer_Range{scratch.a_q_in, scratch.a_scales_in, scratch.a_sums_in}
 		qwen4_vk_hybrid_batch_record_shared_bias(executor, batch, command, layer, tokens) or_return
 		for ref, index in ([2]Qwen4_Vk_Fitq_Ref{gate, up}) {
 			raw := qwen4_vk_fitq_range(&fb.y, u64(index*half)*size_of(f32), u64(half)*size_of(f32))
 			qwen4_vk_fitq_batch_record_gemm(&executor.ctx, command, fb, ref, raw, tokens, 0, bs, input = &input) or_return
 		}
+		vk.cmd_barrier_compute_buffers(command, {&fb.y, &fp.moe_gu_out})
 	} else {
 		// Each projection of the shared expert ends with a barrier.
 		qwen4_vk_hybrid_batch_record_shared_gate_up(executor, batch, command, layer, tokens, true) or_return
+		check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
+		vk.cmd_barrier_compute(command)
 	}
-	check(executor, vk.cmd_fitq_moe_plan_gate_up(command, &plan, &scratch)) or_return
-	vk.cmd_barrier_compute(command)
 
+	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
 	if staged {
 		values, scales, sums := qwen4_vk_fitq_batch_a8_ranges(fb, down.k, tokens, 0, bs)
 		check(executor, vk.cmd_fitq_swiglu_a8(
 			command, &fv.rt, qwen4_vk_fitq_buf_range(&fb.y, 2*half, size_of(f32)), gate_up_signs, down.in_signs_packed,
 			values, scales, sums, down.k, 1, tokens, up_offset = half, up_signs = up_signs,
 		)) or_return
+		// Include `fb.y` for the WAR dependency before the shared down GEMM overwrites it.
+		vk.cmd_barrier_buffers(
+			command, {&fb.a_q, &fb.a_scales, &fb.a_sums, &fp.moe_aq_h, &fp.moe_as_h, &fp.moe_am_h, &fb.y},
+			{.SHADER_READ, .SHADER_WRITE}, {.SHADER_READ, .SHADER_WRITE},
+			{.COMPUTE_SHADER}, {.COMPUTE_SHADER},
+		)
 	} else {
 		qwen4_vk_hybrid_batch_dispatch_swiglu(executor, command, batch.sh_swiglu_set, tokens*cfg.shared_ff_len)
+		vk.cmd_barrier_compute(command)
 	}
-	check(executor, vk.cmd_fitq_moe_plan_swiglu(command, &plan, &scratch)) or_return
-	vk.cmd_barrier_compute(command)
 
 	check(executor, vk.cmd_fitq_moe_plan_down(command, &plan, &scratch)) or_return
 	down_raw := qwen4_vk_fitq_buf_range(&fb.y, tokens*down.n, size_of(f32))
 	if staged {
 		qwen4_vk_fitq_batch_record_gemm(&executor.ctx, command, fb, down, down_raw, tokens, 0, bs) or_return
-		vk.cmd_barrier_compute(command)
-		qwen4_vk_fitq_batch_record_unrotate(
+		vk.cmd_barrier_compute_buffers(command, {&fb.y, &fp.moe_dn_out})
+		check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch)) or_return
+		return qwen4_vk_fitq_batch_record_unrotate(
 			&executor.ctx, command, fb, down, down_raw, qwen4_vk_fitq_buf_range(&batch.combine_shared_b, tokens*down.n, size_of(f32)), tokens,
-		) or_return
-	} else {
-		qwen4_vk_hybrid_batch_record_shared_down(executor, batch, command, layer, tokens) or_return
+		)
 	}
+	qwen4_vk_hybrid_batch_record_shared_down(executor, batch, command, layer, tokens) or_return
 	return check(executor, vk.cmd_fitq_moe_plan_combine(command, &plan, &scratch))
 }
 
