@@ -125,6 +125,7 @@ for kernel in fitq_dense_input fitq_dense_rotate fitq_dense_unrotate; do
   compile_kernel "$kernel"
   link_spv "${kernel}.spv" --entry=main "$SBC_DIR/${kernel}.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 done
+link_spv "fitq_dense_unrotate_grouped.spv" --entry=grouped "$SBC_DIR/fitq_dense_unrotate.sbc" "$SBC_DIR/fitq_plain8.sbc" "$SBC_DIR/fitq_dense_common.sbc"
 # The largest window is FITQ_DENSE_MAX_WINDOW in src/vk/fitq_dense.odin.
 for kernel in fitq_hc_down fitq_hc_up; do
   for m in 1 2 3 4 5; do

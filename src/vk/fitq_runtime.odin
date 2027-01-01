@@ -873,3 +873,72 @@ cmd_fitq_row_i8_linear :: proc(
 	fitq_runtime_barrier_range(command, out_range)
 	return .None
 }
+
+FITQ_UNROTATE_GROUPED_SHADER   :: "fitq_dense_unrotate_grouped.spv"
+FITQ_UNROTATE_GROUPED_BINDINGS :: 4
+
+// Fitq_Unrotate_Group mirrors `Group` in `fitq_dense_unrotate.bento`.
+Fitq_Unrotate_Group :: struct #packed {
+	in_row:   u32,
+	out_row:  u32,
+	sign_row: u32,
+	end_row:  u32,
+}
+
+#assert(size_of(Fitq_Unrotate_Group) == 16)
+
+// Fitq_Unrotate_Grouped_Params mirrors `GroupedParams` in `fitq_dense_unrotate.bento`.
+Fitq_Unrotate_Grouped_Params :: struct #packed {
+	width:      u32,
+	total_rows: u32,
+	num_groups: u32,
+	scale:      f32,
+}
+
+#assert(size_of(Fitq_Unrotate_Grouped_Params) == 16)
+
+create_fitq_unrotate_grouped_pipeline :: proc(ctx: ^Compute_Context) -> (pipeline: Compute_Pipeline, err: Vk_Error) {
+	shader := load_shader(FITQ_UNROTATE_GROUPED_SHADER, ctx = ctx) or_return
+	defer destroy_shader(&shader)
+	return create_loaded_compute_pipeline(ctx, shader, FITQ_UNROTATE_GROUPED_BINDINGS, size_of(Fitq_Unrotate_Grouped_Params), true)
+}
+
+// cmd_fitq_unrotate_grouped records one grouped block-128 Hadamard unrotation
+// dispatch across buckets that share `input`, `signs`, and `out`. `groups` holds
+// `num_groups` entries sorted by strictly increasing `end_row` with the last
+// `end_row == total_rows`. It records no barrier.
+cmd_fitq_unrotate_grouped :: proc(
+	command: ^Command,
+	pipeline: ^Compute_Pipeline,
+	input, signs, out, groups: Buffer_Range,
+	width, total_rows, num_groups: int,
+	scale: f32 = 1.0,
+) -> Vk_Error {
+	if width <= 0 || width % 128 != 0 || total_rows <= 0 || num_groups <= 0 {
+		return .Invalid_Buffer_Size
+	}
+	ranges := [FITQ_UNROTATE_GROUPED_BINDINGS]Buffer_Range{input, signs, out, groups}
+	for range in ranges {
+		if _, ok := fitq_range_bytes(range); !ok {
+			return .Invalid_Buffer_Size
+		}
+	}
+	groups_size, _ := fitq_range_bytes(groups)
+	if groups_size < u64(num_groups) * size_of(Fitq_Unrotate_Group) {
+		return .Buffer_Too_Small
+	}
+	cmd_bind_pipeline(command, pipeline)
+	if err := cmd_push_descriptor_ranges(command, pipeline, ranges[:]); err != .None {
+		return err
+	}
+	params := Fitq_Unrotate_Grouped_Params{
+		width      = u32(width),
+		total_rows = u32(total_rows),
+		num_groups = u32(num_groups),
+		scale      = scale,
+	}
+	cmd_push_constants(command, pipeline, &params, size_of(params))
+	blocks := u32(width / 128)
+	cmd_dispatch(command, (blocks + 1) / 2, u32(total_rows), 1)
+	return .None
+}

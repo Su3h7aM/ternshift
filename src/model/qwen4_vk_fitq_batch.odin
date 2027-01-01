@@ -28,8 +28,10 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	plain8_small_ok: bool,
 	rotate_m:      vk.Compute_Pipeline,
 	rotate_m_ok:   bool,
-	unrotate_m:    vk.Compute_Pipeline,
-	unrotate_m_ok: bool,
+	unrotate_m:          vk.Compute_Pipeline,
+	unrotate_m_ok:       bool,
+	unrotate_grouped:    vk.Compute_Pipeline,
+	unrotate_grouped_ok: bool,
 	gather:        vk.Compute_Pipeline,
 	gather_ok:     bool,
 	swiglu:        vk.Compute_Pipeline,
@@ -50,6 +52,7 @@ Qwen4_Vk_Fitq_Batch :: struct {
 	moe_as_all:        vk.Buffer, // [max_rows * (width / 128)] f32
 	moe_am_all:        vk.Buffer, // [max_rows * (width / 128)] i32
 	moe_gu_out:        vk.Buffer, // [max_rows * 2 * ff] f32
+	moe_unrot_groups:  vk.Buffer, // [QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH] Fitq_Unrotate_Group
 }
 
 qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) {
@@ -82,6 +85,9 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	if fb.unrotate_m_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.unrotate_m)
 	}
+	if fb.unrotate_grouped_ok {
+		vk.destroy_compute_pipeline(ctx, &fb.unrotate_grouped)
+	}
 	if fb.gather_ok {
 		vk.destroy_compute_pipeline(ctx, &fb.gather)
 	}
@@ -100,6 +106,7 @@ qwen4_vk_fitq_batch_destroy :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq
 	vk.destroy_buffer(ctx, &fb.moe_as_all)
 	vk.destroy_buffer(ctx, &fb.moe_am_all)
 	vk.destroy_buffer(ctx, &fb.moe_gu_out)
+	vk.destroy_buffer(ctx, &fb.moe_unrot_groups)
 	alloc := fb.allocator
 	fb^ = {}
 	if alloc.procedure != nil {
@@ -253,6 +260,16 @@ qwen4_vk_fitq_batch_ensure_unrotate :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4
 		fb.unrotate_m_ok = true
 	}
 	return &fb.unrotate_m, .None
+}
+
+@(private)
+qwen4_vk_fitq_batch_ensure_unrotate_grouped :: proc(ctx: ^vk.Compute_Context, fb: ^Qwen4_Vk_Fitq_Batch) -> (pipeline: ^vk.Compute_Pipeline, err: vk.Vk_Error) {
+	if !fb.unrotate_grouped_ok {
+		p := vk.create_fitq_unrotate_grouped_pipeline(ctx) or_return
+		fb.unrotate_grouped = p
+		fb.unrotate_grouped_ok = true
+	}
+	return &fb.unrotate_grouped, .None
 }
 
 @(private)
@@ -756,6 +773,7 @@ qwen4_vk_fitq_batch_alloc_dense :: proc(
 	ensure_buf(&executor.ctx, &fb.moe_as_all, u64(max_tokens) * u64((width+127)/128) * size_of(f32)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_am_all, u64(max_tokens) * u64((width+127)/128) * size_of(i32)) or_return
 	ensure_buf(&executor.ctx, &fb.moe_gu_out, u64(scratch_rows) * u64(2*ff) * size_of(f32)) or_return
+	ensure_buf(&executor.ctx, &fb.moe_unrot_groups, u64(QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH) * size_of(vk.Fitq_Unrotate_Group)) or_return
 	return .None
 }
 
@@ -1078,15 +1096,56 @@ qwen4_vk_fitq_batch_record_wave :: proc(
 			out_signs_packed = sign_range(pool, &pool.moe_dn_os, b.flat),
 		}
 	}
+	use_grouped_unrot := len(active) > 1 && fb.moe_unrot_groups.handle != 0 && width % 128 == 0
+	unrot_groups: [QWEN4_VK_HYBRID_GROUPED_MAX_BUCKETS_HIGH]vk.Fitq_Unrotate_Group = ---
+	unrot_total_rows := 0
+	if use_grouped_unrot {
+		for b, index in active {
+			unrot_total_rows += b.count
+			unrot_groups[index] = {
+				in_row   = u32(b.first),
+				out_row  = u32(wave[index].gpu_offset),
+				sign_row = u32(b.flat),
+				end_row  = u32(unrot_total_rows),
+			}
+		}
+		update_bytes := u64(len(active)) * size_of(vk.Fitq_Unrotate_Group)
+		vk.cmd_barrier_buffers(command, {&fb.moe_unrot_groups}, {}, {.TRANSFER_WRITE}, {.COMPUTE_SHADER}, {.TRANSFER})
+		vk.gpu_zone(command.ctx, command.buffer, "update", update_bytes)
+		vulkan.CmdUpdateBuffer(
+			command.buffer, fb.moe_unrot_groups.handle,
+			vulkan.DeviceSize(fb.moe_unrot_groups.base),
+			vulkan.DeviceSize(update_bytes),
+			&unrot_groups[0],
+		)
+	}
 	for b in active {
 		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
 		qwen4_vk_fitq_batch_record_gemm(ctx, command, fb, down_ref(&fv.pool, b, width, ff), y_r, b.count, b.first, bs) or_return
 	}
 	qwen4_vk_fitq_batch_barrier_rw(command, {&fb.y})
-	for b in active {
-		y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
-		out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = b.output, size = u64(b.count) * row_bytes}
-		qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, down_ref(&fv.pool, b, width, ff), y_r, out_r, b.count) or_return
+	if use_grouped_unrot {
+		grouped_pipe, g_err := qwen4_vk_fitq_batch_ensure_unrotate_grouped(ctx, fb)
+		if g_err != .None {
+			return .Vulkan
+		}
+		vk.cmd_barrier_buffers(command, {&fb.moe_unrot_groups}, {.TRANSFER_WRITE}, {.SHADER_READ}, {.TRANSFER}, {.COMPUTE_SHADER})
+		if err := vk.cmd_fitq_unrotate_grouped(
+			command, grouped_pipe,
+			{buffer = &fb.y},
+			{buffer = &fv.pool.moe_dn_os},
+			{buffer = &batch.moe_out_b},
+			{buffer = &fb.moe_unrot_groups, size = u64(len(active)) * size_of(vk.Fitq_Unrotate_Group)},
+			width, unrot_total_rows, len(active),
+		); err != .None {
+			return .Vulkan
+		}
+	} else {
+		for b in active {
+			y_r := vk.Buffer_Range{buffer = &fb.y, offset = u64(b.first) * row_bytes, size = u64(b.count) * row_bytes}
+			out_r := vk.Buffer_Range{buffer = &batch.moe_out_b, offset = b.output, size = u64(b.count) * row_bytes}
+			qwen4_vk_fitq_batch_record_unrotate(ctx, command, fb, down_ref(&fv.pool, b, width, ff), y_r, out_r, b.count) or_return
+		}
 	}
 	qwen4_vk_fitq_batch_barrier_rw(command, {&batch.moe_out_b, &fb.y})
 	executor.counters.prefill_grouped_gemm_rows += u64(rows)

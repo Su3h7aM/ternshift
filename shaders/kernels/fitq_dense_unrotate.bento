@@ -40,3 +40,66 @@ fn main(b: Bindings) with (wg: std::WorkGroup) {
 		b.pc.perm_heads, b.pc.perm_stride, b.pc.perm_start,
 	);
 }
+
+[[layout(.Std430)]]
+struct Group {
+	in_row:   u32, // first source row in `input_data`
+	out_row:  u32, // first destination row in `output_data`
+	sign_row: u32, // row index in `signs` (each row is `width` bits)
+	end_row:  u32, // exclusive packed wave row end for binary search
+}
+
+[[layout(.Std430)]]
+struct GroupedParams {
+	width:      u32,
+	total_rows: u32,
+	num_groups: u32,
+	scale:      f32,
+}
+
+struct GroupedBindings {
+	[[immediate(0)]] pc: GroupedParams,
+	[[storage(0)]] input_data: [array; _]f32,
+	[[storage(1)]] signs: [array; _]u32,
+	[[storage(2)]] output_data: [array; _]f32,
+	[[storage(3)]] groups: [array; _]Group,
+}
+
+// Grouped block-128 Hadamard unrotation for a wave of buckets that share
+// input, sign, and output buffers. Each group maps a contiguous range of
+// packed wave rows to its own source rows, destination rows, and sign row.
+// Dispatch grid: (ceil((width / 128) / 2), total_rows, 1).
+[[stage(.Compute), workgroup_size(64)]]
+fn grouped(b: GroupedBindings) with (wg: std::WorkGroup) {
+	let tid = wg.thread.id.x;
+	let block = wg.id.x * 2 + (tid >> 5);
+	let lane = tid & 31;
+	let row = wg.id.y;
+	let row_active = row < b.pc.total_rows && b.pc.num_groups > 0;
+	let active: u32 = (row_active && block < (b.pc.width >> 7)) ? 1 : 0;
+	let in_off: u32 = 0;
+	let sign_off: u32 = 0;
+	let out_off: u32 = 0;
+	thread if row_active {
+		let lo: u32 = 0;
+		let hi: u32 = b.pc.num_groups - 1;
+		for let step: u32 = 0; step < 16 && lo < hi; step += 1 {
+			let mid = (lo + hi) >> 1;
+			if b.groups[mid].end_row <= row {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		let prev_end: u32 = lo > 0 ? b.groups[lo - 1].end_row : 0;
+		let local_row = row - prev_end;
+		in_off = (b.groups[lo].in_row + local_row) * b.pc.width;
+		sign_off = b.groups[lo].sign_row * b.pc.width;
+		out_off = (b.groups[lo].out_row + local_row) * b.pc.width;
+	}
+	fitq_dense_common::unrotate_block(
+		&b.input_data, &b.signs, &b.output_data,
+		in_off, sign_off, out_off, block, lane, active,
+		b.pc.scale, 0, 0, 0, 0,
+	);
+}

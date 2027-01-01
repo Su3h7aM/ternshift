@@ -1021,3 +1021,105 @@ test_fitq_plain8_small_vk_parity :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_fitq_unrotate_grouped_vk_parity :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if vk_init(&ctx) != .None {
+		return
+	}
+	defer vk_destroy(&ctx)
+	if !ctx.caps.push_descriptor || ctx.cmd_push_descriptor_set == nil {
+		return
+	}
+
+	unrot_pipe, u_err := create_fitq_unrotate_m_pipeline(&ctx)
+	testing.expectf(t, u_err == .None, "unrotate_m pipeline: %s", vk_error_string(u_err))
+	if u_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &unrot_pipe)
+
+	grouped_pipe, g_err := create_fitq_unrotate_grouped_pipeline(&ctx)
+	testing.expectf(t, g_err == .None, "unrotate_grouped pipeline: %s", vk_error_string(g_err))
+	if g_err != .None {
+		return
+	}
+	defer destroy_compute_pipeline(&ctx, &grouped_pipe)
+
+	width :: 256
+	total_in_rows :: 14
+	total_out_rows :: 9
+	sign_rows :: 6
+	sign_words_per_row :: width / 32
+
+	groups := [3]Fitq_Unrotate_Group{
+		{in_row = 0, out_row = 3, sign_row = 5, end_row = 2},
+		{in_row = 5, out_row = 0, sign_row = 1, end_row = 5},
+		{in_row = 10, out_row = 5, sign_row = 3, end_row = 9},
+	}
+
+	input := make([]f32, total_in_rows * width)
+	signs := make([]u32, sign_rows * sign_words_per_row)
+	got_grouped := make([]f32, total_out_rows * width)
+	got_single := make([]f32, total_out_rows * width)
+	defer delete(input)
+	defer delete(signs)
+	defer delete(got_grouped)
+	defer delete(got_single)
+
+	for &v, i in input {
+		v = math.sin(f32(i) * 0.17) * 2.5 + math.cos(f32(i) * 0.09) * 0.75
+	}
+	seed := u32(0x41B2C3D4)
+	for &w in signs {
+		seed = seed * 1664525 + 1013904223
+		w = seed
+	}
+
+	in_buf, _ := create_buffer(&ctx, u64(len(input) * size_of(f32)), .Device_Local)
+	s_buf, _ := create_buffer(&ctx, u64(len(signs) * size_of(u32)), .Device_Local)
+	og_buf, _ := create_buffer(&ctx, u64(len(got_grouped) * size_of(f32)), .Device_Local)
+	os_buf, _ := create_buffer(&ctx, u64(len(got_single) * size_of(f32)), .Device_Local)
+	gr_buf, _ := create_buffer(&ctx, u64(len(groups) * size_of(Fitq_Unrotate_Group)), .Device_Local)
+	defer destroy_buffer(&ctx, &in_buf)
+	defer destroy_buffer(&ctx, &s_buf)
+	defer destroy_buffer(&ctx, &og_buf)
+	defer destroy_buffer(&ctx, &os_buf)
+	defer destroy_buffer(&ctx, &gr_buf)
+
+	testing.expect(t, upload_bytes(&ctx, &in_buf, mem.slice_to_bytes(input)) == .None)
+	testing.expect(t, upload_bytes(&ctx, &s_buf, mem.slice_to_bytes(signs)) == .None)
+	testing.expect(t, upload_bytes(&ctx, &gr_buf, mem.slice_to_bytes(groups[:])) == .None)
+
+	cmd, cmd_err := cmd_begin(&ctx)
+	testing.expect(t, cmd_err == .None)
+	testing.expect(t, cmd_fitq_unrotate_grouped(
+		&cmd, &grouped_pipe,
+		fitq_full_range(&in_buf), fitq_full_range(&s_buf),
+		fitq_full_range(&og_buf), fitq_full_range(&gr_buf),
+		width, total_out_rows, len(groups),
+	) == .None)
+	prev_end: u32 = 0
+	row_bytes := u64(width * size_of(f32))
+	sign_bytes := u64(sign_words_per_row * size_of(u32))
+	for g in groups {
+		count := int(g.end_row - prev_end)
+		prev_end = g.end_row
+		testing.expect(t, cmd_fitq_unrotate_m(
+			&cmd, &unrot_pipe,
+			Buffer_Range{buffer = &in_buf, offset = u64(g.in_row) * row_bytes, size = u64(count) * row_bytes},
+			Buffer_Range{buffer = &s_buf, offset = u64(g.sign_row) * sign_bytes, size = sign_bytes},
+			Buffer_Range{buffer = &os_buf, offset = u64(g.out_row) * row_bytes, size = u64(count) * row_bytes},
+			width, count,
+		) == .None)
+	}
+	testing.expect(t, cmd_end_and_submit(&cmd) == .None)
+	testing.expect(t, download_bytes(&ctx, &og_buf, mem.slice_to_bytes(got_grouped)) == .None)
+	testing.expect(t, download_bytes(&ctx, &os_buf, mem.slice_to_bytes(got_single)) == .None)
+
+	for i in 0 ..< len(got_single) {
+		tol := f32(1e-5) * (1.0 + math.abs(got_single[i]))
+		testing.expectf(t, math.abs(got_grouped[i] - got_single[i]) <= tol, "grouped unrotate idx=%d: got=%e want=%e", i, got_grouped[i], got_single[i])
+	}
+}
