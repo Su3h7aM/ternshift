@@ -339,6 +339,17 @@ test_qwen4_vk_spec_auto_probe_controller :: proc(t: ^testing.T) {
 		gate             = {enabled = true, backoff = 1},
 	}
 	qwen4_vk_spec_test_gate_warm(&spec.gate, 30_000_000)
+	qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 4, 4, 34_000_000)
+	limit := 4
+	qwen4_vk_spec_auto_plan_probe(&spec, false, 15, 4, &limit)
+	testing.expect_value(t, limit, 4)
+	weak := spec
+	for _ in 0 ..< 3 {
+		qwen4_vk_spec_gate_record_round(&weak.gate, .Mtp, 4, 3, 34_000_000)
+	}
+	qwen4_vk_spec_auto_plan_probe(&weak, false, 15, 4, &limit)
+	testing.expect_value(t, limit, 4)
+	testing.expect_value(t, weak.auto_probe_depth, 0)
 	for _ in 0 ..< 12 {
 		qwen4_vk_spec_gate_record_round(&spec.gate, .Mtp, 4, 4, 34_000_000)
 	}
@@ -372,8 +383,14 @@ test_qwen4_vk_spec_auto_probe_controller :: proc(t: ^testing.T) {
 	chosen = qwen4_vk_spec_gate_draft_len(&slow.gate, .Mtp, slow.mtp_active_cap)
 	mtp_cap = chosen
 	qwen4_vk_spec_auto_plan_probe(&slow, false, 15, chosen, &mtp_cap)
+	cliff := slow
+	qwen4_vk_spec_gate_record_round(&cliff.gate, .Mtp, 5, 5, 207_626_000)
+	qwen4_vk_spec_auto_after_round(&cliff, .Mtp, 5, chosen)
+	testing.expect_value(t, cliff.auto_probe_depth, 0)
+	testing.expect_value(t, cliff.gate.probe_backoff[6], QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MAX)
+	testing.expect(t, !qwen4_vk_spec_gate_probe_ready(&cliff.gate, 5))
 	for _ in 0 ..< QWEN4_VK_SPEC_GATE_PROBE_SAMPLES {
-		qwen4_vk_spec_gate_record_round(&slow.gate, .Mtp, 5, 0, 90_000_000)
+		qwen4_vk_spec_gate_record_round(&slow.gate, .Mtp, 5, 0, 42_000_000)
 		qwen4_vk_spec_auto_after_round(&slow, .Mtp, 5, chosen)
 	}
 	testing.expect_value(t, slow.mtp_active_cap, 4)

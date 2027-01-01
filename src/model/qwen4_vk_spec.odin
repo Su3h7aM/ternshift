@@ -252,6 +252,8 @@ QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE :: f32(0.5)
 // Promotion also requires this expected emitted-token gain at the added draft.
 QWEN4_VK_SPEC_GATE_AUTO_MIN_MARGINAL :: f32(0.05)
 
+QWEN4_VK_SPEC_GATE_PROBE_MIN_PEAK_GAIN :: 0.85
+
 // The approved auto cap falls after this many consecutive rounds below it.
 QWEN4_VK_SPEC_GATE_AUTO_SHRINK_ROUNDS :: 8
 
@@ -947,7 +949,15 @@ qwen4_vk_spec_auto_plan_probe :: proc(
 	   !qwen4_vk_spec_gate_probe_ready(gate, candidate) {
 		return
 	}
-	if qwen4_vk_spec_gate_acceptance(source, candidate-1) <
+	cap_window := chosen_depth + 1
+	last := chosen_depth - 1
+	if source.samples[cap_window] < QWEN4_VK_SPEC_GATE_WINDOW_WARMUP ||
+	   source.age[cap_window] >= QWEN4_VK_SPEC_GATE_RETRY_ROUNDS ||
+	   source.proposed[last] < 1 ||
+	   source.accepted[last] < source.proposed[last]*QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE ||
+	   qwen4_vk_spec_gate_gain(gate, .Mtp, chosen_depth) <
+	   qwen4_vk_spec_gate_best_gain(gate, .Mtp, chosen_depth) ||
+	   qwen4_vk_spec_gate_acceptance(source, candidate-1) <
 	   QWEN4_VK_SPEC_GATE_AUTO_MIN_ACCEPTANCE {
 		return
 	}
@@ -980,6 +990,16 @@ qwen4_vk_spec_auto_after_round :: proc(
 			spec.auto_probe_attempts += 1
 			if draft_len == spec.auto_probe_depth {
 				spec.auto_probe_samples += 1
+				window := draft_len + 1
+				model := &gate.sources[.Mtp]
+				if model.samples[window] == 1 {
+					best := qwen4_vk_spec_gate_best_gain(gate, .Mtp, spec.mtp_active_cap)
+					if f64(window)*gate.ema_m1_ns < QWEN4_VK_SPEC_GATE_PROBE_MIN_PEAK_GAIN*f64(best)*model.cost_ns[window] {
+						gate.probe_backoff[window] = QWEN4_VK_SPEC_GATE_PROBE_BACKOFF_MAX
+						qwen4_vk_spec_auto_clear_probe(spec)
+						return
+					}
+				}
 			}
 			if spec.auto_probe_samples >= QWEN4_VK_SPEC_GATE_PROBE_SAMPLES {
 				candidate := spec.auto_probe_depth
