@@ -1,4 +1,5 @@
 import std;
+import subgroups;
 import qsa_core;
 
 // QSA pool scoring for four heads of 128 values, the shape of Qwen4. attn_qsa operation 2 scores the other shapes: it spreads one dot product
@@ -10,15 +11,21 @@ import qsa_core;
 // RX 580, 34560 pools, time of one layer, operation 2 to this kernel: 1 row 459 to
 // 243 us, 2 rows 2287 to 239, 4 rows 1233 to 227, 64 rows 13.3 to 2.0 ms.
 //
-// Entry `main` takes 4 rows for each workgroup, for decode and verify; `prefill`
-// takes 16. With 38750 pools and 512 rows, 13.8 against 6.5 ms. `drafter` takes one
-// row and the F32 pool keys of the MTP drafter.
+// Entry `main` takes up to 4 rows for each workgroup, for decode and verify;
+// `prefill` takes 16. With 38750 pools and 512 rows, 13.8 against 6.5 ms.
+// `drafter` takes one row and the F32 pool keys of the MTP drafter.
 //
 // A step of the loop reads LINE values of each key. `main` and `drafter` read a whole
 // cache line of 64 bytes: with 2 words for each step and more than 32768 pools, the
 // lines of all lanes do not fit in the L2 cache of 2 MiB and are read again. 1 to 4
 // rows, 2 words to 16: 25280 pools 115 to 65-78 us, 39000 pools 440 to 95-104 us.
 // `prefill` holds the queries of 16 rows, thus long steps need too many registers.
+//
+// `score_tile_staged` serves groups of two rows. A workgroup stages the query
+// values of the present dimension tile in shared memory, which keeps the live
+// query values in 60 VGPRs and removes all spilled SGPRs. When a
+// dispatch holds more than one row block, four rows keep `score_tile` so each
+// key is read once from memory.
 //
 // Bindings 7, 11 and 12 are the buffers of attn_qsa, so its descriptor sets work here.
 
@@ -34,12 +41,13 @@ const DIM: u32 = 128;
 const LANES: u32 = 64;
 
 // One workgroup scores LANES pools for ROWS rows. A pool key is read once for all
-// of these rows.
+// of these rows. The query values come from global memory into scalar registers.
 fn score_tile(
 	index_query: &storage [array; _]f32,
 	pool_keys: &storage [array; _]u32,
 	scores: &storage [array; _]u32,
 	pc: qsa_core::Params,
+	first: u32,
 	const ROWS: u32,
 	const SUMS: u32,
 	const F16_KEYS: b32,
@@ -47,7 +55,6 @@ fn score_tile(
 ) with (wg: std::WorkGroup) {
 	let pool = wg.id.x * LANES + wg.thread.id.x;
 	let pools = pc.seq_len / pc.kpool;
-	let first = pc.token_base + wg.id.y * ROWS;
 	let end = pc.slice_rows == 0 ? pc.token_count : std::min(pc.token_count, pc.token_base + pc.slice_rows);
 	let sums: [array; SUMS]f32;
 	const for let i: u32 = 0; i < SUMS; i += 1 {
@@ -96,17 +103,117 @@ fn score_tile(
 	}
 }
 
+// One workgroup scores LANES pools for up to 4 rows in groups of two. It
+// stages only the present query column tile and holds one group of query values
+// at a time, so all query values fit in VGPRs with no SGPR spills. A group reads
+// each key again; the 16 KiB of keys of a workgroup stay in the cache.
+fn score_tile_staged(
+	index_query: &storage [array; _]f32,
+	pool_keys: &storage [array; _]u32,
+	scores: &storage [array; _]u32,
+	pc: qsa_core::Params,
+	first: u32,
+	query_tile: &workgroup [array; 256]f32,
+	const GROUPS: u32,
+	const F16_KEYS: b32,
+	const LINE: u32,
+) with (wg: std::WorkGroup) {
+	const RGROUP: u32 = 2;
+	let pool = wg.id.x * LANES + wg.thread.id.x;
+	let pools = pc.seq_len / pc.kpool;
+	let end = pc.slice_rows == 0 ? pc.token_count : std::min(pc.token_count, pc.token_base + pc.slice_rows);
+	let key_base = std::min(pool, pools - 1) * (F16_KEYS ? DIM / 2 : DIM);
+	let scale = std::inverse_sqrt(DIM as f32);
+	[[dont_unroll]]
+	workgroup for let group: u32 = 0; group < GROUPS; group += 1 {
+		let row0 = group * RGROUP;
+		let sums: [array; RGROUP * HEADS]f32;
+		const for let i: u32 = 0; i < RGROUP * HEADS; i += 1 {
+			sums[i] = 0.0;
+		}
+		workgroup for let first_dim: u32 = 0; first_dim < DIM; first_dim += LINE {
+			for let t: u32 = wg.thread.id.x; t < RGROUP * HEADS * LINE; t += LANES {
+				let dim = t % LINE;
+				let rh = t / LINE;
+				let head = rh % HEADS;
+				let r = rh / HEADS;
+				let base = std::min(first + row0 + r, end - 1) * (HEADS * DIM) + head * DIM + first_dim + dim;
+				query_tile[t] = index_query[base];
+			}
+			subgroups::wg_barrier();
+			[[dont_unroll]]
+			for let i: u32 = 0; i < LINE; i += 4 {
+				let k0: f32;
+				let k1: f32;
+				let k2: f32;
+				let k3: f32;
+				const if F16_KEYS {
+					let p0 = std::unpack_half2x16(pool_keys[key_base + ((first_dim + i) >> 1)]);
+					let p1 = std::unpack_half2x16(pool_keys[key_base + ((first_dim + i) >> 1) + 1]);
+					k0 = p0.x;
+					k1 = p0.y;
+					k2 = p1.x;
+					k3 = p1.y;
+				} else {
+					k0 = std::uint_bits_to_float(pool_keys[key_base + first_dim + i]);
+					k1 = std::uint_bits_to_float(pool_keys[key_base + first_dim + i + 1]);
+					k2 = std::uint_bits_to_float(pool_keys[key_base + first_dim + i + 2]);
+					k3 = std::uint_bits_to_float(pool_keys[key_base + first_dim + i + 3]);
+				}
+				const for let r: u32 = 0; r < RGROUP; r += 1 {
+					const for let head: u32 = 0; head < HEADS; head += 1 {
+						let qbase = (r * HEADS + head) * LINE + i;
+						let sum = sums[r * HEADS + head];
+						sum = std::fma(query_tile[qbase], k0, sum);
+						sum = std::fma(query_tile[qbase + 1], k1, sum);
+						sum = std::fma(query_tile[qbase + 2], k2, sum);
+						sum = std::fma(query_tile[qbase + 3], k3, sum);
+						sums[r * HEADS + head] = sum;
+					}
+				}
+			}
+			subgroups::wg_barrier();
+		}
+		const for let r: u32 = 0; r < RGROUP; r += 1 {
+			let token = first + row0 + r;
+			workgroup if token < end {
+				let score: f32 = 0.0;
+				const for let head: u32 = 0; head < HEADS; head += 1 {
+					score += qsa_core::finite_relu(sums[r * HEADS + head] * scale);
+				}
+				let visible = (pc.pos_offset + token + 1) / pc.kpool;
+				thread if pool < pools {
+					scores[(token - pc.score_row) * pools + pool] = pool < visible ? std::float_bits_to_uint(qsa_core::finite_relu(score)) : 0xff800000;
+				}
+			}
+		}
+	}
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
-	score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, 4, 4 * HEADS, true, 32);
+	let query_tile: workgroup [array; 256]f32;
+	let first = cs.pc.token_base + wg.id.y * 4;
+	let end = cs.pc.slice_rows == 0 ? cs.pc.token_count : std::min(cs.pc.token_count, cs.pc.token_base + cs.pc.slice_rows);
+	let rows = first < end ? std::min(end - first, 4) : 4;
+	let total_rows = end - cs.pc.token_base;
+	workgroup if rows == 1 {
+		score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, 1, HEADS, true, 32);
+	} else if rows == 2 {
+		score_tile_staged(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, &query_tile, 1, true, 32);
+	} else if total_rows <= 4 {
+		score_tile_staged(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, &query_tile, 2, true, 32);
+	} else {
+		score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, first, 4, 4 * HEADS, true, 32);
+	}
 }
 
 [[stage(.Compute), workgroup_size(64)]]
 fn prefill(cs: Bindings) with (wg: std::WorkGroup) {
-	score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, 16, 16 * HEADS, true, 4);
+	score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, cs.pc.token_base + wg.id.y * 16, 16, 16 * HEADS, true, 4);
 }
 
 [[stage(.Compute), workgroup_size(64)]]
 fn drafter(cs: Bindings) with (wg: std::WorkGroup) {
-	score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, 1, HEADS, false, 16);
+	score_tile(&cs.index_query, &cs.pool_keys, &cs.scores, cs.pc, cs.pc.token_base + wg.id.y, 1, HEADS, false, 16);
 }
