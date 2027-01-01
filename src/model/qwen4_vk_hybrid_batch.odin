@@ -1504,7 +1504,7 @@ qwen4_vk_hybrid_batch_specs :: proc(
 		{&batch.normed_mix_b, dev, hidden*max_tok},
 		{&batch.gate_b, dev, hidden*max_tok},
 		// A FITQ window keeps the partial sums of its mixers here.
-		{&batch.proj_low_b, dev, max(low*vk.gemm_split_tokens(low, max_tok), vk.fitq_dense_hc_partial_words(low)*min(max_tok, QWEN4_VK_FITQ_PLAN_TOKENS))},
+		{&batch.proj_low_b, dev, max(low*vk.gemm_split_tokens(low, max_tok), vk.fitq_dense_hc_partial_words(low)*min(max_tok, vk.FITQ_DENSE_MAX_WINDOW))},
 		{&batch.inject_b, dev, streams*vk.gemm_split_tokens(streams, max_tok)},
 		{&batch.attn_mixed_b, dev, width*max_tok},
 		{&batch.ffn_mixed_b, dev, width*max_tok},

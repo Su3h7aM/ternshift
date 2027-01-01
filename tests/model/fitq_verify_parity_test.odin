@@ -9,6 +9,22 @@ import gguf "../gguf"
 import "../tensor"
 import tokenizer "../tokenizer"
 
+@(test)
+test_fitq_verify_graph_windows :: proc(t: ^testing.T) {
+	weights: Qwen4_Weights
+	weights.cfg.expert_used_count = 8
+	fitq: Qwen4_Vk_Fitq
+	executor := Qwen4_Vk_Hybrid_Executor{weights = &weights, fitq_vk = &fitq, router_mode = .Q8_0_GPU}
+	executor.ctx.caps.timeline_semaphore = true
+	for tokens in 1 ..= 9 {
+		testing.expect(t, qwen4_vk_verify_graph_supported(&executor, tokens))
+		testing.expect_value(t, qwen4_vk_fitq_window(&executor, tokens), tokens <= 5)
+	}
+	testing.expect(t, !qwen4_vk_verify_graph_supported(&executor, 10))
+	weights.cfg.expert_used_count = 9
+	testing.expect(t, !qwen4_vk_verify_graph_supported(&executor, 9))
+}
+
 // Verify windows of FITQ 2.0 must give each row the hidden state and the logits of plain
 // decode, and a decode after a partial accept must continue from the exact prefix:
 // the rejected tokens must not change one bit of what comes later.
@@ -55,7 +71,8 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 	want_hidden, want_logits := make([]f32, TOTAL*hidden), make([]f32, TOTAL*vocab)
 	defer delete(want_hidden)
 	defer delete(want_logits)
-	testing.expect_value(t, qwen4_vk_hybrid_batch_resize(&executor, 5), Qwen4_Vk_Hybrid_Error.None)
+	WINDOW :: QWEN4_VK_FITQ_PLAN_TOKENS
+	testing.expect_value(t, qwen4_vk_hybrid_batch_resize(&executor, WINDOW), Qwen4_Vk_Hybrid_Error.None)
 	decode :: proc(t: ^testing.T, executor: ^Qwen4_Vk_Hybrid_Executor, state: ^Qwen4_State, pool: ^tensor.Thread_Pool, token: i32, pos: int) -> []f32 {
 		logits, err := qwen4_vk_hybrid_forward_token(executor.weights, state, &executor.batch.scratch, pool, executor, token, pos, true)
 		testing.expectf(t, err == .None, "decode at %d: %v", pos, err)
@@ -77,7 +94,7 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 	// Two plain decodes differ also: a missed expert runs on the CPU, and the misses
 	// depend on the uploads. This spread is the measure for the windows.
 	plain, verify, after: Spread
-	by_row: [5]Spread
+	by_row: [WINDOW]Spread
 	plain_at: [TOTAL]f64
 	same_text: f64 // the spread of plain decode at the positions of the verified rows
 	for pass in 0 ..< 2 {
@@ -115,14 +132,15 @@ test_fitq_verify_matches_decode_real_model :: proc(t: ^testing.T) {
 		snap: Qwen4_Vk_Hybrid_Snapshot
 		if !testing.expect_value(t, qwen4_vk_hybrid_snapshot_init(&snap, &executor, &state), Qwen4_Vk_Hybrid_Error.None) { return }
 		defer qwen4_vk_hybrid_snapshot_destroy(&snap)
-		rows, row_logits := make([]f32, 5*hidden), make([]f32, 5*vocab)
+		rows, row_logits := make([]f32, WINDOW*hidden), make([]f32, WINDOW*vocab)
 		defer delete(rows)
 		defer delete(row_logits)
 		// Window size and accepted tokens: complete and partial accepts, each with plain decode after it.
-		windows := [?][2]int{{2, 2}, {2, 1}, {3, 1}, {3, 3}, {4, 2}, {5, 4}, {5, 5}, {4, 1}}
-		for round := 0; pos + 7 <= TOTAL; round += 1 {
+		windows := [?][2]int{{2, 2}, {2, 1}, {3, 1}, {3, 3}, {4, 2}, {5, 4}, {5, 5}, {4, 1}, {6, 5}, {7, 6}, {8, 7}, {9, 9}, {9, 4}}
+		for round := 0; pos + WINDOW + 2 <= TOTAL; round += 1 {
 			window := windows[round % len(windows)]
 			count, accepted := window[0], window[1]
+			testing.expect(t, qwen4_vk_verify_graph_supported(&executor, count))
 			inputs := slice.clone(ids[pos:][:count])
 			defer delete(inputs)
 			// The rejected tokens are wrong ones, thus a leak of their state shows later.

@@ -36,7 +36,7 @@ Qwen4_Vk_Fitq_Expert_Meta :: struct {
 // experts and the scratch buffers required by `vk.fitq_moe_record_layer`.
 // QWEN4_VK_FITQ_PLAN_TOKENS is the largest window that a GPU plan has.
 @(private)
-QWEN4_VK_FITQ_PLAN_TOKENS :: 5
+QWEN4_VK_FITQ_PLAN_TOKENS :: 9
 
 @(private)
 FITQ_ARENA_GRANULE :: u64(64 * 1024)

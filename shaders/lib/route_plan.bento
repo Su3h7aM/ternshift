@@ -229,7 +229,7 @@ const CPU_16: u32 = 0xfffe;
 const NONE_16: u32 = 0xffff;
 
 // plan_coded_tile is the plan for experts whose gate/up and down matrices have
-// different codes and sizes (FITQ 2.0), for up to 64 routes of one or more tokens.
+// different codes and sizes (FITQ 2.0), with one lane for each route.
 // A route's class is a code, not a chunk, and the gate/up and down matrices have
 // separate classes: one indirect dispatch for each code runs all its matrices, in
 // all pool buffers.
@@ -260,7 +260,7 @@ export fn plan_coded_tile(
 	combine: &storage [array; _]u32,
 	readback: &storage [array; _]u32,
 	layer_ready: &storage [array; _]u32,
-	classes: &workgroup [array; 64]u32,
+	classes: &workgroup [array; const LANES]u32,
 	lane: u32,
 	const BATCH: b8,
 ) {

@@ -3,7 +3,7 @@ import route_plan;
 
 feature PlanSpec {
 	Batch: b8,
-	// Batch only: plan by matrix code (route_plan::plan_coded_tile), at most 64
+	// Batch only: plan by matrix code (route_plan::plan_coded_tile), at most 128
 	// routes. `chunks` is the number of codes.
 	Coded: b8,
 }
@@ -49,32 +49,41 @@ fn tile_barrier() {
 	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY);
 }
 
+fn coded(
+	pc: Params, ids: &storage [array; _]u32, weights: &storage [array; _]f32,
+	residency: &storage [array; _]i32, codes: &storage [array; _]u32,
+	table: &storage [array; _]route_plan::PlanEntry, dispatches: &storage [array; _]u32,
+	combine: &storage [array; _]u32, readback: &storage [array; _]u32, ready: &storage [array; _]u32,
+	classes: &workgroup [array; const LANES]u32, lane: u32,
+) {
+	let expert = INVALID;
+	let weight_bits: u32 = 0;
+	thread if lane < pc.top_k * pc.tokens {
+		expert = ids[lane];
+		weight_bits = std::float_bits_to_uint(weights[lane]);
+	}
+	let params = route_plan::CodedPlanParams {
+		.layer = pc.layer, .experts = pc.experts, .top_k = pc.top_k,
+		.top_k_reciprocal = pc.top_k_reciprocal, .tokens = pc.tokens, .classes = pc.chunks,
+		.gate_groups = pc.gate_groups, .down_groups = pc.down_groups, .readback_stride = pc.readback_stride,
+	};
+	route_plan::plan_coded_tile(params, expert, weight_bits, residency, codes, table, dispatches, combine, readback, ready, classes, lane, true);
+}
+
+[[stage(.Compute), workgroup_size(128)]]
+fn wide(cs: Bindings) with (wg: std::WorkGroup) {
+	let classes: workgroup [array; 128]u32;
+	coded(cs.pc, &cs.selected_ids, &cs.selected_weights, &cs.residency, &cs.codes, &cs.expert_table,
+		&cs.dispatches, &cs.combine, &cs.readback, &cs.layer_ready, &classes, wg.thread.id.x);
+}
+
 [[stage(.Compute), workgroup_size(64)]]
 fn main(cs: Bindings) with (wg: std::WorkGroup) {
 	let classes: workgroup [array; 64]u32;
 	let lane = wg.thread.id.x;
 	const if PlanSpec.Coded {
-		let routes = cs.pc.top_k * cs.pc.tokens;
-		let expert = INVALID;
-		let weight_bits: u32 = 0;
-		thread if lane < routes {
-			expert = cs.selected_ids[lane];
-			weight_bits = std::float_bits_to_uint(cs.selected_weights[lane]);
-		}
-		let coded_pc = route_plan::CodedPlanParams {
-			.layer = cs.pc.layer,
-			.experts = cs.pc.experts,
-			.top_k = cs.pc.top_k,
-			.top_k_reciprocal = cs.pc.top_k_reciprocal,
-			.tokens = cs.pc.tokens,
-			.classes = cs.pc.chunks,
-			.gate_groups = cs.pc.gate_groups,
-			.down_groups = cs.pc.down_groups,
-			.readback_stride = cs.pc.readback_stride,
-		};
-		route_plan::plan_coded_tile(
-			coded_pc, expert, weight_bits, &cs.residency, &cs.codes, &cs.expert_table, &cs.dispatches, &cs.combine, &cs.readback, &cs.layer_ready, &classes, lane, true,
-		);
+		coded(cs.pc, &cs.selected_ids, &cs.selected_weights, &cs.residency, &cs.codes, &cs.expert_table,
+			&cs.dispatches, &cs.combine, &cs.readback, &cs.layer_ready, &classes, lane);
 		return;
 	}
 	let route_count = cs.pc.top_k;

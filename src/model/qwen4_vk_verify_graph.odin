@@ -49,6 +49,7 @@ Qwen4_Vk_Verify_Graph :: struct {
 	readback:        vk.Buffer,
 	readback_stride: int,
 	plan:            vk.Compute_Pipeline,
+	wide_plan:       vk.Compute_Pipeline,
 	plan_set:        vulkan.DescriptorSet,
 	tokens:          int,
 	bind_width:      int,
@@ -74,6 +75,7 @@ Qwen4_Vk_Verify_Graph :: struct {
 qwen4_vk_verify_graph_supported :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> bool {
 	if executor.fitq_vk != nil {
 		return executor.ctx.caps.timeline_semaphore && tokens >= 1 && tokens <= QWEN4_VK_FITQ_PLAN_TOKENS &&
+			executor.weights.cfg.expert_used_count <= 8 &&
 			qwen4_vk_hybrid_batch_router_on_gpu(executor, executor.batch, tokens)
 	}
 	if qwen4_vk_lora_trunk_active(&executor.lora) {
@@ -188,6 +190,7 @@ qwen4_vk_verify_graph_destroy :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, loc :
 		vulkan.DestroySemaphore(ctx.device, graph.ready, nil)
 	}
 	vk.destroy_compute_pipeline(ctx, &graph.plan)
+	vk.destroy_compute_pipeline(ctx, &graph.wide_plan)
 	vk.destroy_buffer(ctx, &graph.residency)
 	vk.destroy_buffer(ctx, &graph.indirect)
 	vk.destroy_buffer(ctx, &graph.readback)
@@ -273,9 +276,16 @@ qwen4_vk_verify_graph_record_plan :: proc(
 	if barrier {
 		vk.cmd_barrier_compute(command)
 	}
-	vk.cmd_bind_pipeline(command, &graph.plan)
-	qwen4_vk_hybrid_bind_set(command, &graph.plan, graph.plan_set)
-	vk.cmd_push_constants(command, &graph.plan, &params, u32(size_of(params)))
+	plan := &graph.plan
+	if executor.fitq_vk != nil && tokens*executor.weights.cfg.expert_used_count > 64 {
+		plan = &graph.wide_plan
+		if plan.pipeline == 0 {
+			qwen4_vk_hybrid_create_pipeline(executor, plan, "moe_plan_batch_coded_wide.spv", 9, u32(size_of(params))) or_return
+		}
+	}
+	vk.cmd_bind_pipeline(command, plan)
+	qwen4_vk_hybrid_bind_set(command, plan, graph.plan_set)
+	vk.cmd_push_constants(command, plan, &params, u32(size_of(params)))
 	vk.cmd_dispatch(command, 1)
 	return .None
 }

@@ -685,8 +685,7 @@ qwen4_vk_fitq_record_experts :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, comman
 // with a row count, and not through the prefill projections.
 @(private)
 qwen4_vk_fitq_window :: proc(executor: ^Qwen4_Vk_Hybrid_Executor, tokens: int) -> bool {
-	#assert(QWEN4_VK_FITQ_PLAN_TOKENS <= vk.FITQ_DENSE_MAX_WINDOW)
-	return executor.fitq_vk != nil && tokens >= 1 && tokens <= QWEN4_VK_FITQ_PLAN_TOKENS
+	return executor.fitq_vk != nil && tokens >= 1 && tokens <= vk.FITQ_DENSE_MAX_WINDOW
 }
 
 // qwen4_vk_fitq_record_window_project records the projections of a token mixer for a

@@ -21,6 +21,7 @@ compile_kernel moe_plan
 link_spv moe_plan.spv --feature=PlanSpec.Batch=false --feature=PlanSpec.Coded=false "$SBC_DIR/moe_plan.sbc" "$SBC_DIR/route_plan.sbc"
 link_spv moe_plan_batch.spv --feature=PlanSpec.Batch=true --feature=PlanSpec.Coded=false "$SBC_DIR/moe_plan.sbc" "$SBC_DIR/route_plan.sbc"
 link_spv moe_plan_batch_coded.spv --feature=PlanSpec.Batch=true --feature=PlanSpec.Coded=true "$SBC_DIR/moe_plan.sbc" "$SBC_DIR/route_plan.sbc"
+link_spv moe_plan_batch_coded_wide.spv --entry=wide --feature=PlanSpec.Batch=true --feature=PlanSpec.Coded=true "$SBC_DIR/moe_plan.sbc" "$SBC_DIR/route_plan.sbc"
 
 # Prefill expert buckets and gemm_grouped tiles, planned on the GPU.
 compile_kernel moe_bucket

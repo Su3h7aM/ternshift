@@ -70,7 +70,7 @@ Fitq_Moe_Plan :: struct {
 }
 
 // fitq_moe_plan_table_rows is the size of the plan table: gate/up and down rows for
-// each code, then one row for each slot. A plan has at most 64 routes.
+// each code, then one row for each slot. A plan has at most 128 routes.
 fitq_moe_plan_table_rows :: proc(routes: int) -> int {
 	return (2*FITQ_MOE_PLAN_CLASSES + 1) * routes
 }
