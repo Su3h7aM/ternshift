@@ -113,18 +113,39 @@ open_split_with_companion :: proc(
 	return open_split_files([]string{trunk_path, companion_path}, mode, companion_tensor, allocator, loc)
 }
 
-@(private)
-open_split_files :: proc(
-	paths: []string,
-	mode: Open_Mode,
-	companion_tensor: string,
-	allocator: mem.Allocator,
+// open_metadata opens only the first shard of a model, cold. It does not need
+// the other shards or the companion file to be present, so the tensor table and
+// the payload can be incomplete: use the result to read metadata.
+open_metadata :: proc(
+	path: string,
+	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (file: ^File, err: Error) {
-	tracy.zone("io.gguf_open")
-	if len(paths) == 0 {
-		return nil, .Invalid_Argument
+	first := path
+	paths, is_split := resolve_split_paths(path, allocator, loc)
+	defer if is_split {
+		for shard_path in paths {
+			delete(shard_path, allocator)
+		}
+		delete(paths, allocator)
 	}
+	if is_split {
+		first = paths[0]
+	}
+	created := file_new(allocator, loc) or_return
+	if load_err := load_shard(created, first, .Cold_Fd, 0, ANY_SPLIT_COUNT, "", loc); load_err != .None {
+		close(created)
+		return nil, load_err
+	}
+	return created, .None
+}
+
+// ANY_SPLIT_COUNT makes `load_shard` accept a shard of a split of any size.
+@(private)
+ANY_SPLIT_COUNT :: u32(0)
+
+@(private)
+file_new :: proc(allocator: mem.Allocator, loc := #caller_location) -> (file: ^File, err: Error) {
 	created, alloc_err := new(File, allocator, loc)
 	if alloc_err != nil {
 		return nil, .Out_Of_Memory
@@ -137,6 +158,22 @@ open_split_files :: proc(
 	created.tensors = make([dynamic]Tensor, allocator, loc)
 	created.kv_index = make(map[string]int, allocator, loc)
 	created.tensor_index = make(map[string]u32, allocator, loc)
+	return created, .None
+}
+
+@(private)
+open_split_files :: proc(
+	paths: []string,
+	mode: Open_Mode,
+	companion_tensor: string,
+	allocator: mem.Allocator,
+	loc := #caller_location,
+) -> (file: ^File, err: Error) {
+	tracy.zone("io.gguf_open")
+	if len(paths) == 0 {
+		return nil, .Invalid_Argument
+	}
+	created := file_new(allocator, loc) or_return
 	if populate_err := populate_file(created, paths, mode, companion_tensor, loc); populate_err != .None {
 		close(created)
 		return nil, populate_err
@@ -351,11 +388,13 @@ load_shard :: proc(
 			return err
 		}
 	}
-	if header.split_count > expected {
-		return .Missing_Shard
-	}
-	if header.split_count != 0 && header.split_count != expected {
-		return .Shard_Mismatch
+	if expected != ANY_SPLIT_COUNT {
+		if header.split_count > expected {
+			return .Missing_Shard
+		}
+		if header.split_count != 0 && header.split_count != expected {
+			return .Shard_Mismatch
+		}
 	}
 	if index == 0 {
 		if header.split_no != 0 {

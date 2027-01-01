@@ -17,6 +17,8 @@ Layout
     tensor in the companion. The companion can have a different
     `split.tensors.count`, because one n-gram table serves every quantization
     of the trunk.
+  - `open_metadata` opens only the first shard, also when the other shards or
+    the companion are absent, for a caller that needs metadata and no tensors.
 
 Ownership
 The open procedures return a `File` that owns every shard mapping, file

@@ -488,11 +488,12 @@ router_add_model :: proc(router: ^Router, id, path, source: string) -> ^Router_M
 }
 
 // router_context_length reads the context length from the header of a model
-// file. It returns 0 for a file that it cannot read: the instance reports the
-// error when it loads the model.
+// file. The file can be a trunk whose second shard is the --ngram file, so only
+// its metadata is opened. It returns 0 for a file that it cannot read: the
+// instance reports the error when it loads the model.
 @(private)
 router_context_length :: proc(path: string) -> int {
-	file, err := gguf.open(path, .Cold_Fd)
+	file, err := gguf.open_metadata(path)
 	if err != .None {
 		return 0
 	}

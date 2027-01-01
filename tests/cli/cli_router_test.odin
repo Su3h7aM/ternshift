@@ -207,7 +207,8 @@ router_model_list_reports_status_and_failures :: proc(t: ^testing.T) {
 }
 
 // Clients size their history with `meta.n_ctx`. It is the `ctx` option inside
-// the context of the model file, for a model that is loaded or not.
+// the context of the model file, for a model that is loaded or not. A trunk that
+// needs an --ngram file declares two shards, and the router sees only the first.
 @(test)
 router_model_list_reports_context :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -216,20 +217,24 @@ router_model_list_reports_context :: proc(t: ^testing.T) {
 		testing.fail_now(t, "cannot create a temporary directory")
 	}
 	defer os.remove_all(root)
-	path := strings.concatenate({root, "/m.gguf"}, context.temp_allocator)
-	// GGUF version 3, no tensors, two metadata entries, padded to 32 bytes.
-	header := "GGUF\x03\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00" + "\x02\x00\x00\x00\x00\x00\x00\x00" +
+	// GGUF version 3, no tensors, three metadata entries, padded to 32 bytes.
+	header := "GGUF\x03\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00" + "\x03\x00\x00\x00\x00\x00\x00\x00" +
 		"\x14\x00\x00\x00\x00\x00\x00\x00general.architecture" + "\x08\x00\x00\x00" + "\x01\x00\x00\x00\x00\x00\x00\x00x" +
-		"\x10\x00\x00\x00\x00\x00\x00\x00x.context_length" + "\x04\x00\x00\x00" + "\x00\x00\x04\x00"
-	image: [128]u8
-	copy(image[:], header)
-	testing.expect_value(t, os.write_entire_file(path, image[:]), nil)
+		"\x10\x00\x00\x00\x00\x00\x00\x00x.context_length" + "\x04\x00\x00\x00" + "\x00\x00\x04\x00" +
+		"\x0b\x00\x00\x00\x00\x00\x00\x00split.count" + "\x02\x00\x00\x00"
 
 	router := Router {
 		cli = make(map[string]string),
 	}
 	defer router_test_destroy(&router)
-	router_add_model(&router, "m", path, "models_dir")
+	for split_count in u8(1) ..= 2 {
+		image: [128]u8
+		copy(image[:], header)
+		image[len(header)] = split_count
+		path := strings.concatenate({root, "/m", split_count == 1 ? "1" : "2", ".gguf"}, context.temp_allocator)
+		testing.expect_value(t, os.write_entire_file(path, image[:]), nil)
+		router_add_model(&router, "m", path, "models_dir")
+	}
 	Case :: struct {
 		ctx, want: string,
 	}
@@ -240,7 +245,7 @@ router_model_list_reports_context :: proc(t: ^testing.T) {
 		listing := router_models_json(&router, context.temp_allocator)
 		_, parsed := chat.json_parse(listing, context.temp_allocator)
 		testing.expect(t, parsed, listing)
-		testing.expect(t, strings.contains(listing, test_case.want), listing)
+		testing.expect(t, strings.count(listing, test_case.want) == len(router.models), listing)
 	}
 }
 

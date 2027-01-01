@@ -66,6 +66,7 @@ Add each change under **Unreleased**, in one of these groups: Added, Changed, Fi
 
 ### Fixed
 
+- The `serve` router reports `context_length` and `meta.n_ctx` in `/v1/models` for a model that needs an `--ngram` file, such as a FITQ 2.0 GGUF made with `convert --skip-tables`. Before, it left them out, and a client could show its own default (128k in Pi) and not the configured `ctx`.
 - Fixed a Vulkan prompt prefill failure with Qwen4 FITQ 2.0 and MTP. Vulkan errors during MTP startup and prefill also give more detail.
 - `mise run trace --report FILE transfers` no longer shows a MADV_WILLNEED readahead request as a transfer speed (it is a system call, not a move), and it now reports each transfer size class separately with its own count and latency percentiles, so sizes from 72 B to 64 MiB are not mixed. `tier-bench` repeats each size class. Large `.Device_Mapped` buffers now use host cached memory instead of the small BAR window when the BAR cannot hold them.
 - Shokado no longer needs an Intel extension for `add_sat`, `sub_sat`, `abs_diff`, `hadd` or `rhadd` on Vulkan.
