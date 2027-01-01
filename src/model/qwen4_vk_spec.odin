@@ -5,6 +5,7 @@ import cpu "../cpu"
 import tensor "../tensor"
 import vk "../vk"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -852,6 +853,9 @@ Qwen4_Vk_Spec_State :: struct {
 	draft_sampler_seeded:    bool,
 	draft_logits_scratch:    []f32,
 	draft_vocab_ids_scratch: []i32,
+	draft_q_cache:           []Candidate,
+	draft_q_offsets:         [QWEN4_VK_SPEC_MAX_DRAFT_MTP + 1]int,
+	draft_q_total:           int,
 	verify_logits_scratch:   []f32,
 	mtp_draft_stride:        int,
 	mtp_draft_vocab_ids_len: int,
@@ -1296,6 +1300,7 @@ qwen4_vk_spec_destroy :: proc(spec: ^Qwen4_Vk_Spec_State, loc := #caller_locatio
 	sampler_destroy(&spec.draft_sampler)
 	delete(spec.draft_logits_scratch, allocator, loc)
 	delete(spec.draft_vocab_ids_scratch, allocator, loc)
+	delete(spec.draft_q_cache, allocator, loc)
 	delete(spec.verify_logits_scratch, allocator, loc)
 	spec^ = {}
 }
@@ -1370,6 +1375,7 @@ qwen4_vk_spec_reset :: proc(spec: ^Qwen4_Vk_Spec_State) {
 	spec.auto_probe_samples = 0
 	spec.auto_probe_attempts = 0
 	spec.auto_below_cap_rounds = 0
+	spec.draft_q_total = 0
 	gate_enabled := spec.gate.enabled
 	gate_fitq := spec.gate.fitq
 	spec.gate = Qwen4_Vk_Spec_Gate{enabled = gate_enabled, fitq = gate_fitq, backoff = 1}
@@ -1590,9 +1596,10 @@ qwen4_vk_spec_queue_catchup :: proc(spec: ^Qwen4_Vk_Spec_State, h_row: []f32, to
 // can measure it.
 // Returns how many drafts were produced and the MTP cell index written by
 // step 0.
-// qwen4_vk_spec_ensure_sampling_scratch lazily allocates the draft sampler and
-// logit buffers needed for non-greedy speculative verification. Greedy runs
-// never call this, so greedy memory usage and allocation count stay unchanged.
+// qwen4_vk_spec_ensure_sampling_scratch lazily allocates the draft sampler,
+// logit buffers and draft distribution cache needed for non-greedy
+// speculative verification. Greedy runs never call this, so greedy memory
+// usage and allocation count stay unchanged.
 @(private)
 qwen4_vk_spec_ensure_sampling_scratch :: proc(
 	spec: ^Qwen4_Vk_Spec_State,
@@ -1627,6 +1634,24 @@ qwen4_vk_spec_ensure_sampling_scratch :: proc(
 				return .Out_Of_Memory
 			}
 			spec.draft_logits_scratch = buf
+		}
+		max_dist_row := 1
+		if sampler.params.temp > 0 && !math.is_inf(sampler.params.temp) {
+			if sampler.params.top_k > 0 {
+				max_dist_row = min(int(sampler.params.top_k), draft_cap)
+			} else {
+				max_dist_row = draft_cap
+			}
+		}
+		want_q := spec.max_draft_mtp * max(max_dist_row, 1)
+		if len(spec.draft_q_cache) < want_q {
+			delete(spec.draft_q_cache, spec.allocator)
+			cache, cache_err := make([]Candidate, want_q, spec.allocator)
+			if cache_err != nil {
+				spec.draft_q_cache = nil
+				return .Out_Of_Memory
+			}
+			spec.draft_q_cache = cache
 		}
 		if len(spec.shortlist) > 0 && len(spec.draft_vocab_ids_scratch) < draft_cap {
 			delete(spec.draft_vocab_ids_scratch, spec.allocator)
@@ -1674,6 +1699,7 @@ qwen4_vk_spec_draft_mtp :: proc(
 	step0_pos = base + (saved_catchup if gpu_chain else 0)
 	spec.mtp_draft_stride = 0
 	spec.mtp_draft_vocab_ids_len = 0
+	spec.draft_q_total = 0
 	ple_roll := spec.state != nil ? spec.state.ple.history : [2]i32{-1, -1}
 	if spec.state == nil || spec.state.pos == 0 {
 		ple_roll = {-1, -1}
@@ -1746,6 +1772,15 @@ qwen4_vk_spec_draft_mtp :: proc(
 				_ = qwen4_mtp_vk_rewind(&spec.mtp, base)
 				return 0, base, .Mtp
 			}
+			start := spec.draft_q_total
+			ensure(
+				start + len(q_dist) <= len(spec.draft_q_cache),
+				"draft distribution cache is too small",
+			)
+			copy(spec.draft_q_cache[start:start+len(q_dist)], q_dist)
+			spec.draft_q_offsets[step] = start
+			spec.draft_q_total = start + len(q_dist)
+			spec.draft_q_offsets[step+1] = spec.draft_q_total
 			draft_token = sample_from_dist(&spec.draft_sampler, q_dist)
 			draft_prob = f32(dist_prob_linear(q_dist, draft_token))
 		}
@@ -2164,6 +2199,8 @@ qwen4_vk_spec_round :: proc(
 				draft_vocab_ids,
 				spec.vocab,
 				history,
+				spec.draft_q_cache[:spec.draft_q_total],
+				spec.draft_q_offsets[:draft_len+1],
 			)
 		} else {
 			result = spec_verify_sampled_logits(

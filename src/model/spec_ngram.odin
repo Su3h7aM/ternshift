@@ -488,6 +488,11 @@ SPEC_RESIDUAL_SCAN_LIMIT :: 16384
 //     to full vocabulary token id `draft_vocab_ids[j]` (for shortlisted drafters).
 //   - `history` is the committed token history before draft 0. Row `i` applies
 //     repeat penalty over the tail of `history ++ draft_tokens[:i]`.
+//   - `cached_draft_dists` and `cached_draft_offsets`, when both are non-nil,
+//     hold prebuilt draft distributions q_i as
+//     `cached_draft_dists[cached_draft_offsets[i]:cached_draft_offsets[i+1]]`.
+//     The verifier then skips the q_i rebuild. The cache can be reordered when
+//     residual sampling uses its large-support merge path.
 spec_verify_sampled_logits :: proc(
 	sampler: ^Sampler,
 	draft_sampler: ^Sampler,
@@ -497,6 +502,8 @@ spec_verify_sampled_logits :: proc(
 	draft_vocab_ids: []i32,
 	vocab_size: int,
 	history: []i32,
+	cached_draft_dists: []Candidate = nil,
+	cached_draft_offsets: []int = nil,
 ) -> Spec_Verify_Result {
 	ensure(sampler != nil, "sampler must not be nil")
 	ensure(vocab_size > 0, "vocab_size must be positive")
@@ -509,18 +516,37 @@ spec_verify_sampled_logits :: proc(
 	has_proposal := len(draft_logits) > 0
 	draft_stride := 0
 	if has_proposal {
-		ensure(draft_sampler != nil, "draft_sampler must not be nil when draft_logits are provided")
-		ensure(draft_sampler != sampler, "draft_sampler must be distinct from sampler when draft_logits are provided")
 		ensure(
 			len(draft_tokens) > 0 && len(draft_logits) % len(draft_tokens) == 0,
 			"draft_logits must hold one row per draft token",
 		)
 		draft_stride = len(draft_logits) / len(draft_tokens)
-		ensure(draft_stride <= draft_sampler.vocab_size, "draft row stride exceeds draft_sampler workspace")
 		ensure(
 			draft_vocab_ids == nil || len(draft_vocab_ids) == draft_stride,
 			"draft_vocab_ids length must match draft row stride",
 		)
+	}
+	has_cache := cached_draft_dists != nil || cached_draft_offsets != nil
+	ensure(
+		has_cache == (cached_draft_dists != nil && cached_draft_offsets != nil),
+		"cached draft distributions need both entries and offsets",
+	)
+	if has_cache {
+		ensure(has_proposal, "cached draft distributions need draft logits")
+		ensure(
+			len(cached_draft_offsets) == len(draft_tokens) + 1,
+			"cached draft offsets must hold one start and one end per draft token",
+		)
+		previous := 0
+		ensure(cached_draft_offsets[0] == 0, "cached draft offsets must start at zero")
+		for offset in cached_draft_offsets[1:] {
+			ensure(offset >= previous && offset <= len(cached_draft_dists), "invalid cached draft offset")
+			previous = offset
+		}
+	} else if has_proposal {
+		ensure(draft_sampler != nil, "draft_sampler must not be nil when draft_logits are provided")
+		ensure(draft_sampler != sampler, "draft_sampler must be distinct from sampler when draft_logits are provided")
+		ensure(draft_stride <= draft_sampler.vocab_size, "draft row stride exceeds draft_sampler workspace")
 	}
 
 	for token, i in draft_tokens {
@@ -533,7 +559,10 @@ spec_verify_sampled_logits :: proc(
 		p_d := dist_prob_linear(p_dist, token)
 		q_dist: []Candidate
 		q_d: f64 = 1.0
-		if has_proposal {
+		if has_cache {
+			q_dist = cached_draft_dists[cached_draft_offsets[i]:cached_draft_offsets[i+1]]
+			q_d = dist_prob_linear(q_dist, token)
+		} else if has_proposal {
 			draft_row := draft_logits[i * draft_stride:(i + 1) * draft_stride]
 			q_dist = build_dist_with_params(
 				draft_sampler,

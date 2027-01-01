@@ -294,3 +294,161 @@ test_spec_sampled_logits_deterministic_draft_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, target_logits[i], v)
 	}
 }
+
+@(test)
+test_spec_verify_sampled_logits_cached_draft_dists_match_rebuild :: proc(t: ^testing.T) {
+	vocab := 96
+	draft_stride := 37
+	target := make([]f32, 5*vocab)
+	defer delete(target)
+	draft_logits := make([]f32, 4*draft_stride)
+	defer delete(draft_logits)
+	ids := make([]i32, draft_stride)
+	defer delete(ids)
+	for &id, index in ids {
+		id = i32(index * 2)
+	}
+	state: u32 = 0x3141_5926
+	for &value in target {
+		state = state * 1664525 + 1013904223
+		value = (f32(state >> 8) / f32(1 << 24) - 0.5) * 6.0
+	}
+	for &value in draft_logits {
+		state = state * 1664525 + 1013904223
+		value = (f32(state >> 8) / f32(1 << 24) - 0.5) * 6.0
+	}
+	draft_tokens := []i32{10, 20, 30, 40}
+	for token, index in draft_tokens {
+		target[index*vocab+int(token)] = 4.0
+		draft_logits[index*draft_stride+int(token/2)] = 4.5
+	}
+	history := []i32{3, 5, 3, 88, 1, 10, 20, 41}
+	params_list := []Sampler_Params{
+		{temp = 0.9, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 71},
+		{temp = 0, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 72},
+	}
+	target_snapshot := make([]f32, len(target))
+	defer delete(target_snapshot)
+	copy(target_snapshot, target)
+	for params, case_index in params_list {
+		builder, build_err := sampler_init(params, draft_stride, repeat_vocab_size = vocab)
+		if !testing.expectf(t, build_err == nil, "builder init: %v", build_err) {
+			return
+		}
+		flat := make([dynamic]Candidate, 0, 128)
+		defer delete(flat)
+		offsets := make([]int, len(draft_tokens)+1)
+		defer delete(offsets)
+		for index in 0 ..< len(draft_tokens) {
+			offsets[index] = len(flat)
+			row := draft_logits[index*draft_stride:(index+1)*draft_stride]
+			dist := build_dist_with_params(
+				&builder, params, row, history, draft_tokens[:index], ids,
+			)
+			for candidate in dist {
+				append(&flat, candidate)
+			}
+		}
+		offsets[len(draft_tokens)] = len(flat)
+		sampler_destroy(&builder)
+		for seed_index in 0 ..< 24 {
+			probe := params
+			probe.seed = params.seed + u64(seed_index)
+			s_plain, plain_err := sampler_init(probe, vocab)
+			s_cached, cached_err := sampler_init(probe, vocab)
+			draft_plain, draft_err := sampler_init(probe, draft_stride, repeat_vocab_size = vocab)
+			if !testing.expect(t, plain_err == nil && cached_err == nil && draft_err == nil) {
+				return
+			}
+			plain := spec_verify_sampled_logits(
+				&s_plain, &draft_plain, draft_tokens, target, draft_logits, ids, vocab, history,
+			)
+			cached := spec_verify_sampled_logits(
+				&s_cached, nil, draft_tokens, target, draft_logits, ids, vocab, history,
+				flat[:], offsets,
+			)
+			testing.expectf(
+				t,
+				plain.accepted_count == cached.accepted_count &&
+				plain.bonus_token == cached.bonus_token &&
+				plain.committed_len == cached.committed_len &&
+				plain.rollback_snapshot_index == cached.rollback_snapshot_index,
+				"case %d seed %d: cached %v != plain %v",
+				case_index,
+				seed_index,
+				cached,
+				plain,
+			)
+			sampler_destroy(&draft_plain)
+			sampler_destroy(&s_plain)
+			sampler_destroy(&s_cached)
+		}
+	}
+	for value, index in target_snapshot {
+		testing.expect_value(t, target[index], value)
+	}
+}
+
+@(test)
+test_spec_verify_sampled_stochastic_proposal_parity :: proc(t: ^testing.T) {
+	vocab := 64
+	params := Sampler_Params{
+		temp = 0.9, top_k = 40, top_p = 0.95, repeat_penalty = 1.05, repeat_last_n = 64, seed = 0xD221,
+	}
+	draft_logits := make([]f32, vocab)
+	defer delete(draft_logits)
+	target_logits := make([]f32, 2*vocab)
+	defer delete(target_logits)
+	state: u32 = 0xACE1_2345
+	for &value in draft_logits {
+		state = state * 1664525 + 1013904223
+		value = (f32(state >> 8) / f32(1 << 24) - 0.5) * 5.0
+	}
+	for &value in target_logits {
+		state = state * 1664525 + 1013904223
+		value = (f32(state >> 8) / f32(1 << 24) - 0.5) * 5.0
+	}
+	history := []i32{3, 7, 3, 19, 2, 2, 31}
+	q_sampler, q_err := sampler_init(params, vocab)
+	target_sampler, t_err := sampler_init(params, vocab)
+	draw_sampler, d_err := sampler_init(params, vocab)
+	if !testing.expect(t, q_err == nil && t_err == nil && d_err == nil) {
+		return
+	}
+	defer sampler_destroy(&q_sampler)
+	defer sampler_destroy(&target_sampler)
+	defer sampler_destroy(&draw_sampler)
+
+	q_dist := sampler_build_dist(&q_sampler, draft_logits, history, nil, nil)
+	q_copy := make([]Candidate, len(q_dist))
+	defer delete(q_copy)
+	copy(q_copy, q_dist)
+	p_dist := sampler_build_dist(&target_sampler, target_logits[:vocab], history, nil, nil)
+	expected := make([]f64, vocab)
+	defer delete(expected)
+	for candidate in p_dist {
+		expected[int(candidate.index)] += candidate.weight
+	}
+
+	trials := 15000
+	counts := make([]int, vocab)
+	defer delete(counts)
+	for trial in 0 ..< trials {
+		draw_params := params
+		draw_params.seed = params.seed + u64(trial) * 2
+		sampler_reset(&draw_sampler, draw_params)
+		draft_token := sample_from_dist(&draw_sampler, q_copy)
+		verify_params := params
+		verify_params.seed = params.seed + u64(trial) * 2 + 1
+		sampler_reset(&target_sampler, verify_params)
+		result := spec_verify_sampled_logits(
+			&target_sampler, nil, []i32{draft_token}, target_logits, nil, nil, vocab, history,
+		)
+		first := draft_token if result.accepted_count > 0 else result.bonus_token
+		testing.expectf(t, first >= 0 && int(first) < vocab, "trial %d: bad token %d", trial, first)
+		if first >= 0 && int(first) < vocab {
+			counts[int(first)] += 1
+		}
+	}
+	spec_test_expect_parity(t, "stochastic proposal parity", counts, expected, trials)
+}
