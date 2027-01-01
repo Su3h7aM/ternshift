@@ -520,3 +520,88 @@ qwen4_gdn_convolution_recurrence_and_gate_match_cpu :: proc(t: ^testing.T) {
 // ---------------------------------------------------------------------------
 // Full-softmax top-8 MoE routing
 // ---------------------------------------------------------------------------
+
+// The fused HC inject and reset passes must write all streams for each channel,
+// including the unrolled four-stream path and an arbitrary stream count.
+// The fused HC inject and reset passes must write all streams for each channel,
+// including the unrolled four-stream path and an arbitrary stream count.
+@(test)
+qwen4_hc_fused_inject_and_reset_match_cpu :: proc(t: ^testing.T) {
+	ctx: Compute_Context
+	if err := vk_init(&ctx); err != .None {
+		fmt.printfln("skipping HC fused test: %s", vk_error_string(err))
+		return
+	}
+	defer vk_destroy(&ctx)
+
+	TOKENS :: 3
+	WIDTH :: 320
+	LOW_RANK :: 16
+	for streams in ([2]int{4, 3}) {
+		residual := make([]f32, TOKENS*streams*WIDTH)
+		residual_initial := make([]f32, len(residual))
+		hc_state := make([]f32, TOKENS*streams)
+		input_data := make([]f32, TOKENS*WIDTH)
+		defer delete(residual)
+		defer delete(residual_initial)
+		defer delete(hc_state)
+		defer delete(input_data)
+		qwen4_fill_random(residual_initial, 0x9100+u32(streams), 0.5)
+		qwen4_fill_random(hc_state, 0x9600, 1.0)
+		qwen4_fill_random(input_data, 0x9700, 0.5)
+
+		buffers: [9]Buffer
+		defer for &buffer in buffers { destroy_buffer(&ctx, &buffer) }
+		values := [9][]f32{
+			residual, nil, nil, nil, nil, nil, nil, hc_state, input_data,
+		}
+		for &buffer, index in buffers {
+			size := len(values[index])*size_of(f32)
+			if size == 0 { size = size_of(f32) }
+			ok: bool
+			buffer, ok = qwen4_buffer_create(t, &ctx, u64(size), .Device_Local)
+			if !ok { return }
+			if len(values[index]) > 0 {
+				if err := upload_bytes(&ctx, &buffer, slice.to_bytes(values[index])); err != .None { return }
+			}
+		}
+		ptrs: [9]^Buffer
+		for &buffer, index in buffers { ptrs[index] = &buffer }
+		pipeline, p_ok := qwen4_pipeline_create(t, &ctx, "hc_fused.spv", 9, size_of(Qwen4_HC_Params))
+		if !p_ok { return }
+		defer qwen4_pipeline_destroy(&ctx, &pipeline)
+
+		for mode in ([2]u32{1, 2}) {
+			copy(residual, residual_initial)
+			if err := upload_bytes(&ctx, &buffers[0], slice.to_bytes(residual)); err != .None { return }
+			params := Qwen4_HC_Params{
+				operation = mode, streams = u32(streams), width = WIDTH,
+				low_rank = LOW_RANK, eps = 1e-5,
+			}
+			groups_y := (WIDTH + 255) / 256
+			if !qwen4_dispatch_single(t, &ctx, &pipeline, ptrs[:], &params, u32(size_of(params)), TOKENS, u32(groups_y)) {
+				return
+			}
+			got, got_ok := qwen4_download_f32(t, &ctx, &buffers[0], len(residual))
+			if !got_ok { return }
+			defer delete(got)
+			want := make([]f32, len(residual))
+			defer delete(want)
+			copy(want, residual_initial)
+			for token in 0..<TOKENS {
+				for stream in 0..<streams {
+					injection := 2.0 / (1.0 + math.exp(-f64(hc_state[token*streams+stream])))
+					for ch in 0..<WIDTH {
+						index := (token*streams+stream)*WIDTH + ch
+						if mode == 1 {
+							want[index] = f32(f64(want[index]) + f64(input_data[token*WIDTH+ch])*injection)
+						} else {
+							want[index] = input_data[token*WIDTH+ch]
+						}
+					}
+				}
+			}
+			qwen4_expect_close(t, got, want, fmt.tprintf("hc_fused mode %d streams %d", mode, streams))
+		}
+	}
+}

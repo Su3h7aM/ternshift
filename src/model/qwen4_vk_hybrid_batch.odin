@@ -3288,7 +3288,13 @@ qwen4_vk_hybrid_batch_dispatch_hc_fused :: proc(
 	qwen4_vk_hybrid_bind_set(command, pipeline, set)
 	vk.cmd_push_constants(command, pipeline, &params, u32(size_of(params)))
 	qwen4_trace_hc_fused(command, cfg, int(mode), tokens)
-	vk.cmd_dispatch(command, u32(tokens), (params.width+255)/256)
+	// Small windows saturate better over the width; large batches reuse the
+	// width grid only once over all tokens.
+	groups_y := u32(1)
+	if tokens <= 64 {
+		groups_y = (params.width+255)/256
+	}
+	vk.cmd_dispatch(command, u32(tokens), groups_y)
 }
 
 @(private)

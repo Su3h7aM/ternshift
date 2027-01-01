@@ -383,6 +383,25 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	if cs.pc.mode == 1 {
+		if streams == 4 {
+			let inj0 = 2.0 * norm_core::sigmoid(cs.hc_state[token * 4 + 0]);
+			let inj1 = 2.0 * norm_core::sigmoid(cs.hc_state[token * 4 + 1]);
+			let inj2 = 2.0 * norm_core::sigmoid(cs.hc_state[token * 4 + 2]);
+			let inj3 = 2.0 * norm_core::sigmoid(cs.hc_state[token * 4 + 3]);
+			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
+				let inp = cs.input_data[token * width + ch];
+				let base = flat_base + ch;
+				let r0 = cs.residual[base];
+				let r1 = cs.residual[base + width];
+				let r2 = cs.residual[base + 2 * width];
+				let r3 = cs.residual[base + 3 * width];
+				cs.residual[base] = std::fma(inp, inj0, r0);
+				cs.residual[base + width] = std::fma(inp, inj1, r1);
+				cs.residual[base + 2 * width] = std::fma(inp, inj2, r2);
+				cs.residual[base + 3 * width] = std::fma(inp, inj3, r3);
+			}
+			return;
+		}
 		let inj: [array; 4]f32;
 		for let s: u32 = 0; s < streams; s += 1 {
 			inj[s] = 2.0 * norm_core::sigmoid(cs.hc_state[token * streams + s]);
@@ -398,6 +417,17 @@ fn main(cs: Bindings) with (wg: std::WorkGroup, simd: std::SimdGroup) {
 	}
 
 	if cs.pc.mode == 2 {
+		if streams == 4 {
+			for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
+				let inp = cs.input_data[token * width + ch];
+				let base = flat_base + ch;
+				cs.residual[base] = inp;
+				cs.residual[base + width] = inp;
+				cs.residual[base + 2 * width] = inp;
+				cs.residual[base + 3 * width] = inp;
+			}
+			return;
+		}
 		for let ch: u32 = wg.id.y * WG_SIZE + tid; ch < width; ch += wg.count.y * WG_SIZE {
 			let inp = cs.input_data[token * width + ch];
 			for let s: u32 = 0; s < streams; s += 1 {
