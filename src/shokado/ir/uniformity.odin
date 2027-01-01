@@ -449,7 +449,7 @@ uniformity_solve :: proc(
 				if !ok { continue }
 				changed = uniformity_track_slots(function, inst^, operands, state.values, state.slots, ctrl) || changed
 				if inst.result == 0 { continue }
-				u, dv := uniformity_instruction(state, id, inst.op, operands, ctrl, ctrl_dv, func_index, returns, returns_dv, has_return)
+				u, dv := uniformity_instruction(state, id, inst_id, inst.op, operands, ctrl, ctrl_dv, func_index, returns, returns_dv, has_return)
 				if inst.op == .LOAD && len(operands) > 0 {
 					if slot, idx_u, _, is_local := uniformity_local_slot(function, operands[0], state.values); is_local {
 						if state.load_init[inst_id] {
@@ -535,6 +535,7 @@ uniformity_solve :: proc(
 uniformity_instruction :: proc(
 	state: ^Uniformity_State,
 	block_id: Block_Id,
+	inst_id: Inst_Id,
 	op: Op,
 	operands: []Operand,
 	control: Uniformity,
@@ -552,7 +553,7 @@ uniformity_instruction :: proc(
 			if target := function_get(module, callee_id); target != nil {
 				if target.definition == .Primitive {
 					if prim, has_prim := target.primitive.?; has_prim {
-						return uniformity_instruction(state, block_id, prim, operands[1:], control, control_dv, func_index, returns, returns_dv, has_return)
+						return uniformity_instruction(state, block_id, inst_id, prim, operands[1:], control, control_dv, func_index, returns, returns_dv, has_return)
 					}
 				} else if target.definition == .Body && func_index != nil {
 					if idx, found := func_index[target]; found {
@@ -607,6 +608,9 @@ uniformity_instruction :: proc(
 							if (g.zero_init || g.initializer != 0) && !uniformity_global_may_write(state, global_id, block_id) {
 								return max(.Workgroup, idx_u), true
 							}
+						}
+						if control <= .Workgroup && idx_u <= .Workgroup && uniformity_workgroup_load_sync(state, global_id, block_id, inst_id) {
+							return .Workgroup, true
 						}
 					}
 					return .Thread, true
@@ -703,6 +707,151 @@ uniformity_global_may_write :: proc(state: ^Uniformity_State, id: Global_Id, loa
 		if !uniformity_separated_by_dispatch_if(state, site.block, load_block) { return true }
 	}
 	return false
+}
+
+// uniformity_is_workgroup_memory_barrier reports whether inst executes a
+// workgroup-scope memory barrier covering workgroup memory (0x100).
+// Direct helper calls are checked to a bounded depth so barrier wrappers
+// such as subgroups::wg_barrier() are recognized before inlining.
+@(private)
+uniformity_is_workgroup_memory_barrier :: proc(module: ^Module, function: ^Function, inst: ^Inst, depth := 0) -> bool {
+	if inst == nil { return false }
+	operands, ok := inst_operands(function, inst^)
+	if !ok { return false }
+	if inst.op == .BARRIER {
+		if len(operands) < 4 { return false }
+		exec_scope, ok0 := operands[0].(Execution_Scope)
+		mem_scope, ok1 := operands[1].(Execution_Scope)
+		order, ok2 := operands[2].(Memory_Order)
+		bits, ok3 := operands[3].(Literal_Operand)
+		if !ok0 || !ok1 || !ok2 || !ok3 { return false }
+		return exec_scope >= .Workgroup && mem_scope >= .Workgroup &&
+			(order == .Acquire_Release || order == .Sequential) &&
+			(u64(bits) & 0x100) != 0
+	}
+	if inst.op == .CALL && depth < 4 && len(operands) > 0 {
+		callee_id, is_func := operands[0].(Func_Id)
+		if !is_func { return false }
+		callee := function_get(module, callee_id)
+		if callee == nil || callee.definition != .Body || callee == function { return false }
+		entry := block_get(callee, callee.entry)
+		if entry == nil { return false }
+		for cid in entry.instructions {
+			if uniformity_is_workgroup_memory_barrier(module, callee, inst_get(callee, cid), depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private)
+uniformity_inst_may_write_global :: proc(state: ^Uniformity_State, inst: ^Inst, global_id: Global_Id) -> bool {
+	if inst == nil { return false }
+	#partial switch inst.op {
+	case .LOAD, .ACCESS, .GLOBAL:
+		return false
+	}
+	operands, ok := inst_operands(state.function, inst^)
+	if !ok { return false }
+	start := 1 if inst.op == .CALL && len(operands) > 0 else 0
+	for operand in operands[start:] {
+		if uniformity_global_id(state.function, operand) == global_id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+uniformity_block_has_workgroup_barrier :: proc(state: ^Uniformity_State, block_id: Block_Id) -> bool {
+	if !valid_id(block_id, len(state.control) - 1) || state.control[block_id] > .Workgroup { return false }
+	block := block_get(state.function, block_id)
+	if block == nil { return false }
+	for inst_id in block.instructions {
+		if uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, inst_id)) {
+			return true
+		}
+	}
+	return false
+}
+
+// uniformity_workgroup_load_sync reports whether every same-function write to
+// global_id is separated from load_inst by a workgroup-uniform workgroup
+// memory barrier (or a dispatch-uniform if). Escaped globals, empty write sets,
+// and cross-function writes are rejected conservatively.
+@(private)
+uniformity_workgroup_load_sync :: proc(
+	state: ^Uniformity_State,
+	global_id: Global_Id,
+	load_block: Block_Id,
+	load_inst: Inst_Id,
+) -> bool {
+	if !valid_id(global_id, len(state.writes.sites) - 1) || state.writes.escaped[global_id] { return false }
+	sites := state.writes.sites[global_id]
+	if len(sites) == 0 { return false }
+
+	visited := make([]bool, len(state.cfg.idom), state.scratch)
+	stack := make([dynamic]Block_Id, state.scratch)
+
+	for site in sites {
+		if site.function != state.function { return false }
+		if uniformity_separated_by_dispatch_if(state, site.block, load_block) { continue }
+		sb := block_get(state.function, site.block)
+		if sb == nil { return false }
+
+		can_barrier := state.control[site.block] <= .Workgroup
+		dirty := false
+		for iid in sb.instructions {
+			if site.block == load_block && iid == load_inst {
+				if dirty { return false }
+			}
+			inst := inst_get(state.function, iid)
+			if can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst) {
+				dirty = false
+			} else if uniformity_inst_may_write_global(state, inst, global_id) {
+				dirty = true
+			}
+		}
+		if !dirty { continue }
+
+		clear(&stack)
+		for &v in visited { v = false }
+		for edge in sb.edges {
+			if valid_id(edge.target, len(visited) - 1) && !visited[edge.target] {
+				visited[edge.target] = true
+				append(&stack, edge.target)
+			}
+		}
+		for len(stack) != 0 {
+			cur := pop(&stack)
+			if cur == load_block {
+				lb := block_get(state.function, load_block)
+				if lb == nil { return false }
+				lb_can_barrier := state.control[load_block] <= .Workgroup
+				saw_barrier := false
+				for iid in lb.instructions {
+					if iid == load_inst { break }
+					if lb_can_barrier && uniformity_is_workgroup_memory_barrier(state.module, state.function, inst_get(state.function, iid)) {
+						saw_barrier = true
+						break
+					}
+				}
+				if !saw_barrier { return false }
+				continue
+			}
+			if uniformity_block_has_workgroup_barrier(state, cur) { continue }
+			cb := block_get(state.function, cur)
+			if cb == nil { continue }
+			for edge in cb.edges {
+				if valid_id(edge.target, len(visited) - 1) && !visited[edge.target] {
+					visited[edge.target] = true
+					append(&stack, edge.target)
+				}
+			}
+		}
+	}
+	return true
 }
 
 @(private)

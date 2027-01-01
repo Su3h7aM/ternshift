@@ -632,3 +632,179 @@ fn main(cs: Bindings) {
 		testing.expectf(t, strings.contains(dis, "OpConstant %uint 613") || strings.contains(dis, "OpConstant %uint 605"), "expected folded constant from generic ternary:\n%s", dis)
 	}
 }
+
+@(test)
+test_workgroup_if_synced_workgroup_load :: proc(t: ^testing.T) {
+	std_sbc, std_ok := compile_repo_file(t, "src/shokado/std.bento", nil)
+	if !std_ok { return }
+	defer delete(std_sbc)
+	imports := [1][]u8{std_sbc}
+
+	// Valid: lane 0 writes meta[8], helper wg_barrier() synchronizes, then
+	// all lanes read meta[8] into a workgroup if condition.
+	valid_src := `
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+const WG_MEM: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+fn wg_barrier() {
+	std::barrier(.Workgroup, .Workgroup, WG_MEM);
+}
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 {
+		meta[8] = 1;
+	}
+	wg_barrier();
+	let step = meta[8];
+	workgroup if step == 1 {
+		cs.out[tid] = step;
+	}
+}
+`
+	valid_sbc, valid_ok := features_compile(t, "wg_load_sync_ok.bento", valid_src, imports[:])
+	if valid_ok {
+		defer delete(valid_sbc)
+		bytes, dis, ok := features_link(t, {std_sbc, valid_sbc}, {entry = "main", flags = {.Opt}}, "wg_load_sync_ok")
+		defer delete(bytes)
+		defer delete(dis)
+		testing.expect(t, ok)
+	}
+
+	// Valid loop: barrier separates write before load and load before next write.
+	valid_loop_src := `
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+const WG_MEM: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+fn wg_barrier() {
+	std::barrier(.Workgroup, .Workgroup, WG_MEM);
+}
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	workgroup for let i: u32 = 0; i < 4; i += 1 {
+		thread if tid == 0 {
+			meta[8] = i;
+		}
+		wg_barrier();
+		let step = meta[8];
+		workgroup if step == 2 {
+			cs.out[tid] = step;
+		}
+		wg_barrier();
+	}
+}
+`
+	loop_ok_sbc, loop_ok := features_compile(t, "wg_load_sync_loop_ok.bento", valid_loop_src, imports[:])
+	if loop_ok {
+		defer delete(loop_ok_sbc)
+		bytes, dis, ok := features_link(t, {std_sbc, loop_ok_sbc}, {entry = "main", flags = {.Opt}}, "wg_load_sync_loop_ok")
+		defer delete(bytes)
+		defer delete(dis)
+		testing.expect(t, ok)
+	}
+
+	// Reject cases: missing barrier, thread-varying index, subgroup-only barrier,
+	// and missing backedge barrier in a loop.
+	Reject_Case :: struct {
+		name: string,
+		src:  string,
+	}
+	cases := []Reject_Case{
+		{
+			"missing_barrier",
+			`
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 {
+		meta[8] = 1;
+	}
+	let step = meta[8];
+	workgroup if step == 1 {
+		cs.out[tid] = step;
+	}
+}
+`,
+		},
+		{
+			"varying_index",
+			`
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+const WG_MEM: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 64]u32;
+	let tid = wg.thread.id.x;
+	meta[tid] = tid;
+	std::barrier(.Workgroup, .Workgroup, WG_MEM);
+	workgroup if meta[tid] == 1 {
+		cs.out[tid] = 1;
+	}
+}
+`,
+		},
+		{
+			"subgroup_barrier_only",
+			`
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	thread if tid == 0 {
+		meta[8] = 1;
+	}
+	std::barrier(.Simdgroup, .Simdgroup, std::ACQUIRE_RELEASE);
+	let step = meta[8];
+	workgroup if step == 1 {
+		cs.out[tid] = step;
+	}
+}
+`,
+		},
+		{
+			"loop_missing_backedge_barrier",
+			`
+import std;
+struct Bindings { [[storage(0)]] out: [array; _]u32 }
+const WG_MEM: u32 = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY;
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Bindings) with (wg: std::WorkGroup) {
+	let meta: workgroup [array; 10]u32;
+	let tid = wg.thread.id.x;
+	workgroup for let i: u32 = 0; i < 4; i += 1 {
+		let step = meta[8];
+		workgroup if step == 2 {
+			cs.out[tid] = step;
+		}
+		std::barrier(.Workgroup, .Workgroup, WG_MEM);
+		thread if tid == 0 {
+			meta[8] = i;
+		}
+	}
+}
+`,
+		},
+	}
+	for tc in cases {
+		sbc_bytes, diag, err := compile_sbc(tc.name, tc.src, imports[:])
+		defer delete(sbc_bytes)
+		defer delete(diag)
+		if err == .None {
+			bytes, link_diag, link_err := link_spirv({std_sbc, sbc_bytes}, {entry = "main", flags = {.Opt}})
+			defer delete(bytes)
+			defer delete(link_diag)
+			testing.expectf(t, link_err != .None && (strings.contains(link_diag, "less uniform") || strings.contains(link_diag, "divergent")), "%s: expected uniformity error, got %v: %s", tc.name, link_err, link_diag)
+		} else {
+			testing.expectf(t, strings.contains(diag, "less uniform") || strings.contains(diag, "divergent"), "%s: expected uniformity error, got %v: %s", tc.name, err, diag)
+		}
+	}
+}
