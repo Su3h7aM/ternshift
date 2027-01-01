@@ -781,6 +781,35 @@ a_capture_gets_every_event_of_a_short_run :: proc(t: ^testing.T) {
 			testing.expectf(t, slowest.step == 1 && slowest.expert_misses == 3 && slowest.read_bytes == 4096 && slowest.upload_bytes == 8192, "latency:\n%s", divided)
 		}
 	}
+	idle_text, _ := run(t, {report, "idle", latency_trace, "--within", "bench.decode", "--json"})
+	Idle :: struct {
+		wall_ms: f64,
+		gaps:    []struct {
+			cause:     string,
+			count:     int,
+			total_ms:  f64,
+			p50_ms:    f64,
+			p95_ms:    f64,
+			max_ms:    f64,
+		},
+	}
+	idle: Idle
+	if testing.expectf(t, json.unmarshal_string(idle_text, &idle, allocator = context.temp_allocator) == nil, "idle:\n%s", idle_text) {
+		// The trace has one submit zone over most of the run: idle at its start (1 ms,
+		// the first token) and after it (20 ms). Both are inside the step zone.
+		causes: map[string]f64
+		defer delete(causes)
+		total: f64
+		for gap in idle.gaps {
+			causes[gap.cause] = gap.total_ms
+			total += gap.total_ms
+			testing.expectf(t, gap.p50_ms <= gap.p95_ms && gap.p95_ms <= gap.max_ms && gap.max_ms <= gap.total_ms, "idle:\n%s", idle_text)
+		}
+		testing.expectf(t, total >= 19 && total < 40 && causes["qwen4.vk_token"] >= 19 && causes["qwen4.vk_token"] < 40 &&
+			len(idle.gaps) == 1 && idle.gaps[0].count == 2, "idle:\n%s", idle_text)
+	}
+	idle_lines, _ := run(t, {report, "idle", latency_trace, "--within", "bench.decode"})
+	testing.expectf(t, strings.contains(idle_lines, "GPU idle gaps by CPU zone") && strings.contains(idle_lines, "qwen4.vk_token\t2\t"), "idle:\n%s", idle_lines)
 	// The tokens of a speculative run come from its records.
 	spec_diff, _ := run(t, {report, "diff", speculative, speculative, "--json"})
 	testing.expectf(t, strings.contains(spec_diff, `"tokens":{"before":14,`), "spec diff:\n%s", spec_diff)

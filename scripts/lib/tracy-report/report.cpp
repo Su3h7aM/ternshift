@@ -1,6 +1,7 @@
 // Reads a .tracy file: "zones", "plots" and "tokens" print TSV rows, "summary"
 // prints the totals, "spec" compares speculative rounds with plain steps,
-// "latency" divides the time of each decode step. All times are on the one clock of the trace. The engine
+// "latency" divides the time of each decode step, "idle" groups the GPU idle gaps
+// by the CPU zone that covers them. All times are on the one clock of the trace. The engine
 // sends the gpu.*, spec.* and trace.end messages that this file reads.
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,7 @@ const char* const usage =
     "       tracy-report memory FILE [--top N] [--json]\n"
     "       tracy-report spec FILE [--within NAME] [--plain FILE] [--json]\n"
     "       tracy-report latency FILE [--within NAME] [--top N] [--json]\n"
+    "       tracy-report idle FILE [--within NAME] [--top N] [--json]\n"
     "       tracy-report requests FILE [--json]\n"
     "       tracy-report shaders FILE [--top N] [--json]\n"
     "       tracy-report samples FILE [--within NAME] [--name THREAD] [--top N] [--json]\n"
@@ -56,7 +58,9 @@ const char* const usage =
     "else in bench.decode. A step lasts to the start of the next one. Each moment goes to the first part that fits:\n"
     "gpu_busy (a dispatch runs), expert_load (io.expert_read, io.cold_expert or an upload copy), gpu_wait (the\n"
     "thread of the step is in gpu.wait), cpu:NAME (the innermost zone of that thread), no_name. diff takes its\n"
-    "tokens and ms_per_token from the same steps.\n";
+    "tokens and ms_per_token from the same steps.\n"
+    "idle lists each GPU idle gap (a time with no buffer on the lane) under the CPU zone of the submitting\n"
+    "thread with the most self time in the gap, or (no CPU zone). It prints the count, total, p50, p95 and max.\n";
 
 struct Options
 {
@@ -1884,6 +1888,120 @@ void Summary( Reader& r, const std::string& path, const std::string& within, con
 
 // The memory and transfer reports. The engine sends the mem.* and decode.tokens
 // messages, the mem.* plots and the "bytes=N" texts that they read.
+
+// Groups the GPU idle gaps of the busiest lane by the CPU zone of the submitting
+// thread with the most self time in the gap. This shows what the host does while
+// the GPU waits.
+void Idle( Reader& r, const Options& o )
+{
+    const Records records = ReadRecords( r.worker );
+    std::vector<Context> ctx( r.worker.GetGpuData().size() );
+    std::vector<std::vector<Parent>> parents( ctx.size() );
+    r.Walk( [&]( const Zone& z ) {
+        if( !z.gpu || z.rawStart < 0 || z.rawEnd < z.rawStart || z.pieces.empty() ) return;
+        if( z.depth == 0 ) parents[z.context].push_back( { z.rawStart, z.rawEnd, z.emitted, z.duration, z.tid, z.kids } );
+        auto& c = ctx[z.context];
+        c.first = std::min( c.first, z.start );
+        c.last = std::max( c.last, z.pieces.back().second );
+        c.occupied.insert( c.occupied.end(), z.pieces.begin(), z.pieces.end() );
+    } );
+    for( size_t i = 0; i < ctx.size(); i++ )
+    {
+        auto& c = ctx[i];
+        c.occupied = Merge( std::move( c.occupied ) );
+        const auto& lane = r.contexts[i];
+        const auto buffers = records.buffers.find( lane );
+        const auto batches = records.batches.find( lane );
+        std::stable_sort( parents[i].begin(), parents[i].end(), []( auto& a, auto& b ) { return a.emitted < b.emitted; } );
+        size_t k = 0;
+        if( buffers != records.buffers.end() ) for( auto& rec : buffers->second )
+        {
+            if( !rec.parent ) continue;
+            if( k < parents[i].size() )
+            {
+                parents[i][k].record = &rec;
+                if( batches != records.batches.end() )
+                {
+                    const auto at = batches->second.find( rec.batch );
+                    if( at != batches->second.end() ) parents[i][k].batch = &at->second;
+                }
+            }
+            k++;
+        }
+        c.parents = std::move( parents[i] );
+    }
+
+    struct Row
+    {
+        std::vector<int64_t> durations;
+        int64_t total = 0;
+    };
+    std::map<std::string, Row> rows;
+    size_t lane = 0;
+    for( size_t i = 1; i < ctx.size(); i++ )
+    {
+        if( Total( ctx[i].occupied ) > Total( ctx[lane].occupied ) ) lane = i;
+    }
+    double wall = 0;
+    {
+        std::vector<Gap> gaps;
+        if( !ctx.empty() ) Gaps( ctx[lane], lane, r.windows, gaps );
+        for( auto& g : gaps )
+        {
+            std::map<std::string, int64_t> names;
+            for( auto& td : r.worker.GetThreadData() )
+            {
+                if( td->id == g.tid ) r.Overlap( td->timeline, g.start, g.start + g.duration, names );
+            }
+            std::string cause = "(no CPU zone)";
+            int64_t best = 0;
+            for( auto& [name, ns] : names )
+            {
+                if( ns > best ) { best = ns; cause = name; }
+            }
+            auto& row = rows[cause];
+            row.durations.push_back( g.duration );
+            row.total += g.duration;
+        }
+    }
+    const int64_t span = !r.windows.empty() ? Total( r.windows ) : !ctx.empty() ? ctx[lane].last - ctx[lane].first : 0;
+    wall = Ms( span );
+    struct Stat
+    {
+        const std::string* name;
+        Row* row;
+        int64_t p50, p95, max;
+    };
+    std::vector<Stat> stats;
+    for( auto& [name, row] : rows )
+    {
+        std::sort( row.durations.begin(), row.durations.end() );
+        stats.push_back( { &name, &row, Rank( row.durations, 50 ), Rank( row.durations, 95 ), row.durations.back() } );
+    }
+    std::stable_sort( stats.begin(), stats.end(), []( const Stat& a, const Stat& b ) { return a.row->total > b.row->total; } );
+    const size_t top = o.top ? o.top : o.json ? SIZE_MAX : 12;
+    if( stats.size() > top ) stats.resize( top );
+    if( o.json )
+    {
+        printf( "{\"wall_ms\":%.6f,\"gaps\":[", wall );
+        for( size_t i = 0; i < stats.size(); i++ )
+        {
+            const auto& s = stats[i];
+            printf( "%s{\"cause\":%s,\"count\":%zu,\"total_ms\":%.6f,\"p50_ms\":%.6f,\"p95_ms\":%.6f,\"max_ms\":%.6f}",
+                i ? "," : "", Json( *s.name ).c_str(), s.row->durations.size(), Ms( s.row->total ), Ms( s.p50 ), Ms( s.p95 ), Ms( s.max ) );
+        }
+        puts( "]}" );
+    }
+    else
+    {
+        printf( "GPU idle gaps by CPU zone (%.3f ms of wall)\ncause\tcount\ttotal_ms\tp50_ms\tp95_ms\tmax_ms\n", wall );
+        for( auto& s : stats )
+        {
+            printf( "%s\t%zu\t%.3f\t%.3f\t%.3f\t%.3f\n", s.name->c_str(), s.row->durations.size(), Ms( s.row->total ), Ms( s.p50 ), Ms( s.p95 ), Ms( s.max ) );
+        }
+    }
+    Warn( r.worker, r.openZones );
+}
 
 struct Message
 {
@@ -4005,7 +4123,8 @@ int main( int argc, char** argv )
     const bool diff = command == "diff";
     const bool memory = command == "memory", spec = command == "spec", requests = command == "requests";
     const bool shaders = command == "shaders", latency = command == "latency", samples = command == "samples";
-    const bool report = latency || samples || memory || spec || requests || shaders || command == "experts" || command == "pool" || command == "transfers";
+    const bool idle = command == "idle";
+    const bool report = latency || samples || memory || spec || requests || shaders || idle || command == "experts" || command == "pool" || command == "transfers";
     if( !summary && !diff && !report && command != "zones" && command != "plots" && command != "tokens" )
     {
         fputs( usage, stderr );
@@ -4030,7 +4149,7 @@ int main( int argc, char** argv )
         else if( v && summary && a == "--peak-gflops" && atof( v ) > 0 ) o.peakGflops = atof( v );
         else if( v && summary && a == "--sort" && !strcmp( v, "headroom" ) ) o.headroom = true;
         else if( v && *v && a == "--within" && !memory && !requests && !shaders && ( summary || o.within.empty() ) ) o.within.push_back( v );
-        else if( v && ( summary || memory || diff || shaders || latency || samples ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
+        else if( v && ( summary || memory || diff || shaders || latency || samples || idle ) && a == "--top" && atoll( v ) > 0 ) o.top = atoll( v );
         else if( v && summary && a == "--by" && ( !strcmp( v, "kernel" ) || !strcmp( v, "phase" ) || !strcmp( v, "layer" ) || !strcmp( v, "shape" ) ) ) o.by = v;
         else
         {
@@ -4073,6 +4192,7 @@ int main( int argc, char** argv )
             else if( shaders ) Shaders( reader, o );
             else if( spec ) Spec( reader, argv[2], within, o );
             else if( latency ) Latency( reader, o );
+            else if( idle ) Idle( reader, o );
             else if( samples ) CpuSamples( reader, o );
             else if( requests ) Requests( reader, o );
             else if( command == "zones" ) Zones( reader, o );
